@@ -14,7 +14,6 @@ import {
   extractHistoricalHistoryEvents,
   HISTORICAL_INGEST_APP,
   HISTORICAL_TRANSCRIPT_TOOLS,
-  isPoolIdentity,
   isSharedTranscriptIdentity,
   type BedrockIdentityNames,
   type HistoricalProviderResolution,
@@ -247,6 +246,20 @@ async function readLiveCutoffs(
   return { identities, pools };
 }
 const sessionCutoffKey = (provider: string, identity: string, session: string): string => `${provider}\u0000${identity}\u0000${session}`;
+const sessionProviderCutoffKey = (provider: string, session: string): string => `${provider}\u0000\u0000${session}`;
+
+function lookupLiveSessionCutoff(
+  cutoffs: ReadonlyMap<string, number>,
+  provider: string,
+  identity: string,
+  session: string,
+): number | undefined {
+  const direct = cutoffs.get(sessionCutoffKey(provider, identity, session));
+  if (!isSharedTranscriptIdentity(identity)) return direct;
+  const shared = cutoffs.get(sessionProviderCutoffKey(provider, session));
+  if (direct !== undefined && shared !== undefined) return Math.min(direct, shared);
+  return direct ?? shared;
+}
 
 async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<Map<string, number>> {
   if (sessionIds.length === 0) return new Map();
@@ -262,7 +275,11 @@ async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<M
   const out = new Map<string, number>();
   for (const r of rows) {
     const ms = toMs(r.first_ts);
-    if (Number.isFinite(ms)) out.set(sessionCutoffKey(r.provider, r.identity, r.session_key), ms);
+    if (!Number.isFinite(ms)) continue;
+    out.set(sessionCutoffKey(r.provider, r.identity, r.session_key), ms);
+    const provKey = sessionProviderCutoffKey(r.provider, r.session_key);
+    const prev = out.get(provKey);
+    if (prev === undefined || ms < prev) out.set(provKey, ms);
   }
   return out;
 }
@@ -295,15 +312,219 @@ export function dedupeChunkByConflictKey(chunk: readonly HistoricalUsageEvent[])
 }
 
 /**
+ * Extracts the `<msgId>:<reqId>` suffix from a `tr:claude:<identity>:<session>:<msgId>:<reqId>` key.
+ * Returns null for non-Claude keys or file-local fallback index keys (`i:<n>`).
+ */
+export function extractClaudeMsgReqSuffix(
+  historicalKey: string,
+  identity: string,
+  sessionKey: string | null,
+): string | null {
+  const prefix = `tr:claude:${identity}:${sessionKey ?? ""}:`;
+  if (!historicalKey.startsWith(prefix)) return null;
+  const suffix = historicalKey.slice(prefix.length);
+  if (suffix === "" || /^i:\d+$/u.test(suffix)) return null;
+  const colon = suffix.indexOf(":");
+  if (colon <= 0) return null;
+  return suffix;
+}
+
+function codexDedupTupleKey(e: HistoricalUsageEvent): string | null {
+  if (e.provider !== "codex" || !e.historicalKey.startsWith("tr:codex:") || !e.sessionKey) return null;
+  const parsedTs = Date.parse(e.ts);
+  const tsPart = Number.isNaN(parsedTs) ? e.ts : String(parsedTs);
+  return `${e.sessionKey}\u0000${tsPart}\u0000${e.inputTokens}\u0000${e.outputTokens}\u0000${e.cacheReadTokens}`;
+}
+
+function isBetterClaudeCandidate(candidate: HistoricalUsageEvent, existing: HistoricalUsageEvent): boolean {
+  const candShared = isSharedTranscriptIdentity(candidate.identity);
+  const existShared = isSharedTranscriptIdentity(existing.identity);
+  if (candShared !== existShared) return !candShared;
+  if (candidate.outputTokens !== existing.outputTokens) return candidate.outputTokens > existing.outputTokens;
+  const candTotal = candidate.inputTokens + candidate.outputTokens + candidate.cacheReadTokens + candidate.cacheWriteTokens;
+  const existTotal = existing.inputTokens + existing.outputTokens + existing.cacheReadTokens + existing.cacheWriteTokens;
+  return candTotal > existTotal;
+}
+
+function isBetterCodexCandidate(candidate: HistoricalUsageEvent, existing: HistoricalUsageEvent): boolean {
+  const candShared = isSharedTranscriptIdentity(candidate.identity);
+  const existShared = isSharedTranscriptIdentity(existing.identity);
+  return !candShared && existShared;
+}
+
+/**
+ * Deduplicates `tr:claude:` events by `(msgId:reqId)` suffix and `tr:codex:` events by
+ * `(session_key, ts, input_tokens, output_tokens, cache_read_tokens)` within a batch,
+ * preferring named identities over shared identities (`_`, `swap`, `pool`, `default`, `shared`).
+ */
+export function dedupeTranscriptEventsInBatch(events: readonly HistoricalUsageEvent[]): HistoricalUsageEvent[] {
+  const keptIndices = selectBatchUniqueEventIndices(events);
+  return keptIndices.map((idx) => events[idx]!);
+}
+
+function selectBatchUniqueEventIndices(events: readonly HistoricalUsageEvent[]): number[] {
+  const claudeWinner = new Map<string, number>();
+  const codexWinner = new Map<string, number>();
+  const dropped = new Set<number>();
+
+  for (let i = 0; i < events.length; i++) {
+    const e = events[i]!;
+    if (e.provider === "claude" && e.historicalKey.startsWith("tr:claude:")) {
+      const suffix = extractClaudeMsgReqSuffix(e.historicalKey, e.identity, e.sessionKey);
+      if (suffix !== null) {
+        const prevIdx = claudeWinner.get(suffix);
+        if (prevIdx !== undefined) {
+          if (isBetterClaudeCandidate(e, events[prevIdx]!)) {
+            dropped.add(prevIdx);
+            claudeWinner.set(suffix, i);
+          } else {
+            dropped.add(i);
+          }
+          continue;
+        }
+        claudeWinner.set(suffix, i);
+      }
+      continue;
+    }
+    const codexTuple = codexDedupTupleKey(e);
+    if (codexTuple !== null) {
+      const prevIdx = codexWinner.get(codexTuple);
+      if (prevIdx !== undefined) {
+        if (isBetterCodexCandidate(e, events[prevIdx]!)) {
+          dropped.add(prevIdx);
+          codexWinner.set(codexTuple, i);
+        } else {
+          dropped.add(i);
+        }
+        continue;
+      }
+      codexWinner.set(codexTuple, i);
+    }
+  }
+
+  const out: number[] = [];
+  for (let i = 0; i < events.length; i++) {
+    if (!dropped.has(i)) out.push(i);
+  }
+  return out;
+}
+
+/**
+ * Filters out `tr:claude:` and `tr:codex:` events that already have an active cross-identity
+ * or cross-session duplicate row in `gateway_usage`, and deduplicates within the batch.
+ * Exact `(ts, historical_key)` replays are preserved so `repairBlankProject` remains idempotent.
+ */
+export async function filterDuplicateTranscriptEventsInTx(
+  tx: SQL,
+  events: readonly HistoricalUsageEvent[],
+): Promise<HistoricalUsageEvent[]> {
+  if (events.length === 0) return [];
+  const batchIndices = selectBatchUniqueEventIndices(events);
+  const dropped = new Set<number>();
+  for (let i = 0; i < events.length; i++) dropped.add(i);
+  for (const idx of batchIndices) dropped.delete(idx);
+
+  const claudeCandidates: Array<{ idx: number; ts: string; key: string; suffix: string }> = [];
+  const codexCandidates: Array<{
+    idx: number;
+    ts: string;
+    key: string;
+    session_key: string;
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+  }> = [];
+
+  for (const idx of batchIndices) {
+    const e = events[idx]!;
+    if (e.provider === "claude" && e.historicalKey.startsWith("tr:claude:")) {
+      const suffix = extractClaudeMsgReqSuffix(e.historicalKey, e.identity, e.sessionKey);
+      if (suffix !== null) {
+        claudeCandidates.push({ idx, ts: e.ts, key: e.historicalKey, suffix });
+      }
+    } else if (e.provider === "codex" && e.historicalKey.startsWith("tr:codex:") && e.sessionKey) {
+      codexCandidates.push({
+        idx,
+        ts: e.ts,
+        key: e.historicalKey,
+        session_key: e.sessionKey,
+        input_tokens: e.inputTokens,
+        output_tokens: e.outputTokens,
+        cache_read_tokens: e.cacheReadTokens,
+      });
+    }
+  }
+
+  for (let i = 0; i < claudeCandidates.length; i += HISTORICAL_INGEST_INSERT_BATCH) {
+    const chunk = claudeCandidates.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH);
+    const dupes = (await tx`
+      /* claude_cross_session_dedup */
+      SELECT c.idx
+      FROM jsonb_to_recordset(${JSON.stringify(chunk)}::text::jsonb)
+        AS c(idx int, ts timestamptz, key text, suffix text)
+      WHERE EXISTS (
+        SELECT 1 FROM gateway_usage g
+        WHERE g.historical_active
+          AND g.app = ${HISTORICAL_INGEST_APP}
+          AND g.provider = 'claude'
+          AND g.historical_key LIKE 'tr:claude:%'
+          AND g.ts BETWEEN c.ts - interval '1 day' AND c.ts + interval '1 day'
+          AND right(g.historical_key, length(c.suffix) + 1) = ':' || c.suffix
+          AND NOT (g.ts = c.ts AND g.historical_key = c.key)
+      )`) as Array<{ idx?: number | string }>;
+    for (const r of dupes) {
+      const idx = Number(r.idx);
+      if (Number.isInteger(idx)) dropped.add(idx);
+    }
+  }
+
+  for (let i = 0; i < codexCandidates.length; i += HISTORICAL_INGEST_INSERT_BATCH) {
+    const chunk = codexCandidates.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH);
+    const dupes = (await tx`
+      /* codex_cross_identity_dedup */
+      SELECT c.idx
+      FROM jsonb_to_recordset(${JSON.stringify(chunk)}::text::jsonb)
+        AS c(idx int, ts timestamptz, key text, session_key text, input_tokens bigint, output_tokens bigint, cache_read_tokens bigint)
+      WHERE EXISTS (
+        SELECT 1 FROM gateway_usage g
+        WHERE g.historical_active
+          AND g.provider = 'codex'
+          AND g.ts = c.ts
+          AND g.session_key = c.session_key
+          AND g.input_tokens = c.input_tokens
+          AND g.output_tokens = c.output_tokens
+          AND g.cache_read_tokens = c.cache_read_tokens
+          AND NOT (g.app = ${HISTORICAL_INGEST_APP} AND g.historical_key = c.key)
+      )`) as Array<{ idx?: number | string }>;
+    for (const r of dupes) {
+      const idx = Number(r.idx);
+      if (Number.isInteger(idx)) dropped.add(idx);
+    }
+  }
+
+  const out: HistoricalUsageEvent[] = [];
+  for (let i = 0; i < events.length; i++) {
+    if (!dropped.has(i)) out.push(events[i]!);
+  }
+  return out;
+}
+
+/**
  * Inserts historical events, never overwriting an existing row. With `repairBlankProject`, an existing row whose project is
  * blank gains the project of the same event. A previously disabled row can be reactivated by a verified replay.
  * Replays preserve the original tokens, cost and non-blank project.
  */
-export async function insertEventsInTx(tx: SQL, events: readonly HistoricalUsageEvent[], opts: { repairBlankProject?: boolean } = {}): Promise<InsertEventsResult> {
+export async function insertEventsInTx(
+  tx: SQL,
+  events: readonly HistoricalUsageEvent[],
+  opts: { repairBlankProject?: boolean; alreadyDeduped?: boolean } = {},
+): Promise<InsertEventsResult> {
   const result: InsertEventsResult = { inserted: 0, updated: 0, minTs: null };
   if (events.length === 0) return result;
-  for (let i = 0; i < events.length; i += HISTORICAL_INGEST_INSERT_BATCH) {
-    const chunk = dedupeChunkByConflictKey(events.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH));
+  const toInsert = opts.alreadyDeduped === true ? events : await filterDuplicateTranscriptEventsInTx(tx, events);
+  if (toInsert.length === 0) return result;
+  for (let i = 0; i < toInsert.length; i += HISTORICAL_INGEST_INSERT_BATCH) {
+    const chunk = dedupeChunkByConflictKey(toInsert.slice(i, i + HISTORICAL_INGEST_INSERT_BATCH));
     const values = chunk.map((e) => ({
       ts: e.ts,
       app: HISTORICAL_INGEST_APP,
@@ -1180,7 +1401,7 @@ async function prepareArchivePublication(
       // A file can contain many events. Compact it in place without passing them as function arguments.
       let retained = 0;
       for (const e of events) {
-        const cutoff = e.sessionKey ? cutoffs.get(sessionCutoffKey(e.provider, e.identity, e.sessionKey)) : undefined;
+        const cutoff = e.sessionKey ? lookupLiveSessionCutoff(cutoffs, e.provider, e.identity, e.sessionKey) : undefined;
         if (cutoff === undefined || Date.parse(e.ts) < cutoff) events[retained++] = e;
       }
       events.length = retained;
@@ -1223,6 +1444,21 @@ async function prepareArchivePublication(
     events.length = retained;
   }
   for (const item of prepared) await reuseCopiedCodexKeys(tx, item, kind);
+  // Cross-identity & cross-session deduplication across the whole batch and existing active ledger rows.
+  const allEvents: HistoricalUsageEvent[] = [];
+  for (const item of prepared) {
+    for (const e of item.events) allEvents.push(e);
+  }
+  if (allEvents.length > 0) {
+    const surviving = new Set(await filterDuplicateTranscriptEventsInTx(tx, allEvents));
+    for (const item of prepared) {
+      let retained = 0;
+      for (const e of item.events) {
+        if (surviving.has(e)) item.events[retained++] = e;
+      }
+      item.events.length = retained;
+    }
+  }
   const candidates = prepared.flatMap(({ events }) => events.map((e) => ({
     ts: e.ts, key: e.historicalKey, identity: e.identity, provider: e.provider, shared: isSharedTranscriptIdentity(e.identity),
   })));
@@ -1536,7 +1772,7 @@ function partialReadStats(files: readonly { skippedRecords?: number }[]): { part
 
 const EMPTY_SESSION_PASS: HistoricalSessionPassResult = { filesProcessed: 0, eventsInserted: 0, minTs: null, behind: false, skipped: false };
 
-/** The identity cutoff of a provider: the identity's own, else the pool or provider cutoff for a pool identity. */
+/** The identity cutoff of a provider: the identity's own, else the pool or provider cutoff for a shared/pool identity. */
 function makeEffectiveIdentityCutoff(
   liveCutoffs: ReadonlyMap<string, number>,
   poolLiveCutoffs: ReadonlyMap<GatewayProvider, number>,
@@ -1545,7 +1781,7 @@ function makeEffectiveIdentityCutoff(
   return (provider, identity) => {
     const direct = liveCutoffs.get(`${provider}\u0000${identity}`);
     if (direct !== undefined) return direct;
-    if (isPoolIdentity(identity)) return poolLiveCutoffs.get(provider) ?? providerLiveCutoffs.get(provider);
+    if (isSharedTranscriptIdentity(identity)) return poolLiveCutoffs.get(provider) ?? providerLiveCutoffs.get(provider);
     return undefined;
   };
 }
@@ -1823,7 +2059,7 @@ export async function ingestSessionArchiveBatch(
         const identity = identityByFile.get(file.id)!;
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
           const idCutoff = effectiveIdentityCutoff(provider, identity);
-          const sessCutoff = sessionCutoffs.get(sessionCutoffKey(provider, identity, file.session_ref));
+          const sessCutoff = lookupLiveSessionCutoff(sessionCutoffs, provider, identity, file.session_ref);
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
         };
@@ -1902,7 +2138,7 @@ export async function ingestSessionArchiveBatch(
     let changed = 0;
     let minTs: string | null = null;
     for (const item of prepared) {
-      const res = await insertEventsInTx(tx, item.events, { repairBlankProject: true });
+      const res = await insertEventsInTx(tx, item.events, { repairBlankProject: true, alreadyDeduped: true });
       const count = res.inserted;
       inserted += count;
       changed += res.inserted + res.updated;
@@ -2175,7 +2411,7 @@ async function ingestHistoricalUsageBatchInner(
         const shippedBytes = Number(file.shipped_bytes);
         const cutoffForProvider = (provider: GatewayProvider): number | undefined => {
           const idCutoff = effectiveIdentityCutoff(provider, file.identity);
-          const sessCutoff = sessionCutoffs.get(sessionCutoffKey(provider, file.identity, file.session_id));
+          const sessCutoff = lookupLiveSessionCutoff(sessionCutoffs, provider, file.identity, file.session_id);
           if (idCutoff !== undefined && sessCutoff !== undefined) return Math.min(idCutoff, sessCutoff);
           return idCutoff ?? sessCutoff;
         };
@@ -2246,7 +2482,7 @@ async function ingestHistoricalUsageBatchInner(
     let changed = 0;
     let minTs: string | null = null;
     for (const item of prepared) {
-      const res = await insertEventsInTx(tx, item.events, { repairBlankProject: true });
+      const res = await insertEventsInTx(tx, item.events, { repairBlankProject: true, alreadyDeduped: true });
       const count = res.inserted;
       inserted += count;
       changed += res.inserted + res.updated;
@@ -2327,7 +2563,7 @@ async function ingestHistoricalUsageBatchInner(
             LEFT JOIN gateway_usage_historical_file_state s ON s.file_id = f.id
             LEFT JOIN direct_cutoffs dc ON dc.tool = f.tool AND dc.identity = f.identity
             LEFT JOIN provider_cutoffs pc ON pc.tool = f.tool
-              AND (lower(trim(f.identity)) IN ('swap', 'pool') OR lower(trim(f.identity)) LIKE '%-pool')
+              AND (lower(trim(f.identity)) IN ('swap', 'pool', 'shared', 'default', '_') OR lower(trim(f.identity)) LIKE '%-pool')
             WHERE f.diverged_at IS NULL
               AND f.shipped_bytes > 0
               AND f.tool = ANY(${tools}::text[])
