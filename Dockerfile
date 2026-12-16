@@ -31,7 +31,7 @@ RUN apt-get update \
 COPY scripts/ci/build-usage-opencode.sh /build-usage-opencode.sh
 RUN sh /build-usage-opencode.sh /opencode-build /out/opencode
 
-FROM --platform=$BUILDPLATFORM golang:1.26.11-trixie@sha256:cff05dd6b81c901f2e8249eb6f91c69a60451d0f12c26bfef08e476a85b32d4d AS kubectl
+FROM --platform=$BUILDPLATFORM golang:1.26.12-trixie@sha256:d4ca7b1da911392371dfaa6475e733b7a6426da36ab8d28ccc7b0899c8191cf9 AS kubectl
 # kubectl: the auth-refresh scheduler drives the chrome-auth browser pods
 # through `kubectl port-forward` (WebDriver + noVNC stay loopback-only).
 # Built from the v1.37.2 source with golang.org/x/net and golang.org/x/text
@@ -52,7 +52,7 @@ RUN case "${TARGETARCH}" in \
       *) echo "unsupported kubectl architecture: ${TARGETARCH}" >&2; exit 1 ;; \
     esac \
  && export GOFLAGS=-mod=mod GOWORK=off CGO_ENABLED=0 GOOS=linux GOARCH="${TARGETARCH}" GOARM="${goarm}" \
- && go get golang.org/x/net@v0.62.0 golang.org/x/text@v0.43.0 \
+ && go get golang.org/x/net@v0.64.0 golang.org/x/text@v0.44.0 \
  && v=k8s.io/component-base/version \
  && go build -trimpath \
       -ldflags "-s -w -X ${v}.gitVersion=${KUBECTL_VERSION} -X ${v}.gitMajor=1 -X ${v}.gitMinor=37 -X ${v}.gitTreeState=clean -X ${v}.gitCommit=${KUBECTL_COMMIT}" \
