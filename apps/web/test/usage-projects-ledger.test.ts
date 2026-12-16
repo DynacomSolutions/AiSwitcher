@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { filterProjectRows, groupProjects, ledgerNotes, NO_PROJECT_LABEL, projectTotals } from "../src/lib/usage-projects";
+import { filterProjectRows, FOLDERS_GROUP_LABEL, groupProjects, ledgerNotes, NO_PROJECT_LABEL, projectTotals } from "../src/lib/usage-projects";
 import type { UsageProjectRow } from "../src/types/api";
 
 const row = (extra: Partial<UsageProjectRow>): UsageProjectRow => ({
@@ -38,6 +38,28 @@ describe("ledger rows in the Projects, Repos and Orgs tabs", () => {
         expect(g.title).toBeUndefined();
       }
     }
+  });
+
+  test("exact folder paths render cleanly in Projects, Repos, and Orgs without dropping into unattributed", () => {
+    const mixed: UsageProjectRow[] = [
+      ...rows,
+      row({ project: "/app", cost: 2.5, messages: 2 }),
+      row({ project: "/srv/work/demo", cost: 1.5, messages: 1 }),
+    ];
+    for (const grouping of ["project", "repo"] as const) {
+      const out = groupProjects(mixed, grouping);
+      expect(out.find((g) => g.label === "/app")).toMatchObject({ key: "ledger:/app", noRemote: true, cost: 2.5 });
+      expect(out.find((g) => g.label === "/srv/work/demo")).toMatchObject({ key: "ledger:/srv/work/demo", noRemote: true, cost: 1.5 });
+      expect(out.find((g) => g.label === NO_PROJECT_LABEL)).toMatchObject({ key: "ledger:", noRemote: false, cost: 4 });
+      expect(projectTotals(out).cost).toBe(14);
+    }
+    const byOrg = groupProjects(mixed, "org");
+    expect(byOrg.map((g) => [g.label, g.cost, g.noRemote, g.sub])).toEqual([
+      ["acme", 6, false, "2 repositories"],
+      [NO_PROJECT_LABEL, 4, false, undefined],
+      [FOLDERS_GROUP_LABEL, 4, true, "2 folders"],
+    ]);
+    expect(projectTotals(byOrg).cost).toBe(14);
   });
 
   test("the provider, identity and period filters apply and the totals include unlabelled rows", () => {

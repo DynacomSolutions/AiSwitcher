@@ -1,10 +1,11 @@
-import { groupProjects, type GroupRow } from "./usage-projects";
+import { groupProjects, isFolderProject, type GroupRow } from "./usage-projects";
 import type { UsageProjectRow } from "../types/api";
 
-/** The owner part of a repository label (`org/repo`), or "" when there is none. */
+/** The owner part of a repository label (`org/repo`), or "" when there is none (including exact folder paths). */
 function ownerOf(p: UsageProjectRow): string {
-  if (p.org) return p.org;
   const repo = p.project ?? p.repo ?? "";
+  if (isFolderProject(repo)) return "";
+  if (p.org && !isFolderProject(p.org)) return p.org;
   const slash = repo.indexOf("/");
   return slash > 0 ? repo.slice(0, slash) : "";
 }

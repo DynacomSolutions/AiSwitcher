@@ -413,7 +413,7 @@ export function UsageProjects({
                   ) : (
                     <span className="truncate font-mono text-xs" title={row.title ?? row.label}>{row.label}</span>
                   )}
-                  {row.noRemote && grouping !== "org" ? <Badge variant="muted">no remote</Badge> : null}
+                  {row.noRemote && (grouping !== "org" || row.key === "folders") ? <Badge variant="muted">no remote</Badge> : null}
                   {row.missing ? <Badge variant="muted">not on this host</Badge> : null}
                 </span>
                 {row.sub ? (

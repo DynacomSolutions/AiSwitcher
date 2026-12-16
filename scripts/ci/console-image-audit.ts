@@ -18,8 +18,9 @@ export const ALLOWED_ENV = ["PATH", "HOME", "AIS_WEB_HOST", "AIS_WEB_PORT", "AIS
 
 /** Executables of the final stage (usr/local/bin). Nothing else may sit there. */
 const LOCAL_BIN = new Set(["ais", "bun", "bunx", "kubectl"]);
-const USAGE_OPENCODE_PATHS = new Set([
-  "opt/ais", "opt/ais/usage-opencode", "opt/ais/usage-opencode/LICENSE",
+const OPT_AIS_PATHS = new Set([
+  "opt/ais", "opt/ais/scripts", "opt/ais/scripts/reconcile-usage-v3.ts",
+  "opt/ais/usage-opencode", "opt/ais/usage-opencode/LICENSE",
   "opt/ais/usage-opencode/bin", "opt/ais/usage-opencode/bin/opencode",
 ]);
 
@@ -70,7 +71,7 @@ export function pathViolation(raw: string): string | null {
   if (root === "root") {
     return /^root$|^root\/\.(bashrc|profile)$/.test(path) ? null : `unexpected file in the root home: ${path}`;
   }
-  if (root === "opt" && USAGE_OPENCODE_PATHS.has(path)) return null;
+  if (root === "opt" && OPT_AIS_PATHS.has(path)) return null;
   // The other roots contain only their empty top-level directories.
   return parts.length > 1 ? `unexpected file under /${root}: ${path}` : null;
 }

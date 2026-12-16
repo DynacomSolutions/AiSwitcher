@@ -38,6 +38,22 @@ describe("buildOrgTree", () => {
   test("the owner comes from the repo label when org is missing", () => {
     expect(buildOrgTree([row({ org: undefined })]).orgs[0]!.org).toBe("acme");
   });
+  test("exact folder paths never create a fake GitHub org and stay distinct from unattributed rows", () => {
+    const folderRows = [
+      ...rows,
+      row({ project: "/app", repo: undefined, org: undefined, cost: 4, messages: 2 }),
+      row({ project: "/srv/work/demo", repo: undefined, org: "/srv/work", cost: 6, messages: 3 }),
+    ];
+    const folderTree = buildOrgTree(folderRows);
+    expect(folderTree.orgs.map((o) => o.org)).toEqual(["zeta", "acme"]);
+    expect(folderTree.unattributed.map((r) => [r.label, r.noRemote, r.cost])).toEqual([
+      ["/srv/work/demo", true, 6],
+      ["/app", true, 4],
+      [NO_PROJECT_LABEL, false, 3],
+    ]);
+    const total = folderTree.orgs.reduce((s, o) => s + o.cost, 0) + folderTree.unattributed.reduce((s, r) => s + r.cost, 0);
+    expect(total).toBe(29);
+  });
 });
 
 describe("collapse state", () => {

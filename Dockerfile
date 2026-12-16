@@ -13,7 +13,8 @@ COPY tsconfig.json ./
 COPY src ./src
 COPY mods ./mods
 COPY scripts ./scripts
-RUN bun build --compile src/ais.ts --outfile /out/ais
+RUN bun build --compile src/ais.ts --outfile /out/ais \
+ && bun build --target=bun scripts/reconcile-usage-v3.ts --outfile /out/reconcile-usage-v3.ts
 
 FROM node:22-bookworm-slim AS web
 WORKDIR /build
@@ -66,6 +67,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=kubectl /usr/local/bin/kubectl /usr/local/bin/kubectl
 COPY --from=server /out/ais /usr/local/bin/ais
+COPY --from=server /out/reconcile-usage-v3.ts /opt/ais/scripts/reconcile-usage-v3.ts
 # bun/bunx: the usage pipeline shells out to `bunx tokscale` to refresh its
 # cache; the compiled ais binary cannot serve as a bunx entrypoint.
 COPY --from=bun-bin /usr/local/bin/bun /usr/local/bin/bun

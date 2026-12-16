@@ -129,12 +129,14 @@ export interface LedgerProjectsResponse {
 /** The answer while the rollup has not run once: honest and empty, never the old host file. */
 export const EMPTY_LEDGER_PROJECTS: LedgerProjectsResponse = { source: "gateway-ledger", complete: false, projectDataFrom: null, generatedAt: new Date(0).toISOString(), zone: "", rows: [] };
 
-/** The console answer for a ledger view. The org is the first segment of the label, the repository is the whole label. */
+/** The console answer for a ledger view. The org is the owner segment of a repo label, never an exact folder path. */
 export function buildLedgerProjects(view: ProjectsDailyView): LedgerProjectsResponse {
   const rows = view.rows.map((r): LedgerProjectApiRow => {
-    const slash = r.project.lastIndexOf("/");
+    const isFolder = r.project.startsWith("/");
+    const slash = isFolder ? -1 : r.project.lastIndexOf("/");
     return {
-      path: "", ...(r.model ? { model: r.model } : {}), ...(r.app ? { app: r.app } : {}), project: r.project, ...(r.project !== "" ? { repo: r.project, ...(slash > 0 ? { org: r.project.slice(0, slash) } : {}) } : {}),
+      path: "", ...(r.model ? { model: r.model } : {}), ...(r.app ? { app: r.app } : {}), project: r.project,
+      ...(r.project !== "" && !isFolder ? { repo: r.project, ...(slash > 0 ? { org: r.project.slice(0, slash) } : {}) } : {}),
       source: "ledger", provider: r.provider, identity: r.identity, tool: r.client, date: r.day,
       cost: r.estCostUsd, input: r.inputTokens, output: r.outputTokens, cacheRead: r.cacheReadTokens, cacheWrite: r.cacheWriteTokens,
       messages: r.requests, lastMs: r.lastTs ? Date.parse(r.lastTs) || 0 : 0, ...(r.unpricedRequests > 0 ? { unpriced: r.unpricedRequests } : {}),
