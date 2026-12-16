@@ -343,6 +343,24 @@ async function applyInstance(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
   return handler.apply(c, p, url, token);
 }
 
+const DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT = 200000;
+
+/** Ensures top-level `model_auto_compact_token_limit` is present in a Codex config.toml without overwriting an existing value. */
+function ensureCodexAutoCompactLimit(text: string): string {
+  const lines = text.split("\n");
+  for (const line of lines) {
+    if (/^\s*\[/.test(line)) break;
+    if (/^\s*model_auto_compact_token_limit\s*=/.test(line)) return text;
+  }
+  const firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
+  const setting = `model_auto_compact_token_limit = ${DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT}`;
+  if (firstTable < 0) return `${text}${text.endsWith("\n") || text === "" ? "" : "\n"}${setting}\n`;
+  let insertAt = firstTable;
+  while (insertAt > 0 && lines[insertAt - 1]!.trim() === "") insertAt--;
+  lines.splice(insertAt, 0, setting);
+  return lines.join("\n");
+}
+
 async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
   let existed = false;
   let home = folderOf(c, p.id);
@@ -356,17 +374,30 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
   if (c.check) {
     try {
       const have = await readCodexGatewayHomeApp(home);
-      if (await codexGatewayHomeProblem(home) || (await fileText(join(home, "auth.json"))) !== buildCodexGatewayAuth(have.app, token)) changed = true;
+      if (
+        await codexGatewayHomeProblem(home) ||
+        ensureCodexAutoCompactLimit(have.text) !== have.text ||
+        (await fileText(join(home, "auth.json"))) !== buildCodexGatewayAuth(have.app, token)
+      ) changed = true;
     } catch {
       changed = true;
     }
   } else {
     const cfgPath = join(home, "config.toml");
-    if ((await fileText(cfgPath)) === undefined) {
+    const existingCfg = await fileText(cfgPath);
+    if (existingCfg === undefined) {
       await mkdir(home, { recursive: true });
-      await writeFileAtomic(cfgPath, `model_provider = "ais-gateway"\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "${url}"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
+      await writeFileAtomic(cfgPath, `model_provider = "ais-gateway"\nmodel_auto_compact_token_limit = ${DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT}\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "${url}"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
       await chmod(cfgPath, 0o600);
       changed = true;
+    } else {
+      const withLimit = ensureCodexAutoCompactLimit(existingCfg);
+      if (withLimit !== existingCfg) {
+        const mode = (await stat(cfgPath)).mode & 0o777;
+        await writeFileAtomic(cfgPath, withLimit);
+        await chmod(cfgPath, mode);
+        changed = true;
+      }
     }
     const auth = join(home, "auth.json");
     // Rewrites config.toml and auth.json from the app token; both writes are idempotent.

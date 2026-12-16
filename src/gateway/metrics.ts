@@ -1,5 +1,4 @@
 import { BROWSER_ERROR_CODES, BROWSER_TOOLS } from "../browser/protocol.ts";
-import { COMPACTION_MODEL_FAMILIES, COMPACTION_OUTCOMES, COMPACTION_ROLES, COMPACTION_TRIGGERS } from "./compaction.ts";
 import { CONNECT_REFUSAL_LABELS } from "./connect-guard.ts";
 import { CONSOLE_JOBS } from "./console-jobs.ts";
 import { GATEWAY_PROVIDERS } from "./types.ts";
@@ -115,8 +114,6 @@ export interface GatewayMetrics {
   resetAttempt?(provider: string, trigger: string, outcome: string): void;
   /** A reset log row that could not be written. The reset itself was not blocked. */
   resetLogWriteFailure?(provider: string): void;
-  /** One gateway compaction event (compaction.ts). Labels are bounded to fixed sets. */
-  compaction?(e: { trigger: string; provider: string; outcome: string; role: string; modelFamily: string; tokensFreed?: number }): void;
 }
 
 export const DEVICE_PAIR_EVENTS = ["start", "approval", "claim", "lan_push", "revocation", "app_token"] as const;
@@ -292,8 +289,6 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly sessionsRestoreRequests = new Counter("ais_sessions_restore_requests_total", "Session restore requests by route and outcome.");
   private readonly sessionsRestoreBytesTotal = new Counter("ais_sessions_restore_bytes_total", "Plain bytes sent by the session restore part route.");
   private readonly sessionsRestoreErrors = new Counter("ais_sessions_restore_errors_total", "Session restore errors by kind (store, decrypt, checksum).");
-  private readonly compactionEvents = new Counter("compaction_events_total", "Gateway compaction events by trigger, provider, outcome, role and model family.");
-  private readonly compactionTokensFreed = new Counter("compaction_tokens_freed_total", "Estimated prompt tokens freed by gateway compaction, by trigger, provider, role and model family.");
   private readonly sessionsRestoreSeconds = new Histogram("ais_sessions_restore_seconds", "Time to answer a session restore request.", BUCKETS);
   private readonly sessionsSeconds = new Histogram("ais_sessions_ingest_seconds", "Time to answer a session ingest request.", BUCKETS);
   private readonly sessionsLagSeconds = new Histogram("ais_sessions_ingest_lag_seconds", "Seconds from the host modification time of a session file to the commit of its new parts.", LAG_BUCKETS);
@@ -588,18 +583,6 @@ export class PrometheusMetrics implements GatewayMetrics {
     this.resetLogWriteFailures.inc({ provider });
   }
 
-  compaction(e: { trigger: string; provider: string; outcome: string; role: string; modelFamily: string; tokensFreed?: number }): void {
-    const trigger = (COMPACTION_TRIGGERS as readonly string[]).includes(e.trigger) ? e.trigger : "other";
-    const provider = (GATEWAY_PROVIDERS as readonly string[]).includes(e.provider) ? e.provider : "other";
-    const outcome = (COMPACTION_OUTCOMES as readonly string[]).includes(e.outcome) ? e.outcome : "error";
-    const role = (COMPACTION_ROLES as readonly string[]).includes(e.role) ? e.role : "unknown";
-    const modelFamily = (COMPACTION_MODEL_FAMILIES as readonly string[]).includes(e.modelFamily) ? e.modelFamily : "other";
-    this.compactionEvents.inc({ trigger, provider, outcome, role, model_family: modelFamily });
-    if (e.tokensFreed !== undefined && Number.isFinite(e.tokensFreed) && e.tokensFreed > 0) {
-      this.compactionTokensFreed.inc({ trigger, provider, role, model_family: modelFamily }, Math.floor(e.tokensFreed));
-    }
-  }
-
   heartbeatWrite(outcome: string): void {
     this.heartbeatWrites.inc({ outcome });
   }
@@ -684,7 +667,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.listModels, this.streamErrors, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.consoleJobErrors, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors, this.compactionEvents, this.compactionTokensFreed]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.listModels, this.streamErrors, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.consoleJobErrors, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     [...this.refreshDurations.values()].forEach((h, i) => out.push(...h.render(i === 0)));
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());

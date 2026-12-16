@@ -336,4 +336,33 @@ describe("dynamic provider sync with models and deduplication", () => {
     };
     expect(Object.keys(opencodeCfg.provider?.gateway?.models ?? {})).toEqual(["opencode-a", "opencode-b"]);
   });
+
+  test("Codex gateway homes set and preserve model_auto_compact_token_limit = 200000", async () => {
+    const pin = app("t3-codex-org", "codex", { kind: "pin", identity: "org" });
+    const apps = [app("agents-codex", "codex", pool), pin];
+    const tokenFor = async () => LIVE;
+    await run(apps, { tokenFor });
+
+    const pinCfgPath = join(home, ".t3", "gateway", "t3-codex-org", "config.toml");
+    const poolCfgPath = join(home, ".t3", "gateway", "codex-pool", "config.toml");
+    expect(await readFile(pinCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 200000");
+    expect(await readFile(poolCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 200000");
+
+    // Re-sync is idempotent and keeps the setting.
+    expect((await run(apps, { tokenFor })).every((i) => i.status === "current")).toBe(true);
+    expect(await readFile(pinCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 200000");
+
+    // A missing limit in an existing Codex config.toml is restored, and --check detects it.
+    const stripped = (await readFile(pinCfgPath, "utf8")).replace(/^model_auto_compact_token_limit = .*\n/m, "");
+    await writeFile(pinCfgPath, stripped, { mode: 0o600 });
+    expect((await run(apps, { tokenFor, check: true })).find((i) => i.id === "t3-codex-org")?.status).toBe("updated");
+    await run(apps, { tokenFor });
+    expect(await readFile(pinCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 200000");
+
+    // A custom limit already set by the user is preserved.
+    const custom = (await readFile(pinCfgPath, "utf8")).replace("model_auto_compact_token_limit = 200000", "model_auto_compact_token_limit = 180000");
+    await writeFile(pinCfgPath, custom, { mode: 0o600 });
+    expect((await run(apps, { tokenFor })).find((i) => i.id === "t3-codex-org")?.status).toBe("current");
+    expect(await readFile(pinCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 180000");
+  });
 });

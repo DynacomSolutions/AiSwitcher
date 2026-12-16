@@ -14,7 +14,6 @@ import type { ChatAuth } from "./browser/chat-auth.ts";
 import { createMcpRoutes } from "./browser/mcp.ts";
 import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
-import type { GatewayCompactor } from "./compaction.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
@@ -132,8 +131,6 @@ export interface GatewayDeps {
   otel?: OtelExporter;
   /** Optional configuration for local GPU preemption waiting (basalt / localllm). */
   localGpuWait?: LocalGpuWaitConfig;
-  /** Optional universal gateway compaction middleware (compaction.ts). Off by default unless enabled. */
-  compaction?: GatewayCompactor;
 }
 
 /** Side-count database calls in flight at once for the whole gateway process (all apps share one gate); the rest queue for a slot. */
@@ -1867,30 +1864,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const upstreamUrl = (route?.kind === "upstream" ? route.url : adapter.upstreamBase(style) + rest) + url.search;
   const replayable = body.kind !== "stream";
   const encoding = req.headers.get("content-encoding")?.trim().toLowerCase();
-  if (
-    deps.compaction &&
-    !metaCall &&
-    req.method.toUpperCase() === "POST" &&
-    body.kind === "buffered" &&
-    body.bytes.length > 0 &&
-    (!encoding || encoding === "identity") &&
-    deps.compaction.isEnabledFor(app.name, app.provider)
-  ) {
-    const compacted = await deps.compaction.maybeCompact({
-      app: app.name,
-      provider: app.provider,
-      style,
-      rest,
-      headers: req.headers,
-      bytes: body.bytes,
-      ...(model ? { model } : {}),
-      ...(sessionKey ? { sessionKey } : {}),
-      signal: ctrl.signal,
-    });
-    if (compacted.compacted) {
-      body = { kind: "buffered", bytes: compacted.bytes };
-    }
-  }
   const injectFlag = process.env.AIS_GATEWAY_STREAM_USAGE_INJECT;
   const injectUsage = (injectFlag === "1" || injectFlag === "true") && route === undefined &&
     (app.provider === "subq" || app.provider === "kimi" || app.provider === "localllm" || app.provider === "basalt") && style === "openai" &&
