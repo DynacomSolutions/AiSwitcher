@@ -10,7 +10,7 @@ import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
 
 export const HISTORICAL_INGEST_LOCK_KEY = 7_410_160;
 // Bump when publication semantics change so the latest stored inputs are rechecked.
-export const HISTORICAL_HISTORY_RECONCILE_VERSION = 14;
+export const HISTORICAL_HISTORY_RECONCILE_VERSION = 15;
 
 export async function authoriseHistoricalWriter(tx: SQL): Promise<void> {
   await tx`SELECT set_config('ais.history_writer', ${String(HISTORICAL_HISTORY_RECONCILE_VERSION)}, true)`;

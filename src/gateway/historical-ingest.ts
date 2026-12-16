@@ -49,7 +49,7 @@ export function isPoolIdentity(identity: string): boolean {
 
 export function isSharedTranscriptIdentity(identity: string): boolean {
   const lower = identity.trim().toLowerCase();
-  return isPoolIdentity(lower) || lower === "shared" || lower === "default";
+  return isPoolIdentity(lower) || lower === "shared" || lower === "default" || lower === "_";
 }
 
 const PROVIDER_MAP: Record<string, GatewayProvider> = {
@@ -124,6 +124,7 @@ export interface HistoricalUsageEvent {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens?: number;
   estCostUsd: number | null;
   sessionKey: string | null;
   client: string;
@@ -261,6 +262,7 @@ function makeEvent(params: {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens?: number;
   sessionKey: string | null;
   client: string;
   project: string | null;
@@ -271,6 +273,10 @@ function makeEvent(params: {
   if (total <= 0 && (params.explicitCost === undefined || params.explicitCost === null || params.explicitCost <= 0)) {
     return undefined;
   }
+  const cacheWrite1hTokens =
+    params.cacheWrite1hTokens !== undefined && params.cacheWrite1hTokens > 0
+      ? Math.min(nonNegInt(params.cacheWrite1hTokens), params.cacheWriteTokens)
+      : 0;
   const counts: UsageCounts = {
     ...(params.model ? { model: params.model } : {}),
     inputTokens: params.inputTokens,
@@ -279,7 +285,7 @@ function makeEvent(params: {
     cacheWriteTokens: params.cacheWriteTokens,
   };
   const gwProvider = canonicalGatewayProvider(params.provider);
-  const priced = params.explicitCost !== undefined && params.explicitCost !== null && params.explicitCost >= 0
+  let priced = params.explicitCost !== undefined && params.explicitCost !== null && params.explicitCost >= 0
     ? params.explicitCost
     : gwProvider
       ? estimateCost(gwProvider, counts) ?? null
@@ -292,6 +298,23 @@ function makeEvent(params: {
             params.cacheWriteTokens,
           ) ?? null
         : null;
+  if (
+    priced !== null &&
+    (params.explicitCost === undefined || params.explicitCost === null) &&
+    params.provider === "claude" &&
+    params.model &&
+    cacheWrite1hTokens > 0
+  ) {
+    // Anthropic bills 1h ephemeral cache writes at 2x input instead of the 1.25x 5m cache-write rate.
+    const inPer1m = estimateChatModelTokenCost(params.model, 1_000_000, 0, 0, 0);
+    const cwPer1m = estimateChatModelTokenCost(params.model, 0, 0, 0, 1_000_000);
+    if (inPer1m !== undefined && cwPer1m !== undefined) {
+      const cw1hPer1m = inPer1m * 2;
+      if (cw1hPer1m > cwPer1m) {
+        priced += (cacheWrite1hTokens * (cw1hPer1m - cwPer1m)) / 1_000_000;
+      }
+    }
+  }
   return {
     ts: new Date(params.tsMs).toISOString(),
     provider: params.provider,
@@ -301,6 +324,7 @@ function makeEvent(params: {
     outputTokens: params.outputTokens,
     cacheReadTokens: params.cacheReadTokens,
     cacheWriteTokens: params.cacheWriteTokens,
+    ...(cacheWrite1hTokens > 0 ? { cacheWrite1hTokens } : {}),
     estCostUsd: priced,
     sessionKey: params.sessionKey,
     client: params.client,
@@ -320,6 +344,7 @@ function createClaudeExtractor(
     outputTokens: number;
     cacheReadTokens: number;
     cacheWriteTokens: number;
+    cacheWrite1hTokens: number;
     project: string | null;
     keySuffix: string;
   }
@@ -370,20 +395,32 @@ function createClaudeExtractor(
       if (cwdProj) lastSeenProject = cwdProj;
       const turnProj = cwdProj ?? explicitProject ?? lineProj ?? lastSeenProject;
 
+      const cacheWriteTokens = nonNegInt(usage.cache_creation_input_tokens);
+      const cacheCreation =
+        usage.cache_creation && typeof usage.cache_creation === "object" && !Array.isArray(usage.cache_creation)
+          ? (usage.cache_creation as Record<string, unknown>)
+          : undefined;
+      const cacheWrite1hTokens = Math.min(nonNegInt(cacheCreation?.ephemeral_1h_input_tokens), cacheWriteTokens);
+
       const rec: ClaudeRec = {
         tsMs,
         model,
         inputTokens: nonNegInt(usage.input_tokens),
         outputTokens: nonNegInt(usage.output_tokens),
         cacheReadTokens: nonNegInt(usage.cache_read_input_tokens),
-        cacheWriteTokens: nonNegInt(usage.cache_creation_input_tokens),
+        cacheWriteTokens,
+        cacheWrite1hTokens,
         project: turnProj,
         keySuffix: dedupeKey ?? `i:${fallbackIdx++}`,
       };
 
       const seenAt = dedupeKey !== undefined ? byMessage.get(dedupeKey) : undefined;
       if (seenAt !== undefined) {
-        rec.project = cwdProj ?? lineProj ?? recs[seenAt]!.project ?? explicitProject ?? lastSeenProject;
+        const prev = recs[seenAt]!;
+        rec.project = cwdProj ?? lineProj ?? prev.project ?? explicitProject ?? lastSeenProject;
+        if (rec.cacheWrite1hTokens === 0 && prev.cacheWrite1hTokens > 0 && rec.cacheWriteTokens === prev.cacheWriteTokens) {
+          rec.cacheWrite1hTokens = prev.cacheWrite1hTokens;
+        }
         recs[seenAt] = rec;
       } else {
         if (dedupeKey !== undefined) byMessage.set(dedupeKey, recs.length);
@@ -405,6 +442,7 @@ function createClaudeExtractor(
           outputTokens: r.outputTokens,
           cacheReadTokens: r.cacheReadTokens,
           cacheWriteTokens: r.cacheWriteTokens,
+          cacheWrite1hTokens: r.cacheWrite1hTokens,
           sessionKey: input.sessionId || null,
           client: "claude",
           project: r.project ?? fallbackProject,
@@ -437,7 +475,8 @@ function createCodexExtractor(
   let cwdProject: string | null = null;
   let conflictingHeader = false;
   let lastSeenProject: string | null = null;
-  let lastTotalSig: string | undefined;
+  const seenTotalSigs = new Set<string>();
+  let sessionMetaTsMs: number | undefined;
   let idx = 0;
   let sessionId = input.sessionId;
 
@@ -476,6 +515,10 @@ function createCodexExtractor(
       if (!payload || typeof payload !== "object") return;
 
       if (parsed.type === "session_meta") {
+        if (sessionMetaTsMs === undefined) {
+          const metaTs = parseTimestampMs(payload.timestamp) ?? parseTimestampMs(parsed.timestamp);
+          if (metaTs !== undefined) sessionMetaTsMs = metaTs;
+        }
         if (isHeader && explicitProject === null) {
           const id = codexSessionMetaId(payload);
           const cwd = projectFromCwdSafe(payload.cwd, knownIndex(input), { learned: false });
@@ -503,15 +546,17 @@ function createCodexExtractor(
         const info = payload.info as Record<string, unknown> | undefined;
         const usage = info?.last_token_usage as Record<string, unknown> | undefined;
         if (!usage || typeof usage !== "object") return;
-        // Codex can emit repeated token_count heartbeats with unchanged total_token_usage.
+        // Codex can emit repeated token_count heartbeats or replay earlier cumulative snapshots.
         const total = info?.total_token_usage as Record<string, unknown> | undefined;
         if (total && typeof total === "object") {
           const sig = `${nonNegInt(total.input_tokens)}:${nonNegInt(total.cached_input_tokens)}:${nonNegInt(total.output_tokens)}`;
-          if (sig === lastTotalSig) return;
-          lastTotalSig = sig;
+          if (seenTotalSigs.has(sig)) return;
+          seenTotalSigs.add(sig);
         }
         const tsMs = parseTimestampMs(parsed.timestamp);
         if (tsMs === undefined) return;
+        // Skip inherited parent token_count turns copied into forked/resumed Codex rollouts before this session started.
+        if (sessionMetaTsMs !== undefined && tsMs < sessionMetaTsMs) return;
         const eventIdx = idx++;
         if (cutoff !== undefined && tsMs >= cutoff) return;
 
