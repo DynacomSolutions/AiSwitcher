@@ -66,13 +66,14 @@ export interface CostBackfillSummary {
 const COMPONENTS = ["inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens"] as const;
 type Rates = [number, number, number, number];
 
-/** USD per token component for one model, found by pricing one million tokens of each component (the cost is linear). */
+/** USD per token component for one model at its standard-context tier, found by pricing 1,000 tokens of each component (below every long-context threshold). */
 export function ratesFor(provider: GatewayProvider, model: string): Rates | undefined {
+  const probe = 1_000;
   const rates: number[] = [];
   for (const field of COMPONENTS) {
-    const cost = estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: 1_000_000 });
+    const cost = estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: probe });
     if (cost === undefined) return undefined;
-    rates.push(cost / 1_000_000);
+    rates.push(cost / probe);
   }
   return rates as Rates;
 }

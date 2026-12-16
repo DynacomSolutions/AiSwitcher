@@ -63,8 +63,10 @@ describe("every model that usage reports has a price", () => {
 });
 
 describe("the vendor price rules", () => {
-  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens") =>
-    estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: 1_000_000 });
+  const per = (provider: GatewayProvider, model: string, field: "inputTokens" | "outputTokens" | "cacheReadTokens" | "cacheWriteTokens") => {
+    const cost = estimateCost(provider, { model, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, [field]: 1_000 });
+    return cost === undefined ? undefined : cost * 1_000;
+  };
 
   test("glm-5.4 uses the Z.ai list price", () => {
     expect(per("zai", "glm-5.4", "inputTokens")).toBeCloseTo(1.4, 6);
@@ -182,10 +184,11 @@ describe("the vendor price rules", () => {
     "longcat-2.0",
     "minimax-m3",
   ])("the OpenCode gateway uses vendor rates for %s", (model) => {
-    expect(per("opencode", model, "inputTokens")).toBe(estimateChatModelTokenCost(model, 1_000_000, 0, 0, 0));
-    expect(per("opencode", model, "outputTokens")).toBe(estimateChatModelTokenCost(model, 0, 1_000_000, 0, 0));
-    expect(per("opencode", model, "cacheReadTokens")).toBe(estimateChatModelTokenCost(model, 0, 0, 1_000_000, 0));
-    expect(per("opencode", model, "cacheWriteTokens")).toBe(estimateChatModelTokenCost(model, 0, 0, 0, 1_000_000));
+    const scale = (v: number | undefined) => (v === undefined ? undefined : v * 1_000);
+    expect(per("opencode", model, "inputTokens")).toBe(scale(estimateChatModelTokenCost(model, 1_000, 0, 0, 0)));
+    expect(per("opencode", model, "outputTokens")).toBe(scale(estimateChatModelTokenCost(model, 0, 1_000, 0, 0)));
+    expect(per("opencode", model, "cacheReadTokens")).toBe(scale(estimateChatModelTokenCost(model, 0, 0, 1_000, 0)));
+    expect(per("opencode", model, "cacheWriteTokens")).toBe(scale(estimateChatModelTokenCost(model, 0, 0, 0, 1_000)));
   });
 
   test.each([
@@ -212,7 +215,8 @@ describe("the vendor price rules", () => {
     expect(per("opencode", "opencode-go/glm-5.3-free", "inputTokens")).toBeCloseTo(1.4, 6);
     expect(per("opencode", "opencode-go/ox-alpha-free", "inputTokens")).toBeCloseTo(0.15, 6);
     const model = "opencode-go/longcat-2.0-free";
-    expect(per("opencode", model, "inputTokens")).toBe(estimateChatModelTokenCost(model, 1_000_000, 0, 0, 0));
+    const expected = estimateChatModelTokenCost(model, 1_000, 0, 0, 0);
+    expect(per("opencode", model, "inputTokens")).toBe(expected === undefined ? undefined : expected * 1_000);
   });
 
   test("Qwen uses the Alibaba price and Grok uses the xAI price on any route", () => {

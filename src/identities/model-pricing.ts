@@ -255,8 +255,10 @@ const XAI_PAGE = "https://docs.grok.com/docs/models";
 type RateTuple = readonly [number, number, number, number];
 const VENDOR_PRICE_ROWS: ReadonlyArray<Omit<ModelPriceSource, "checked"> & { rates: RateTuple; checked?: string }> = [
   { model: "glm-5.4", vendor: "Z.ai", rates: [1.4, 4.4, 0.26, 1.4], source: "https://docs.z.ai/guides/overview/pricing" },
+  { model: "glm-5.3", vendor: "Z.ai", rates: [1.4, 4.4, 0.26, 1.4], source: "https://docs.z.ai/guides/overview/pricing" },
   { model: "qwen4-max", vendor: "Alibaba (Qwen)", rates: [1.5, 4.5, 0.075, 1.875], source: "litellm dashscope/qwen4-max" },
   { model: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", rates: [2, 10, 0.2, 2], source: "https://platform.kimi.ai/docs/pricing/chat#k3-series-models", checked: "2026-12-06" },
+  { model: "kimi-k3.1-pro-highspeed", vendor: "Moonshot (Kimi)", rates: [4, 20, 0.2, 4], source: "https://platform.kimi.ai/docs/pricing/chat#k3-series-models", checked: "2026-12-16" },
   { model: "kimi-k3", vendor: "Moonshot (Kimi)", rates: [3, 15, 0.3, 3], source: "litellm moonshot/kimi-k3" },
   { model: "grok-4.7", vendor: "xAI", rates: [2, 6, 0.5, 2], source: XAI_PAGE },
   { model: "grok-4.6", vendor: "xAI", rates: [2, 6, 0.5, 2], source: "litellm xai/grok-4.6" },
@@ -282,11 +284,17 @@ const VENDOR_PRICE_ROWS: ReadonlyArray<Omit<ModelPriceSource, "checked"> & { rat
 
 /** Names that clients send but the vendor does not list. Each prices as the target; the owner confirms every one. */
 export const MODEL_PRICE_ALIASES: readonly ModelPriceAlias[] = [
+  { alias: "k3", target: "kimi-k3", vendor: "Moonshot (Kimi)", checked: "2026-12-16", reason: "Short Kimi K3 model ID. Priced at the Moonshot kimi-k3 list rate." },
+  { alias: "k3-256k", target: "kimi-k3", vendor: "Moonshot (Kimi)", checked: "2026-12-16", reason: "Context-window alias for Kimi K3. Priced at the Moonshot kimi-k3 list rate." },
+  { alias: "k3-high", target: "kimi-k3", vendor: "Moonshot (Kimi)", checked: "2026-12-16", reason: "Effort alias for Kimi K3. Priced at the Moonshot kimi-k3 list rate." },
+  { alias: "k3-low", target: "kimi-k3", vendor: "Moonshot (Kimi)", checked: "2026-12-16", reason: "Effort alias for Kimi K3. Priced at the Moonshot kimi-k3 list rate." },
   { alias: "k3.1-pro", target: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", checked: "2026-12-06", reason: "The Kimi Code model list identifies this ID as K3.1 Pro. The estimate uses the API list price for that model." },
-  { alias: "grok-4.7-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.7 build model. grok-build-latest is the xAI build price (2 / 6 / 0.3)." },
-  { alias: "grok-4.7-build-fast", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the fast build model. It prices at the xAI build rate. A fast tier may cost more." },
-  { alias: "grok-4.6-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.6 build model. It prices at the xAI build rate." },
-  { alias: "grok-4.5-build", target: "grok-build-latest", vendor: "xAI", checked: CHECKED, reason: "xAI lists no price for the 4.5 build model. It prices at the xAI build rate." },
+  { alias: "k3.1-pro-highspeed", target: "kimi-k3.1-pro-highspeed", vendor: "Moonshot (Kimi)", checked: "2026-12-16", reason: "The Kimi Code model list identifies this ID as K3.1 Pro Highspeed. The estimate uses the Moonshot Highspeed API list price." },
+  { alias: "glm-5.3-highspeed", target: "glm-5.3", vendor: "Z.ai", checked: "2026-12-16", reason: "No separate published tariff for the GLM-5.3 highspeed variant. Priced at the Z.ai glm-5.3 list rate." },
+  { alias: "grok-4.7-build", target: "grok-4.7", vendor: "xAI", checked: "2026-12-16", reason: "The Grok Build 4.7 model card identifies grok-4.7 as the underlying model." },
+  { alias: "grok-4.7-build-fast", target: "grok-4.7", vendor: "xAI", checked: "2026-12-16", reason: "Grok 4.7 Fast is the same Grok 4.7 model served on Grok Build; the public API lists the standard grok-4.7 rate." },
+  { alias: "grok-4.6-build", target: "grok-4.6", vendor: "xAI", checked: "2026-12-16", reason: "The Grok Build 4.6 model card identifies grok-4.6 as the underlying model." },
+  { alias: "grok-4.5-build", target: "grok-4.5", vendor: "xAI", checked: "2026-12-16", reason: "The Grok Build 4.5 model card identifies grok-4.5 as the underlying model." },
   { alias: "kimi-for-coding", target: "kimi-k3.1-pro", vendor: "Moonshot (Kimi)", checked: CHECKED, reason: "Kimi for Coding is the Moonshot coding endpoint. It serves the current Kimi flagship, kimi-k3.1-pro. Moonshot lists no price for kimi-latest; the Fireworks kimi-latest router uses the same 2 / 10 rate." },
   { alias: "gemini-3.8-flash-tiered", target: "gemini-3.8-flash", vendor: "Google", checked: CHECKED, reason: "Google lists no tiered variant. The base gemini-3.8-flash price applies (0.75 / 3.75 / 0.075)." },
   { alias: "gemini-flash-worker-agy", target: "gemini-3.8-flash", vendor: "Google", checked: CHECKED, reason: "A worker name of the Antigravity CLI for the current Gemini Flash model. Priced as gemini-3.8-flash." },
@@ -338,6 +346,7 @@ export const CHAT_MODEL_PRICES: Record<string, ListModelPrice> = {
   "claude-sonnet-4-6": listPrice(3, 15, 0.3, 3.75),
   "claude-sonnet-5": listPrice(2, 10, 0.2, 2.5),
   "claude-haiku-4-5": listPrice(1, 5, 0.1, 1.25),
+  "claude-haiku-5-5": listPrice(0.1, 0.5, 0.01, 0.125),
   "gpt-5": listPrice(1.25, 10, 0.125),
   "gpt-5.1": listPrice(1.25, 10, 0.125),
   "gpt-5.2": listPrice(1.75, 14, 0.175),
@@ -391,7 +400,9 @@ export function normaliseChatModelId(model: string): string {
   const base = normaliseModelId(model).replace(/(?:-\d{8}|@\d{8})$/, "");
   const aliased = CHAT_MODEL_ALIASES[base] ?? base;
   if (aliased.startsWith("gemini-")) {
-    const unsuffixed = aliased.replace(/-(low|medium|high)$/, "");
+    const unsuffixed = aliased.startsWith("gemini-4-")
+      ? aliased.replace(/-(xhigh|high|medium|low)$/, "")
+      : aliased.replace(/-(low|medium|high)$/, "");
     if (unsuffixed !== aliased) {
       const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
       if (hasChatModelPrice(target)) return target;
@@ -415,7 +426,38 @@ export function setFetchedChatPriceLookup(fn: ((normalisedId: string) => ListMod
   fetchedChatPriceLookup = fn;
 }
 
+const OPENAI_LONG_CONTEXT_MODELS = new Set([
+  "gpt-5.4",
+  "gpt-5.5",
+  "gpt-5.6-sol",
+  "gpt-5.6-luna",
+  "gpt-5.6-terra",
+  "gpt-6-astra",
+  "gpt-6-sol",
+  "gpt-6-luna",
+  "gpt-6.1-sol",
+  "gpt-6.1-terra",
+  "gpt-6.2-astra",
+  "gpt-6.2-sol",
+  "gpt-6.3-astra",
+]);
+
+const GROK_LONG_CONTEXT_MODELS = new Set([
+  "grok-4.3",
+  "grok-4.5",
+  "grok-4.6",
+  "grok-4.7",
+  "grok-build-latest",
+  "grok-4.20-multi-agent-0309",
+  "grok-4.20-0309-reasoning",
+  "grok-4.20-0309-non-reasoning",
+]);
+
 /** Values one token tally at chat list rates (see CHAT_MODEL_PRICES).
+ * Applies vendor long-context prompt tiers when a single request's prompt
+ * (`inputTokens + cacheReadTokens + cacheWriteTokens`) crosses the model's
+ * threshold, and prices Anthropic 1-hour ephemeral cache writes (`cacheWrite1hTokens`,
+ * clamped to `cacheWriteTokens`) at 2x the input rate.
  * Returns undefined for models with no entry: reporting callers surface
  * that honestly rather than inventing a price. */
 export function estimateChatModelTokenCost(
@@ -424,15 +466,47 @@ export function estimateChatModelTokenCost(
   outputTokens: number,
   cacheReadTokens: number,
   cacheWriteTokens: number,
+  cacheWrite1hTokens?: number,
 ): number | undefined {
   const id = normaliseChatModelId(model);
   const price = fetchedChatPriceLookup?.(id) ?? CHAT_MODEL_PRICES[id];
   if (!price) return undefined;
+
+  let usdPer1mInput = price.usdPer1mInput;
+  let usdPer1mOutput = price.usdPer1mOutput;
+  let usdPer1mCacheRead = price.usdPer1mCacheRead;
+  let usdPer1mCacheWrite = price.usdPer1mCacheWrite;
+
+  const promptTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+  if (OPENAI_LONG_CONTEXT_MODELS.has(id) && promptTokens > 272_000) {
+    usdPer1mInput *= 2;
+    usdPer1mOutput *= 1.5;
+    usdPer1mCacheRead *= 2;
+    usdPer1mCacheWrite *= 2;
+  } else if (id === "claude-haiku-5-5" && promptTokens > 100_000) {
+    usdPer1mInput = 0.5;
+    usdPer1mOutput = 2.5;
+    usdPer1mCacheRead = 0.05;
+    usdPer1mCacheWrite = 0.625;
+  } else if (GROK_LONG_CONTEXT_MODELS.has(id) && promptTokens >= 200_000) {
+    usdPer1mInput *= 2;
+    usdPer1mOutput *= 2;
+    usdPer1mCacheRead *= 2;
+    usdPer1mCacheWrite *= 2;
+  }
+
+  const isAnthropic = id.startsWith("claude-") || id.startsWith("anthropic/");
+  const w1 = isAnthropic && cacheWrite1hTokens !== undefined && cacheWrite1hTokens > 0
+    ? Math.min(cacheWrite1hTokens, Math.max(0, cacheWriteTokens))
+    : 0;
+  const w5 = cacheWriteTokens - w1;
+
   return (
-    inputTokens * price.usdPer1mInput +
-    outputTokens * price.usdPer1mOutput +
-    cacheReadTokens * price.usdPer1mCacheRead +
-    cacheWriteTokens * price.usdPer1mCacheWrite
+    inputTokens * usdPer1mInput +
+    outputTokens * usdPer1mOutput +
+    cacheReadTokens * usdPer1mCacheRead +
+    w5 * usdPer1mCacheWrite +
+    w1 * (2 * usdPer1mInput)
   ) / 1_000_000;
 }
 

@@ -234,6 +234,8 @@ export interface UsageRow {
   reasoningTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Subset of cacheWriteTokens billed at Anthropic's 1-hour ephemeral cache write rate. */
+  cacheWrite1hTokens?: number;
   estCostUsd?: number;
   status: string;
   httpStatus: number;
