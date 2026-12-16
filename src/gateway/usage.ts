@@ -32,6 +32,8 @@ export interface UsageCounts {
   reasoningTokens?: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  /** Subset of cacheWriteTokens billed at Anthropic's 1-hour ephemeral cache write rate. */
+  cacheWrite1hTokens?: number;
 }
 
 export function hasUsageTokens(counts: UsageCounts): boolean {
@@ -1045,7 +1047,8 @@ export class UsageTap {
     const output = num(u.output_tokens);
     const cacheRead = num(u.cache_read_input_tokens);
     const cacheWrite = num(u.cache_creation_input_tokens);
-    if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined) return;
+    const cacheWrite1h = isObj(u.cache_creation) ? num(u.cache_creation.ephemeral_1h_input_tokens) : undefined;
+    if (input === undefined && output === undefined && cacheRead === undefined && cacheWrite === undefined && cacheWrite1h === undefined) return;
     // Values are cumulative, so keep the max: a compat provider sending
     // input_tokens:0 in message_delta must not zero the earlier input count.
     const c = this.counts;
@@ -1054,6 +1057,9 @@ export class UsageTap {
     c.outputTokens = Math.max(c.outputTokens, output ?? 0);
     c.cacheReadTokens = Math.max(c.cacheReadTokens, cacheRead ?? 0);
     c.cacheWriteTokens = Math.max(c.cacheWriteTokens, cacheWrite ?? 0);
+    if (cacheWrite1h !== undefined && cacheWrite1h > 0) {
+      c.cacheWrite1hTokens = Math.max(c.cacheWrite1hTokens ?? 0, cacheWrite1h);
+    }
   }
 
   private applyResponses(root: Obj): void {
@@ -1228,7 +1234,7 @@ export function estimateCost(provider: GatewayProvider, c: UsageCounts): number 
     // The Z.ai table first; a Z.ai model that it lacks falls to the vendor chat list instead of staying unpriced.
     return (
       estimateDetailedModelTokenCost("zai", model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens) ??
-      estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens)
+      estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens, c.cacheWrite1hTokens)
     );
   }
   if (provider === "opencode") {
@@ -1240,7 +1246,7 @@ export function estimateCost(provider: GatewayProvider, c: UsageCounts): number 
     const priced = estimateBedrockTokenCost(c.model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
     if (priced !== undefined) return priced;
   }
-  return estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens);
+  return estimateChatModelTokenCost(model, c.inputTokens, c.outputTokens, c.cacheReadTokens, c.cacheWriteTokens, c.cacheWrite1hTokens);
 }
 
 const warnedModels = new Set<string>();
@@ -1278,6 +1284,7 @@ export interface NullCostGroup {
   outputTokens: number;
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens?: number;
   requests: number;
 }
 

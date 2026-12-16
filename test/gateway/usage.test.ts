@@ -313,3 +313,80 @@ describe("usage tap, Moonshot (Kimi) chat shape", () => {
     expect(t.result()).toMatchObject({ inputTokens: 9, outputTokens: 4 });
   });
 });
+
+describe("anthropic 1-hour ephemeral cache write parsing and pricing", () => {
+  const enc = (s: string): Uint8Array => new TextEncoder().encode(s);
+
+  test("parses ephemeral_1h_input_tokens from Anthropic JSON response and prices 1h vs 5m split", () => {
+    const body = JSON.stringify({
+      id: "msg_1h_json",
+      type: "message",
+      model: "claude-opus-4-6",
+      usage: {
+        input_tokens: 100_000,
+        output_tokens: 10_000,
+        cache_read_input_tokens: 200_000,
+        cache_creation_input_tokens: 500_000,
+        cache_creation: {
+          ephemeral_5m_input_tokens: 200_000,
+          ephemeral_1h_input_tokens: 300_000,
+        },
+      },
+    });
+    const counts = tap("anthropic", "application/json", enc(body));
+    expect(counts).toEqual({
+      model: "claude-opus-4-6",
+      inputTokens: 100_000,
+      outputTokens: 10_000,
+      cacheReadTokens: 200_000,
+      cacheWriteTokens: 500_000,
+      cacheWrite1hTokens: 300_000,
+    });
+    // claude-opus-4-6: in 5, out 25, cr 0.5, cw5m 6.25, cw1h 10 (2 * 5).
+    const expected = (100_000 * 5 + 10_000 * 25 + 200_000 * 0.5 + 200_000 * 6.25 + 300_000 * 10) / 1_000_000;
+    expect(estimateCost("claude", counts)).toBeCloseTo(expected, 10);
+  });
+
+  test("preserves ephemeral_1h_input_tokens across Anthropic SSE message_start and message_delta", () => {
+    const sse =
+      "event: message_start\n" +
+      'data: {"type":"message_start","message":{"model":"claude-sonnet-4-6","usage":{"input_tokens":50,"output_tokens":1,"cache_read_input_tokens":20,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_1h_input_tokens":1000,"ephemeral_5m_input_tokens":0}}}}\n\n' +
+      "event: message_delta\n" +
+      'data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40,"cache_creation_input_tokens":1000,"cache_creation":{"ephemeral_1h_input_tokens":0}}}\n\n';
+    const counts = tap("anthropic", "text/event-stream", enc(sse), 17);
+    expect(counts).toEqual({
+      model: "claude-sonnet-4-6",
+      inputTokens: 50,
+      outputTokens: 40,
+      cacheReadTokens: 20,
+      cacheWriteTokens: 1000,
+      cacheWrite1hTokens: 1000,
+    });
+    // claude-sonnet-4-6: in 3, out 15, cr 0.3, cw1h 6 (2 * 3).
+    const expected = (50 * 3 + 40 * 15 + 20 * 0.3 + 1000 * 6) / 1_000_000;
+    expect(estimateCost("claude", counts)).toBeCloseTo(expected, 10);
+  });
+
+  test("omits cacheWrite1hTokens when ephemeral_1h_input_tokens is 0 or absent", () => {
+    const body = JSON.stringify({
+      type: "message",
+      model: "claude-sonnet-4-6",
+      usage: {
+        input_tokens: 10,
+        output_tokens: 5,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 100,
+        cache_creation: { ephemeral_5m_input_tokens: 100, ephemeral_1h_input_tokens: 0 },
+      },
+    });
+    const counts = tap("anthropic", "application/json", enc(body));
+    expect(counts).toEqual({
+      model: "claude-sonnet-4-6",
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 100,
+    });
+    expect("cacheWrite1hTokens" in counts).toBe(false);
+  });
+});

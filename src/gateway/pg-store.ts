@@ -86,6 +86,7 @@ import codexIndexConflict0080 from "./migrations/0080_codex_index_conflict.sql" 
 import projectSessionEvidence0080 from "./migrations/0080_project_session_evidence.sql" with { type: "text" };
 import usageReportDetail0082 from "./migrations/0082_usage_report_detail.sql" with { type: "text" };
 import usageAttemptMetadata0083 from "./migrations/0083_usage_attempt_metadata.sql" with { type: "text" };
+import usageCacheWrite1h0084 from "./migrations/0084_usage_cache_write_1h.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -189,6 +190,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0081_archived_project_retries", sql: archivedProjectRetries0081 },
   { version: "0082_usage_report_detail", sql: usageReportDetail0082 },
   { version: "0083_usage_attempt_metadata", sql: usageAttemptMetadata0083 },
+  { version: "0084_usage_cache_write_1h", sql: usageCacheWrite1h0084 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -620,6 +622,7 @@ export class PgGatewayStore implements GatewayStore {
       reasoning_tokens: r.reasoningTokens ?? null,
       cache_read_tokens: r.cacheReadTokens,
       cache_write_tokens: r.cacheWriteTokens,
+      cache_write_1h_tokens: r.cacheWrite1hTokens ?? 0,
       est_cost_usd: r.estCostUsd ?? null,
       status: r.status,
       http_status: r.httpStatus,

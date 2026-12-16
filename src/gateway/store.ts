@@ -388,7 +388,7 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.estCostUsd !== undefined) a.estCostUsd += r.estCostUsd;
       else {
         // Stored without a cost: price from tokens and model now (the ledger is not rewritten).
-        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model: r.model ?? null, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, requests: 1 });
+        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model: r.model ?? null, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, ...(r.cacheWrite1hTokens ? { cacheWrite1hTokens: r.cacheWrite1hTokens } : {}), requests: 1 });
         a.estCostUsd += priced.cost;
         a.unpricedRequests += priced.unpriced;
       }
@@ -432,7 +432,7 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.estCostUsd !== undefined) a.estCostUsd += r.estCostUsd;
       else {
         // Stored without a cost: price from tokens and model now (the ledger is not rewritten).
-        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model: r.model ?? null, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, requests: 1 });
+        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model: r.model ?? null, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, ...(r.cacheWrite1hTokens ? { cacheWrite1hTokens: r.cacheWrite1hTokens } : {}), requests: 1 });
         a.estCostUsd += priced.cost;
         a.unpricedRequests += priced.unpriced;
       }
@@ -467,7 +467,7 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.estCostUsd !== undefined) a.estCostUsd += r.estCostUsd;
       else {
         // Stored without a cost: price from tokens and model now (the ledger is not rewritten).
-        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, requests: 1 });
+        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, ...(r.cacheWrite1hTokens ? { cacheWrite1hTokens: r.cacheWrite1hTokens } : {}), requests: 1 });
         a.estCostUsd += priced.cost;
         a.unpricedRequests += priced.unpriced;
       }
@@ -501,7 +501,7 @@ export class MemoryGatewayStore implements GatewayStore {
       a.requests += 1;
       if (r.estCostUsd !== undefined) a.estCostUsd += r.estCostUsd;
       else {
-        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, requests: 1 });
+        const priced = priceNullCostGroup({ provider: r.provider, identity: r.identity, app: r.app, model, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, ...(r.cacheWrite1hTokens ? { cacheWrite1hTokens: r.cacheWrite1hTokens } : {}), requests: 1 });
         a.estCostUsd += priced.cost;
         a.unpricedRequests += priced.unpriced;
       }
