@@ -5,6 +5,13 @@ export type ProjectGrouping = "project" | "repo" | "org";
 
 /** The label of requests that reported no project (old rows, tools that send none). Honest, never a made-up project. */
 export const NO_PROJECT_LABEL = "(no project reported)";
+/** The label of exact non-repo folder paths when grouped by org. */
+export const FOLDERS_GROUP_LABEL = "Folders";
+
+/** True when a project label is an exact absolute folder path rather than an `org/repo` slug. */
+export function isFolderProject(label: string | undefined): boolean {
+  return typeof label === "string" && label.startsWith("/");
+}
 
 export interface ProjectFilters {
   provider: string;
@@ -74,7 +81,7 @@ function lastSegment(path: string, name?: string): string {
 /** Aggregate rows into the chosen grouping, biggest cost first. */
 export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping): GroupRow[] {
   const ledgerGroups = new Set<string>();
-  const groups = new Map<string, GroupRow & { paths: Set<string>; repos: Set<string>; present: number; rows: number; lastMs: number }>();
+  const groups = new Map<string, GroupRow & { paths: Set<string>; repos: Set<string>; folders: Set<string>; present: number; rows: number; lastMs: number }>();
   for (const p of rows) {
     let key: string;
     let label: string;
@@ -82,15 +89,23 @@ export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping
     let title: string | undefined;
     let noRemote = false;
     if (p.source === "ledger") {
-      // A ledger row holds a repository label only. By project and by repository are the same list; by org uses the owner part.
-      const repo = p.project ?? p.repo ?? "";
-      const org = p.org ?? "";
+      // A ledger row holds either a repository label (`org/repo`) or an exact absolute folder path (`/path`).
+      const projectLabel = p.project ?? p.repo ?? "";
+      const folder = isFolderProject(projectLabel);
+      const org = folder ? "" : (p.org ?? "");
       if (grouping === "org") {
-        key = org !== "" ? `org:${org}` : "none";
-        label = org !== "" ? org : NO_PROJECT_LABEL;
+        if (folder) {
+          key = "folders";
+          label = FOLDERS_GROUP_LABEL;
+          noRemote = true;
+        } else {
+          key = org !== "" ? `org:${org}` : "none";
+          label = org !== "" ? org : NO_PROJECT_LABEL;
+        }
       } else {
-        key = `ledger:${repo}`;
-        label = repo !== "" ? repo : NO_PROJECT_LABEL;
+        key = `ledger:${projectLabel}`;
+        label = projectLabel !== "" ? projectLabel : NO_PROJECT_LABEL;
+        noRemote = folder;
       }
     } else if (grouping === "project") {
       key = p.path;
@@ -120,7 +135,7 @@ export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping
       row = {
         key, label, sub, title, noRemote, missing: false,
         turns: 0, input: 0, output: 0, cache: 0, cost: 0, lastUsedAt: null,
-        paths: new Set(), repos: new Set(), present: 0, rows: 0, lastMs: 0,
+        paths: new Set(), repos: new Set(), folders: new Set(), present: 0, rows: 0, lastMs: 0,
       };
       groups.set(key, row);
     }
@@ -131,14 +146,24 @@ export function groupProjects(rows: UsageProjectRow[], grouping: ProjectGrouping
     row.cost += p.cost;
     row.lastMs = Math.max(row.lastMs, p.lastMs);
     row.paths.add(p.path);
-    if (p.repo) row.repos.add(p.repo);
+    const ledgerProject = p.source === "ledger" ? (p.project ?? p.repo ?? "") : "";
+    if (isFolderProject(ledgerProject)) row.folders.add(ledgerProject);
+    else if (p.repo) row.repos.add(p.repo);
     if (p.source === "ledger") ledgerGroups.add(key);
     row.rows += 1;
     if (p.source !== "missing") row.present += 1;
   }
   const out = [...groups.values()].map((g) => {
     if (ledgerGroups.has(g.key)) {
-      g.sub = grouping === "org" && g.repos.size > 0 ? `${g.repos.size} ${g.repos.size === 1 ? "repository" : "repositories"}` : undefined;
+      if (grouping === "org") {
+        g.sub = g.repos.size > 0
+          ? `${g.repos.size} ${g.repos.size === 1 ? "repository" : "repositories"}`
+          : g.folders.size > 0
+            ? `${g.folders.size} ${g.folders.size === 1 ? "folder" : "folders"}`
+            : undefined;
+      } else {
+        g.sub = undefined;
+      }
     } else if (grouping === "org" && g.rows > 0) {
       const n = g.repos.size;
       g.sub = n > 0 ? `${n} ${n === 1 ? "repository" : "repositories"}` : `${g.paths.size} ${g.paths.size === 1 ? "directory" : "directories"}`;

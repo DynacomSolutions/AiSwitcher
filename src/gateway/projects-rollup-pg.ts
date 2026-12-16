@@ -77,7 +77,7 @@ const evidenceEnd = `(($3::date::timestamp AT TIME ZONE $1::text AT TIME ZONE 'U
 const evidenceForDay = (row: string, key: string) => `${row}.ts >= (${key}.evidence_day - ${PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS})::timestamp AT TIME ZONE 'UTC'
     AND ${row}.ts < (${key}.evidence_day + ${PROJECT_SESSION_EVIDENCE_NEXT_DAYS + 1})::timestamp AT TIME ZONE 'UTC'`;
 const billable = "(status = 'ok' OR input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR COALESCE(est_cost_usd, 0) > 0)";
-export const storedProject = (col: string) => `CASE WHEN ${col} ~* '/(\\.base|\\.worktrees|node_modules(\\..*)?|\\.git|\\.gitignore)$' OR ${col} ~* '(^|/)creating-and-managing-repositories(/|$)' OR ${col} ~ '^[^/]*\\.[^/]*/' THEN NULL ELSE NULLIF(regexp_replace(${col}, '([^/])\\.git$', '\\1', 'i'), '') END`;
+export const storedProject = (col: string) => `CASE WHEN ${col} LIKE '/%' THEN NULLIF(trim(${col}), '') WHEN ${col} ~* '/(\\.base|\\.worktrees|node_modules(\\..*)?|\\.git|\\.gitignore)$' OR ${col} ~* '(^|/)creating-and-managing-repositories(/|$)' OR ${col} ~ '^[^/]*\\.[^/]*/' THEN NULL ELSE NULLIF(regexp_replace(${col}, '([^/])\\.git$', '\\1', 'i'), '') END`;
 
 // App-day and session decisions are local to the provider and account. Limit drilldown work before grouping.
 const projectAttributionSql = (scoped = false) => `WITH raw_base AS (
