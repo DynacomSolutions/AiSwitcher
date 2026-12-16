@@ -3,6 +3,7 @@ import { skipJsonWhitespace } from "./model-scan.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import { SUBQ_BASE } from "./providers/subq.ts";
 import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayProvider } from "./types.ts";
+import { redactLinks, redactText } from "./upstream-error.ts";
 
 /**
  * Universal gateway-level automated compaction middleware.
@@ -15,7 +16,7 @@ import { GATEWAY_PROVIDERS, type ApiStyle, type GatewayProvider } from "./types.
  *
  * Execution order when a buffered inference payload exceeds `triggerTokens`:
  * 1. Preferred: shell out to the native Rust binary (`/usr/local/bin/choice-hook compact`) when present.
- * 2. Fallback: in-process `/v1/systemone` summarisation (SubQ Snap 384k primary, Jev 32k secondary).
+ * 2. Fallback: in-process `/v1/systemone` choice-scoring compaction (SubQ Snap 384k primary, Jev 32k secondary).
  *
  * Safety invariants:
  * - Gated off by default (`AIS_GATEWAY_COMPACTION_ENABLED=false`); toggleable globally or per app.
@@ -34,9 +35,12 @@ export const COMPACTION_DEFAULT_SYSTEMONE_MODEL = "subq-snap-latest";
 export const COMPACTION_DEFAULT_JEV_MODEL = "jev";
 export const COMPACTION_DEFAULT_SYSTEMONE_TIMEOUT_MS = 12_000;
 
-/** Safe prompt budgets for the two `/v1/systemone` tiers (leaving headroom for instructions and summary output). */
+/** Safe input budgets for the two `/v1/systemone` tiers (leaving headroom for state framing and scoring questions). */
 export const COMPACTION_SUBQ_SNAP_INPUT_BUDGET_TOKENS = 340_000;
 export const COMPACTION_JEV_INPUT_BUDGET_TOKENS = 26_000;
+export const COMPACTION_SYSTEMONE_KEEP_THRESHOLD = 0.7;
+export const COMPACTION_SYSTEMONE_ABRIDGE_THRESHOLD = 0.35;
+export const COMPACTION_SYSTEMONE_MAX_QUESTIONS_PER_BATCH = 64;
 
 export const COMPACTION_TRIGGERS = ["threshold", "header", "other"] as const;
 export type CompactionTrigger = (typeof COMPACTION_TRIGGERS)[number];
@@ -191,11 +195,36 @@ type JsonObject = Record<string, unknown>;
 const TRUE_VALUES = new Set(["1", "true", "on", "yes"]);
 const FALSE_VALUES = new Set(["0", "false", "off", "no"]);
 const PROVIDER_SET: ReadonlySet<string> = new Set(GATEWAY_PROVIDERS);
-const SUMMARY_PREFIX = "[Compacted earlier conversation context]\n\n";
+const COMPACTED_MARKER = "[Earlier conversation compacted]";
 const ACK_TEXT = "Understood. Continuing with the compacted context.";
+const COMPACTION_ABRIDGE_MAX_CHARS = 240;
+const COMPACTION_ERROR_BODY_MAX_BYTES = 4_096;
+const COMPACTION_ERROR_SNIPPET_MAX_CHARS = 120;
 const MAX_ESTIMATE_DEPTH = 32;
 const MEDIA_TOKEN_ESTIMATE = 1_600;
 const SKIP_PATH_PATTERN = /\/(?:systemone|compact|embeddings|count_tokens|tokenize-text)(?:\/|$)|:countTokens(?:$|\?)/i;
+
+export interface SystemoneStateUnit {
+  id: string;
+  role: string;
+  preview: string;
+}
+
+export interface SystemoneState {
+  recent_context: string;
+  units: SystemoneStateUnit[];
+}
+
+export interface SystemoneQuestion {
+  type: "noul";
+  instructions: string;
+}
+
+export interface SystemoneRequestPayload {
+  model: string;
+  state: SystemoneState;
+  questions: Record<string, SystemoneQuestion>;
+}
 
 function isJsonObject(value: unknown): value is JsonObject {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -863,8 +892,38 @@ export function validateCompactedPayload(
       return { ok: false, reason: "anthropic_first_role_not_user" };
     }
   }
+  if (format === "gemini-contents" || format === "gemini-codeassist") {
+    const first = comp.items[0];
+    if (!isJsonObject(first) || (first.role !== "user" && first.role !== undefined)) {
+      return { ok: false, reason: "gemini_first_role_not_user" };
+    }
+  }
+  if (format === "openai-responses") {
+    for (const item of comp.items) {
+      if (!isJsonObject(item) || (typeof item.type !== "string" && typeof item.role !== "string")) {
+        return { ok: false, reason: "invalid_responses_item" };
+      }
+    }
+  }
+  if (countConsecutiveSameRole(comp.items, format) > countConsecutiveSameRole(orig.items, format)) {
+    return { ok: false, reason: "consecutive_same_role" };
+  }
 
   return { ok: true };
+}
+
+function countConsecutiveSameRole(items: unknown[], format: CompactionFormat): number {
+  if (format !== "anthropic-messages" && format !== "gemini-contents" && format !== "gemini-codeassist") {
+    return 0;
+  }
+  let count = 0;
+  let prevRole: string | undefined;
+  for (const item of items) {
+    const role = isJsonObject(item) && typeof item.role === "string" ? item.role : undefined;
+    if (role && prevRole && role === prevRole) count++;
+    prevRole = role;
+  }
+  return count;
 }
 
 function itemRoleOf(item: unknown, format: CompactionFormat): string {
@@ -944,143 +1003,457 @@ function summariseValueToText(value: unknown, maxChars: number, depth = 0): stri
   return "";
 }
 
-/** Renders older atomic turn groups into a bounded plain-text transcript for `/v1/systemone`. */
-function renderGroupsTranscript(groups: readonly TurnGroup[], format: CompactionFormat, maxTokens: number): string {
-  const maxChars = Math.max(2_048, maxTokens * 3);
-  const allItems = groups.flatMap((g) => g.items);
-  if (allItems.length === 0) return "";
-  const perItemCap = Math.max(256, Math.floor(maxChars / allItems.length));
-  const lines: string[] = [];
-  let totalChars = 0;
-
-  for (const item of allItems) {
-    const remaining = maxChars - totalChars;
-    if (remaining <= 64) break;
-    const role = itemRoleOf(item, format);
+function renderItemBody(item: unknown, maxChars: number): string {
+  if (maxChars <= 0) return "";
+  if (isJsonObject(item)) {
     let body = "";
-    if (isJsonObject(item)) {
-      if (item.content !== undefined) {
-        body = summariseValueToText(item.content, Math.min(perItemCap, remaining), 0);
-      } else if (Array.isArray(item.parts)) {
-        body = summariseValueToText(item.parts, Math.min(perItemCap, remaining), 0);
-      } else if (item.type === "function_call" || item.type === "custom_tool_call") {
-        const name = typeof item.name === "string" ? item.name : "tool";
-        const args = summariseValueToText(item.arguments ?? item.input, Math.min(perItemCap, remaining), 0);
-        body = `[call ${name}] ${args}`;
-      } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
-        body = `[output] ${summariseValueToText(item.output, Math.min(perItemCap, remaining), 0)}`;
-      } else {
-        body = summariseValueToText(item, Math.min(perItemCap, remaining), 0);
-      }
-      if (Array.isArray(item.tool_calls) && item.tool_calls.length > 0) {
-        const tcText = summariseValueToText(item.tool_calls, Math.min(512, remaining), 0);
-        body = body ? `${body}\n${tcText}` : tcText;
-      }
+    if (item.content !== undefined) {
+      body = summariseValueToText(item.content, maxChars, 0);
+    } else if (Array.isArray(item.parts)) {
+      body = summariseValueToText(item.parts, maxChars, 0);
+    } else if (item.type === "function_call" || item.type === "custom_tool_call") {
+      const name = typeof item.name === "string" ? item.name : "tool";
+      const args = summariseValueToText(item.arguments ?? item.input, maxChars, 0);
+      body = `[call ${name}] ${args}`;
+    } else if (item.type === "function_call_output" || item.type === "custom_tool_call_output") {
+      body = `[output] ${summariseValueToText(item.output, maxChars, 0)}`;
     } else {
-      body = summariseValueToText(item, Math.min(perItemCap, remaining), 0);
+      body = summariseValueToText(item, maxChars, 0);
     }
-    const line = `[${role}]: ${body}`;
+    if (Array.isArray(item.tool_calls) && item.tool_calls.length > 0) {
+      const tcText = summariseValueToText(item.tool_calls, Math.min(512, maxChars), 0);
+      body = body ? `${body}\n${tcText}` : tcText;
+    }
+    return body;
+  }
+  return summariseValueToText(item, maxChars, 0);
+}
+
+function groupRoleOf(group: TurnGroup, format: CompactionFormat): string {
+  const roles: string[] = [];
+  for (const item of group.items) {
+    const role = itemRoleOf(item, format);
+    if (roles.length === 0 || roles[roles.length - 1] !== role) roles.push(role);
+  }
+  const joined = roles.join("+");
+  return joined.length <= 64 ? joined : `${joined.slice(0, 61)}...`;
+}
+
+function renderGroupPreview(group: TurnGroup, format: CompactionFormat, maxChars: number): string {
+  if (group.items.length === 0 || maxChars <= 0) return "[empty]";
+  if (group.items.length === 1) {
+    const body = renderItemBody(group.items[0], maxChars).trim();
+    return body || "[empty]";
+  }
+  const perItemCap = Math.max(48, Math.floor(maxChars / group.items.length));
+  const lines: string[] = [];
+  let used = 0;
+  for (const item of group.items) {
+    const remaining = maxChars - used;
+    if (remaining <= 24) break;
+    const role = itemRoleOf(item, format);
+    const bodyCap = Math.max(16, Math.min(perItemCap, remaining - role.length - 4));
+    const body = renderItemBody(item, bodyCap).trim();
+    const line = `[${role}]: ${body || "[empty]"}`;
     lines.push(line);
-    totalChars += line.length + 1;
+    used += line.length + 1;
+  }
+  return lines.join("\n") || "[empty]";
+}
+
+function renderRecentContext(recentItems: readonly unknown[], format: CompactionFormat, maxChars: number): string {
+  if (recentItems.length === 0 || maxChars <= 0) return "";
+  const perItemCap = Math.max(128, Math.floor(maxChars / recentItems.length));
+  const lines: string[] = [];
+  let used = 0;
+  for (const item of recentItems) {
+    const remaining = maxChars - used;
+    if (remaining <= 32) break;
+    const role = itemRoleOf(item, format);
+    const bodyCap = Math.max(16, Math.min(perItemCap, remaining - role.length - 4));
+    const body = renderItemBody(item, bodyCap).trim();
+    const line = `[${role}]: ${body || "[empty]"}`;
+    lines.push(line);
+    used += line.length + 1;
   }
   return lines.join("\n");
 }
 
-/** Extracts summary text from a `/v1/systemone` response across Responses, Snap, and Chat shapes. */
-export function extractSystemoneSummary(parsed: unknown): string | undefined {
-  if (!isJsonObject(parsed)) return undefined;
-  if (typeof parsed.output_text === "string" && parsed.output_text.trim()) return parsed.output_text.trim();
-  if (typeof parsed.summary === "string" && parsed.summary.trim()) return parsed.summary.trim();
-  if (typeof parsed.decision === "string" && parsed.decision.trim()) return parsed.decision.trim();
+/**
+ * Builds a bounded System One `state` payload (`{ recent_context, units }`) for scoring older atomic turn groups,
+ * keeping the serialized state cleanly within `maxInputTokens` (with headroom for scoring questions).
+ */
+export function buildSystemoneState(
+  olderGroups: readonly TurnGroup[],
+  recentItems: readonly unknown[],
+  format: CompactionFormat,
+  maxInputTokens: number,
+): SystemoneState {
+  const maxStateTokens =
+    maxInputTokens >= 10_000 ? maxInputTokens - 3_000 : Math.max(256, Math.floor(maxInputTokens * 0.85));
+  const maxStateChars = Math.max(1_024, maxStateTokens * 3);
+  const recentContextCap = Math.min(6_000, Math.max(256, Math.floor(maxStateChars * 0.12)));
+  let recentContext = renderRecentContext(recentItems, format, recentContextCap);
 
-  if (Array.isArray(parsed.output)) {
-    const chunks: string[] = [];
-    for (const item of parsed.output) {
-      if (!isJsonObject(item)) continue;
-      if (typeof item.text === "string" && item.text.trim()) chunks.push(item.text.trim());
-      if (Array.isArray(item.content)) {
-        for (const block of item.content) {
-          if (isJsonObject(block) && typeof block.text === "string" && block.text.trim()) {
-            chunks.push(block.text.trim());
-          }
-        }
+  const unitsBudget = Math.max(512, maxStateChars - recentContext.length);
+  const perUnitCap = Math.min(3_000, Math.max(32, Math.floor(unitsBudget / Math.max(1, olderGroups.length)) - 48));
+
+  const units: SystemoneStateUnit[] = olderGroups.map((group, idx) => ({
+    id: `u${idx}`,
+    role: groupRoleOf(group, format),
+    preview: renderGroupPreview(group, format, perUnitCap),
+  }));
+
+  const state: SystemoneState = { recent_context: recentContext, units };
+  const est = estimateValueTokens(state);
+  if (est > maxStateTokens) {
+    const ratio = Math.max(0.1, (maxStateTokens * 0.85) / est);
+    const shrunkRecentCap = Math.max(128, Math.floor(recentContext.length * ratio));
+    if (recentContext.length > shrunkRecentCap) {
+      recentContext = summariseValueToText(recentContext, shrunkRecentCap, 0);
+      state.recent_context = recentContext;
+    }
+    for (const unit of state.units) {
+      const targetLen = Math.max(16, Math.floor(unit.preview.length * ratio));
+      if (unit.preview.length > targetLen) {
+        unit.preview =
+          targetLen < 64 ? unit.preview.slice(0, targetLen) : summariseValueToText(unit.preview, targetLen, 0);
       }
     }
-    if (chunks.length > 0) return chunks.join("\n").trim();
   }
-
-  if (Array.isArray(parsed.choices)) {
-    const first = parsed.choices[0];
-    if (isJsonObject(first) && isJsonObject(first.message) && typeof first.message.content === "string" && first.message.content.trim()) {
-      return first.message.content.trim();
-    }
-  }
-
-  if (Array.isArray(parsed.content)) {
-    const chunks: string[] = [];
-    for (const block of parsed.content) {
-      if (isJsonObject(block) && typeof block.text === "string" && block.text.trim()) {
-        chunks.push(block.text.trim());
-      }
-    }
-    if (chunks.length > 0) return chunks.join("\n").trim();
-  }
-  return undefined;
+  return state;
 }
 
-/** Builds a new provider-native request payload with the summary spliced before the preserved recent turns. */
-export function buildCompactedPayload(
-  original: JsonObject,
-  format: CompactionFormat,
-  systemItems: unknown[],
-  recentItems: unknown[],
-  summary: string,
-): JsonObject {
-  const summaryText = `${SUMMARY_PREFIX}${summary.trim()}`;
+/**
+ * Parses `/v1/systemone` choice-scoring answers (`{ answers: { [id]: { noul: number } } }`).
+ * Returns `undefined` when the response shape is invalid or any requested unit ID lacks a finite score in `[0, 1]`.
+ */
+export function extractSystemoneScores(parsed: unknown, expectedIds: readonly string[]): Map<string, number> | undefined {
+  if (!isJsonObject(parsed) || !isJsonObject(parsed.answers)) return undefined;
+  const answers = parsed.answers;
+  const scores = new Map<string, number>();
+  for (const qid of expectedIds) {
+    const entry = answers[qid];
+    if (!isJsonObject(entry)) return undefined;
+    const noul = entry.noul;
+    if (typeof noul !== "number" || !Number.isFinite(noul) || noul < 0 || noul > 1) {
+      return undefined;
+    }
+    scores.set(qid, noul);
+  }
+  return scores;
+}
+
+function abridgeText(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) return trimmed;
+  const marker = " ...[abridged]... ";
+  const avail = Math.max(16, maxChars - marker.length);
+  const headLen = Math.ceil(avail * 0.7);
+  const tailLen = Math.max(0, avail - headLen);
+  const head = trimmed.slice(0, headLen).trimEnd();
+  const tail = tailLen > 0 ? trimmed.slice(trimmed.length - tailLen).trimStart() : "";
+  return tail ? `${head}${marker}${tail}` : `${head}${marker.trimEnd()}`;
+}
+
+function abridgeSafeItem(item: unknown, format: CompactionFormat): unknown {
+  if (!isJsonObject(item)) return item;
 
   if (format === "anthropic-messages") {
-    const firstRole = isJsonObject(recentItems[0]) ? recentItems[0].role : undefined;
-    const prefix: unknown[] = [{ role: "user", content: summaryText }];
-    if (firstRole === "user") {
-      prefix.push({ role: "assistant", content: ACK_TEXT });
+    if (item.role !== "user" && item.role !== "assistant") return item;
+    if (typeof item.content === "string") {
+      if (item.content.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+      return { ...item, content: abridgeText(item.content, COMPACTION_ABRIDGE_MAX_CHARS) };
+    }
+    if (
+      Array.isArray(item.content) &&
+      item.content.length > 0 &&
+      item.content.every((b) => isJsonObject(b) && b.type === "text" && typeof b.text === "string")
+    ) {
+      const joined = (item.content as Array<{ text: string }>).map((b) => b.text).join("\n");
+      if (joined.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+      return { ...item, content: [{ type: "text", text: abridgeText(joined, COMPACTION_ABRIDGE_MAX_CHARS) }] };
+    }
+    return item;
+  }
+
+  if (format === "openai-chat") {
+    if ((item.role !== "user" && item.role !== "assistant") || item.tool_calls !== undefined || item.function_call !== undefined || item.audio !== undefined) {
+      return item;
+    }
+    if (typeof item.content === "string") {
+      if (item.content.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+      return { ...item, content: abridgeText(item.content, COMPACTION_ABRIDGE_MAX_CHARS) };
+    }
+    if (
+      Array.isArray(item.content) &&
+      item.content.length > 0 &&
+      item.content.every((p) => isJsonObject(p) && p.type === "text" && typeof p.text === "string")
+    ) {
+      const joined = (item.content as Array<{ text: string }>).map((p) => p.text).join("\n");
+      if (joined.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+      return { ...item, content: abridgeText(joined, COMPACTION_ABRIDGE_MAX_CHARS) };
+    }
+    return item;
+  }
+
+  if (format === "openai-responses") {
+    if ((item.type !== undefined && item.type !== "message") || (item.role !== "user" && item.role !== "assistant")) {
+      return item;
+    }
+    if (typeof item.content === "string") {
+      if (item.content.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+      return { ...item, content: abridgeText(item.content, COMPACTION_ABRIDGE_MAX_CHARS) };
+    }
+    if (
+      Array.isArray(item.content) &&
+      item.content.length > 0 &&
+      item.content.every(
+        (p) =>
+          isJsonObject(p) &&
+          (p.type === "input_text" || p.type === "output_text" || p.type === "text") &&
+          typeof p.text === "string",
+      )
+    ) {
+      const blocks = item.content as Array<{ type: string; text: string }>;
+      const joined = blocks.map((b) => b.text).join("\n");
+      if (joined.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+      return { ...item, content: [{ type: blocks[0]!.type, text: abridgeText(joined, COMPACTION_ABRIDGE_MAX_CHARS) }] };
+    }
+    return item;
+  }
+
+  // Gemini (`gemini-contents` / `gemini-codeassist`)
+  if (
+    (item.role !== "user" && item.role !== "model" && item.role !== undefined) ||
+    !Array.isArray(item.parts) ||
+    item.parts.length === 0
+  ) {
+    return item;
+  }
+  const allPlainText = item.parts.every(
+    (p) =>
+      isJsonObject(p) &&
+      typeof p.text === "string" &&
+      p.thought === undefined &&
+      p.thoughtSignature === undefined &&
+      p.thought_signature === undefined &&
+      p.functionCall === undefined &&
+      p.function_call === undefined &&
+      p.functionResponse === undefined &&
+      p.function_response === undefined &&
+      p.inlineData === undefined &&
+      p.inline_data === undefined &&
+      p.fileData === undefined &&
+      p.file_data === undefined,
+  );
+  if (!allPlainText) return item;
+  const joined = (item.parts as Array<{ text: string }>).map((p) => p.text).join("\n");
+  if (joined.length <= COMPACTION_ABRIDGE_MAX_CHARS) return item;
+  return { ...item, parts: [{ text: abridgeText(joined, COMPACTION_ABRIDGE_MAX_CHARS) }] };
+}
+
+function abridgeTurnGroup(group: TurnGroup, format: CompactionFormat): { items: unknown[]; tokens: number } {
+  for (const item of group.items) {
+    const info = inspectItemCalls(item, format);
+    if (info.hasCall || info.hasResult || info.isReasoning) {
+      return { items: group.items, tokens: group.tokens };
+    }
+  }
+  const nextItems: unknown[] = [];
+  let nextTokens = 0;
+  for (const item of group.items) {
+    const origTokens = 4 + estimateValueTokens(item, 1);
+    const abridged = abridgeSafeItem(item, format);
+    if (abridged === item) {
+      nextItems.push(item);
+      nextTokens += origTokens;
+    } else {
+      const abridgedTokens = 4 + estimateValueTokens(abridged, 1);
+      if (abridgedTokens < origTokens) {
+        nextItems.push(abridged);
+        nextTokens += abridgedTokens;
+      } else {
+        nextItems.push(item);
+        nextTokens += origTokens;
+      }
+    }
+  }
+  return { items: nextItems, tokens: nextTokens };
+}
+
+function toAnthropicBlocks(content: unknown): unknown[] {
+  if (Array.isArray(content)) return content;
+  if (typeof content === "string") return [{ type: "text", text: content }];
+  return [];
+}
+
+function mergeAnthropicPair(a: JsonObject, b: JsonObject): JsonObject {
+  if (typeof a.content === "string" && typeof b.content === "string") {
+    return { ...a, role: a.role, content: `${a.content}\n\n${b.content}` };
+  }
+  return { ...a, role: a.role, content: [...toAnthropicBlocks(a.content), ...toAnthropicBlocks(b.content)] };
+}
+
+function mergeGeminiPair(a: JsonObject, b: JsonObject): JsonObject {
+  const aParts = Array.isArray(a.parts) ? a.parts : [];
+  const bParts = Array.isArray(b.parts) ? b.parts : [];
+  return { ...a, role: a.role, parts: [...aParts, ...bParts] };
+}
+
+function hasAnthropicThinkingBlock(item: JsonObject): boolean {
+  return (
+    Array.isArray(item.content) &&
+    item.content.some((b) => isJsonObject(b) && (b.type === "thinking" || b.type === "redacted_thinking"))
+  );
+}
+
+function hasGeminiThoughtPart(item: JsonObject): boolean {
+  return (
+    Array.isArray(item.parts) &&
+    item.parts.some(
+      (p) =>
+        isJsonObject(p) &&
+        (p.thought === true || p.thoughtSignature !== undefined || p.thought_signature !== undefined),
+    )
+  );
+}
+
+/**
+ * Builds a provider-native request payload from selected/abridged older items and preserved recent items,
+ * enforcing provider invariants (Anthropic/Gemini alternation & leading user role, OpenAI system placement).
+ */
+export function buildScoredCompactedPayload(
+  original: JsonObject,
+  format: CompactionFormat,
+  systemItems: readonly unknown[],
+  olderItems: readonly unknown[],
+  recentItems: readonly unknown[],
+  hadDroppedOlder: boolean,
+): JsonObject {
+  if (format === "anthropic-messages") {
+    const normalizedOlder: unknown[] = [];
+    for (const item of olderItems) {
+      const prev = normalizedOlder[normalizedOlder.length - 1];
+      if (isJsonObject(prev) && isJsonObject(item) && typeof prev.role === "string" && prev.role === item.role) {
+        if (item.role === "assistant" && hasAnthropicThinkingBlock(item)) {
+          normalizedOlder.push({ role: "user", content: COMPACTED_MARKER }, item);
+        } else {
+          normalizedOlder[normalizedOlder.length - 1] = mergeAnthropicPair(prev, item);
+        }
+      } else {
+        normalizedOlder.push(item);
+      }
+    }
+    const firstRecentRole = isJsonObject(recentItems[0]) && typeof recentItems[0].role === "string" ? recentItems[0].role : undefined;
+    let nextMessages: unknown[];
+    if (normalizedOlder.length === 0) {
+      if (firstRecentRole !== "user" || hadDroppedOlder) {
+        const prefix: unknown[] = [{ role: "user", content: COMPACTED_MARKER }];
+        if (firstRecentRole === "user") {
+          prefix.push({ role: "assistant", content: ACK_TEXT });
+        }
+        nextMessages = [...prefix, ...recentItems];
+      } else {
+        nextMessages = [...recentItems];
+      }
+    } else {
+      if (!isJsonObject(normalizedOlder[0]) || normalizedOlder[0].role !== "user") {
+        normalizedOlder.unshift({ role: "user", content: COMPACTED_MARKER });
+      }
+      const lastOlder = normalizedOlder[normalizedOlder.length - 1];
+      const lastOlderRole = isJsonObject(lastOlder) && typeof lastOlder.role === "string" ? lastOlder.role : undefined;
+      if (lastOlderRole === "user" && firstRecentRole === "user") {
+        normalizedOlder.push({ role: "assistant", content: ACK_TEXT });
+      } else if (lastOlderRole === "assistant" && firstRecentRole === "assistant") {
+        normalizedOlder.push({ role: "user", content: COMPACTED_MARKER });
+      }
+      nextMessages = [...normalizedOlder, ...recentItems];
     }
     return {
       ...original,
-      messages: [...prefix, ...recentItems],
+      messages: nextMessages,
     };
   }
 
   if (format === "openai-chat") {
-    const firstRole = isJsonObject(recentItems[0]) ? recentItems[0].role : undefined;
-    const prefix: unknown[] = [...systemItems, { role: "user", content: summaryText }];
-    if (firstRole === "user") {
-      prefix.push({ role: "assistant", content: ACK_TEXT });
+    let nextMessages: unknown[];
+    if (olderItems.length === 0 && hadDroppedOlder) {
+      const firstRecentRole = isJsonObject(recentItems[0]) ? recentItems[0].role : undefined;
+      const prefix: unknown[] = [...systemItems, { role: "user", content: COMPACTED_MARKER }];
+      if (firstRecentRole === "user") {
+        prefix.push({ role: "assistant", content: ACK_TEXT });
+      }
+      nextMessages = [...prefix, ...recentItems];
+    } else {
+      nextMessages = [...systemItems, ...olderItems, ...recentItems];
     }
     return {
       ...original,
-      messages: [...prefix, ...recentItems],
+      messages: nextMessages,
     };
   }
 
   if (format === "openai-responses") {
-    const summaryItem = {
-      type: "message",
-      role: "user",
-      content: [{ type: "input_text", text: summaryText }],
-    };
+    let nextInput: unknown[];
+    if (olderItems.length === 0 && hadDroppedOlder) {
+      const markerItem = {
+        type: "message",
+        role: "user",
+        content: [{ type: "input_text", text: COMPACTED_MARKER }],
+      };
+      nextInput = [...systemItems, markerItem, ...recentItems];
+    } else {
+      nextInput = [...systemItems, ...olderItems, ...recentItems];
+    }
     return {
       ...original,
-      input: [...systemItems, summaryItem, ...recentItems],
+      input: nextInput,
     };
   }
 
   // Gemini (`gemini-contents` or `gemini-codeassist`)
-  const firstRole = isJsonObject(recentItems[0]) ? recentItems[0].role : undefined;
-  const prefix: unknown[] = [{ role: "user", parts: [{ text: summaryText }] }];
-  if (firstRole === "user") {
-    prefix.push({ role: "model", parts: [{ text: ACK_TEXT }] });
+  const normalizedOlder: unknown[] = [];
+  for (const item of olderItems) {
+    const prev = normalizedOlder[normalizedOlder.length - 1];
+    const prevRole = isJsonObject(prev) && typeof prev.role === "string" ? prev.role : undefined;
+    const curRole = isJsonObject(item) && typeof item.role === "string" ? item.role : undefined;
+    if (isJsonObject(prev) && isJsonObject(item) && prevRole && prevRole === curRole) {
+      if (curRole === "model" && hasGeminiThoughtPart(item)) {
+        normalizedOlder.push({ role: "user", parts: [{ text: COMPACTED_MARKER }] }, item);
+      } else {
+        normalizedOlder[normalizedOlder.length - 1] = mergeGeminiPair(prev, item);
+      }
+    } else {
+      normalizedOlder.push(item);
+    }
   }
-  const nextContents = [...prefix, ...recentItems];
+  const firstRecentRole = isJsonObject(recentItems[0]) && typeof recentItems[0].role === "string" ? recentItems[0].role : undefined;
+  let nextContents: unknown[];
+  if (normalizedOlder.length === 0) {
+    if (firstRecentRole === "model" || hadDroppedOlder) {
+      const prefix: unknown[] = [{ role: "user", parts: [{ text: COMPACTED_MARKER }] }];
+      if (firstRecentRole !== "model") {
+        prefix.push({ role: "model", parts: [{ text: ACK_TEXT }] });
+      }
+      nextContents = [...prefix, ...recentItems];
+    } else {
+      nextContents = [...recentItems];
+    }
+  } else {
+    if (!isJsonObject(normalizedOlder[0]) || normalizedOlder[0].role === "model") {
+      normalizedOlder.unshift({ role: "user", parts: [{ text: COMPACTED_MARKER }] });
+    }
+    const lastOlder = normalizedOlder[normalizedOlder.length - 1];
+    const lastOlderRole = isJsonObject(lastOlder) && typeof lastOlder.role === "string" ? lastOlder.role : undefined;
+    if (lastOlderRole === "user" && firstRecentRole === "user") {
+      normalizedOlder.push({ role: "model", parts: [{ text: ACK_TEXT }] });
+    } else if (lastOlderRole === "model" && firstRecentRole === "model") {
+      normalizedOlder.push({ role: "user", parts: [{ text: COMPACTED_MARKER }] });
+    }
+    nextContents = [...normalizedOlder, ...recentItems];
+  }
+
   if (format === "gemini-codeassist") {
     const origReq = original.request as JsonObject;
     return {
@@ -1095,6 +1468,119 @@ export function buildCompactedPayload(
     ...original,
     contents: nextContents,
   };
+}
+
+/**
+ * Applies deterministic score-driven compaction on `olderGroups`:
+ * - `>= 0.70`: keep verbatim
+ * - `0.35..0.70`: abridge when safe (no tool calls/results/reasoning)
+ * - `< 0.35`: drop
+ * If still above `policy.targetTokens`, drops lowest-scored remaining older groups until `<= targetTokens`
+ * (or all older groups are dropped).
+ */
+export function compactWithSystemoneScores(
+  original: JsonObject,
+  format: CompactionFormat,
+  systemItems: readonly unknown[],
+  olderGroups: readonly TurnGroup[],
+  recentItems: readonly unknown[],
+  recentTokens: number,
+  scores: ReadonlyMap<string, number>,
+  policy: CompactionPolicy,
+  estBefore: { totalTokens: number; headerTokens: number; conversationTokens: number },
+): { candidate: JsonObject; estAfter: { totalTokens: number; headerTokens: number; conversationTokens: number } } {
+  interface ScoredEntry {
+    index: number;
+    score: number;
+    dropped: boolean;
+    items: unknown[];
+    tokens: number;
+  }
+
+  const entries: ScoredEntry[] = olderGroups.map((group, index) => {
+    const score = scores.get(`u${index}`) ?? 0;
+    if (score >= COMPACTION_SYSTEMONE_KEEP_THRESHOLD) {
+      return { index, score, dropped: false, items: group.items, tokens: group.tokens };
+    }
+    if (score >= COMPACTION_SYSTEMONE_ABRIDGE_THRESHOLD) {
+      const abridged = abridgeTurnGroup(group, format);
+      return { index, score, dropped: false, items: abridged.items, tokens: abridged.tokens };
+    }
+    return { index, score, dropped: true, items: [], tokens: 0 };
+  });
+
+  const activeByScore = entries
+    .filter((e) => !e.dropped)
+    .sort((a, b) => a.score - b.score || a.index - b.index);
+
+  let remainingOlderTokens = activeByScore.reduce((sum, e) => sum + e.tokens, 0);
+  let dropCursor = 0;
+  while (
+    dropCursor < activeByScore.length &&
+    estBefore.headerTokens + remainingOlderTokens + recentTokens > policy.targetTokens
+  ) {
+    const victim = activeByScore[dropCursor++]!;
+    victim.dropped = true;
+    remainingOlderTokens -= victim.tokens;
+  }
+
+  const buildCurrent = (): { candidate: JsonObject; estAfter: { totalTokens: number; headerTokens: number; conversationTokens: number } } => {
+    const keptOlderItems: unknown[] = [];
+    let droppedAny = false;
+    for (const e of entries) {
+      if (e.dropped) droppedAny = true;
+      else keptOlderItems.push(...e.items);
+    }
+    const candidate = buildScoredCompactedPayload(original, format, systemItems, keptOlderItems, recentItems, droppedAny);
+    return { candidate, estAfter: estimatePayloadTokens(candidate, format) };
+  };
+
+  let current = buildCurrent();
+  while (current.estAfter.totalTokens > policy.targetTokens && dropCursor < activeByScore.length) {
+    const victim = activeByScore[dropCursor++]!;
+    victim.dropped = true;
+    current = buildCurrent();
+  }
+  return current;
+}
+
+async function readErrorBodySnippet(res: Response): Promise<string | undefined> {
+  try {
+    let raw = "";
+    if (res.body) {
+      const reader = res.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (total < COMPACTION_ERROR_BODY_MAX_BYTES) {
+          const r = await reader.read();
+          if (r.done) break;
+          const take = Math.min(r.value.byteLength, COMPACTION_ERROR_BODY_MAX_BYTES - total);
+          chunks.push(take === r.value.byteLength ? r.value : r.value.subarray(0, take));
+          total += take;
+        }
+        await reader.cancel().catch(() => undefined);
+      } finally {
+        reader.releaseLock();
+      }
+      const combined = new Uint8Array(total);
+      let at = 0;
+      for (const c of chunks) {
+        combined.set(c, at);
+        at += c.byteLength;
+      }
+      raw = new TextDecoder("utf-8", { fatal: false }).decode(combined);
+    } else {
+      raw = await res.text();
+      if (raw.length > COMPACTION_ERROR_BODY_MAX_BYTES) {
+        raw = raw.slice(0, COMPACTION_ERROR_BODY_MAX_BYTES);
+      }
+    }
+    const cleaned = redactText(redactLinks(raw), COMPACTION_ERROR_SNIPPET_MAX_CHARS);
+    return cleaned || undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function defaultBinaryExists(path: string): boolean {
@@ -1530,10 +2016,6 @@ export class GatewayCompactor {
 
     const recentItems = recentGroups.flatMap((g) => g.items);
     const recentTokens = recentGroups.reduce((sum, g) => sum + g.tokens, 0);
-    const summaryBudgetTokens = Math.max(
-      512,
-      Math.min(8_000, policy.targetTokens - estBefore.headerTokens - recentTokens),
-    );
 
     const endpoints = await this.resolveSystemoneEndpoints();
     if (endpoints.length === 0) {
@@ -1543,23 +2025,33 @@ export class GatewayCompactor {
     let lastFailure: { kind: "timeout" | "error"; reason: string } = { kind: "error", reason: "systemone_failed" };
 
     for (const ep of endpoints) {
-      const transcript = renderGroupsTranscript(olderGroups, format, ep.maxInputTokens);
-      if (!transcript) return { kind: "skipped", reason: "empty_older_transcript" };
+      const state = buildSystemoneState(olderGroups, recentItems, format, ep.maxInputTokens);
+      if (state.units.length === 0) return { kind: "skipped", reason: "empty_older_units" };
+      const unitIds = state.units.map((u) => u.id);
 
-      const callRes = await this.callSystemone(ep, transcript, summaryBudgetTokens, req.signal);
+      const callRes = await this.callSystemone(ep, state, unitIds, req.signal);
       if (callRes.kind !== "ok") {
         lastFailure = callRes;
         continue;
       }
 
-      const candidate = buildCompactedPayload(original, format, systemItems, recentItems, callRes.summary);
+      const { candidate, estAfter } = compactWithSystemoneScores(
+        original,
+        format,
+        systemItems,
+        olderGroups,
+        recentItems,
+        recentTokens,
+        callRes.scores,
+        policy,
+        estBefore,
+      );
       const valid = validateCompactedPayload(original, candidate, format);
       if (!valid.ok) {
         lastFailure = { kind: "error", reason: `systemone_${valid.reason}` };
         continue;
       }
 
-      const estAfter = estimatePayloadTokens(candidate, format);
       if (estAfter.totalTokens >= estBefore.totalTokens) {
         return { kind: "skipped", reason: "no_token_reduction" };
       }
@@ -1608,43 +2100,77 @@ export class GatewayCompactor {
     return endpoints;
   }
 
+  private logSystemoneHttpError(
+    engine: "systemone-snap" | "systemone-jev",
+    status: number,
+    errorSnippet: string | undefined,
+  ): void {
+    try {
+      this.log(
+        JSON.stringify({
+          event: "gateway_compaction_systemone_http_error",
+          engine,
+          status,
+          ...(errorSnippet ? { error_snippet: errorSnippet } : {}),
+        }),
+      );
+    } catch {
+      // Logging must never affect the live request.
+    }
+  }
+
   private async callSystemone(
     ep: SystemoneEndpoint,
-    transcript: string,
-    summaryBudgetTokens: number,
+    state: SystemoneState,
+    unitIds: readonly string[],
     reqSignal?: AbortSignal,
-  ): Promise<{ kind: "ok"; summary: string } | { kind: "timeout" | "error"; reason: string }> {
+  ): Promise<{ kind: "ok"; scores: Map<string, number> } | { kind: "timeout" | "error"; reason: string }> {
     const timeoutSignal = AbortSignal.timeout(this.config.systemoneTimeoutMs);
     const signal = reqSignal ? AbortSignal.any([reqSignal, timeoutSignal]) : timeoutSignal;
-
-    const systemPrompt =
-      `You are a fast conversation compactor for an AI gateway. Summarise the earlier turns concisely so work can continue without loss of context. ` +
-      `Preserve user goals, decisions, exact file paths, symbol names, commands, test outcomes, errors, constraints, and open tasks. ` +
-      `Stay under ${summaryBudgetTokens} tokens.`;
 
     const headers: Record<string, string> = { "content-type": "application/json" };
     if (ep.apiKey) headers.authorization = `Bearer ${ep.apiKey}`;
 
-    const body = JSON.stringify({
-      model: ep.model,
-      input: [
-        { role: "system", content: systemPrompt },
-        { role: "user", content: transcript },
-      ],
-      max_output_tokens: summaryBudgetTokens,
-      stream: false,
-    });
+    const allScores = new Map<string, number>();
 
     try {
-      const res = await this.fetchFn(ep.url, { method: "POST", headers, body, signal });
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined);
-        return { kind: "error", reason: `systemone_http_${res.status}` };
+      for (let offset = 0; offset < unitIds.length; offset += COMPACTION_SYSTEMONE_MAX_QUESTIONS_PER_BATCH) {
+        const batchIds = unitIds.slice(offset, offset + COMPACTION_SYSTEMONE_MAX_QUESTIONS_PER_BATCH);
+        const questions: Record<string, SystemoneQuestion> = {};
+        for (const qid of batchIds) {
+          questions[qid] = {
+            type: "noul",
+            instructions: `How essential is unit ${qid} for continuing the current task (goals, decisions, file paths, errors, constraints, open work)?`,
+          };
+        }
+
+        const payload: SystemoneRequestPayload = {
+          model: ep.model,
+          state,
+          questions,
+        };
+
+        const res = await this.fetchFn(ep.url, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(payload),
+          signal,
+        });
+        if (!res.ok) {
+          const snippet = await readErrorBodySnippet(res);
+          this.logSystemoneHttpError(ep.engine, res.status, snippet);
+          return { kind: "error", reason: `systemone_http_${res.status}` };
+        }
+        const parsed: unknown = await res.json();
+        const batchScores = extractSystemoneScores(parsed, batchIds);
+        if (!batchScores) {
+          return { kind: "error", reason: "systemone_invalid_answers" };
+        }
+        for (const [id, score] of batchScores) {
+          allScores.set(id, score);
+        }
       }
-      const parsed: unknown = await res.json();
-      const summary = extractSystemoneSummary(parsed);
-      if (!summary) return { kind: "error", reason: "systemone_empty_summary" };
-      return { kind: "ok", summary };
+      return { kind: "ok", scores: allScores };
     } catch (err) {
       if (timeoutSignal.aborted) return { kind: "timeout", reason: "systemone_timeout" };
       if (reqSignal?.aborted) return { kind: "error", reason: "client_aborted" };

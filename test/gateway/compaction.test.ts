@@ -4,24 +4,30 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import {
+  buildSystemoneState,
   COMPACTION_DEFAULT_CHOICE_HOOK_BIN,
   COMPACTION_DEFAULT_PRESERVE_RECENT,
   COMPACTION_DEFAULT_SYSTEMONE_MODEL,
   COMPACTION_DEFAULT_SYSTEMONE_URL,
   COMPACTION_DEFAULT_TARGET_TOKENS,
   COMPACTION_DEFAULT_TRIGGER_TOKENS,
+  COMPACTION_JEV_INPUT_BUDGET_TOKENS,
+  COMPACTION_SYSTEMONE_MAX_QUESTIONS_PER_BATCH,
   compactionConfigFromEnv,
   detectCompactionRole,
   detectPayloadFormat,
   estimatePayloadTokens,
   estimateTextTokens,
-  extractSystemoneSummary,
+  estimateValueTokens,
+  extractSystemoneScores,
   GatewayCompactor,
   groupAtomicTurns,
   modelFamilyOf,
   resolveCompactionPolicy,
   validateCompactedPayload,
   type CompactionConfig,
+  type SystemoneRequestPayload,
+  type SystemoneStateUnit,
 } from "../../src/gateway/compaction.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
@@ -55,12 +61,65 @@ function makeConfig(overrides: Partial<CompactionConfig> = {}): CompactionConfig
   };
 }
 
-function mockSystemoneFetch(summary = "Earlier turns fixed the auth token check in src/auth.ts and verified tests."): typeof fetch {
-  return (async () =>
-    new Response(JSON.stringify({ output_text: summary }), {
+function assertSystemoneRequest(rawBody: string): SystemoneRequestPayload {
+  const parsed = JSON.parse(rawBody) as Record<string, unknown>;
+  expect(typeof parsed.model).toBe("string");
+  expect((parsed.model as string).length).toBeGreaterThan(0);
+  // Must NOT send OpenAI Responses text-generation fields to /v1/systemone.
+  expect(parsed.input).toBeUndefined();
+  expect(parsed.max_output_tokens).toBeUndefined();
+  expect(parsed.stream).toBeUndefined();
+
+  const state = parsed.state as { recent_context?: unknown; units?: unknown };
+  expect(state).toBeDefined();
+  expect(typeof state.recent_context).toBe("string");
+  expect(Array.isArray(state.units)).toBe(true);
+  const units = state.units as SystemoneStateUnit[];
+  expect(units.length).toBeGreaterThan(0);
+  const unitIds = new Set<string>();
+  for (let i = 0; i < units.length; i++) {
+    const u = units[i]!;
+    expect(u.id).toBe(`u${i}`);
+    expect(typeof u.role).toBe("string");
+    expect(u.role.length).toBeGreaterThan(0);
+    expect(typeof u.preview).toBe("string");
+    expect(u.preview.length).toBeGreaterThan(0);
+    unitIds.add(u.id);
+  }
+
+  const questions = parsed.questions as Record<string, { type?: unknown; instructions?: unknown }>;
+  expect(questions).toBeDefined();
+  const qKeys = Object.keys(questions);
+  expect(qKeys.length).toBeGreaterThan(0);
+  expect(qKeys.length).toBeLessThanOrEqual(COMPACTION_SYSTEMONE_MAX_QUESTIONS_PER_BATCH);
+  for (const qid of qKeys) {
+    expect(unitIds.has(qid)).toBe(true);
+    expect(questions[qid]!.type).toBe("noul");
+    expect(typeof questions[qid]!.instructions).toBe("string");
+    expect((questions[qid]!.instructions as string).length).toBeGreaterThan(0);
+  }
+  return parsed as unknown as SystemoneRequestPayload;
+}
+
+function mockSystemoneFetch(
+  scoreFor: (qid: string, unit: SystemoneStateUnit, req: SystemoneRequestPayload) => number = () => 0.15,
+  seen?: SystemoneRequestPayload[],
+  responseModel = "subq-snap-1.2",
+): typeof fetch {
+  return (async (_input: string | URL | Request, init?: RequestInit) => {
+    const req = assertSystemoneRequest(String(init?.body ?? ""));
+    seen?.push(req);
+    const byId = new Map(req.state.units.map((u) => [u.id, u]));
+    const answers: Record<string, { noul: number }> = {};
+    for (const qid of Object.keys(req.questions)) {
+      const unit = byId.get(qid)!;
+      answers[qid] = { noul: scoreFor(qid, unit, req) };
+    }
+    return new Response(JSON.stringify({ model: responseModel, answers }), {
       status: 200,
       headers: { "content-type": "application/json" },
-    })) as unknown as typeof fetch;
+    });
+  }) as unknown as typeof fetch;
 }
 
 describe("compaction config and gating", () => {
@@ -165,12 +224,39 @@ describe("estimator, format detection, role and model family", () => {
     expect(modelFamilyOf("unseen-custom-model-xyz", "opencode")).toBe("other");
   });
 
-  test("extractSystemoneSummary parses Responses, output blocks, Chat Completions and summary fields", () => {
-    expect(extractSystemoneSummary({ output_text: "  summary A  " })).toBe("summary A");
-    expect(extractSystemoneSummary({ output: [{ type: "message", content: [{ type: "output_text", text: "summary B" }] }] })).toBe("summary B");
-    expect(extractSystemoneSummary({ choices: [{ message: { content: "summary C" } }] })).toBe("summary C");
-    expect(extractSystemoneSummary({ summary: "summary D" })).toBe("summary D");
-    expect(extractSystemoneSummary({ output_text: "   " })).toBeUndefined();
+  test("extractSystemoneScores parses valid noul answers and rejects malformed or out-of-range responses", () => {
+    const valid = extractSystemoneScores(
+      { model: "subq-snap-1.2", answers: { u0: { noul: 0.85 }, u1: { noul: 0.12 }, u2: { noul: 0 }, u3: { noul: 1 } } },
+      ["u0", "u1", "u2", "u3"],
+    );
+    expect(valid?.get("u0")).toBe(0.85);
+    expect(valid?.get("u1")).toBe(0.12);
+    expect(valid?.get("u2")).toBe(0);
+    expect(valid?.get("u3")).toBe(1);
+
+    // Reject missing requested unit, out-of-range scores, non-numbers, and legacy text-generation responses.
+    expect(extractSystemoneScores({ answers: { u0: { noul: 0.5 } } }, ["u0", "u1"])).toBeUndefined();
+    expect(extractSystemoneScores({ answers: { u0: { noul: 1.05 } } }, ["u0"])).toBeUndefined();
+    expect(extractSystemoneScores({ answers: { u0: { noul: -0.01 } } }, ["u0"])).toBeUndefined();
+    expect(extractSystemoneScores({ answers: { u0: { noul: Number.NaN } } }, ["u0"])).toBeUndefined();
+    expect(extractSystemoneScores({ answers: { u0: { noul: "0.5" } } }, ["u0"])).toBeUndefined();
+    expect(extractSystemoneScores({ output_text: "legacy summary" }, ["u0"])).toBeUndefined();
+  });
+
+  test("buildSystemoneState bounds large conversations within the endpoint token budget", () => {
+    const olderItems = Array.from({ length: 40 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: makeLongText(`massive older turn ${i} payload content`, 400),
+    }));
+    const recentItems = [
+      { role: "user", content: makeLongText("recent user question", 300) },
+      { role: "assistant", content: makeLongText("recent assistant answer", 300) },
+    ];
+    const olderGroups = groupAtomicTurns(olderItems, "anthropic-messages");
+    const state = buildSystemoneState(olderGroups, recentItems, "anthropic-messages", COMPACTION_JEV_INPUT_BUDGET_TOKENS);
+    expect(state.units).toHaveLength(40);
+    expect(state.recent_context.length).toBeGreaterThan(0);
+    expect(estimateValueTokens(state)).toBeLessThanOrEqual(COMPACTION_JEV_INPUT_BUDGET_TOKENS);
   });
 });
 
@@ -202,8 +288,9 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
       ],
     };
 
+    const seen: SystemoneRequestPayload[] = [];
     const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 300, preserveRecentMessages: 3 }), {
-      fetch: mockSystemoneFetch("Older context: discussed architecture and reviewed logs."),
+      fetch: mockSystemoneFetch(() => 0.15, seen),
       binaryExists: () => false,
     });
 
@@ -221,12 +308,15 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     expect(res.compacted).toBe(true);
     expect(res.engine).toBe("systemone-snap");
     expect(res.tokensFreed).toBeGreaterThan(0);
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.state.units).toHaveLength(4);
+    expect(seen[0]!.state.recent_context).toContain("Please apply the fix now.");
 
     const out = JSON.parse(decoder.decode(res.bytes)) as typeof payload;
     expect(out.system).toEqual(payload.system);
     expect(out.tools).toEqual(payload.tools);
     expect(out.messages[0]!.role).toBe("user");
-    expect(String(out.messages[0]!.content)).toContain("[Compacted earlier conversation context]");
+    expect(String(out.messages[0]!.content)).toContain("[Earlier conversation compacted]");
 
     // Verify tool_use + tool_result stayed paired and were NOT split at the boundary.
     const serialized = JSON.stringify(out.messages);
@@ -234,6 +324,158 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     expect(validateCompactedPayload(payload, out, "anthropic-messages")).toEqual({ ok: true });
     // Recent 4 items (the atomic [tool_use, tool_result] pair + assistant + user) are preserved intact.
     expect(out.messages.slice(-4)).toEqual(payload.messages.slice(-4));
+  });
+
+  test("applies noul score tiers (>=0.70 keep, 0.35..0.70 abridge, <0.35 drop), preserves alternation and atomic tool groups", async () => {
+    const payload = {
+      model: "claude-opus-4-5",
+      system: "Strict coding assistant.",
+      tools: [{ name: "read_file", input_schema: { type: "object" } }],
+      messages: [
+        // u0: high score (0.90) -> kept verbatim
+        { role: "user", content: "CRITICAL GOAL: keep src/gateway/compaction.ts schema aligned with /v1/systemone." },
+        // u1: mid score (0.50) -> abridged safely
+        { role: "assistant", content: makeLongText("mid-priority explanation of intermediate logs", 180) },
+        // u2: low score (0.10) -> dropped
+        { role: "user", content: makeLongText("low-priority noisy exploration output", 220) },
+        // u3: mid-score atomic tool pair (0.55) -> must NOT mutate tool_use/tool_result
+        {
+          role: "assistant",
+          content: [{ type: "tool_use", id: "toolu_mid_1", name: "read_file", input: { path: "src/a.ts" } }],
+        },
+        {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_mid_1", content: "const x = 1;" }],
+        },
+        // u4: low score (0.20) -> dropped (creates user->user adjacency across u3's tool_result and recent[0] if not bridged!)
+        { role: "assistant", content: makeLongText("low-priority old summary chatter", 220) },
+        // Recent 2 preserved
+        { role: "user", content: "Now write the tests." },
+        { role: "assistant", content: "Working on tests." },
+      ],
+    };
+
+    const scoreMap: Record<string, number> = { u0: 0.9, u1: 0.5, u2: 0.1, u3: 0.55, u4: 0.2 };
+    const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 600, preserveRecentMessages: 2 }), {
+      fetch: mockSystemoneFetch((qid) => scoreMap[qid] ?? 0.1),
+      binaryExists: () => false,
+    });
+
+    const res = await compactor.maybeCompact({
+      app: "agents-claude",
+      provider: "claude",
+      style: "anthropic",
+      rest: "/v1/messages",
+      headers: new Headers(),
+      bytes: encoder.encode(JSON.stringify(payload)),
+      model: "claude-opus-4-5",
+    });
+
+    expect(res.compacted).toBe(true);
+    const out = JSON.parse(decoder.decode(res.bytes)) as typeof payload;
+    expect(validateCompactedPayload(payload, out, "anthropic-messages")).toEqual({ ok: true });
+    // u0 kept verbatim
+    expect(out.messages[0]).toEqual(payload.messages[0]);
+    // u1 abridged (merged with u3's assistant tool_use block to preserve strict alternation)
+    const msg1Json = JSON.stringify(out.messages[1]!.content);
+    expect(msg1Json).toContain("...[abridged]...");
+    expect(msg1Json).toContain("toolu_mid_1");
+    expect(msg1Json.length).toBeLessThan(String(payload.messages[1]!.content).length);
+    // u2 and u4 dropped
+    const serialized = JSON.stringify(out.messages);
+    expect(serialized).not.toContain("low-priority noisy exploration output");
+    expect(serialized).not.toContain("low-priority old summary chatter");
+    // u3 atomic tool_use/tool_result preserved intact
+    expect(serialized).toContain("toolu_mid_1");
+    // Strict alternation: no two adjacent messages share a role
+    for (let i = 1; i < out.messages.length; i++) {
+      expect(out.messages[i]!.role).not.toBe(out.messages[i - 1]!.role);
+    }
+    // Recent tail preserved intact
+    expect(out.messages.slice(-2)).toEqual(payload.messages.slice(-2));
+  });
+
+  test("iteratively drops lowest-scored older groups until <= targetTokens even when all scores are high", async () => {
+    const payload = {
+      model: "claude-opus-4-5",
+      messages: [
+        { role: "user", content: makeLongText("high score turn zero keep me", 20) },
+        { role: "assistant", content: makeLongText("lower high score turn one drop first", 120) },
+        { role: "user", content: makeLongText("medium high score turn two drop second", 120) },
+        { role: "assistant", content: makeLongText("highest score turn three keep me too", 20) },
+        { role: "user", content: "recent user" },
+        { role: "assistant", content: "recent assistant" },
+      ],
+    };
+
+    // Every unit is >= 0.70, so initial pass keeps all 4, then targetTokens forces dropping u1 (0.72) and u2 (0.78).
+    const scoreMap: Record<string, number> = { u0: 0.92, u1: 0.72, u2: 0.78, u3: 0.96 };
+    const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 420, preserveRecentMessages: 2 }), {
+      fetch: mockSystemoneFetch((qid) => scoreMap[qid] ?? 0.7),
+      binaryExists: () => false,
+    });
+
+    const res = await compactor.maybeCompact({
+      app: "agents-claude",
+      provider: "claude",
+      style: "anthropic",
+      rest: "/v1/messages",
+      headers: new Headers(),
+      bytes: encoder.encode(JSON.stringify(payload)),
+      model: "claude-opus-4-5",
+    });
+
+    expect(res.compacted).toBe(true);
+    expect(res.tokensAfter!).toBeLessThanOrEqual(420);
+    const out = JSON.parse(decoder.decode(res.bytes)) as typeof payload;
+    expect(validateCompactedPayload(payload, out, "anthropic-messages")).toEqual({ ok: true });
+    const serialized = JSON.stringify(out.messages);
+    expect(serialized).toContain("high score turn zero keep me");
+    expect(serialized).toContain("highest score turn three keep me too");
+    expect(serialized).not.toContain("lower high score turn one drop first");
+    expect(serialized).not.toContain("medium high score turn two drop second");
+    expect(out.messages.slice(-2)).toEqual(payload.messages.slice(-2));
+  });
+
+  test("batches /v1/systemone questions when older groups exceed 64 units", async () => {
+    const older = Array.from({ length: 70 }, (_, i) => ({
+      role: i % 2 === 0 ? "user" : "assistant",
+      content: makeLongText(`turn ${i} work log`, 20),
+    }));
+    const payload = {
+      model: "claude-sonnet-4-5",
+      messages: [
+        ...older,
+        { role: "user", content: "latest prompt" },
+        { role: "assistant", content: "latest reply" },
+      ],
+    };
+    const seen: SystemoneRequestPayload[] = [];
+    const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 300, preserveRecentMessages: 2 }), {
+      fetch: mockSystemoneFetch((qid) => (qid === "u69" ? 0.9 : 0.1), seen),
+      binaryExists: () => false,
+    });
+
+    const res = await compactor.maybeCompact({
+      app: "agents-claude",
+      provider: "claude",
+      style: "anthropic",
+      rest: "/v1/messages",
+      headers: new Headers(),
+      bytes: encoder.encode(JSON.stringify(payload)),
+      model: "claude-sonnet-4-5",
+    });
+
+    expect(res.compacted).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(Object.keys(seen[0]!.questions)).toHaveLength(64);
+    expect(Object.keys(seen[1]!.questions)).toHaveLength(6);
+    expect(seen[1]!.questions.u64).toBeDefined();
+    expect(seen[1]!.questions.u69).toBeDefined();
+    const out = JSON.parse(decoder.decode(res.bytes)) as typeof payload;
+    expect(validateCompactedPayload(payload, out, "anthropic-messages")).toEqual({ ok: true });
+    expect(JSON.stringify(out.messages)).toContain("turn 69 work log");
+    expect(out.messages.slice(-2)).toEqual(payload.messages.slice(-2));
   });
 
   test("OpenAI Chat Completions preserves system/developer messages, tools and multi-tool_calls groups", async () => {
@@ -264,7 +506,7 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     };
 
     const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 300, preserveRecentMessages: 3 }), {
-      fetch: mockSystemoneFetch("Earlier turns explored repository structure."),
+      fetch: mockSystemoneFetch(() => 0.12),
       binaryExists: () => false,
     });
 
@@ -284,7 +526,7 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     expect(out.messages[0]).toEqual(payload.messages[0]);
     expect(out.messages[1]).toEqual(payload.messages[1]);
     expect(out.messages[2]!.role).toBe("user");
-    expect(String(out.messages[2]!.content)).toContain("[Compacted earlier conversation context]");
+    expect(String(out.messages[2]!.content)).toContain("[Earlier conversation compacted]");
     expect(out.messages.slice(-5)).toEqual(payload.messages.slice(-5));
     expect(validateCompactedPayload(payload, out, "openai-chat")).toEqual({ ok: true });
   });
@@ -311,7 +553,7 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     };
 
     const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 300, preserveRecentMessages: 3 }), {
-      fetch: mockSystemoneFetch("Earlier turns ran initial build and identified target files."),
+      fetch: mockSystemoneFetch(() => 0.1),
       binaryExists: () => false,
     });
 
@@ -332,9 +574,9 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     const out = JSON.parse(decoder.decode(res.bytes)) as typeof payload;
     expect(out.instructions).toBe(payload.instructions);
     expect(out.tools).toEqual(payload.tools);
-    // Developer item preserved first, summary second, then the entire atomic 6-item tail.
+    // Developer item preserved first, compacted marker second, then the entire atomic 6-item tail.
     expect(out.input[0]).toEqual(payload.input[0]);
-    expect(JSON.stringify(out.input[1])).toContain("[Compacted earlier conversation context]");
+    expect(JSON.stringify(out.input[1])).toContain("[Earlier conversation compacted]");
     expect(out.input.slice(-6)).toEqual(payload.input.slice(-6));
     expect(validateCompactedPayload(payload, out, "openai-responses")).toEqual({ ok: true });
   });
@@ -358,7 +600,7 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     };
 
     const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 500, targetTokens: 300, preserveRecentMessages: 3 }), {
-      fetch: mockSystemoneFetch("Earlier Gemini turns reviewed search specs."),
+      fetch: mockSystemoneFetch((qid) => (qid === "u1" ? 0.5 : 0.1)),
       binaryExists: () => false,
     });
 
@@ -378,6 +620,9 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     expect(pubOut.tools).toEqual(inner.tools);
     expect(pubOut.generationConfig).toEqual(inner.generationConfig);
     expect(pubOut.contents[0]!.role).toBe("user");
+    for (let i = 1; i < pubOut.contents.length; i++) {
+      expect(pubOut.contents[i]!.role).not.toBe(pubOut.contents[i - 1]!.role);
+    }
     expect(pubOut.contents.slice(-4)).toEqual(inner.contents.slice(-4));
     expect(validateCompactedPayload(inner, pubOut, "gemini-contents")).toEqual({ ok: true });
 
@@ -398,6 +643,9 @@ describe("provider payload compaction and tool-call pairing preservation", () =>
     expect(caOut.project).toBe("synthetic-proj");
     expect(caOut.request.systemInstruction).toEqual(inner.systemInstruction);
     expect(caOut.request.tools).toEqual(inner.tools);
+    for (let i = 1; i < caOut.request.contents.length; i++) {
+      expect(caOut.request.contents[i]!.role).not.toBe(caOut.request.contents[i - 1]!.role);
+    }
     expect(caOut.request.contents.slice(-4)).toEqual(inner.contents.slice(-4));
     expect(validateCompactedPayload(envelope, caOut, "gemini-codeassist")).toEqual({ ok: true });
   });
@@ -601,12 +849,9 @@ process.stdout.write(JSON.stringify(out));
           }),
         ),
       }),
-      fetch: (async () => {
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
         systemoneCalled = true;
-        return new Response(JSON.stringify({ output_text: "Safe systemone fallback summary." }), {
-          status: 200,
-          headers: { "content-type": "application/json" },
-        });
+        return mockSystemoneFetch(() => 0.1)(input, init);
       }) as unknown as typeof fetch,
     });
 
@@ -641,12 +886,14 @@ process.stdout.write(JSON.stringify(out));
         execChoiceHook: async () => ({ ok: false, exitCode: 1, stdout: new Uint8Array(0), error: "unknown_subcommand" }),
         fetch: (async (input: string | URL | Request, init?: RequestInit) => {
           const url = String(input);
-          const body = JSON.parse(String(init?.body ?? "{}")) as { model: string };
+          const body = assertSystemoneRequest(String(init?.body ?? ""));
           calls.push({ url, model: body.model });
           if (url.includes("systemone.test")) {
             return new Response("upstream down", { status: 503 });
           }
-          return new Response(JSON.stringify({ output_text: "Jev 32k compact summary." }), {
+          const answers: Record<string, { noul: number }> = {};
+          for (const qid of Object.keys(body.questions)) answers[qid] = { noul: 0.1 };
+          return new Response(JSON.stringify({ model: "jev-1", answers }), {
             status: 200,
             headers: { "content-type": "application/json" },
           });
@@ -775,6 +1022,70 @@ process.stdout.write(JSON.stringify(out));
     expect(skipRes.compacted).toBe(false);
     expect(skipRes.outcome).toBe("skipped");
     expect(skipRes.bytes).toBe(fewBytes);
+
+    // 5) Bad JSON or invalid answers shape -> fail open cleanly
+    const badAnsCompactor = new GatewayCompactor(makeConfig({ triggerTokens: 400, targetTokens: 250 }), {
+      binaryExists: () => false,
+      fetch: (async () =>
+        new Response(JSON.stringify({ model: "subq-snap-1.2", answers: { u0: { noul: 2.5 } } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    });
+    const badAnsRes = await badAnsCompactor.maybeCompact({
+      app: "agents-claude",
+      provider: "claude",
+      style: "anthropic",
+      rest: "/v1/messages",
+      headers: new Headers(),
+      bytes: origBytes,
+      model: "claude-opus-4-5",
+    });
+    expect(badAnsRes.compacted).toBe(false);
+    expect(badAnsRes.outcome).toBe("error");
+    expect(badAnsRes.reason).toBe("systemone_invalid_answers");
+    expect(badAnsRes.bytes).toBe(origBytes);
+  });
+
+  test("logs HTTP status and secret-redacted error body snippet (max 120 chars) on non-200 /v1/systemone responses", async () => {
+    const origBytes = encoder.encode(JSON.stringify(makeOversizedAnthropic()));
+    const logs: string[] = [];
+    const compactor = new GatewayCompactor(makeConfig({ triggerTokens: 400, targetTokens: 250 }), {
+      binaryExists: () => false,
+      log: (line) => logs.push(line),
+      fetch: (async () =>
+        new Response(
+          `{"error":"invalid schema near field state; auth Bearer SYNTHETIC_FIXTURE_secret_token_999 key sk-SYNTHETIC_FIXTURE_key_999999 ${"extra ".repeat(40)}"}`,
+          { status: 422, headers: { "content-type": "application/json" } },
+        )) as unknown as typeof fetch,
+    });
+
+    const res = await compactor.maybeCompact({
+      app: "agents-claude",
+      provider: "claude",
+      style: "anthropic",
+      rest: "/v1/messages",
+      headers: new Headers(),
+      bytes: origBytes,
+      model: "claude-opus-4-5",
+    });
+
+    expect(res.compacted).toBe(false);
+    expect(res.outcome).toBe("error");
+    expect(res.reason).toBe("systemone_http_422");
+    expect(res.bytes).toBe(origBytes);
+
+    const parsedLogs = logs.map((l) => JSON.parse(l) as Record<string, unknown>);
+    const httpErrLog = parsedLogs.find((l) => l.event === "gateway_compaction_systemone_http_error");
+    expect(httpErrLog).toBeDefined();
+    expect(httpErrLog!.status).toBe(422);
+    expect(httpErrLog!.engine).toBe("systemone-snap");
+    const snippet = String(httpErrLog!.error_snippet ?? "");
+    expect(snippet.length).toBeGreaterThan(0);
+    expect(snippet.length).toBeLessThanOrEqual(120);
+    expect(snippet).toContain("[redacted]");
+    expect(snippet).not.toContain("SYNTHETIC_FIXTURE_secret_token_999");
+    expect(snippet).not.toContain("SYNTHETIC_FIXTURE_key_999999");
   });
 });
 
@@ -806,7 +1117,7 @@ describe("gateway proxy end-to-end integration and Prometheus metrics", () => {
         preserveRecentMessages: 2,
       }),
       {
-        fetch: mockSystemoneFetch("Gateway summary of earlier work."),
+        fetch: mockSystemoneFetch(() => 0.15),
         metrics,
         log: (line) => logs.push(line),
         binaryExists: () => false,
@@ -976,7 +1287,7 @@ describe("gateway proxy end-to-end integration and Prometheus metrics", () => {
       expect(grokRes.status).toBe(200);
       const sentGrok = JSON.parse(upstreamSeen[3]!.body) as typeof grokReq;
       expect(sentGrok.messages[0]).toEqual(grokReq.messages[0]);
-      expect(JSON.stringify(sentGrok.messages)).toContain("Gateway summary of earlier work.");
+      expect(JSON.stringify(sentGrok.messages)).toContain("[Earlier conversation compacted]");
 
       // 5. OpenCode /chat/completions
       const opencodeReq = {
@@ -1002,7 +1313,7 @@ describe("gateway proxy end-to-end integration and Prometheus metrics", () => {
       expect(opencodeRes.status).toBe(200);
       const sentOpencode = JSON.parse(upstreamSeen[4]!.body) as typeof opencodeReq;
       expect(sentOpencode.messages.length).toBeLessThan(opencodeReq.messages.length);
-      expect(JSON.stringify(sentOpencode.messages)).toContain("Gateway summary of earlier work.");
+      expect(JSON.stringify(sentOpencode.messages)).toContain("[Earlier conversation compacted]");
 
       // 6. Z.AI (Anthropic style) /v1/messages
       const zaiReq = {
@@ -1028,7 +1339,7 @@ describe("gateway proxy end-to-end integration and Prometheus metrics", () => {
       expect(zaiRes.status).toBe(200);
       const sentZai = JSON.parse(upstreamSeen[5]!.body) as typeof zaiReq;
       expect(sentZai.messages.length).toBeLessThan(zaiReq.messages.length);
-      expect(JSON.stringify(sentZai.messages)).toContain("Gateway summary of earlier work.");
+      expect(JSON.stringify(sentZai.messages)).toContain("[Earlier conversation compacted]");
 
       // 7. Kimi /chat/completions
       const kimiReq = {
@@ -1054,7 +1365,7 @@ describe("gateway proxy end-to-end integration and Prometheus metrics", () => {
       expect(kimiRes.status).toBe(200);
       const sentKimi = JSON.parse(upstreamSeen[6]!.body) as typeof kimiReq;
       expect(sentKimi.messages.length).toBeLessThan(kimiReq.messages.length);
-      expect(JSON.stringify(sentKimi.messages)).toContain("Gateway summary of earlier work.");
+      expect(JSON.stringify(sentKimi.messages)).toContain("[Earlier conversation compacted]");
 
       // Verify Prometheus exposition contains exact required metrics and labels.
       const prom = metrics.render();
