@@ -345,12 +345,6 @@ src/
                            Pool session affinity: src/gateway/affinity.ts (per-provider flags `AIS_GATEWAY_AFFINITY_<PROVIDER>`, memory plus
                              HoardDB KV pins by session key, never refuses a request), `prefer` argument of `pickIdentity` in
                              select.ts, outcome counter `ais_gateway_pool_affinity_total`; see gateway.md, "Pool session affinity"
-                           Universal gateway compaction: src/gateway/compaction.ts (`GatewayCompactor`, gated by
-                             `AIS_GATEWAY_COMPACTION_ENABLED` / `AIS_GATEWAY_COMPACTION_APPS`, off by default; supports
-                             Anthropic Messages, OpenAI Chat, OpenAI/Codex Responses, Gemini public and Code Assist;
-                             prefers `/usr/local/bin/choice-hook compact` with `/v1/systemone` SubQ Snap 384k / Jev 32k
-                             fallback; preserves system instructions, tools, recent turns and tool-call pairing; strictly
-                             fail-open; emits `compaction_events_total` and `compaction_tokens_freed_total`)
                            SubQ (API key, OpenAI-compatible): src/gateway/providers/subq.ts (base `https://api.subq.ai/v1`,
                              bearer key, `refreshable: false`, `usageStyle` reads the request path: `/responses` is
                              Responses, the rest Chat Completions); credential loader in credentials.ts; see gateway.md, "SubQ"
