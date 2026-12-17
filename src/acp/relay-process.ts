@@ -153,6 +153,10 @@ export interface RelayProcessOptions {
   limitInMessage?: boolean;
   /** See RelayOptions.cancelOrphanedAsks. */
   cancelOrphanedAsks?: boolean;
+  /** See RelayOptions.recoverMidstreamInvalidArgument. */
+  recoverMidstreamInvalidArgument?: boolean;
+  /** See RelayOptions.maxMidstreamInvalidArgumentRetries. */
+  maxMidstreamInvalidArgumentRetries?: number;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** The agent's name in error messages. Default: the executable's file name. */
@@ -284,7 +288,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
   const agyQuota = opts.limitInMessage ? new AgyQuota((opts.env ?? process.env).AGY_LLM_GATEWAY_URL) : undefined;
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), agyQuota, ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), agyQuota, ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -502,7 +506,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
           if (!relay.hasPrompt(entry.id)) inFlightPrompts.delete(key);
         }
         if (!out || (out.length === 1 && out[0] === text)) await write(Buffer.concat([line, NEWLINE]));
-        else await write(Buffer.from(out.map((o) => `${o}\n`).join(""), "utf8"));
+        else if (out.length > 0) await write(Buffer.from(out.map((o) => `${o}\n`).join(""), "utf8"));
         // If a prior prompt finished while a steering prompt is waiting in the settle queue, flush it right away.
         if (inFlightPrompts.size < beforePrompts && settleQueue.length > 0) flushSettleQueue();
         if (relay.hasOpenPrompts()) scheduleWatch();

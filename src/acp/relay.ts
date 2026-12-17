@@ -40,6 +40,12 @@
  * which triggers agy's user force cancellation and exits 0 when background tasks or elicitations are open). A late client answer
  * to an ask the relay cancelled is dropped.
  *
+ * Transient mid-stream `INVALID_ARGUMENT (code 400): Request contains an invalid argument.` (agy): Google occasionally terminates
+ * a turn mid-stream with this generic 400 after the model has already produced output or tool calls. With
+ * `recoverMidstreamInvalidArgument`, the relay re-prompts `"continue"` on the same session before answering the client's
+ * `session/prompt`, up to `MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES` times per turn. Pre-model 400s and specific 400 errors fail
+ * honestly without retry.
+ *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
 import { redactText } from "../gateway/upstream-error.ts";
@@ -113,6 +119,14 @@ export interface RelayOptions {
    * agent when the next `session/prompt` of its session arrives (see the header). Needs `toAgent`. On for agy only.
    */
   cancelOrphanedAsks?: boolean;
+  /**
+   * Recover in-place from Google's transient mid-stream `INVALID_ARGUMENT (code 400): Request contains an invalid argument.`
+   * after the turn has already emitted model output or tool calls by re-prompting `"continue"` on the same session. Needs
+   * `toAgent`. On for agy only.
+   */
+  recoverMidstreamInvalidArgument?: boolean;
+  /** Maximum in-place `"continue"` retries per turn for mid-stream generic 400 recovery. Default `MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES`. */
+  maxMidstreamInvalidArgumentRetries?: number;
 }
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
@@ -131,6 +145,18 @@ export function inTurnLimitNotice(resetIso: string, snoozeError?: string): strin
 }
 /** A permission answer quicker than this came from the client's mode, not from a person. */
 export const AUTO_ANSWER_MS = 250;
+/** Maximum in-place `"continue"` retries per turn after a mid-stream generic INVALID_ARGUMENT (code 400). */
+export const MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES = 3;
+const GENERIC_INVALID_ARGUMENT_MSG = /\brequest contains an invalid argument\b(?!\s*:)/i;
+const GENERIC_INVALID_ARGUMENT_CODE = /\binvalid_argument\b|\bcode\s*400\b/i;
+
+/**
+ * Whether `text` is Google's generic transient `INVALID_ARGUMENT (code 400): Request contains an invalid argument.` error.
+ * Specific 400 errors (payload too large, invalid tool schema, unsupported mime type, etc.) return false so they fail honestly.
+ */
+export function isGenericMidstreamInvalidArgument(text: string): boolean {
+  return GENERIC_INVALID_ARGUMENT_MSG.test(text) && GENERIC_INVALID_ARGUMENT_CODE.test(text);
+}
 const MESSAGE_MAX = 500;
 const MESSAGE_TAIL_MAX = 2000;
 /** The last line of a turn's message text: an optional warning sign, the gateway's limit sentence and its reset. */
@@ -250,6 +276,8 @@ interface Prompt {
   outputAtStart: number;
   /** The client cancelled or steered the prompt, so an empty end is not a silent failure. */
   cancelled?: boolean;
+  /** Number of in-place `"continue"` retries sent for mid-stream generic 400 errors in this turn. */
+  midstream400Retries?: number;
 }
 
 /** The detail an agent put in a JSON-RPC error's `data`: a string, or an object's message, details, detail or error text. */
@@ -344,6 +372,9 @@ export class AcpRelay {
   private readonly staleAsks = new Set<string>();
   /** Set when the last `fromClient` call cancelled orphaned asks before a new `session/prompt`. */
   private orphanCancelled = false;
+  /** Internal `"continue"` prompt id keys mapped back to the client prompt key (`recoverMidstreamInvalidArgument`). */
+  private readonly continueToPrompt = new Map<string, string>();
+  private continueSeq = 0;
 
   constructor(private readonly opts: RelayOptions = {}) {}
 
@@ -666,6 +697,7 @@ export class AcpRelay {
     for (const prompt of this.prompts.values()) prompt.quotaLookup = undefined;
     this.busyAlone.clear();
     this.orphanCancelled = false;
+    this.continueToPrompt.clear();
   }
 
   /** Whether any prompt is open. The process runs the in-turn limit watch only while one is. */
@@ -818,17 +850,64 @@ export class AcpRelay {
       if (sessionId !== undefined) this.opts.limit?.setEndpoint(sessionId, setup);
       return [line];
     }
-    const prompt = key !== undefined ? this.prompts.get(key) : undefined;
-    if (key === undefined || !prompt) return [line];
-    this.prompts.delete(key);
-    if (!this.promptOpen(prompt.sessionId)) this.dropPendingAsks(prompt.sessionId);
+    if (key === undefined) return [line];
+    const mappedKey = this.continueToPrompt.get(key);
+    if (mappedKey !== undefined) this.continueToPrompt.delete(key);
+    const promptKey = mappedKey ?? key;
+    const prompt = this.prompts.get(promptKey);
+    if (!prompt) return mappedKey !== undefined ? [] : [line];
+    const clientMsg = mappedKey !== undefined ? { ...msg, id: prompt.id } : msg;
+    const clientLine = mappedKey !== undefined ? JSON.stringify(clientMsg) : line;
+
     const held = this.held.get(prompt.sessionId);
     this.held.delete(prompt.sessionId);
     this.inMessage.delete(prompt.sessionId);
+
+    if (this.maybeRecoverMidstream400(clientMsg, prompt, promptKey)) return held ? held.lines : [];
+
+    this.prompts.delete(promptKey);
+    if (!this.promptOpen(prompt.sessionId)) this.dropPendingAsks(prompt.sessionId);
     this.limitAnswered = false;
-    const answer = await this.answerPrompt(msg, prompt, line, held?.text);
+    const answer = await this.answerPrompt(clientMsg, prompt, clientLine, held?.text);
     // Held chunks are the limit sentence only when the turn is answered with the usage-limit error: then T3 gets the error and no chat text.
     return held && !this.limitAnswered ? [...held.lines, ...answer] : answer;
+  }
+
+  /**
+   * Recovers in-place from Google's transient mid-stream generic `INVALID_ARGUMENT (code 400)` after the turn already
+   * produced model output or tool calls, by re-prompting `"continue"` on the same session within the retry bound.
+   */
+  private maybeRecoverMidstream400(msg: Json, prompt: Prompt, promptKey: string): boolean {
+    if (!this.opts.recoverMidstreamInvalidArgument || !this.opts.toAgent || prompt.cancelled) return false;
+    if (msg.error === undefined) return false;
+    const hadOutput = (this.output.get(prompt.sessionId) ?? 0) > prompt.outputAtStart;
+    if (!hadOutput) return false;
+    const described = describeError(msg.error);
+    const err = obj(msg.error);
+    const errText = `${str(described?.message) ?? str(err?.message) ?? ""} ${errorDetail(err?.data) ?? ""}`.trim();
+    if (!isGenericMidstreamInvalidArgument(errText)) return false;
+    const maxRetries = this.opts.maxMidstreamInvalidArgumentRetries ?? MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES;
+    const retries = prompt.midstream400Retries ?? 0;
+    if (retries >= maxRetries) {
+      this.opts.log?.(`acp-relay: mid-stream INVALID_ARGUMENT (code 400) persisted after ${retries} retries; failing turn`);
+      return false;
+    }
+    prompt.midstream400Retries = retries + 1;
+    const retryId = `__ais_relay_continue_${++this.continueSeq}`;
+    const retryKey = idKey(retryId);
+    if (retryKey === undefined) return false;
+    this.continueToPrompt.set(retryKey, promptKey);
+    this.messageTail.delete(prompt.sessionId);
+    this.opts.log?.(`acp-relay: mid-stream INVALID_ARGUMENT (code 400) after model output; retrying in-place with "continue" (attempt ${prompt.midstream400Retries}/${maxRetries})`);
+    this.opts.toAgent(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: retryId,
+        method: "session/prompt",
+        params: { sessionId: prompt.sessionId, prompt: [{ type: "text", text: "continue" }] },
+      }),
+    );
+    return true;
   }
 
   /**
