@@ -545,8 +545,35 @@ async function checkLimitsCards(
       ...POOL_RESETS.flatMap((ms) => texts(ms).map((c) => `Resets ${formatResetTimes(ms)} · ${c}`)),
     ];
     // Wait until each reset line of the route is on the page. A line is found by its text, so the page markup is free.
-    await waitFor("limits rows", 10_000, async () =>
-      (await page.eval<number>(`(${withText.toString()})(${JSON.stringify(expected)}).length`)) >= counts.lines + counts.poolLines);
+    try {
+      await waitFor("limits rows", 10_000, async () =>
+        (await page.eval<number>(`(${withText.toString()})(${JSON.stringify(expected)}).length`)) >= counts.lines + counts.poolLines);
+    } catch (err) {
+      const sampleMs = SYNTHETIC_LIMITS.results[0]!.windows[0]!.resetsAtMs!;
+      const diag = await page.eval<{
+        resetTexts: string[];
+        userAgent: string;
+        londonParts: Intl.DateTimeFormatPart[];
+      }>(`(() => ({
+        resetTexts: [...document.querySelectorAll(":is(main, [data-slot=sheet-content]) [data-slot=reset-times]")].map((el) => (el.textContent ?? "").replace(/[\\s\\u00a0]+/g, " ").trim()),
+        userAgent: navigator.userAgent,
+        londonParts: new Intl.DateTimeFormat("en-GB", { timeZone: "Europe/London", weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" }).formatToParts(new Date(${sampleMs})),
+      }))()`).catch((e) => ({ evalError: String(e) }));
+      const bunLondonParts = new Intl.DateTimeFormat("en-GB", {
+        timeZone: "Europe/London",
+        weekday: "short",
+        day: "numeric",
+        month: "short",
+        hour: "2-digit",
+        minute: "2-digit",
+        hourCycle: "h23",
+        timeZoneName: "short",
+      }).formatToParts(new Date(sampleMs));
+      const baseMsg = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `${baseMsg} | expectedFirst4=${JSON.stringify(expected.slice(0, 4))} | bunLondonParts=${JSON.stringify(bunLondonParts)} | pageDiag=${JSON.stringify(diag)}`,
+      );
+    }
     await sleep(300);
     const resets = [...SYNTHETIC_LIMITS.results.flatMap((r) => r.windows.map((w) => w.resetsAtMs!)), ...POOL_RESETS];
     const times = [...new Set(resets.map((ms) => formatResetTimes(ms)))];
