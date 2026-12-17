@@ -18,7 +18,7 @@ export const LEGACY_VOICE_AGENTS_KEYS = [
   "voice_agents",
 ] as const;
 
-const VALID_PROVIDERS = new Set<VoiceProviderId>(["grok", "gemini", "codex"]);
+const VALID_PROVIDERS = new Set<VoiceProviderId>(["grok", "gemini", "codex", "claude"]);
 
 function resolveStorage(storage?: StorageLike | null): StorageLike | null {
   if (storage !== undefined) return storage;

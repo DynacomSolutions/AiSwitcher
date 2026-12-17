@@ -407,6 +407,21 @@ export const api = {
       }
       throw new ApiError(response.status, message);
     }
+    const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
+    if (contentType.includes("application/json")) {
+      let message = "Voice preview is not available for this provider.";
+      try {
+        const data = (await response.json()) as { message?: unknown; error?: unknown };
+        if (typeof data.message === "string" && data.message.trim().length > 0) {
+          message = data.message.trim();
+        } else if (typeof data.error === "string" && data.error.trim().length > 0) {
+          message = data.error.trim();
+        }
+      } catch {
+        // Keep fallback message.
+      }
+      throw new ApiError(response.status, message);
+    }
     return await response.blob();
   },
   getVoiceT3Environments: () => request<VoiceT3EnvironmentsResponse>("/api/voice/t3/environments"),

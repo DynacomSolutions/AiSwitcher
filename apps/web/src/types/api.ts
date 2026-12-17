@@ -1565,8 +1565,8 @@ export interface UsageSeriesResponse {
 
 /* Voice Agent */
 
-export type VoiceProviderId = "grok" | "gemini" | "codex";
-export type VoiceTransport = "websocket" | "webrtc";
+export type VoiceProviderId = "grok" | "gemini" | "codex" | "claude";
+export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc";
 
 export interface VoiceProviderSpec {
   id: VoiceProviderId;
