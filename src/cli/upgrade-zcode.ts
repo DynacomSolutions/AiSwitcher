@@ -22,12 +22,12 @@ import { spawnCaptured, type CapturedRunResult } from "../shared/exec.ts";
  */
 
 /** The release version of the deb. The cluster image names it `ZCODE_VERSION`. */
-export const ZCODE_APP_VERSION = "3.18.2";
+export const ZCODE_APP_VERSION = "4.2.1";
 /** What `zcode --version` prints for that release (the bundled CLI has its own version number). The row checks this. */
-export const ZCODE_CLI_VERSION = "0.17.1";
+export const ZCODE_CLI_VERSION = "0.18.4";
 /** The ACP bridge T3 talks to (npm), at an exact pin. `zcode-acp --version` prints the package version. */
 export const ZCODE_ACP_SERVER_PACKAGE = "zcode-acp-server";
-export const ZCODE_ACP_SERVER_VERSION = "0.88.1";
+export const ZCODE_ACP_SERVER_VERSION = "0.118.1";
 
 export const ZCODE_BINARY = "zcode";
 export const ZCODE_ACP_BINARY = "zcode-acp";
@@ -41,7 +41,7 @@ export interface ZcodeBuild {
 export const ZCODE_RELEASE_BUILDS: Record<string, ZcodeBuild> = {
   "linux-x64": {
     url: `https://cdn-zcode.z.ai/zcode/electron/releases/${ZCODE_APP_VERSION}/linux-x64/ZCode-${ZCODE_APP_VERSION}-linux-x64.deb`,
-    sha512: "6b0138b11007d533c186f2c65a8149c619f93f22f4262e247cc7f7f985bfc3506f19625a1386e21da060ed047f51935760fb583efb2e613772620632160c8cb3",
+    sha512: "b3fb423a90ba4019dcfffe67ba0a2476ce184bcd5bc8cb3c87bf7694ea58c2687fd239a59c64ddfb2971fab180e1d3c31d994548d704449a2ed762c3c6ccf628",
   },
 };
 

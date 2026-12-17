@@ -13,7 +13,7 @@ describe("ais upgrade --pins", () => {
     expect(file.providers.codex![0]!.installed).toBeNull();
     const zcode = file.providers.zai!.find((c) => c.binary === "zcode")!;
     expect(zcode.installed).toBeUndefined();
-    expect(zcode.pin).toMatchObject({ kind: "source", version: "3.18.2", probeVersion: "0.17.1" });
+    expect(zcode.pin).toMatchObject({ kind: "source", version: "4.2.1", probeVersion: "0.18.4" });
     expect(probed).not.toContain("zcode");
     expect(probed).not.toContain("agy");
   });

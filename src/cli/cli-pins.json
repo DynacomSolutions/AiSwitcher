@@ -100,9 +100,9 @@
         ],
         "pin": {
           "kind": "source",
-          "version": "3.18.2",
-          "probeVersion": "0.17.1",
-          "sha512": "6b0138b11007d533c186f2c65a8149c619f93f22f4262e247cc7f7f985bfc3506f19625a1386e21da060ed047f51935760fb583efb2e613772620632160c8cb3"
+          "version": "4.2.1",
+          "probeVersion": "0.18.4",
+          "sha512": "b3fb423a90ba4019dcfffe67ba0a2476ce184bcd5bc8cb3c87bf7694ea58c2687fd239a59c64ddfb2971fab180e1d3c31d994548d704449a2ed762c3c6ccf628"
         },
         "podArgs": {
           "version": "ZCODE_VERSION",
@@ -116,8 +116,8 @@
         ],
         "pin": {
           "kind": "source",
-          "version": "0.88.1",
-          "probeVersion": "0.88.1",
+          "version": "0.118.1",
+          "probeVersion": "0.118.1",
           "npmPackage": "zcode-acp-server"
         },
         "podArgs": {
@@ -211,10 +211,10 @@
         ],
         "pin": {
           "kind": "source",
-          "version": "1.5.25",
-          "probeVersion": "1.5.25",
-          "sha256": "1b46028b579c9e14ddff352caa5d921a4e9c6bd81cdfa936ab4c48ec5c217210",
-          "sha512": "b14aeb6be86ba4111ed327e18c6b7b624bb17d34dbf9d72b9e3abb77af7caf1108a45fe6f480764f1e95adeb684bc4112642bc0ce4d5a7637a6eef74edf85e0a"
+          "version": "1.5.32",
+          "probeVersion": "1.5.32",
+          "sha256": "e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
+          "sha512": "f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545"
         },
         "podArgs": {
           "version": "AGY_VERSION",
