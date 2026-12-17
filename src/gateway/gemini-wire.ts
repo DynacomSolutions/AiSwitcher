@@ -374,9 +374,22 @@ export function wrapCountTokens(model: string, body: Uint8Array): PublicEnvelope
   }
 }
 
+function unwrapJsonObject(obj: Json, rawText: string | undefined, projectId?: string): { value: unknown; changed: boolean } {
+  if (isObj(obj.response)) return { value: obj.response, changed: true };
+  if (isObj(obj.error)) {
+    const raw = rawText ?? JSON.stringify(obj);
+    return {
+      value: cleanPublicError(typeof obj.error.code === "number" ? obj.error.code : 500, enc.encode(raw), projectId),
+      changed: true,
+    };
+  }
+  return { value: obj, changed: false };
+}
+
 /**
  * The JSON text of an answer or of one stream event with the Cloud Code `response` envelope removed. Text without an envelope is returned as
- * it is, except an error (`{ error }`): it is rebuilt with `cleanPublicError`, so an error event inside a 200 stream shows no member data.
+ * it is, except an error (`{ error }`, or an array holding one): it is rebuilt with `cleanPublicError`, so an error event inside a 200 stream
+ * shows no member data.
  */
 export function unwrapJsonText(text: string, projectId?: string): string {
   let parsed: unknown;
@@ -385,10 +398,19 @@ export function unwrapJsonText(text: string, projectId?: string): string {
   } catch {
     return text;
   }
+  if (Array.isArray(parsed)) {
+    let changed = false;
+    const out = parsed.map((item) => {
+      if (!isObj(item)) return item;
+      const unwrapped = unwrapJsonObject(item, undefined, projectId);
+      if (unwrapped.changed) changed = true;
+      return unwrapped.value;
+    });
+    return changed ? JSON.stringify(out) : text;
+  }
   if (!isObj(parsed)) return text;
-  if (isObj(parsed.response)) return JSON.stringify(parsed.response);
-  if (isObj(parsed.error)) return JSON.stringify(cleanPublicError(typeof parsed.error.code === "number" ? parsed.error.code : 500, enc.encode(text), projectId));
-  return text;
+  const unwrapped = unwrapJsonObject(parsed, text, projectId);
+  return unwrapped.changed ? JSON.stringify(unwrapped.value) : text;
 }
 
 /** Longest event (one `data:` line) the unwrap holds. A longer one ends the stream with an error event, so memory stays bounded. */

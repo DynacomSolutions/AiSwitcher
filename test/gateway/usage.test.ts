@@ -265,6 +265,30 @@ describe("errors inside a 200 body", () => {
     expect(feed("anthropic", 'event: error\ndata: {"type":"error"}\n\nevent: ping\ndata: {"type":"ping"}\n\n').streamError()).toEqual({ event: "error" });
     expect(feed("anthropic", 'event: ping\ndata: {"type":"ping"}\n\n').streamError()).toBeUndefined();
   });
+
+  test("gemini array-wrapped SSE error frame after valid usage chunks is captured", () => {
+    const wire =
+      'data: {"response":{"modelVersion":"gemini-synthetic-1","candidates":[{"content":{"parts":[{"text":"hello"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":100,"candidatesTokenCount":1534}}}\n\n' +
+      'data: [{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}]\n\n';
+    const t = feed("gemini", wire);
+    expect(t.result()).toEqual({ model: "gemini-synthetic-1", inputTokens: 100, outputTokens: 1534, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(t.status()).toBe("ok");
+    expect(t.streamError()).toEqual({ event: "error", code: "400", message: "Request contains an invalid argument." });
+  });
+
+  test("bare JSON error line appended to an SSE stream (object or array) is captured", () => {
+    const usageFrame =
+      'data: {"response":{"modelVersion":"gemini-synthetic-1","usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":200}}}\n\n';
+    const objTap = feed("gemini", `${usageFrame}{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}\n`);
+    expect(objTap.result()).toEqual({ model: "gemini-synthetic-1", inputTokens: 50, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(objTap.status()).toBe("ok");
+    expect(objTap.streamError()).toEqual({ event: "error", code: "400", message: "Request contains an invalid argument." });
+
+    const arrTap = feed("gemini", `${usageFrame}[{"error":{"code":400,"message":"Request contains an invalid argument.","status":"INVALID_ARGUMENT"}}]`);
+    expect(arrTap.result()).toEqual({ model: "gemini-synthetic-1", inputTokens: 50, outputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(arrTap.status()).toBe("ok");
+    expect(arrTap.streamError()).toEqual({ event: "error", code: "400", message: "Request contains an invalid argument." });
+  });
 });
 
 describe("estimateCost", () => {
