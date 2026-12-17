@@ -35,6 +35,7 @@ import {
   paletteById,
   pickNextPalette,
   providerLabel,
+  providerSupportsVoicePreview,
   shortModelName,
   voiceHintForProvider,
   type VoiceAgentSlot,
@@ -160,9 +161,11 @@ function VoiceCallModalBody({
   const effectiveVoice = voicesForProvider.includes(voice)
     ? voice
     : normalizeVoiceForProvider(provider, voice, providers);
+  const supportsPreview = providerSupportsVoicePreview(provider);
 
   const handleTogglePreview = useCallback(
     async (targetProvider: VoiceProviderId, targetVoice: string) => {
+      if (!providerSupportsVoicePreview(targetProvider)) return;
       const key = `${targetProvider}:${targetVoice}`;
       if (previewKey === key && (previewStatus === "loading" || previewStatus === "playing")) {
         stopPreview();
@@ -731,7 +734,7 @@ function VoiceCallModalBody({
                 <Label className="text-xs text-zinc-300">
                   Voice <span className="font-normal text-zinc-400">({effectiveVoice})</span>
                 </Label>
-                {(() => {
+                {supportsPreview ? (() => {
                   const selectedPreviewKey = `${provider}:${effectiveVoice}`;
                   const isSelectedLoading = previewKey === selectedPreviewKey && previewStatus === "loading";
                   const isSelectedPlaying = previewKey === selectedPreviewKey && previewStatus === "playing";
@@ -767,7 +770,7 @@ function VoiceCallModalBody({
                       )}
                     </button>
                   );
-                })()}
+                })() : null}
               </div>
 
               <div
@@ -825,42 +828,44 @@ function VoiceCallModalBody({
                         </span>
                       </button>
 
-                      <button
-                        type="button"
-                        data-slot="voice-preview-btn"
-                        data-voice={v}
-                        aria-label={
-                          isLoading
-                            ? `Cancel ${v} preview`
-                            : isPlaying
-                              ? `Stop ${v} preview`
-                              : `Play ${v} preview`
-                        }
-                        title={isPlaying ? `Stop ${v}` : `Preview ${v}`}
-                        onClick={() => void handleTogglePreview(provider, v)}
-                        className={cn(
-                          "inline-flex size-6 shrink-0 items-center justify-center rounded-md border transition",
-                          isPlaying
-                            ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35"
-                            : isLoading
-                              ? "border-sky-400/45 bg-sky-500/20 text-sky-100"
-                              : "border-white/15 bg-white/5 text-zinc-300 hover:border-white/35 hover:bg-white/15 hover:text-white",
-                        )}
-                      >
-                        {isLoading ? (
-                          <Loader2 className="size-3 animate-spin" aria-hidden />
-                        ) : isPlaying ? (
-                          <Square className="size-2.5 fill-current" aria-hidden />
-                        ) : (
-                          <Play className="size-3 fill-current" aria-hidden />
-                        )}
-                      </button>
+                      {supportsPreview ? (
+                        <button
+                          type="button"
+                          data-slot="voice-preview-btn"
+                          data-voice={v}
+                          aria-label={
+                            isLoading
+                              ? `Cancel ${v} preview`
+                              : isPlaying
+                                ? `Stop ${v} preview`
+                                : `Play ${v} preview`
+                          }
+                          title={isPlaying ? `Stop ${v}` : `Preview ${v}`}
+                          onClick={() => void handleTogglePreview(provider, v)}
+                          className={cn(
+                            "inline-flex size-6 shrink-0 items-center justify-center rounded-md border transition",
+                            isPlaying
+                              ? "border-emerald-400/60 bg-emerald-500/25 text-emerald-100 hover:bg-emerald-500/35"
+                              : isLoading
+                                ? "border-sky-400/45 bg-sky-500/20 text-sky-100"
+                                : "border-white/15 bg-white/5 text-zinc-300 hover:border-white/35 hover:bg-white/15 hover:text-white",
+                          )}
+                        >
+                          {isLoading ? (
+                            <Loader2 className="size-3 animate-spin" aria-hidden />
+                          ) : isPlaying ? (
+                            <Square className="size-2.5 fill-current" aria-hidden />
+                          ) : (
+                            <Play className="size-3 fill-current" aria-hidden />
+                          )}
+                        </button>
+                      ) : null}
                     </div>
                   );
                 })}
               </div>
 
-              {previewError ? (
+              {supportsPreview && previewError ? (
                 <p
                   role="alert"
                   data-slot="voice-preview-error"
