@@ -292,13 +292,13 @@ describe("Voice catalogs and legacy normalisation", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-codex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
-      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+      if (url === "https://gw.example.com/gateway/ais-voice-codex/settings/voices") {
         return Response.json({ voices: [{ id: "ember" }, { id: "breeze" }, { id: "cove" }] });
       }
       return new Response("not found", { status: 404 });
@@ -323,7 +323,7 @@ describe("Voice catalogs and legacy normalisation", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
         });
       }
       return new Response("not found", { status: 404 });
@@ -823,13 +823,13 @@ describe("GET /api/voice/preview", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-codex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
-      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+      if (url === "https://gw.example.com/gateway/ais-voice-codex/settings/voices") {
         return Response.json({ voices: [{ id: "alloy" }] });
       }
       return new Response("not found", { status: 404 });
@@ -864,13 +864,13 @@ describe("GET /api/voice/preview", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-codex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
-      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+      if (url === "https://gw.example.com/gateway/ais-voice-codex/settings/voices") {
         return Response.json({
           voices: [{ id: "cedar", preview_url: "https://cdn.example.com/voices/cedar.wav" }],
         });

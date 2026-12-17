@@ -162,6 +162,32 @@ describe("t3-instances scope", () => {
     expect(await verifyToken(store, "agents-claude", first.token, now)).toBe(false);
   });
 
+  test("allows the 5 dedicated AIS voice apps to mint instance tokens while refusing other non-T3 apps", async () => {
+    const dedicatedApps: Array<{ name: string; provider: string; style: string }> = [
+      { name: "ais-voice-grok", provider: "grok", style: "openai" },
+      { name: "ais-voice-gemini", provider: "gemini", style: "gemini" },
+      { name: "ais-voice-codex", provider: "codex", style: "openai" },
+      { name: "ais-voice-claude", provider: "claude", style: "anthropic" },
+      { name: "ais-voice-personaplex", provider: "basalt", style: "openai" },
+    ];
+    for (const spec of dedicatedApps) {
+      expect((await put(spec.name, { provider: spec.provider, style: spec.style, target: { kind: "pool" } })).status).toBeLessThan(300);
+      const res = await mint(spec.name);
+      expect(res.status).toBe(200);
+      const body = (await res.json()) as { app: string; token: string };
+      expect(body.app).toBe(spec.name);
+      expect(body.token).toMatch(/^aisg_/);
+      expect(await verifyToken(store, spec.name, body.token, now)).toBe(true);
+    }
+
+    // Wrong provider or pin target for a dedicated voice name is refused.
+    expect((await put("ais-voice-claude-pin", { provider: "claude", style: "anthropic", target: { kind: "pin", identity: "solo" } })).status).toBeLessThan(300);
+    expect((await mint("ais-voice-claude-pin")).status).toBe(403);
+    expect((await put("ais-voice-other", { provider: "claude", style: "anthropic", target: { kind: "pool" } })).status).toBeLessThan(300);
+    expect((await mint("ais-voice-other")).status).toBe(403);
+    expect(await store.tokensFor("ais-voice-other")).toHaveLength(0);
+  });
+
   test("refuses an app that no T3 instance uses, with 403 and no token", async () => {
     await put("my-service");
     expect((await mint("my-service")).status).toBe(403);

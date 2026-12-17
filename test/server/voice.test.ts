@@ -91,9 +91,10 @@ describe("voice console API", () => {
       if (url === "https://admin.example.com/apps") {
         return Response.json({
           apps: [
+            { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
             { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
-            { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
-            { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
             { name: "revoked-grok", provider: "grok", target: { kind: "pool" }, state: "revoked" },
           ],
         });
@@ -133,9 +134,9 @@ describe("voice console API", () => {
     expect(grokRes.status).toBe(200);
     const grokBody = (await grokRes.json()) as { session: Record<string, string> };
     expect(grokBody.session.transport).toBe("websocket");
-    expect(grokBody.session.url).toBe("wss://gw.example.com/gateway/agents-grok/xai/v1/realtime");
+    expect(grokBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
     expect(grokBody.session.voice).toBe("Rex");
-    expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-agents-grok`);
+    expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-grok`);
     expect(grokBody.session.token).not.toBe(ADMIN_TOKEN);
 
     // Gemini Live WebSocket session (defaults to models/antigravity-voice)
@@ -147,7 +148,7 @@ describe("voice console API", () => {
     expect(geminiRes.status).toBe(200);
     const geminiBody = (await geminiRes.json()) as { session: Record<string, string> };
     expect(geminiBody.session.transport).toBe("websocket");
-    expect(geminiBody.session.url).toBe("wss://gw.example.com/gateway/agents-gemini/v1beta/live");
+    expect(geminiBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-gemini/v1beta/live");
     expect(geminiBody.session.model).toBe("models/antigravity-voice");
 
     // Codex Realtime WebRTC session (no token minted; /api/voice/codex/offer authenticates server-side)
@@ -159,11 +160,11 @@ describe("voice console API", () => {
     expect(codexRes.status).toBe(200);
     const codexBody = (await codexRes.json()) as { session: Record<string, string | undefined> };
     expect(codexBody.session.transport).toBe("webrtc");
-    expect(codexBody.session.url).toBe("https://gw.example.com/gateway/agents-codex/realtime/calls");
-    expect(codexBody.session.voicesUrl).toBe("https://gw.example.com/gateway/agents-codex/settings/voices");
+    expect(codexBody.session.url).toBe("https://gw.example.com/gateway/ais-voice-codex/realtime/calls");
+    expect(codexBody.session.voicesUrl).toBe("https://gw.example.com/gateway/ais-voice-codex/settings/voices");
     expect(codexBody.session.voice).toBe("coral");
     expect(codexBody.session.token).toBeUndefined();
-    expect(mintedFor).toEqual(["agents-grok", "agents-gemini"]);
+    expect(mintedFor).toEqual(["ais-voice-grok", "ais-voice-gemini"]);
   });
 
   test("T3 environment, thread list, thread detail, and thread send endpoints sync cleanly", async () => {
@@ -388,16 +389,16 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-codex/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-codex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
-      if (url === "https://gw.example.com/gateway/agents-codex/settings/voices") {
+      if (url === "https://gw.example.com/gateway/ais-voice-codex/settings/voices") {
         return Response.json({ voices: [{ id: "marin" }, { id: "cedar" }] });
       }
-      if (url === "https://gw.example.com/gateway/agents-codex/realtime/calls" && init?.method === "POST") {
+      if (url === "https://gw.example.com/gateway/ais-voice-codex/realtime/calls" && init?.method === "POST") {
         const headers = new Headers(init.headers);
         offerRequest = {
           url,
@@ -432,10 +433,10 @@ describe("voice console API", () => {
     expect(offerRes.status).toBe(200);
     const offerBody = (await offerRes.json()) as { sdp: string; app: string; voice: string };
     expect(offerBody.sdp).toContain("v=0");
-    expect(offerBody.app).toBe("agents-codex");
+    expect(offerBody.app).toBe("ais-voice-codex");
     expect(offerBody.voice).toBe("marin");
     expect(offerRequest).toEqual({
-      url: "https://gw.example.com/gateway/agents-codex/realtime/calls",
+      url: "https://gw.example.com/gateway/ais-voice-codex/realtime/calls",
       contentType: "application/json",
       body: {
         sdp: "v=0\r\n",
@@ -508,9 +509,9 @@ describe("voice console API", () => {
       if (url === "https://admin.example.com/apps") {
         return Response.json({
           apps: [
-            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
-            { name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
-            { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
           ],
         });
       }
@@ -518,10 +519,10 @@ describe("voice console API", () => {
       if (mintMatch && init?.method === "POST") {
         return Response.json({ token: `${INSTANCE_TOKEN}-${mintMatch[1]}` });
       }
-      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/settings/voices") {
+      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/settings/voices") {
         return Response.json({ voices: ["marin"] });
       }
-      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/realtime/calls" && init?.method === "POST") {
+      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/realtime/calls" && init?.method === "POST") {
         return new Response("v=0\r\n", { status: 201, headers: { "content-type": "application/sdp" } });
       }
       return new Response("not found", { status: 404 });
@@ -549,7 +550,7 @@ describe("voice console API", () => {
     });
     expect(grokRes.status).toBe(200);
     const grokBody = (await grokRes.json()) as { session: { url: string } };
-    expect(grokBody.session.url).toBe("wss://console.example.com/gateway/agents-grok/xai/v1/realtime");
+    expect(grokBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-grok/xai/v1/realtime");
     expect(grokBody.session.url).not.toContain("svc.cluster.local");
 
     // Reverse proxy terminating TLS and forwarding plain HTTP with X-Forwarded-Proto: https
@@ -566,7 +567,7 @@ describe("voice console API", () => {
     });
     expect(geminiRes.status).toBe(200);
     const geminiBody = (await geminiRes.json()) as { session: { url: string } };
-    expect(geminiBody.session.url).toBe("wss://console.example.com/gateway/agents-gemini/v1beta/live");
+    expect(geminiBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-gemini/v1beta/live");
 
     // WebRTC metadata also uses the browser-reachable HTTPS origin
     const codexRes = await app.request("https://console.example.com/api/voice/session", {
@@ -581,8 +582,8 @@ describe("voice console API", () => {
     });
     expect(codexRes.status).toBe(200);
     const codexBody = (await codexRes.json()) as { session: { url: string; voicesUrl?: string } };
-    expect(codexBody.session.url).toBe("https://console.example.com/gateway/agents-codex/realtime/calls");
-    expect(codexBody.session.voicesUrl).toBe("https://console.example.com/gateway/agents-codex/settings/voices");
+    expect(codexBody.session.url).toBe("https://console.example.com/gateway/ais-voice-codex/realtime/calls");
+    expect(codexBody.session.voicesUrl).toBe("https://console.example.com/gateway/ais-voice-codex/settings/voices");
 
     // Server-to-gateway HTTP calls still use the internal proxy URL
     const voicesRes = await app.request("https://console.example.com/api/voice/codex/voices", {
@@ -603,8 +604,8 @@ describe("voice console API", () => {
       body: JSON.stringify({ sdp: "v=0\r\n" }),
     });
     expect(offerRes.status).toBe(200);
-    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/settings/voices");
-    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/agents-codex/realtime/calls");
+    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/settings/voices");
+    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/realtime/calls");
   });
 
   test("POST /api/voice/session prefers AIS_GATEWAY_PUBLIC_URL over proxy URL and request host", async () => {
@@ -613,12 +614,12 @@ describe("voice console API", () => {
       if (url === "https://admin.example.com/apps") {
         return Response.json({
           apps: [
-            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
-            { name: "agents-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
           ],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
       return new Response("not found", { status: 404 });
@@ -647,7 +648,7 @@ describe("voice console API", () => {
     });
     expect(grokRes.status).toBe(200);
     const grokBody = (await grokRes.json()) as { session: { url: string } };
-    expect(grokBody.session.url).toBe("wss://public-gw.example.com/gateway/agents-grok/xai/v1/realtime");
+    expect(grokBody.session.url).toBe("wss://public-gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
 
     const codexRes = await app.request("https://console.example.com/api/voice/session", {
       method: "POST",
@@ -661,8 +662,8 @@ describe("voice console API", () => {
     });
     expect(codexRes.status).toBe(200);
     const codexBody = (await codexRes.json()) as { session: { url: string; voicesUrl?: string } };
-    expect(codexBody.session.url).toBe("https://public-gw.example.com/gateway/agents-codex/realtime/calls");
-    expect(codexBody.session.voicesUrl).toBe("https://public-gw.example.com/gateway/agents-codex/settings/voices");
+    expect(codexBody.session.url).toBe("https://public-gw.example.com/gateway/ais-voice-codex/realtime/calls");
+    expect(codexBody.session.voicesUrl).toBe("https://public-gw.example.com/gateway/ais-voice-codex/settings/voices");
   });
 
   test("POST /api/voice/session preserves direct localhost proxy URLs in local dev", async () => {
@@ -670,10 +671,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
       return new Response("not found", { status: 404 });
@@ -693,7 +694,7 @@ describe("voice console API", () => {
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { session: { url: string } };
-    expect(body.session.url).toBe("ws://127.0.0.1:47130/agents-grok/xai/v1/realtime");
+    expect(body.session.url).toBe("ws://127.0.0.1:47130/ais-voice-grok/xai/v1/realtime");
   });
 
   test("POST /api/voice/session ignores invalid X-Forwarded-Proto values", async () => {
@@ -701,10 +702,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
       return new Response("not found", { status: 404 });
@@ -734,7 +735,7 @@ describe("voice console API", () => {
       });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { session: { url: string } };
-      expect(body.session.url).toBe("ws://console.example.com/gateway/agents-grok/xai/v1/realtime");
+      expect(body.session.url).toBe("ws://console.example.com/gateway/ais-voice-grok/xai/v1/realtime");
     }
   });
 
@@ -744,10 +745,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
         mintCalls++;
         return Response.json({ token: INSTANCE_TOKEN });
       }
@@ -788,7 +789,7 @@ describe("voice console API", () => {
       });
       expect(fallbackRes.status).toBe(200);
       const fallbackBody = (await fallbackRes.json()) as { session: { url: string } };
-      expect(fallbackBody.session.url).toBe("wss://console.example.com/gateway/agents-grok/xai/v1/realtime");
+      expect(fallbackBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-grok/xai/v1/realtime");
 
       // Without a proxy URL, invalid AIS_GATEWAY_PUBLIC_URL leaves no gateway base and fails closed with 503.
       const appNoProxy = makeApp(
@@ -851,10 +852,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/agents-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
         mintCalls++;
         return Response.json({ token: INSTANCE_TOKEN });
       }
@@ -936,7 +937,7 @@ describe("voice console API", () => {
       });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { session: { url: string } };
-      expect(body.session.url).toBe("wss://gw.example.com/gateway/agents-grok/xai/v1/realtime");
+      expect(body.session.url).toBe("wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
       expect(body.session.url).not.toContain("evil.example.com");
     }
   });
@@ -1805,7 +1806,7 @@ describe("voice console API", () => {
       expect(created.id).toBe("agent-grok-reviewer");
       expect(created.customPrompt).toBe("Keep answers crisp and technical.");
       expect(created.systemPrompt).toBe("Prioritize safety.");
-      expect(created.app).toBe("agents-grok");
+      expect(created.app).toBeUndefined();
       expect(created.t3ThreadId).toBe("thr-1");
       expect(created.sortOrder).toBe(3);
 
@@ -1917,7 +1918,6 @@ describe("voice console API", () => {
       expect((await post({ ...valid, provider: 123 })).status).toBe(400);
 
       // Non-string / non-number optional fields must fail with 400 instead of being silently dropped
-      expect((await post({ ...valid, app: 123 })).status).toBe(400);
       expect((await post({ ...valid, paletteId: ["ember"] })).status).toBe(400);
       expect((await post({ ...valid, customPrompt: { text: "nope" } })).status).toBe(400);
       expect((await post({ ...valid, systemPrompt: 42 })).status).toBe(400);
@@ -2135,6 +2135,7 @@ describe("voice console API", () => {
         if (url === "https://admin.example.com/apps") {
           return Response.json({
             apps: [
+              { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
               { name: "agents-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
               { name: "claude-personal", provider: "claude", target: { kind: "pin", identity: "personal" }, state: "active" },
             ],
@@ -2182,11 +2183,11 @@ describe("voice console API", () => {
       expect(sessionBody.session.transport).toBe("ws-webrtc");
       expect(sessionBody.session.model).toBe("claude-voice");
       expect(sessionBody.session.voice).toBe("default");
-      expect(sessionBody.session.app).toBe("agents-claude");
-      expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc");
-      expect(sessionBody.session.token).toBe(`${INSTANCE_TOKEN}-agents-claude`);
+      expect(sessionBody.session.app).toBe("ais-voice-claude");
+      expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
+      expect(sessionBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-claude`);
 
-      // Session minting for pinned Claude app
+      // Legacy caller-supplied app override is ignored and locked to ais-voice-claude
       const pinnedRes = await app.request("/api/voice/session", {
         method: "POST",
         headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
@@ -2194,10 +2195,10 @@ describe("voice console API", () => {
       });
       expect(pinnedRes.status).toBe(200);
       const pinnedBody = (await pinnedRes.json()) as { session: { app: string; model: string; url: string } };
-      expect(pinnedBody.session.app).toBe("claude-personal");
+      expect(pinnedBody.session.app).toBe("ais-voice-claude");
       expect(pinnedBody.session.model).toBe("claude-sonnet-5-5");
-      expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/claude-personal/api/ws/voice/webrtc");
-      expect(mintedFor).toEqual(["agents-claude", "claude-personal"]);
+      expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
+      expect(mintedFor).toEqual(["ais-voice-claude", "ais-voice-claude"]);
 
       // Preview returns structured ws-webrtc response when uncached
       const previewRes = await app.request("/api/voice/preview?provider=claude&voice=default", {
@@ -2244,6 +2245,7 @@ describe("voice console API", () => {
         if (url === "https://admin.example.com/apps") {
           return Response.json({
             apps: [
+              { name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" },
               { name: "agents-basalt", provider: "basalt", target: { kind: "pool" }, state: "active" },
               { name: "basalt-revoked", provider: "basalt", target: { kind: "pool" }, state: "revoked" },
             ],
@@ -2276,7 +2278,7 @@ describe("voice console API", () => {
         apps: Array<{ name: string; provider: string; target?: { kind: string }; state: string }>;
       };
       expect(cfg.apps).toEqual([
-        { name: "agents-basalt", provider: "personaplex", target: { kind: "pool" }, state: "active" },
+        { name: "ais-voice-personaplex", provider: "personaplex", target: { kind: "pool" }, state: "active" },
       ]);
 
       const sessionRes = await app.request("/api/voice/session", {
@@ -2301,11 +2303,11 @@ describe("voice console API", () => {
         transport: "personaplex-ws",
         model: "nvidia/personaplex-7b-v1",
         voice: "VARM2",
-        app: "agents-basalt",
-        url: "wss://gw.example.com/gateway/agents-basalt/personaplex/api/chat",
-        token: `${INSTANCE_TOKEN}-agents-basalt`,
+        app: "ais-voice-personaplex",
+        url: "wss://gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat",
+        token: `${INSTANCE_TOKEN}-ais-voice-personaplex`,
       });
-      expect(mintedFor).toEqual(["agents-basalt"]);
+      expect(mintedFor).toEqual(["ais-voice-personaplex"]);
 
       const previewRes = await app.request("/api/voice/preview?provider=personaplex&voice=NATF2", {
         headers: authedHeaders(),
@@ -2341,5 +2343,137 @@ describe("voice console API", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("GET /api/voice/config only exposes dedicated ais-voice-<provider> apps", async () => {
+    const mockFetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [
+            { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" },
+            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "agents-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+            { name: "t3-claude-alice", provider: "claude", target: { kind: "pin", identity: "alice" }, state: "active" },
+            { name: "custom-product-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "revoked" },
+          ],
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      t3Config: async () => undefined,
+      fetch: mockFetch,
+    });
+
+    const res = await app.request("/api/voice/config", { headers: authedHeaders() });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { apps: Array<{ name: string; provider: string; target: { kind: string }; state: string }> };
+    expect(body.apps).toEqual([
+      { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+      { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+      { name: "ais-voice-personaplex", provider: "personaplex", target: { kind: "pool" }, state: "active" },
+    ]);
+  });
+
+  test("POST /api/voice/session auto-creates missing dedicated voice apps via PUT If-None-Match: *, ignores legacy app overrides, and rejects revoked apps", async () => {
+    const putCalls: Array<{ url: string; ifNoneMatch: string | null; body: Record<string, unknown> }> = [];
+    const mintedFor: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        // Dedicated apps are absent; only unrelated apps exist.
+        return Response.json({
+          apps: [
+            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+            { name: "agents-basalt", provider: "basalt", target: { kind: "pool" }, state: "active" },
+          ],
+        });
+      }
+      const putMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)$/.exec(url);
+      if (putMatch && init?.method === "PUT") {
+        const appName = decodeURIComponent(putMatch[1]!);
+        const headers = new Headers(init.headers);
+        putCalls.push({
+          url,
+          ifNoneMatch: headers.get("if-none-match"),
+          body: JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>,
+        });
+        if (appName === "ais-voice-grok") {
+          return Response.json({ name: appName, state: "active" }, { status: 201 });
+        }
+        if (appName === "ais-voice-personaplex") {
+          return Response.json({ error: `app "${appName}" already exists` }, { status: 409 });
+        }
+        if (appName === "ais-voice-gemini") {
+          return Response.json({ error: `app "${appName}" is revoked` }, { status: 409 });
+        }
+      }
+      const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
+      if (mintMatch && init?.method === "POST") {
+        const appName = decodeURIComponent(mintMatch[1]!);
+        mintedFor.push(appName);
+        return Response.json({ token: `${INSTANCE_TOKEN}-${appName}` });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      t3Config: async () => undefined,
+      fetch: mockFetch,
+    });
+
+    // 1. Auto-creates ais-voice-grok (201) and ignores legacy app override "agents-grok"
+    const grokRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "grok", app: "agents-grok" }),
+    });
+    expect(grokRes.status).toBe(200);
+    const grokBody = (await grokRes.json()) as { session: { app: string; url: string; token: string } };
+    expect(grokBody.session.app).toBe("ais-voice-grok");
+    expect(grokBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
+    expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-grok`);
+    expect(putCalls[0]).toEqual({
+      url: "https://admin.example.com/apps/ais-voice-grok",
+      ifNoneMatch: "*",
+      body: {
+        owner: "ais-voice",
+        namespace: "agents",
+        provider: "grok",
+        style: "openai",
+        target: { kind: "pool" },
+        consumer: "ais-voice",
+      },
+    });
+
+    // 2. Treats 409 "already exists" on ais-voice-personaplex (basalt) as success
+    const ppRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "personaplex", app: "agents-basalt" }),
+    });
+    expect(ppRes.status).toBe(200);
+    const ppBody = (await ppRes.json()) as { session: { app: string; url: string } };
+    expect(ppBody.session.app).toBe("ais-voice-personaplex");
+    expect(ppBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
+    expect(putCalls[1]?.body.provider).toBe("basalt");
+
+    // 3. Rejects revoked dedicated app with 409
+    const geminiRes = await app.request("/api/voice/session", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ provider: "gemini" }),
+    });
+    expect(geminiRes.status).toBe(409);
+    expect(mintedFor).toEqual(["ais-voice-grok", "ais-voice-personaplex"]);
   });
 });

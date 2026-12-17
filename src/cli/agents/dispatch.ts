@@ -193,7 +193,6 @@ function buildPayloadFromFlags(
       id: base.id,
       model: base.model,
       voice: base.voice,
-      app: base.app,
       paletteId: base.paletteId,
       customPrompt: base.customPrompt,
       systemPrompt: base.systemPrompt,
@@ -272,6 +271,7 @@ function parseBatchPayloads(rawText: string): Array<Record<string, unknown>> {
       throw new CliUsageError("Each agent entry must be a JSON object.");
     }
     const rec = { ...(item as Record<string, unknown>) };
+    delete rec.app;
     if (rec.provider === undefined || rec.provider === null || rec.provider === "") {
       rec.provider = "grok";
     }

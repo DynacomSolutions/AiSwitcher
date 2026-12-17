@@ -1,7 +1,9 @@
 import { randomBytes } from "node:crypto";
 import type { Hono } from "hono";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
+import type { ApiStyle, GatewayProvider } from "../gateway/types.ts";
 import { gatewayAdminConfig } from "./gateway-apps.ts";
+import { poolAppsNamespace } from "./gateway-ensure.ts";
 import {
   createVoiceAgentsStore,
   normalizeVoiceAgentInput,
@@ -98,6 +100,27 @@ export type {
 
 export type VoiceProviderId = "grok" | "gemini" | "codex" | "claude" | "personaplex";
 export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc" | "personaplex-ws";
+
+export interface DedicatedVoiceAppSpec {
+  readonly name: string;
+  readonly gatewayProvider: GatewayProvider;
+  readonly style: ApiStyle;
+}
+
+export const DEDICATED_VOICE_APP_OWNER = "ais-voice";
+export const DEDICATED_VOICE_APP_CONSUMER = "ais-voice";
+
+export const DEDICATED_VOICE_APPS: Readonly<Record<VoiceProviderId, DedicatedVoiceAppSpec>> = {
+  grok: { name: "ais-voice-grok", gatewayProvider: "grok", style: "openai" },
+  gemini: { name: "ais-voice-gemini", gatewayProvider: "gemini", style: "gemini" },
+  codex: { name: "ais-voice-codex", gatewayProvider: "codex", style: "openai" },
+  claude: { name: "ais-voice-claude", gatewayProvider: "claude", style: "anthropic" },
+  personaplex: { name: "ais-voice-personaplex", gatewayProvider: "basalt", style: "openai" },
+};
+
+export function dedicatedVoiceAppForProvider(provider: VoiceProviderId): DedicatedVoiceAppSpec {
+  return DEDICATED_VOICE_APPS[provider];
+}
 
 export interface VoiceProviderSpec {
   id: VoiceProviderId;
@@ -522,44 +545,74 @@ async function fetchGatewayVoiceApps(
           ? item.provider
           : undefined;
     if (!mappedProvider) continue;
+    const dedicated = dedicatedVoiceAppForProvider(mappedProvider);
+    if (item.name !== dedicated.name) continue;
     const state = item.state === "revoked" ? "revoked" : "active";
     if (state !== "active") continue;
     const rawTarget = item.target as { kind?: unknown; identity?: unknown } | undefined;
-    const target: VoiceAppSummary["target"] =
-      rawTarget?.kind === "pin" && typeof rawTarget.identity === "string"
-        ? { kind: "pin", identity: rawTarget.identity }
-        : { kind: "pool" };
-    result.push({ name: item.name, provider: mappedProvider, target, state });
+    if (rawTarget?.kind !== "pool") continue;
+    result.push({ name: dedicated.name, provider: mappedProvider, target: { kind: "pool" }, state });
   }
   return result;
 }
 
-function pickDefaultApp(apps: readonly VoiceAppSummary[], provider: VoiceProviderId, requested?: string): VoiceAppSummary | undefined {
-  const matching = apps.filter((a) => a.provider === provider && a.state === "active");
-  if (requested) {
-    return matching.find((a) => a.name === requested);
+export async function ensureDedicatedVoiceApp(
+  admin: { url: string; token: string },
+  provider: VoiceProviderId,
+  fetchImpl: typeof fetch = fetch,
+): Promise<VoiceAppSummary> {
+  const dedicated = dedicatedVoiceAppForProvider(provider);
+  let response: Response;
+  try {
+    response = await fetchImpl(`${admin.url}/apps/${encodeURIComponent(dedicated.name)}`, {
+      method: "PUT",
+      headers: {
+        authorization: `Bearer ${admin.token}`,
+        "content-type": "application/json",
+        "if-none-match": "*",
+      },
+      body: JSON.stringify({
+        owner: DEDICATED_VOICE_APP_OWNER,
+        namespace: poolAppsNamespace(),
+        provider: dedicated.gatewayProvider,
+        style: dedicated.style,
+        target: { kind: "pool" },
+        consumer: DEDICATED_VOICE_APP_CONSUMER,
+      }),
+      signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
+      redirect: "error",
+    });
+  } catch {
+    throw new HttpError(502, "gateway admin unreachable");
   }
-  const standardPoolName = provider === "personaplex" ? "agents-basalt" : `agents-${provider}`;
-  const standardPool = matching.find((a) => a.name === standardPoolName);
-  if (standardPool) return standardPool;
-  const anyPool = matching.find((a) => a.target.kind === "pool");
-  if (anyPool) return anyPool;
-  return matching[0];
+  if (response.status === 200 || response.status === 201) {
+    return { name: dedicated.name, provider, target: { kind: "pool" }, state: "active" };
+  }
+  const body = (await response.json().catch(() => undefined)) as { error?: unknown } | undefined;
+  const detail =
+    typeof body?.error === "string" && body.error.trim().length > 0
+      ? body.error.slice(0, 240)
+      : `gateway admin answered ${response.status}`;
+  if (response.status === 409) {
+    if (/\brevoked\b/i.test(detail)) {
+      throw new HttpError(409, `dedicated voice app "${dedicated.name}" is revoked`);
+    }
+    return { name: dedicated.name, provider, target: { kind: "pool" }, state: "active" };
+  }
+  const status = [400, 403, 404, 409, 503].includes(response.status) ? response.status : 502;
+  throw new HttpError(status, `failed to ensure dedicated voice app "${dedicated.name}": ${detail}`);
 }
 
-function pickPreviewApp(
-  apps: readonly VoiceAppSummary[],
+async function resolveDedicatedVoiceApp(
+  admin: { url: string; token: string },
   provider: VoiceProviderId,
-  identity?: string,
-): VoiceAppSummary | undefined {
-  const matching = apps.filter((a) => a.provider === provider && a.state === "active");
-  if (identity) {
-    const byAppName = matching.find((a) => a.name === identity);
-    if (byAppName) return byAppName;
-    const byPinnedIdentity = matching.find((a) => a.target.kind === "pin" && a.target.identity === identity);
-    if (byPinnedIdentity) return byPinnedIdentity;
-  }
-  return pickDefaultApp(matching, provider);
+  fetchImpl: typeof fetch,
+): Promise<VoiceAppSummary> {
+  const dedicated = dedicatedVoiceAppForProvider(provider);
+  const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
+  const existing = apps.find((a) => a.provider === provider && a.name === dedicated.name && a.state === "active");
+  if (existing) return existing;
+  return ensureDedicatedVoiceApp(admin, provider, fetchImpl);
 }
 
 async function mintInstanceToken(
@@ -609,7 +662,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     timeoutMs: deps.preview?.timeoutMs,
     connectWebSocket: deps.preview?.connectWebSocket,
     synthesize: deps.preview?.synthesize,
-    resolveGateway: async (provider, identity) => {
+    resolveGateway: async (provider) => {
       const [admin, proxyUrl] = await Promise.all([
         (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
         resolveProxyUrl(deps),
@@ -617,11 +670,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       if (!admin || !proxyUrl) {
         throw new HttpError(503, "gateway admin or proxy URL is not configured for voice previews");
       }
-      const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
-      const chosen = pickPreviewApp(apps, provider, identity);
-      if (!chosen) {
-        throw new HttpError(404, `no active gateway app found for provider "${provider}"`);
-      }
+      const chosen = await resolveDedicatedVoiceApp(admin, provider, fetchImpl);
       const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
       return { proxyUrl, app: chosen, token };
     },
@@ -669,8 +718,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         resolveProxyUrl(deps),
       ]);
       if (admin && proxyUrl) {
-        const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
-        const chosen = pickPreviewApp(apps, "codex", identity);
+        const chosen = await resolveDedicatedVoiceApp(admin, "codex", fetchImpl).catch(() => undefined);
         if (chosen) {
           const minted = await mintInstanceToken(admin, chosen.name, fetchImpl).catch(() => undefined);
           if (minted) {
@@ -972,10 +1020,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (!admin || !proxyUrl) {
       return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
     }
-    const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
-    const requestedAppRaw = c.req.query("app")?.trim();
-    const requestedApp = requestedAppRaw ? validateSafeIdentifier(requestedAppRaw, "app") : undefined;
-    const chosen = pickDefaultApp(apps, "codex", requestedApp);
+    const chosen = await resolveDedicatedVoiceApp(admin, "codex", fetchImpl).catch(() => undefined);
     if (!chosen) {
       return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
     }
@@ -1033,11 +1078,6 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         ? validateSafeIdentifier(body.voice, "voice")
         : spec.defaultVoice,
     );
-    const requestedApp =
-      typeof body.app === "string" && body.app.trim().length > 0
-        ? validateSafeIdentifier(body.app, "app")
-        : undefined;
-
     const [admin, proxyUrl, publicGatewayUrl] = await Promise.all([
       (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
       resolveProxyUrl(deps),
@@ -1048,16 +1088,8 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(503, "gateway admin or proxy URL is not configured for voice sessions");
     }
 
-    const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
-    const chosen = pickDefaultApp(apps, spec.id, requestedApp);
-    if (!chosen) {
-      throw new HttpError(
-        404,
-        requestedApp
-          ? `gateway app "${requestedApp}" is not an active ${spec.id} app`
-          : `no active gateway app found for provider "${spec.id}"`,
-      );
-    }
+    // Legacy caller-supplied `body.app` overrides are silently ignored: voice sessions always use the dedicated app.
+    const chosen = await resolveDedicatedVoiceApp(admin, spec.id, fetchImpl);
 
     const browserGatewayBase = resolveBrowserGatewayBaseUrl(gatewayBase, publicGatewayUrl, c.req);
     const minted =
@@ -1100,11 +1132,6 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         ? validateSafeIdentifier(body.voice, "voice")
         : spec.defaultVoice,
     );
-    const requestedApp =
-      typeof body.app === "string" && body.app.trim()
-        ? validateSafeIdentifier(body.app, "app")
-        : undefined;
-
     const [admin, proxyUrl] = await Promise.all([
       (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
       resolveProxyUrl(deps),
@@ -1112,11 +1139,8 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     if (!admin || !proxyUrl) {
       throw new HttpError(503, "gateway admin or proxy URL is not configured for voice sessions");
     }
-    const apps = await fetchGatewayVoiceApps(admin, fetchImpl);
-    const chosen = pickDefaultApp(apps, "codex", requestedApp);
-    if (!chosen) {
-      throw new HttpError(404, `no active gateway app found for provider "codex"`);
-    }
+    // Legacy caller-supplied `body.app` overrides are silently ignored: voice calls always use the dedicated app.
+    const chosen = await resolveDedicatedVoiceApp(admin, "codex", fetchImpl);
     const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
     const callUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}${spec.pathSuffix}`;
     let response: Response;
@@ -1206,7 +1230,6 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       model,
       voice,
     };
-    if (body.app !== undefined) candidate.app = body.app;
     if (body.paletteId !== undefined) candidate.paletteId = body.paletteId;
     if (body.customPrompt !== undefined) candidate.customPrompt = body.customPrompt;
     if (body.systemPrompt !== undefined) candidate.systemPrompt = body.systemPrompt;

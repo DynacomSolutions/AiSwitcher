@@ -57,6 +57,23 @@ const RESERVED_NAMES = new Set(["healthz", "readyz", "metrics", "browser", "api"
 const NAME = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;
 /** Providers that speak one API style only; the others (kimi, zai, bedrock) offer both. */
 const FIXED_STYLE: Partial<Record<GatewayProvider, ApiStyle>> = { claude: "anthropic", codex: "openai", grok: "openai", opencode: "openai", gemini: "gemini", grokbuild: "cursor" };
+/** Dedicated AIS Voice gateway apps allowed to mint instance tokens via POST /apps/:name/instance-token. */
+const DEDICATED_VOICE_APP_PROVIDERS: Readonly<Record<string, GatewayProvider>> = {
+  "ais-voice-grok": "grok",
+  "ais-voice-gemini": "gemini",
+  "ais-voice-codex": "codex",
+  "ais-voice-claude": "claude",
+  "ais-voice-personaplex": "basalt",
+};
+
+function isDedicatedVoiceApp(app: Pick<GatewayApp, "name" | "provider" | "state" | "target">): boolean {
+  return (
+    app.state === "active" &&
+    app.target.kind === "pool" &&
+    Object.hasOwn(DEDICATED_VOICE_APP_PROVIDERS, app.name) &&
+    DEDICATED_VOICE_APP_PROVIDERS[app.name] === app.provider
+  );
+}
 
 export type IdentityState = "ok" | "missing" | "retired" | "pool";
 
@@ -836,8 +853,11 @@ export function createAdminApp(deps: AdminDeps): Hono {
       log("refused", { reason: "namespace" });
       return Response.json({ error: "the app is outside the namespaces of this credential" }, { status: 403 });
     }
-    // Only an app that one of the T3 instance shapes uses gets a token: an app that no instance maps to has no use for one.
-    if (instanceIdsForApp({ name: app.name, provider: app.provider, style: app.style, state: app.state, target: app.target }).length === 0) {
+    // Only an app that one of the T3 instance shapes or dedicated AIS voice channels uses gets a token.
+    if (
+      instanceIdsForApp({ name: app.name, provider: app.provider, style: app.style, state: app.state, target: app.target }).length === 0 &&
+      !isDedicatedVoiceApp(app)
+    ) {
       log("refused", { reason: "no instance uses this app" });
       return Response.json({ error: "no T3 instance uses this app" }, { status: 403 });
     }
