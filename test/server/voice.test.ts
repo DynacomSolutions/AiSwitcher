@@ -68,8 +68,8 @@ describe("voice console API", () => {
       transport: "ws-webrtc",
       defaultModel: "claude-voice",
       models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
-      defaultVoice: "default",
-      voices: ["default"],
+      defaultVoice: "buttery",
+      voices: ["buttery", "airy", "glassy", "rounded"],
       pathSuffix: "/api/ws/voice/webrtc",
     });
     expect(body.providers.find((p) => p.id === "personaplex")).toMatchObject({
@@ -2182,7 +2182,7 @@ describe("voice console API", () => {
       expect(sessionBody.session.provider).toBe("claude");
       expect(sessionBody.session.transport).toBe("ws-webrtc");
       expect(sessionBody.session.model).toBe("claude-voice");
-      expect(sessionBody.session.voice).toBe("default");
+      expect(sessionBody.session.voice).toBe("buttery");
       expect(sessionBody.session.app).toBe("ais-voice-claude");
       expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
       expect(sessionBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-claude`);
@@ -2200,7 +2200,7 @@ describe("voice console API", () => {
       expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
       expect(mintedFor).toEqual(["ais-voice-claude", "ais-voice-claude"]);
 
-      // Preview returns structured ws-webrtc response when uncached
+      // Preview returns structured ws-webrtc response when uncached (legacy "default" normalises to "buttery")
       const previewRes = await app.request("/api/voice/preview?provider=claude&voice=default", {
         headers: authedHeaders(),
       });
@@ -2208,7 +2208,7 @@ describe("voice console API", () => {
       const previewBody = (await previewRes.json()) as { mode: string; provider: string; voice: string };
       expect(previewBody.mode).toBe("ws-webrtc");
       expect(previewBody.provider).toBe("claude");
-      expect(previewBody.voice).toBe("default");
+      expect(previewBody.voice).toBe("buttery");
 
       // Agent CRUD accepts provider: "claude"
       const createRes = await app.request("/api/voice/agents", {
@@ -2228,7 +2228,7 @@ describe("voice console API", () => {
         id: "agent-claude-1",
         provider: "claude",
         model: "claude-voice",
-        voice: "default",
+        voice: "buttery",
         paletteId: "gold",
       });
     } finally {
