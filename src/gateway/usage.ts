@@ -872,7 +872,22 @@ export class UsageTap {
       this.eventName = line.slice(6).trim().slice(0, EVENT_NAME_MAX);
       return;
     }
-    if (!line.startsWith("data:")) return; // comments, id:, retry:
+    if (!line.startsWith("data:")) {
+      const trimmed = line.trim();
+      if (!this.streamErr && (trimmed.startsWith("{") || trimmed.startsWith("["))) {
+        try {
+          const parsed: unknown = JSON.parse(trimmed);
+          if (Array.isArray(parsed)) {
+            for (const item of parsed) if (isObj(item)) this.noteError(item, this.eventName);
+          } else if (isObj(parsed)) {
+            this.noteError(parsed, this.eventName);
+          }
+        } catch {
+          // Not valid JSON; ignore non-data SSE line.
+        }
+      }
+      return; // comments, id:, retry:
+    }
     let v = line.slice(5);
     if (v.startsWith(" ")) v = v.slice(1);
     if (this.eventTooBig) {
@@ -935,10 +950,21 @@ export class UsageTap {
   }
 
   private apply(root: unknown, eventName = ""): void {
+    if (Array.isArray(root)) {
+      for (const item of root) {
+        if (isObj(item)) this.applyObject(item, eventName);
+        else this.bad = true;
+      }
+      return;
+    }
     if (!isObj(root)) {
       this.bad = true;
       return;
     }
+    this.applyObject(root, eventName);
+  }
+
+  private applyObject(root: Obj, eventName: string): void {
     this.noteError(root, eventName);
     if (this.style === "anthropic") this.applyAnthropic(root);
     else if (this.style === "openai-responses") this.applyResponses(root);
