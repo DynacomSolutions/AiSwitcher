@@ -112,6 +112,11 @@ export function extractSubprotocolToken(req: Request): string | undefined {
   return undefined;
 }
 
+const CLAUDE_REALTIME_USER_AGENT = "claude-cli/2.1.351 (external, cli)";
+const CLAUDE_REALTIME_ANTHROPIC_VERSION = "2023-06-01";
+const CLAUDE_REALTIME_X_APP = "cli";
+const CLAUDE_403_PROBE_TIMEOUT_MS = 3_000;
+
 /** Builds clean upstream handshake headers for a realtime WebSocket upgrade. */
 export function realtimeUpstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers, targetUrl?: string): Record<string, string> {
   const headers = upstreamHeaders(adapter, cred, incoming, targetUrl);
@@ -119,7 +124,33 @@ export function realtimeUpstreamHeaders(adapter: ProviderAdapter, cred: Provider
     if (name.startsWith("sec-websocket-") || name.startsWith("sec-fetch-")) headers.delete(name);
   }
   for (const h of ["accept-encoding", "origin", "referer", "host", "upgrade", "connection"]) headers.delete(h);
+  if (adapter.provider === "claude") {
+    if (!headers.get("anthropic-version")?.trim()) headers.set("anthropic-version", CLAUDE_REALTIME_ANTHROPIC_VERSION);
+    if (!headers.get("x-app")?.trim()) headers.set("x-app", CLAUDE_REALTIME_X_APP);
+    const ua = headers.get("user-agent")?.trim() ?? "";
+    if (!ua || !ua.toLowerCase().startsWith("claude-cli/")) headers.set("user-agent", CLAUDE_REALTIME_USER_AGENT);
+  }
   return Object.fromEntries(headers.entries());
+}
+
+/**
+ * Best-effort HTTP diagnostic probe when a real Claude realtime WebSocket upgrade fails with 403.
+ * Returns a sanitised body snippet (no tokens or query strings) or undefined on error/timeout.
+ */
+async function probeClaude403Detail(wsUrl: string, headers: Record<string, string>): Promise<string | undefined> {
+  try {
+    const httpUrl = wsUrl.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
+    const res = await fetch(httpUrl, {
+      method: "GET",
+      headers,
+      signal: AbortSignal.timeout(CLAUDE_403_PROBE_TIMEOUT_MS),
+      redirect: "error",
+    });
+    const text = (await res.text()).trim();
+    return sanitiseHandshakeDetail(text || `HTTP ${res.status}`);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Diagnostic error raised when an upstream WebSocket handshake fails before opening. */
@@ -502,6 +533,7 @@ export async function prepareRealtime(
             app: app.name,
             provider: app.provider,
             identity: member,
+            ...(app.provider === "claude" ? { hasVoiceScope: null } : {}),
             reason: err instanceof GatewayCredentialError ? `credential:${err.code}` : "credential_error",
             action: hasNext ? "failover" : "abort",
           }));
@@ -514,6 +546,11 @@ export async function prepareRealtime(
       const headers = realtimeUpstreamHeaders(adapter, c, req.headers, upstreamUrl);
       return connectOnce(connect, upstreamUrl, headers, protocols, timeoutMs);
     };
+    const claudeScopeField = (c: ProviderCredential | undefined): { hasVoiceScope: boolean | null } | Record<string, never> =>
+      app.provider === "claude"
+        ? { hasVoiceScope: c?.scopes ? c.scopes.includes(CLAUDE_VOICE_SCOPE) : null }
+        : {};
+    let activeCred: ProviderCredential = cred;
     let failureLogged = false;
     try {
       let upstream: WebSocket;
@@ -527,6 +564,7 @@ export async function prepareRealtime(
             app: app.name,
             provider: app.provider,
             identity: member,
+            ...claudeScopeField(activeCred),
             upstreamStatus: 401,
             reason: err.reason,
             ...(err.detail ? { detail: err.detail } : {}),
@@ -541,6 +579,7 @@ export async function prepareRealtime(
               app: app.name,
               provider: app.provider,
               identity: member,
+              ...claudeScopeField(activeCred),
               upstreamStatus: 401,
               reason: refreshErr instanceof GatewayCredentialError ? `refresh:${refreshErr.code}` : "refresh_failed",
               action: hasNext ? "failover" : "abort",
@@ -548,6 +587,7 @@ export async function prepareRealtime(
             failureLogged = true;
             throw err;
           }
+          activeCred = refreshed;
           upstream = await dial(refreshed);
         } else {
           throw err;
@@ -578,14 +618,34 @@ export async function prepareRealtime(
       };
     } catch (err) {
       allCredErrors = false;
-      lastErr = err;
+      let effectiveErr: unknown = err;
+      if (
+        app.provider === "claude" &&
+        connect === defaultConnect &&
+        err instanceof RealtimeHandshakeError &&
+        err.httpStatus === 403
+      ) {
+        const probeDetail = await probeClaude403Detail(
+          upstreamUrl,
+          realtimeUpstreamHeaders(adapter, activeCred, req.headers, upstreamUrl),
+        );
+        if (probeDetail) {
+          const combinedDetail = err.detail ? `${err.detail} (${probeDetail})` : probeDetail;
+          effectiveErr = new RealtimeHandshakeError(err.reason, {
+            httpStatus: err.httpStatus,
+            detail: sanitiseHandshakeDetail(combinedDetail) ?? probeDetail,
+          });
+        }
+      }
+      lastErr = effectiveErr;
       if (!failureLogged) {
-        const hs = err instanceof RealtimeHandshakeError ? err : undefined;
+        const hs = effectiveErr instanceof RealtimeHandshakeError ? effectiveErr : undefined;
         log(JSON.stringify({
           event: "realtime_handshake_failed",
           app: app.name,
           provider: app.provider,
           identity: member,
+          ...claudeScopeField(activeCred),
           ...(hs?.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}),
           reason: hs?.reason ?? "upstream_error",
           ...(hs?.detail ? { detail: hs.detail } : {}),

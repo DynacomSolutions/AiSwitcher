@@ -216,7 +216,7 @@ describe("voice call-app flow and Direct/Group removal contract", () => {
 
   test("VoiceCallModal hides voice preview controls for providers without server-side preview synthesis", () => {
     expect(providerSupportsVoicePreview("claude")).toBe(false);
-    expect(providerSupportsVoicePreview("personaplex")).toBe(false);
+    expect(providerSupportsVoicePreview("personaplex")).toBe(true);
     expect(providerSupportsVoicePreview("grok")).toBe(true);
     expect(providerSupportsVoicePreview("gemini")).toBe(true);
     expect(providerSupportsVoicePreview("codex")).toBe(true);

@@ -12,6 +12,19 @@ export const VOICE_PREVIEW_CHANNELS = 1;
 export const VOICE_PREVIEW_BITS_PER_SAMPLE = 16;
 export const VOICE_PREVIEW_HEADER_BYTES = 44;
 export const VOICE_PREVIEW_DEFAULT_TIMEOUT_MS = 20_000;
+export const PERSONAPLEX_PREVIEW_DEFAULT_TIMEOUT_MS = 90_000;
+export const PERSONAPLEX_PREVIEW_POST_READY_MAX_MS = 6_000;
+export const PERSONAPLEX_PREVIEW_TARGET_SPEECH_MS = 3_000;
+export const PERSONAPLEX_PREVIEW_TARGET_SPEECH_BYTES =
+  Math.round((VOICE_PREVIEW_SAMPLE_RATE * PERSONAPLEX_PREVIEW_TARGET_SPEECH_MS) / 1000) * 2;
+export const PERSONAPLEX_PREVIEW_INPUT_INTERVAL_MS = 100;
+export const PERSONAPLEX_PREVIEW_SILENCE_RMS_THRESHOLD = 180;
+/** 100 ms of 24 kHz mono PCM16 silence (2400 samples = 4800 zero bytes) prefixed with PersonaPlex 0x01 audio tag. */
+const PERSONAPLEX_SILENCE_FRAME_100MS = (() => {
+  const frame = new Uint8Array(1 + Math.round(VOICE_PREVIEW_SAMPLE_RATE * 0.1) * 2);
+  frame[0] = 0x01;
+  return frame;
+})();
 /** 100 ms interval matches 16 kHz PCM16 100 ms chunk size (1.0x real-time for StreamVoice VAD). */
 export const GEMINI_PREVIEW_SILENCE_INTERVAL_MS = 100;
 /** 100 ms of 16 kHz PCM16 silence (1600 samples = 3200 zero bytes) to advance StreamVoice VAD after speech. */
@@ -505,13 +518,65 @@ function extractWsErrorDetail(event: Event): string | undefined {
   return cleaned ? cleaned.slice(0, 180) : undefined;
 }
 
+const PERSONAPLEX_TRIGGER_FRAMES: readonly Uint8Array[] = generateGeminiSpeechCueChunks(
+  VOICE_PREVIEW_SAMPLE_RATE,
+).map((pcm) => {
+  const frame = new Uint8Array(1 + pcm.byteLength);
+  frame[0] = 0x01;
+  frame.set(pcm, 1);
+  return frame;
+});
+
+function pcm16Rms(pcm: Uint8Array): number {
+  const samples = Math.floor(pcm.byteLength / 2);
+  if (samples === 0) return 0;
+  const view = new DataView(pcm.buffer, pcm.byteOffset, samples * 2);
+  let sumSq = 0;
+  for (let i = 0; i < samples; i++) {
+    const s = view.getInt16(i * 2, true);
+    sumSq += s * s;
+  }
+  return Math.sqrt(sumSq / samples);
+}
+
+async function decodeWsMessageBytes(data: unknown): Promise<Uint8Array | undefined> {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (typeof Blob !== "undefined" && data instanceof Blob) {
+    return new Uint8Array(await data.arrayBuffer());
+  }
+  return undefined;
+}
+
+function personaplexPreviewTextPrompt(sampleText: string): string {
+  return `You are a friendly voice assistant recording a short voice preview. Greet the user warmly and say: "${sampleText}"`;
+}
+
 function buildPreviewAttempts(
   req: VoicePreviewSynthesizeRequest,
   gateway: VoicePreviewGatewayContext,
+  sampleText: string,
 ): VoicePreviewAttempt[] {
   const wsBase = toWebSocketBase(gateway.proxyUrl);
   const appSegment = encodeURIComponent(gateway.app.name);
   const authHeader = { authorization: `Bearer ${gateway.token}` };
+
+  if (req.provider === "personaplex") {
+    const url = new URL(`${wsBase}/${appSegment}/personaplex/api/chat`);
+    const voicePrompt = req.voice.endsWith(".pt") ? req.voice : `${req.voice}.pt`;
+    url.searchParams.set("voice_prompt", voicePrompt);
+    url.searchParams.set("text_prompt", personaplexPreviewTextPrompt(sampleText));
+    url.searchParams.set("format", "pcm16");
+    return [
+      {
+        url: url.toString(),
+        headers: {},
+        protocols: [`personaplex-client-secret.${gateway.token}`],
+      },
+    ];
+  }
 
   if (req.provider === "codex") {
     const modelQuery = `model=${encodeURIComponent(req.spec.defaultModel)}`;
@@ -887,9 +952,216 @@ function runPreviewAttempt(
   });
 }
 
+function runPersonaplexPreviewAttempt(
+  req: VoicePreviewSynthesizeRequest,
+  attempt: VoicePreviewAttempt,
+  connectWs: ConnectPreviewWebSocket,
+  timeoutMs: number,
+  opts: {
+    postReadyMaxMs?: number;
+    targetSpeechBytes?: number;
+    inputIntervalMs?: number;
+  } = {},
+): Promise<SingleAttemptOutcome> {
+  const postReadyMaxMs = opts.postReadyMaxMs ?? PERSONAPLEX_PREVIEW_POST_READY_MAX_MS;
+  const targetSpeechBytes = opts.targetSpeechBytes ?? PERSONAPLEX_PREVIEW_TARGET_SPEECH_BYTES;
+  const inputIntervalMs = opts.inputIntervalMs ?? PERSONAPLEX_PREVIEW_INPUT_INTERVAL_MS;
+
+  return new Promise<SingleAttemptOutcome>((resolve) => {
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let nonSilentBytes = 0;
+    let settled = false;
+    let opened = false;
+    let ready = false;
+    let stage: PreviewStage = "connecting";
+    let inputTimer: ReturnType<typeof setInterval> | undefined;
+    let postReadyTimer: ReturnType<typeof setTimeout> | undefined;
+    let ws: WebSocket;
+    const decoder = new TextDecoder();
+
+    const stopTimers = () => {
+      clearTimeout(overallTimer);
+      if (inputTimer !== undefined) {
+        clearInterval(inputTimer);
+        inputTimer = undefined;
+      }
+      if (postReadyTimer !== undefined) {
+        clearTimeout(postReadyTimer);
+        postReadyTimer = undefined;
+      }
+    };
+
+    const cleanup = (closeReason?: string) => {
+      stopTimers();
+      if (ws) {
+        try {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close(1000, closeReason ?? "done");
+          }
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      }
+    };
+
+    const fail = (err: Error, retryableHandshake = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup("error");
+      resolve({ error: err, retryableHandshake });
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup("done");
+      if (chunks.length === 0 || totalBytes === 0) {
+        resolve({ error: new HttpError(502, `voice preview produced no audio for ${req.provider} ${req.voice}`) });
+        return;
+      }
+      resolve({ wav: encodePcm16Wav(concatUint8Arrays(chunks), VOICE_PREVIEW_SAMPLE_RATE, VOICE_PREVIEW_CHANNELS) });
+    };
+
+    const overallTimer = setTimeout(() => {
+      if (totalBytes > 0) {
+        finish();
+        return;
+      }
+      fail(new HttpError(504, `voice preview timed out after ${Math.round(timeoutMs / 1000)}s (${req.provider}, stage=${stage})`));
+    }, timeoutMs);
+
+    try {
+      ws = connectWs(attempt.url, attempt.headers, attempt.protocols);
+      ws.binaryType = "arraybuffer";
+    } catch (err) {
+      fail(new HttpError(502, err instanceof Error ? err.message : "failed to open voice preview socket"), true);
+      return;
+    }
+
+    const startInputFrames = () => {
+      if (settled || inputTimer !== undefined) return;
+      let frameIdx = 0;
+      const sendNextFrame = () => {
+        if (settled || ws.readyState !== WebSocket.OPEN) {
+          if (inputTimer !== undefined) {
+            clearInterval(inputTimer);
+            inputTimer = undefined;
+          }
+          return;
+        }
+        const frame =
+          frameIdx < PERSONAPLEX_TRIGGER_FRAMES.length
+            ? PERSONAPLEX_TRIGGER_FRAMES[frameIdx]!
+            : PERSONAPLEX_SILENCE_FRAME_100MS;
+        frameIdx += 1;
+        try {
+          ws.send(frame);
+        } catch (err) {
+          fail(new HttpError(502, err instanceof Error ? err.message : "failed to send PersonaPlex preview frame"));
+        }
+      };
+
+      sendNextFrame();
+      if (!settled && inputIntervalMs > 0) {
+        inputTimer = setInterval(sendNextFrame, inputIntervalMs);
+      }
+    };
+
+    ws.addEventListener("open", () => {
+      if (settled) return;
+      opened = true;
+      stage = "awaiting-setup-complete";
+    });
+
+    ws.addEventListener("message", (event) => {
+      if (settled) return;
+      void decodeWsMessageBytes(event.data).then((bytes) => {
+        if (settled || !bytes || bytes.byteLength === 0) return;
+        const kind = bytes[0];
+        const payload = bytes.subarray(1);
+
+        if (kind === 0x03) {
+          // JSON status frame while worker scales/starts; keep waiting unless an explicit error is reported.
+          const rawJson = decoder.decode(payload).trim();
+          if (rawJson) {
+            try {
+              const parsed = JSON.parse(rawJson) as Record<string, unknown>;
+              if (parsed.status === "error" || parsed.error !== undefined) {
+                fail(new HttpError(502, extractErrorMessage(parsed, "PersonaPlex voice preview failed")));
+              }
+            } catch {
+              // Non-JSON status message; keep waiting.
+            }
+          }
+          return;
+        }
+
+        if (kind === 0x00) {
+          if (!ready) {
+            ready = true;
+            stage = "awaiting-audio";
+            postReadyTimer = setTimeout(() => {
+              if (totalBytes > 0) {
+                finish();
+              } else {
+                fail(new HttpError(502, `voice preview produced no audio for ${req.provider} ${req.voice}`));
+              }
+            }, postReadyMaxMs);
+            startInputFrames();
+          }
+          return;
+        }
+
+        if (kind === 0x01) {
+          const usableLen = payload.byteLength - (payload.byteLength % 2);
+          if (usableLen < 2) return;
+          stage = "streaming-audio";
+          const pcm = payload.slice(0, usableLen);
+          if (totalBytes + pcm.byteLength > MAX_PREVIEW_PCM_BYTES) {
+            finish();
+            return;
+          }
+          chunks.push(pcm);
+          totalBytes += pcm.byteLength;
+          if (pcm16Rms(pcm) >= PERSONAPLEX_PREVIEW_SILENCE_RMS_THRESHOLD) {
+            nonSilentBytes += pcm.byteLength;
+          }
+          if (nonSilentBytes >= targetSpeechBytes) {
+            finish();
+          }
+        }
+      });
+    });
+
+    ws.addEventListener("error", (event) => {
+      if (totalBytes > 0) {
+        finish();
+        return;
+      }
+      const detail = extractWsErrorDetail(event);
+      const suffix = detail ? `: ${detail}` : "";
+      fail(new HttpError(502, `${req.provider} voice preview connection error (stage=${stage})${suffix}`), !opened);
+    });
+
+    ws.addEventListener("close", (event) => {
+      if (settled) return;
+      if (totalBytes > 0) {
+        finish();
+      } else {
+        const reason = typeof event.reason === "string" && event.reason.trim() ? `: ${event.reason.trim()}` : "";
+        fail(
+          new HttpError(502, `${req.provider} voice preview closed without audio (stage=${stage}, code=${event.code})${reason}`),
+          !opened,
+        );
+      }
+    });
+  });
+}
+
 /**
  * Synthesises a preview clip through the real gateway WebSocket realtime/live endpoint
- * for Codex, Grok, or Gemini (Antigravity native StreamVoice gRPC bridge).
+ * for Codex, Grok, Gemini (Antigravity native StreamVoice gRPC bridge), or PersonaPlex.
  */
 export async function synthesizeVoicePreviewViaGateway(
   req: VoicePreviewSynthesizeRequest,
@@ -900,27 +1172,39 @@ export async function synthesizeVoicePreviewViaGateway(
     geminiSilenceIntervalMs?: number;
     geminiTriggerChunksBase64?: readonly string[];
     sampleText?: string;
+    personaplexPostReadyMaxMs?: number;
+    personaplexTargetSpeechBytes?: number;
+    personaplexInputIntervalMs?: number;
   } = {},
 ): Promise<Uint8Array> {
-  const timeoutMs = opts.timeoutMs ?? VOICE_PREVIEW_DEFAULT_TIMEOUT_MS;
+  const timeoutMs =
+    opts.timeoutMs ??
+    (req.provider === "personaplex" ? PERSONAPLEX_PREVIEW_DEFAULT_TIMEOUT_MS : VOICE_PREVIEW_DEFAULT_TIMEOUT_MS);
   const connectWs = opts.connectWebSocket ?? defaultConnectWebSocket;
   const geminiSilenceIntervalMs = opts.geminiSilenceIntervalMs ?? GEMINI_PREVIEW_SILENCE_INTERVAL_MS;
   const sampleText = opts.sampleText ?? voicePreviewSampleText(req.voice);
-  const attempts = buildPreviewAttempts(req, gateway);
+  const attempts = buildPreviewAttempts(req, gateway, sampleText);
   const deadline = Date.now() + timeoutMs;
 
   let lastError: Error | undefined;
   for (let i = 0; i < attempts.length; i++) {
     const remainingMs = Math.max(1, deadline - Date.now());
-    const outcome = await runPreviewAttempt(
-      req,
-      attempts[i]!,
-      sampleText,
-      connectWs,
-      remainingMs,
-      geminiSilenceIntervalMs,
-      opts.geminiTriggerChunksBase64,
-    );
+    const outcome =
+      req.provider === "personaplex"
+        ? await runPersonaplexPreviewAttempt(req, attempts[i]!, connectWs, remainingMs, {
+            postReadyMaxMs: opts.personaplexPostReadyMaxMs,
+            targetSpeechBytes: opts.personaplexTargetSpeechBytes,
+            inputIntervalMs: opts.personaplexInputIntervalMs,
+          })
+        : await runPreviewAttempt(
+            req,
+            attempts[i]!,
+            sampleText,
+            connectWs,
+            remainingMs,
+            geminiSilenceIntervalMs,
+            opts.geminiTriggerChunksBase64,
+          );
     if (outcome.wav) return outcome.wav;
     lastError = outcome.error ?? new HttpError(502, `${req.provider} voice preview failed`);
     const hasNext = i + 1 < attempts.length;

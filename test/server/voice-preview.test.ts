@@ -109,15 +109,19 @@ class FakeWebSocket extends EventTarget {
   static readonly CLOSED = 3;
 
   readyState = FakeWebSocket.CONNECTING;
+  binaryType = "arraybuffer";
   readonly sent: unknown[] = [];
+  readonly sentBinary: Uint8Array[] = [];
   closedWith: { code?: number; reason?: string } | null = null;
   readonly url: string;
   readonly headers: Record<string, string>;
+  readonly protocols: string[];
 
-  constructor(url: string, headers: Record<string, string>) {
+  constructor(url: string, headers: Record<string, string>, protocols: string[] = []) {
     super();
     this.url = url;
     this.headers = headers;
+    this.protocols = protocols;
   }
 
   open(): void {
@@ -129,14 +133,27 @@ class FakeWebSocket extends EventTarget {
     this.dispatchEvent(new MessageEvent("message", { data: JSON.stringify(payload) }));
   }
 
+  emitBinary(bytes: Uint8Array): void {
+    const copy = bytes.slice();
+    this.dispatchEvent(new MessageEvent("message", { data: copy.buffer }));
+  }
+
   emitError(message?: string): void {
     const ev = new Event("error") as Event & { message?: string };
     if (message !== undefined) ev.message = message;
     this.dispatchEvent(ev);
   }
 
-  send(data: string): void {
-    this.sent.push(JSON.parse(data));
+  send(data: string | Uint8Array | ArrayBuffer): void {
+    if (typeof data === "string") {
+      this.sent.push(JSON.parse(data));
+      return;
+    }
+    if (data instanceof Uint8Array) {
+      this.sentBinary.push(data.slice());
+      return;
+    }
+    this.sentBinary.push(new Uint8Array(data.slice(0)));
   }
 
   close(code?: number, reason?: string): void {
@@ -1375,5 +1392,98 @@ describe("Gemini spoken PCM16 trigger cue", () => {
     expect(audioFrames[GEMINI_PREVIEW_TRIGGER_CHUNKS_BASE64.length]!.realtimeInput.mediaChunks[0]!.data).toBe(
       GEMINI_PREVIEW_SILENCE_100MS_BASE64,
     );
+  });
+});
+
+describe("PersonaPlex voice preview synthesis", () => {
+  test("handles 0x03 status -> 0x00 ready -> 0x01 PCM16 audio -> valid 24 kHz WAV and caches on disk", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const personaplexSpec = VOICE_PROVIDERS.find((p) => p.id === "personaplex")!;
+    const sockets: FakeWebSocket[] = [];
+
+    // Build a 1.0 s 24 kHz mono PCM16 tone frame prefixed with 0x01 (48,000 PCM bytes -> 3 frames = 3.0 s target).
+    const oneSecSamples = 24_000;
+    const toneFrame = new Uint8Array(1 + oneSecSamples * 2);
+    toneFrame[0] = 0x01;
+    const toneView = new DataView(toneFrame.buffer);
+    for (let i = 0; i < oneSecSamples; i++) {
+      const sample = Math.round(Math.sin((2 * Math.PI * 440 * i) / 24_000) * 8_000);
+      toneView.setInt16(1 + i * 2, sample, true);
+    }
+
+    const statusPayload = new TextEncoder().encode(JSON.stringify({ status: "starting", message: "Scaling GPU worker" }));
+    const statusFrame = new Uint8Array(1 + statusPayload.byteLength);
+    statusFrame[0] = 0x03;
+    statusFrame.set(statusPayload, 1);
+
+    const readyFrame = new Uint8Array([0x00]);
+
+    let gatewayResolves = 0;
+    const service = createVoicePreviewService({
+      cacheDir,
+      timeoutMs: 5_000,
+      resolveGateway: async (provider) => {
+        expect(provider).toBe("personaplex");
+        gatewayResolves += 1;
+        return {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "ais-voice-personaplex", provider: "personaplex", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        };
+      },
+      connectWebSocket: (url, headers, protocols) => {
+        const ws = new FakeWebSocket(url, headers, protocols ?? []);
+        sockets.push(ws);
+        queueMicrotask(() => {
+          ws.open();
+          // Emit 0x03 status while worker scales up, then 0x00 ready handshake, then 3x 1s 0x01 PCM16 frames.
+          ws.emitBinary(statusFrame);
+          setTimeout(() => {
+            ws.emitBinary(readyFrame);
+            setTimeout(() => {
+              ws.emitBinary(toneFrame);
+              ws.emitBinary(toneFrame);
+              ws.emitBinary(toneFrame);
+            }, 10);
+          }, 10);
+        });
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    const first = await service.getPreview({ provider: "personaplex", voice: "NATF2", spec: personaplexSpec });
+    expect(first.cached).toBe(false);
+    expect(isValidWavBuffer(first.wav)).toBe(true);
+    expect(gatewayResolves).toBe(1);
+    expect(sockets).toHaveLength(1);
+
+    const parsedUrl = new URL(sockets[0]!.url);
+    expect(parsedUrl.origin).toBe("wss://gw.example.com");
+    expect(parsedUrl.pathname).toBe("/gateway/ais-voice-personaplex/personaplex/api/chat");
+    expect(parsedUrl.searchParams.get("voice_prompt")).toBe("NATF2.pt");
+    expect(parsedUrl.searchParams.get("format")).toBe("pcm16");
+    expect(parsedUrl.searchParams.get("text_prompt")).toContain("NATF2");
+    expect(sockets[0]!.protocols).toEqual([`personaplex-client-secret.${INSTANCE_TOKEN}`]);
+    // Trigger 0x01 frame was sent after 0x00 ready handshake.
+    expect(sockets[0]!.sentBinary.length).toBeGreaterThanOrEqual(1);
+    expect(sockets[0]!.sentBinary[0]![0]).toBe(0x01);
+    expect(sockets[0]!.closedWith?.code).toBe(1000);
+
+    // Verify WAV header: 24 kHz, mono, 16-bit PCM, 3 seconds of audio (144,000 bytes).
+    const wavView = new DataView(first.wav.buffer, first.wav.byteOffset, first.wav.byteLength);
+    expect(wavView.getUint16(22, true)).toBe(1);
+    expect(wavView.getUint32(24, true)).toBe(24_000);
+    expect(wavView.getUint16(34, true)).toBe(16);
+    expect(wavView.getUint32(40, true)).toBe(oneSecSamples * 2 * 3);
+
+    // Repeat preview hits disk cache without opening another WebSocket.
+    const second = await service.getPreview({ provider: "personaplex", voice: "NATF2", spec: personaplexSpec });
+    expect(second.cached).toBe(true);
+    expect(second.wav).toEqual(first.wav);
+    expect(gatewayResolves).toBe(1);
+    expect(sockets).toHaveLength(1);
+
+    const diskBytes = new Uint8Array(await readFile(service.cacheFilePath("personaplex", "NATF2")));
+    expect(Buffer.from(diskBytes).equals(Buffer.from(first.wav))).toBe(true);
   });
 });

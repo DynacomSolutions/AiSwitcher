@@ -990,11 +990,10 @@ export function shortModelName(model: string): string {
 
 /**
  * Returns true when the voice provider supports audio preview in the agent form.
- * Claude Voice (ws-webrtc) and PersonaPlex (personaplex-ws) have no server-side
- * preview synthesis and require a live session.
+ * Claude Voice (ws-webrtc) has no server-side preview synthesis and requires a live session.
  */
 export function providerSupportsVoicePreview(provider: VoiceProviderId): boolean {
-  return provider !== "claude" && provider !== "personaplex";
+  return provider !== "claude";
 }
 
 /**

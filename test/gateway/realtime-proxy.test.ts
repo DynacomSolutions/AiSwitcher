@@ -863,6 +863,7 @@ describe("Claude voice websockets", () => {
           "sec-websocket-key": WS_KEY,
           "sec-websocket-protocol": offered,
           "anthropic-beta": "custom-beta-1",
+          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
         },
       });
       expect(res.status, label).toBe(101);
@@ -871,6 +872,9 @@ describe("Claude voice websockets", () => {
       expect(upgrades[0]!.headers.get("x-test-host"), label).toBe("api.anthropic.com");
       expect(upgrades[0]!.path, label).toBe(wantPath);
       expect(upgrades[0]!.headers.get("authorization"), label).toBe(`Bearer ${MEMBER_LOGIN}`);
+      expect(upgrades[0]!.headers.get("anthropic-version"), label).toBe("2023-06-01");
+      expect(upgrades[0]!.headers.get("x-app"), label).toBe("cli");
+      expect(upgrades[0]!.headers.get("user-agent") ?? "", label).toMatch(/^claude-cli\//);
       const betas = (upgrades[0]!.headers.get("anthropic-beta") ?? "").split(",").map((b) => b.trim());
       expect(betas, label).toContain("oauth-2025-04-20");
       expect(betas, label).toContain("custom-beta-1");
@@ -1032,6 +1036,92 @@ describe("Claude voice websockets", () => {
     ws.close();
     expect(upgrades).toHaveLength(1);
     expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${firstToken}`);
+  });
+
+  test("logs hasVoiceScope boolean/null on realtime_handshake_failed for Claude without leaking tokens", async () => {
+    const { prepareRealtime } = await import("../../src/gateway/realtime-proxy.ts");
+    const memberTokens: Record<string, string> = {
+      mVoice: ["claude", "voice", "SYNTHETIC_FIXTURE"].join("-"),
+      mNoVoice: ["claude", "novoice", "SYNTHETIC_FIXTURE"].join("-"),
+      mUnknown: ["claude", "unknown", "SYNTHETIC_FIXTURE"].join("-"),
+    };
+
+    const appRecord = {
+      ...codexApp,
+      name: "cvoice-403",
+      provider: "claude" as const,
+      style: "anthropic" as const,
+      target: { kind: "pool" as const },
+    };
+    await store.putApp(appRecord);
+    const t = generateToken();
+    await store.addToken({ app: appRecord.name, prefix: t.prefix, hash: t.hash, createdAt: appRecord.createdAt });
+
+    const logs: string[] = [];
+    const deps = {
+      store,
+      ledger: { push() {} } as never,
+      creds: {
+        get: async (_p: string, identity: string) => ({
+          identity,
+          accessToken: memberTokens[identity]!,
+          ...(identity === "mVoice"
+            ? { scopes: ["user:inference", "user:voice"] }
+            : identity === "mNoVoice"
+              ? { scopes: ["user:inference", "user:profile"] }
+              : {}),
+        }),
+        refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: memberTokens[identity]! }),
+      } as never,
+      usageFor: async () => undefined,
+      poolMembers: async () => ["mVoice", "mNoVoice", "mUnknown"],
+      fetch,
+      now: () => new Date("2026-12-08T00:00:00Z"),
+      metrics: { authFailure() {}, rejection() {}, failOpen() {} } as never,
+    };
+
+    const req403 = new Request("http://127.0.0.1/cvoice-403/api/ws/voice/webrtc", {
+      headers: {
+        upgrade: "websocket",
+        authorization: `Bearer ${t.token}`,
+        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+      },
+    });
+    const fake403Ws = (): WebSocket => {
+      const et = new EventTarget();
+      queueMicrotask(() => {
+        const ev = new Event("error");
+        (ev as unknown as { message: string }).message = "Expected 101 status code: 403";
+        et.dispatchEvent(ev);
+      });
+      return Object.assign(et, { binaryType: "arraybuffer", close() {} }) as unknown as WebSocket;
+    };
+
+    const res = await prepareRealtime(req403, deps, (line) => logs.push(line), {
+      connect: () => fake403Ws(),
+    });
+    expect(res.kind).toBe("refused");
+
+    const failureEvents = logs
+      .map((line) => {
+        try {
+          return JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return undefined;
+        }
+      })
+      .filter((ev): ev is Record<string, unknown> => ev?.event === "realtime_handshake_failed");
+
+    expect(failureEvents).toHaveLength(3);
+    const byIdentity = new Map(failureEvents.map((ev) => [ev.identity, ev]));
+    expect(byIdentity.get("mVoice")?.hasVoiceScope).toBe(true);
+    expect(byIdentity.get("mVoice")?.upstreamStatus).toBe(403);
+    expect(byIdentity.get("mNoVoice")?.hasVoiceScope).toBe(false);
+    expect(byIdentity.get("mUnknown")?.hasVoiceScope).toBeNull();
+    const joinedLogs = logs.join("\n");
+    for (const secret of Object.values(memberTokens)) {
+      expect(joinedLogs).not.toContain(secret);
+    }
   });
 
   test("passively meters Claude message_sse usage (including 1h cache write) without logging transcripts", async () => {

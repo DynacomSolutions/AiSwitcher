@@ -786,32 +786,6 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       );
     }
 
-    if (providerRaw === "personaplex" && !deps.preview?.synthesize && !deps.preview?.connectWebSocket) {
-      const cachedWav = await previewService.readCachedPreview("personaplex", canonicalVoice);
-      if (cachedWav) {
-        return new Response(cachedWav, {
-          status: 200,
-          headers: {
-            "content-type": "audio/wav",
-            "content-length": String(cachedWav.byteLength),
-            "cache-control": "private, max-age=86400",
-            "x-voice-preview-cache": "hit",
-          },
-        });
-      }
-      return c.json(
-        {
-          mode: "personaplex-ws",
-          provider: "personaplex",
-          voice: canonicalVoice,
-          model: spec.defaultModel,
-          message: "PersonaPlex voice preview uses live local WebSocket audio and has no server-side preview synthesis.",
-        },
-        200,
-        noStore,
-      );
-    }
-
     const { wav, cached } = await previewService.getPreview({
       provider: providerRaw,
       voice: canonicalVoice,

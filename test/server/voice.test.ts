@@ -2267,7 +2267,15 @@ describe("voice console API", () => {
           publicGatewayUrl: async () => "https://gw.example.com/gateway",
           fetch: mockFetch,
           agentsFilePath: join(dir, "agents.json"),
-          preview: { cacheDir: join(dir, "previews") },
+          preview: {
+            cacheDir: join(dir, "previews"),
+            synthesize: async () => {
+              // Minimal valid 44-byte WAV header + 4 bytes of PCM16 data.
+              const wav = new Uint8Array(48);
+              wav.set([0x52, 0x49, 0x46, 0x46, 40, 0, 0, 0, 0x57, 0x41, 0x56, 0x45], 0);
+              return wav;
+            },
+          },
         },
         new Set(["console.example.com", "127.0.0.1:47291"]),
       );
@@ -2313,12 +2321,15 @@ describe("voice console API", () => {
         headers: authedHeaders(),
       });
       expect(previewRes.status).toBe(200);
-      const previewBody = (await previewRes.json()) as { mode: string; provider: string; voice: string };
-      expect(previewBody).toMatchObject({
-        mode: "personaplex-ws",
-        provider: "personaplex",
-        voice: "NATF2",
+      expect(previewRes.headers.get("content-type")).toBe("audio/wav");
+      expect(previewRes.headers.get("x-voice-preview-cache")).toBe("miss");
+
+      const cachedPreviewRes = await app.request("/api/voice/preview?provider=personaplex&voice=NATF2", {
+        headers: authedHeaders(),
       });
+      expect(cachedPreviewRes.status).toBe(200);
+      expect(cachedPreviewRes.headers.get("content-type")).toBe("audio/wav");
+      expect(cachedPreviewRes.headers.get("x-voice-preview-cache")).toBe("hit");
 
       const createRes = await app.request("/api/voice/agents", {
         method: "POST",
