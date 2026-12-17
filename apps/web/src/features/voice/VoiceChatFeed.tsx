@@ -46,6 +46,7 @@ function shortProviderLabel(provider?: VoiceProviderId): string | null {
   if (provider === "gemini") return "Gemini";
   if (provider === "codex") return "Codex";
   if (provider === "claude") return "Claude";
+  if (provider === "personaplex") return "PersonaPlex";
   return null;
 }
 

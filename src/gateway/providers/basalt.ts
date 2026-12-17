@@ -13,6 +13,7 @@ import type { LocalLlmModel } from "./localllm.ts";
 export const BASALT_PROVIDER = "basalt" as const;
 export const BASALT_CLUSTER_IDENTITY = "cluster" as const;
 export const DEFAULT_BASALT_UPSTREAM = "http://local-llm-basalt.local-llm.svc.cluster.local:8080";
+export const DEFAULT_PERSONAPLEX_UPSTREAM = "http://personaplex.local-llm.svc.cluster.local:8998";
 
 export type BasaltModel = LocalLlmModel;
 
@@ -58,6 +59,16 @@ export function basaltBase(env: Record<string, string | undefined> = process.env
 /** True when Basalt has a non-empty upstream base URL. */
 export function basaltEnabled(env: Record<string, string | undefined> = process.env): boolean {
   return basaltBase(env).length > 0;
+}
+
+/**
+ * Trimmed PersonaPlex upstream base URL from `AIS_PERSONAPLEX_UPSTREAM`,
+ * defaulting to `DEFAULT_PERSONAPLEX_UPSTREAM` when unset.
+ * Explicitly setting `AIS_PERSONAPLEX_UPSTREAM` to an empty string disables the route.
+ */
+export function personaplexBase(env: Record<string, string | undefined> = process.env): string {
+  const raw = env.AIS_PERSONAPLEX_UPSTREAM === undefined ? DEFAULT_PERSONAPLEX_UPSTREAM : env.AIS_PERSONAPLEX_UPSTREAM;
+  return raw.trim().replace(/\/+$/, "");
 }
 
 /**

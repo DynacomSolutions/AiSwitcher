@@ -2,6 +2,7 @@ import type { GatewayDeps } from "./app.ts";
 import { providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
 import { upstreamHeaders } from "./app.ts";
+import { personaplexBase } from "./providers/basalt.ts";
 import { CODEX_UPSTREAM_BASE } from "./providers/codex.ts";
 import { GROK_CHAT_PROXY_BASE, GROK_XAI_BASE } from "./providers/grok.ts";
 import { GROKBUILD_BACKEND_BASE, GROKBUILD_CATALOG_BASE } from "./providers/grokbuild.ts";
@@ -441,16 +442,24 @@ export function chatgptCallerRoute(route: Route | undefined, app: string, header
 }
 
 /**
- * A websocket upgrade of a claude, codex or grok app that names a voice/realtime route:
+ * A websocket upgrade of a basalt, claude, codex or grok app that names a voice/realtime route:
+ * - basalt: `/personaplex/api/chat` -> `ws(s)://<personaplexBase>/api/chat` (when `personaplexBase()` is non-empty).
  * - claude: `/api/ws/voice/webrtc` or `/api/ws/speech_to_text/voice_stream` -> `wss://api.anthropic.com/...`.
  * - codex: `realtime` under the ChatGPT backend (`/backend-api/...`) or under the codex base (`/v1/realtime`, `/codex/v1/realtime`).
  * - grok: `/xai/(v1/)?realtime|stt|tts` or bare `/(v1/)?realtime|stt|tts` -> `wss://api.x.ai/v1/{realtime|stt|tts}`.
- * Returns the `wss://` URL, or undefined when the path is no realtime/voice socket route. The query is added by the caller.
+ * Returns the `ws://`/`wss://` URL, or undefined when the path is no realtime/voice socket route. The query is added by the caller.
  */
 export function realtimeSocketUrl(provider: GatewayProvider, rest: string): string | undefined {
-  if (provider !== "claude" && provider !== "codex" && provider !== "grok") return undefined;
+  if (provider !== "basalt" && provider !== "claude" && provider !== "codex" && provider !== "grok") return undefined;
   const { n, path } = classifiedPath(rest);
   if (!n) return undefined;
+  if (provider === "basalt") {
+    if (path !== "/personaplex/api/chat") return undefined;
+    const base = personaplexBase();
+    if (!base) return undefined;
+    const wsBase = base.replace(/^https:/i, "wss:").replace(/^http:/i, "ws:");
+    return `${wsBase}/api/chat`;
+  }
   if (provider === "claude") {
     if (path === "/api/ws/voice/webrtc" || path === "/api/ws/speech_to_text/voice_stream") {
       return `${adapterFor("claude").upstreamBase("anthropic").replace(/^https:/, "wss:")}${path}`;

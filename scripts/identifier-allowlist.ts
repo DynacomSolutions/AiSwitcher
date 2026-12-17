@@ -102,6 +102,7 @@ export const EXCLUDED_TLDS: ReadonlySet<string> = new Set([
   "ts", "tsx", "js", "jsx", "rs", "md", "json", "yaml", "yml", "toml",
   "lock", "sh", "py", "go", "rb", "css", "html", "svg", "png", "txt",
   "db", "gz", "jsonl", "wasm",
+  "pt", // PyTorch voice-prompt checkpoint file extension used by PersonaPlex (e.g. NATF2.pt), not a host
   "app", // macOS .app bundle paths (/Applications/Codex.app), not a TLD in use here
   // These four ARE real gTLDs/ccTLDs (.name, .id = Indonesia, .at = Austria,
   // .info) but no vendor this project talks to uses one, and they are also

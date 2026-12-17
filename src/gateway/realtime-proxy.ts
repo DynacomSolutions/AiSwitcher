@@ -10,6 +10,7 @@
  * transcript content is ever logged or stored.
  */
 import { chooseAccountMembers, newAccountState, type AccountState } from "./account.ts";
+import { BASALT_CLUSTER_IDENTITY } from "./providers/basalt.ts";
 import { adapterFor, type ProviderAdapter, type ProviderCredential } from "./providers/index.ts";
 import { decodeSegment, upstreamHeaders, queryCarriesToken, type GatewayDeps } from "./app.ts";
 import { dayStartIct } from "./caps.ts";
@@ -79,13 +80,25 @@ const defaultConnect: ConnectUpstream = (url, headers, protocols) => {
 /** Maximum eligible pool members tried for one realtime upgrade before returning 502. */
 export const MAX_REALTIME_FAILOVER_MEMBERS = 5;
 
-const SUBPROTOCOL_TOKEN_PREFIX = /^(?:xai-client-secret|openai-insecure-api-key|gemini-api-key|claude-client-secret)\./i;
+const SUBPROTOCOL_TOKEN_PREFIX = /^(?:xai-client-secret|openai-insecure-api-key|gemini-api-key|claude-client-secret|personaplex-client-secret)\./i;
 
 function isCredentialSubprotocol(p: string): boolean {
   return SUBPROTOCOL_TOKEN_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
 }
 
-/** Extracts a gateway token from `Sec-WebSocket-Protocol` (`xai-client-secret.<token>`, `openai-insecure-api-key.<token>`, `gemini-api-key.<token>`, `claude-client-secret.<token>`, or bare `<aisg_...>`). */
+function personaplexClientSecretSubprotocol(req: Request): string | undefined {
+  const raw = req.headers.get("sec-websocket-protocol");
+  if (!raw) return undefined;
+  for (const part of raw.split(",")) {
+    const p = part.trim();
+    if (!p || !/^personaplex-client-secret\./i.test(p)) continue;
+    const candidate = p.replace(/^personaplex-client-secret\./i, "").trim();
+    if (parseToken(candidate) !== undefined) return p;
+  }
+  return undefined;
+}
+
+/** Extracts a gateway token from `Sec-WebSocket-Protocol` (`xai-client-secret.<token>`, `openai-insecure-api-key.<token>`, `gemini-api-key.<token>`, `claude-client-secret.<token>`, `personaplex-client-secret.<token>`, or bare `<aisg_...>`). */
 export function extractSubprotocolToken(req: Request): string | undefined {
   const raw = req.headers.get("sec-websocket-protocol");
   if (!raw) return undefined;
@@ -361,15 +374,17 @@ export async function prepareRealtime(
     };
   }
 
-  if (app.provider !== "claude" && app.provider !== "codex" && app.provider !== "grok") return { kind: "none" };
+  if (app.provider !== "basalt" && app.provider !== "claude" && app.provider !== "codex" && app.provider !== "grok") return { kind: "none" };
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
   const route =
-    app.provider === "grok"
-      ? `grok:${target.slice(target.lastIndexOf("/") + 1)}`
-      : app.provider === "claude"
-        ? `claude:${target.endsWith("/voice_stream") ? "stt" : "voice"}`
-        : "codex:realtime";
+    app.provider === "basalt"
+      ? "basalt:personaplex"
+      : app.provider === "grok"
+        ? `grok:${target.slice(target.lastIndexOf("/") + 1)}`
+        : app.provider === "claude"
+          ? `claude:${target.endsWith("/voice_stream") ? "stt" : "voice"}`
+          : "codex:realtime";
   const style = app.style;
   const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
   let valid = false;
@@ -409,15 +424,19 @@ export async function prepareRealtime(
   const ctrl = new AbortController();
   const areq = { app, deps, state, op: "forward" as const, method: "GET", url: target, search: "", headers: req.headers, body: undefined, style, signal: ctrl.signal };
   let members: string[];
-  try {
-    members = await chooseAccountMembers(areq);
-  } catch {
-    done(502, "-", route, { diagReason: "member_lookup_failed" });
-    return { kind: "refused", res: providerError(style, 502, "the realtime request to the provider failed", "realtime_failed") };
-  }
-  if (members.length === 0) {
-    done(409, "-", route, { diagReason: "no_login" });
-    return { kind: "refused", res: providerError(style, 409, "no login is available for this app", "no_login") };
+  if (app.provider === "basalt") {
+    members = [BASALT_CLUSTER_IDENTITY];
+  } else {
+    try {
+      members = await chooseAccountMembers(areq);
+    } catch {
+      done(502, "-", route, { diagReason: "member_lookup_failed" });
+      return { kind: "refused", res: providerError(style, 502, "the realtime request to the provider failed", "realtime_failed") };
+    }
+    if (members.length === 0) {
+      done(409, "-", route, { diagReason: "no_login" });
+      return { kind: "refused", res: providerError(style, 409, "no login is available for this app", "no_login") };
+    }
   }
   const adapter = adapterFor(app.provider);
   const connect = opts.connect ?? defaultConnect;
@@ -439,21 +458,25 @@ export async function prepareRealtime(
     lastMember = member;
     const hasNext = i + 1 < candidates.length;
     let cred: ProviderCredential;
-    try {
-      cred = await deps.creds.get(app.provider, member);
-    } catch (err) {
-      lastErr = err;
-      if (!(err instanceof GatewayCredentialError)) allCredErrors = false;
-      log(JSON.stringify({
-        event: "realtime_handshake_failed",
-        app: app.name,
-        provider: app.provider,
-        identity: member,
-        reason: err instanceof GatewayCredentialError ? `credential:${err.code}` : "credential_error",
-        action: hasNext ? "failover" : "abort",
-      }));
-      if (hasNext) continue;
-      break;
+    if (app.provider === "basalt") {
+      cred = { identity: member, accessToken: "" };
+    } else {
+      try {
+        cred = await deps.creds.get(app.provider, member);
+      } catch (err) {
+        lastErr = err;
+        if (!(err instanceof GatewayCredentialError)) allCredErrors = false;
+        log(JSON.stringify({
+          event: "realtime_handshake_failed",
+          app: app.name,
+          provider: app.provider,
+          identity: member,
+          reason: err instanceof GatewayCredentialError ? `credential:${err.code}` : "credential_error",
+          action: hasNext ? "failover" : "abort",
+        }));
+        if (hasNext) continue;
+        break;
+      }
     }
     const dial = async (c: ProviderCredential): Promise<WebSocket> => {
       const headers = realtimeUpstreamHeaders(adapter, c, req.headers, upstreamUrl);
@@ -500,7 +523,7 @@ export async function prepareRealtime(
       }
       const negotiated = upstream.protocol
         ? (!isCredentialSubprotocol(upstream.protocol) ? upstream.protocol : undefined)
-        : protocols[0];
+        : (protocols[0] ?? (app.provider === "basalt" ? personaplexClientSecretSubprotocol(req) : undefined));
       return {
         kind: "upgrade",
         session: {
@@ -673,6 +696,7 @@ function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
  * Never logs or stores any audio or transcript content.
  */
 function observeRealtimeFrame(s: RealtimeSession, text: string): void {
+  if (s.provider === "basalt") return;
   if (s.provider === "claude") {
     observeClaudeRealtimeFrame(s, text);
     return;

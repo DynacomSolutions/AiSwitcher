@@ -397,7 +397,7 @@ function VoiceCallModalBody({
     const lockedProvider = editingInCall && existingEditing ? existingEditing.provider : provider;
     const displayName =
       name.trim() ||
-      `${lockedProvider === "grok" ? "Grok" : lockedProvider === "gemini" ? "Gemini" : lockedProvider === "claude" ? "Claude" : "Codex"} ${effectiveVoice}`;
+      `${lockedProvider === "grok" ? "Grok" : lockedProvider === "gemini" ? "Gemini" : lockedProvider === "claude" ? "Claude" : lockedProvider === "personaplex" ? "PersonaPlex" : "Codex"} ${effectiveVoice}`;
     const trimmedTeam = team.trim();
     const parsedTags = parseCommaSeparatedList(tagsInput);
     const trimmedTextModel = textModel.trim();
@@ -703,7 +703,9 @@ function VoiceCallModalBody({
                       ? "WebRTC"
                       : p.transport === "ws-webrtc"
                         ? "WebSocket + WebRTC"
-                        : "WebSocket"}
+                        : p.transport === "personaplex-ws"
+                          ? "Local WebSocket"
+                          : "WebSocket"}
                     )
                   </option>
                 ))}
@@ -907,7 +909,7 @@ function VoiceCallModalBody({
                 id="call-new-name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={`${provider === "grok" ? "Grok" : provider === "gemini" ? "Gemini" : provider === "claude" ? "Claude" : "Codex"} ${effectiveVoice}`}
+                placeholder={`${provider === "grok" ? "Grok" : provider === "gemini" ? "Gemini" : provider === "claude" ? "Claude" : provider === "personaplex" ? "PersonaPlex" : "Codex"} ${effectiveVoice}`}
                 className="border-white/15 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"
               />
             </div>

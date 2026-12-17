@@ -2001,6 +2001,32 @@ describe("grok voice stack and client_secrets security fix", () => {
     expect(realtimeSocketUrl("claude", "/api/oauth/token")).toBeUndefined();
   });
 
+  test("realtimeSocketUrl supports basalt /personaplex/api/chat and respects AIS_PERSONAPLEX_UPSTREAM", () => {
+    const prev = process.env.AIS_PERSONAPLEX_UPSTREAM;
+    try {
+      delete process.env.AIS_PERSONAPLEX_UPSTREAM;
+      expect(realtimeSocketUrl("basalt", "/personaplex/api/chat")).toBe(
+        "ws://personaplex.local-llm.svc.cluster.local:8998/api/chat",
+      );
+      expect(realtimeSocketUrl("basalt", "/personaplex/api/chat/")).toBe(
+        "ws://personaplex.local-llm.svc.cluster.local:8998/api/chat",
+      );
+      expect(realtimeSocketUrl("basalt", "/v1/chat/completions")).toBeUndefined();
+      expect(realtimeSocketUrl("basalt", "/personaplex/other")).toBeUndefined();
+
+      process.env.AIS_PERSONAPLEX_UPSTREAM = "https://personaplex.example.com:8998///";
+      expect(realtimeSocketUrl("basalt", "/personaplex/api/chat")).toBe(
+        "wss://personaplex.example.com:8998/api/chat",
+      );
+
+      process.env.AIS_PERSONAPLEX_UPSTREAM = "";
+      expect(realtimeSocketUrl("basalt", "/personaplex/api/chat")).toBeUndefined();
+    } finally {
+      if (prev === undefined) delete process.env.AIS_PERSONAPLEX_UPSTREAM;
+      else process.env.AIS_PERSONAPLEX_UPSTREAM = prev;
+    }
+  });
+
   test("POST /xai/v1/stt forwards multipart audio to api.x.ai and bypasses model allowlist", async () => {
     await addApp("gv", "grok", "openai", { models: ["grok-only-chat"] });
     reply = () => Response.json({ text: "hello world" });

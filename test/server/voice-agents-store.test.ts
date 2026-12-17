@@ -562,6 +562,37 @@ describe("HA fail-closed guard, pooler options, and validation boundaries", () =
     expect(loaded).toHaveLength(1);
     expect(loaded[0]!.provider).toBe("claude");
   });
+
+  test("accepts personaplex provider, slash model id, and defaults palette to violet", async () => {
+    const normalized = normalizeVoiceAgentInput({
+      id: "agent-personaplex-voice",
+      name: "PersonaPlex Voice",
+      provider: "personaplex",
+      model: "nvidia/personaplex-7b-v1",
+      voice: "NATF2",
+    });
+    expect(normalized.provider).toBe("personaplex");
+    expect(normalized.model).toBe("nvidia/personaplex-7b-v1");
+    expect(normalized.voice).toBe("NATF2");
+    expect(normalized.paletteId).toBe("violet");
+
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-agents-personaplex-"));
+    tempDirs.push(dir);
+    const fileStore = new FileVoiceAgentsStore(join(dir, "agents.json"));
+    const saved = await fileStore.upsertVoiceAgent({
+      id: "agent-personaplex-voice",
+      name: "PersonaPlex Voice",
+      provider: "personaplex",
+      model: "nvidia/personaplex-7b-v1",
+      voice: "NATF2",
+    });
+    expect(saved.provider).toBe("personaplex");
+    expect(saved.paletteId).toBe("violet");
+    const loaded = await fileStore.listVoiceAgents();
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]!.provider).toBe("personaplex");
+    expect(loaded[0]!.model).toBe("nvidia/personaplex-7b-v1");
+  });
 });
 
 describe("resolveVoiceAgentsDatabaseUrl", () => {

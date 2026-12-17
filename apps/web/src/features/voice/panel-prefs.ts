@@ -200,7 +200,7 @@ export const VOICE_SAVED_AGENTS_STORAGE_KEY = "ais.voice.savedAgents";
 export const VOICE_SAVED_AGENTS_VERSION = 1;
 
 function isVoiceProviderId(value: unknown): value is VoiceAgentSlot["provider"] {
-  return value === "grok" || value === "gemini" || value === "codex" || value === "claude";
+  return value === "grok" || value === "gemini" || value === "codex" || value === "claude" || value === "personaplex";
 }
 
 export function sanitizeSavedVoiceAgents(raw: unknown): VoiceAgentSlot[] | null {
