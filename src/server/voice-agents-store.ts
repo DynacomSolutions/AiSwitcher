@@ -16,7 +16,7 @@ import { aisVoiceAgentsPath } from "../shared/ais-home.ts";
 import { consoleHaEnabled } from "./console-ha.ts";
 import { HttpError } from "./types.ts";
 
-export type VoiceAgentProviderId = "grok" | "gemini" | "codex";
+export type VoiceAgentProviderId = "grok" | "gemini" | "codex" | "claude";
 
 export interface VoiceAgentRecord {
   id: string;
@@ -91,7 +91,7 @@ export const VOICE_AGENT_DB_URL_ENVS = [
   "AIS_GATEWAY_STORE_DATABASE_URL",
 ] as const;
 
-const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex"]);
+const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex", "claude"]);
 const RESERVED_AGENT_IDS = new Set(["export"]);
 const MAX_ID_CHARS = 128;
 const MAX_NAME_CHARS = 160;
@@ -109,6 +109,7 @@ const MAX_METADATA_BYTES = 16_384;
 export function defaultPaletteForVoiceProvider(provider: VoiceAgentProviderId): string {
   if (provider === "grok") return "ember";
   if (provider === "gemini") return "sapphire";
+  if (provider === "claude") return "gold";
   return "emerald";
 }
 
@@ -331,7 +332,7 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
   }
 
   if (typeof input.provider !== "string" || !VALID_PROVIDERS.has(input.provider as VoiceAgentProviderId)) {
-    throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
+    throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
   }
   const provider = input.provider as VoiceAgentProviderId;
 

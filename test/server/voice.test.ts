@@ -56,12 +56,22 @@ describe("voice console API", () => {
     expect(body.apps).toEqual([]);
     expect(body.t3.configured).toBe(false);
     expect(body.t3.note).toContain("AIS_T3_API_URL");
-    expect(body.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex"]);
+    expect(body.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex", "claude"]);
     expect(body.providers.find((p) => p.id === "grok")?.voices).toEqual(["Eve", "Ara", "Rex", "Sal", "Leo"]);
     expect(body.providers.find((p) => p.id === "gemini")?.models).toEqual([
       "models/antigravity-voice",
     ]);
     expect(body.providers.find((p) => p.id === "codex")?.models).toEqual(["gpt-realtime-1.5"]);
+    expect(body.providers.find((p) => p.id === "claude")).toMatchObject({
+      id: "claude",
+      label: "Claude Voice",
+      transport: "ws-webrtc",
+      defaultModel: "claude-voice",
+      models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+      defaultVoice: "default",
+      voices: ["default"],
+      pathSuffix: "/api/ws/voice/webrtc",
+    });
   });
 
   test("POST /api/voice/session enforces X-AIS-Console: 1 and issues short-lived tokens for all 3 providers", async () => {
@@ -2101,6 +2111,115 @@ describe("voice console API", () => {
       });
       expect(delRes.status).toBe(200);
       expect(await delRes.json()).toEqual({ ok: true, deleted: true });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("Claude voice provider supports session minting, preview fallback/cache, and agent creation", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-claude-"));
+    try {
+      const mintedFor: string[] = [];
+      const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://admin.example.com/apps") {
+          return Response.json({
+            apps: [
+              { name: "agents-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+              { name: "claude-personal", provider: "claude", target: { kind: "pin", identity: "personal" }, state: "active" },
+            ],
+          });
+        }
+        const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
+        if (mintMatch && init?.method === "POST") {
+          mintedFor.push(decodeURIComponent(mintMatch[1]));
+          return Response.json({
+            token: `${INSTANCE_TOKEN}-${mintMatch[1]}`,
+            expiresAt: "2026-12-17T12:00:00.000Z",
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const app = makeApp({
+        adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+        proxyUrl: async () => "https://gw.example.com/gateway",
+        t3Config: async () => undefined,
+        fetch: mockFetch,
+        agentsFilePath: join(dir, "agents.json"),
+        preview: { cacheDir: join(dir, "previews") },
+      });
+
+      // Session minting for Claude (pool default)
+      const sessionRes = await app.request("/api/voice/session", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({ provider: "claude" }),
+      });
+      expect(sessionRes.status).toBe(200);
+      const sessionBody = (await sessionRes.json()) as {
+        session: {
+          provider: string;
+          transport: string;
+          model: string;
+          voice: string;
+          app: string;
+          url: string;
+          token?: string;
+        };
+      };
+      expect(sessionBody.session.provider).toBe("claude");
+      expect(sessionBody.session.transport).toBe("ws-webrtc");
+      expect(sessionBody.session.model).toBe("claude-voice");
+      expect(sessionBody.session.voice).toBe("default");
+      expect(sessionBody.session.app).toBe("agents-claude");
+      expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc");
+      expect(sessionBody.session.token).toBe(`${INSTANCE_TOKEN}-agents-claude`);
+
+      // Session minting for pinned Claude app
+      const pinnedRes = await app.request("/api/voice/session", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({ provider: "claude", app: "claude-personal", model: "claude-sonnet-5-5" }),
+      });
+      expect(pinnedRes.status).toBe(200);
+      const pinnedBody = (await pinnedRes.json()) as { session: { app: string; model: string; url: string } };
+      expect(pinnedBody.session.app).toBe("claude-personal");
+      expect(pinnedBody.session.model).toBe("claude-sonnet-5-5");
+      expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/claude-personal/api/ws/voice/webrtc");
+      expect(mintedFor).toEqual(["agents-claude", "claude-personal"]);
+
+      // Preview returns structured ws-webrtc response when uncached
+      const previewRes = await app.request("/api/voice/preview?provider=claude&voice=default", {
+        headers: authedHeaders(),
+      });
+      expect(previewRes.status).toBe(200);
+      const previewBody = (await previewRes.json()) as { mode: string; provider: string; voice: string };
+      expect(previewBody.mode).toBe("ws-webrtc");
+      expect(previewBody.provider).toBe("claude");
+      expect(previewBody.voice).toBe("default");
+
+      // Agent CRUD accepts provider: "claude"
+      const createRes = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-claude-1",
+          name: "Claude Voice",
+          provider: "claude",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        agent: { id: string; provider: string; model: string; voice: string; paletteId: string };
+      };
+      expect(created.agent).toMatchObject({
+        id: "agent-claude-1",
+        provider: "claude",
+        model: "claude-voice",
+        voice: "default",
+        paletteId: "gold",
+      });
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

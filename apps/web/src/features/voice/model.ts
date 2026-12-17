@@ -801,6 +801,16 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     pathSuffix: "/realtime/calls",
     voicesPathSuffix: "/settings/voices",
   },
+  {
+    id: "claude",
+    label: "Claude Voice",
+    transport: "ws-webrtc",
+    defaultModel: "claude-voice",
+    models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+    defaultVoice: "default",
+    voices: ["default"],
+    pathSuffix: "/api/ws/voice/webrtc",
+  },
 ];
 
 /** Legacy voice names mapped to canonical voices so saved configs remain valid. */
@@ -897,6 +907,7 @@ export function filterVoicesForProvider(
 export function defaultPaletteForProvider(provider: VoiceProviderId): string {
   if (provider === "grok") return "ember";
   if (provider === "gemini") return "sapphire";
+  if (provider === "claude") return "gold";
   return "emerald";
 }
 
@@ -944,12 +955,14 @@ export function createDefaultAgents(): VoiceAgentSlot[] {
 export function providerLabel(provider: VoiceProviderId): string {
   if (provider === "grok") return "Grok Realtime";
   if (provider === "gemini") return "Gemini Live";
+  if (provider === "claude") return "Claude Voice";
   return "ChatGPT / Codex Realtime";
 }
 
 export function providerFamilyLabel(provider: VoiceProviderId): string {
   if (provider === "grok") return "xAI / Grok";
   if (provider === "gemini") return "Google / Gemini";
+  if (provider === "claude") return "Anthropic / Claude";
   return "OpenAI / ChatGPT";
 }
 
@@ -1607,4 +1620,38 @@ export function formatT3DeltaUpdate(newMessages: readonly VoiceT3Message[]): str
     lines.push(`[${msg.role}] ${snippet}`);
   }
   return lines.join("\n");
+}
+
+/**
+ * Builds the `agent-peer/1` `agent.hello` payload sent to Claude Voice after
+ * WebRTC `media_answer` to pass room instructions and recent conversation turns.
+ */
+export function buildClaudeAgentHello(
+  instructions?: string,
+  recentTurns?: readonly { speakerName?: string; text?: string }[],
+): Record<string, unknown> {
+  const trimmedInstructions = typeof instructions === "string" ? instructions.trim() : "";
+  const handoverLines = (recentTurns ?? [])
+    .map((turn) => {
+      const text = typeof turn?.text === "string" ? turn.text.trim() : "";
+      if (!text) return "";
+      const speaker =
+        typeof turn?.speakerName === "string" && turn.speakerName.trim()
+          ? turn.speakerName.trim()
+          : "Speaker";
+      return `${speaker}: ${text}`;
+    })
+    .filter((line) => line.length > 0);
+  const handover = handoverLines.length > 0 ? handoverLines.join("\n") : undefined;
+  const data: Record<string, unknown> = {
+    type: "agent.hello",
+    protocol: "agent-peer/1",
+    features: ["tasks", "turns", "status"],
+  };
+  if (trimmedInstructions) data.note = trimmedInstructions;
+  if (handover) data.handover = handover;
+  return {
+    type: "agent_peer",
+    data,
+  };
 }

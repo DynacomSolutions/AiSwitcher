@@ -43,6 +43,7 @@ import {
   type VoiceDebugSnapshot,
 } from "./voice-debug";
 import {
+  buildClaudeAgentHello,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   buildRoomCheckpointBlock,
@@ -87,6 +88,7 @@ import {
 } from "./model";
 
 export {
+  buildClaudeAgentHello,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
   GEMINI_KEEPALIVE_INTERVAL_MS,
@@ -124,6 +126,9 @@ export const AWAIT_FINAL_DISPATCH_MS = 2_500;
 export const USER_SPEAKING_SAFETY_MS = 15_000;
 /** Silence needed before a suppressed WebRTC output is unmuted without an explicit buffer-cleared event. */
 export const WEBRTC_SUPPRESS_SILENCE_FALLBACK_MS = 1_500;
+/** Keepalive heartbeat interval for Claude Voice WebSocket signalling. */
+export const CLAUDE_KEEPALIVE_INTERVAL_MS = 15_000;
+const CLAUDE_OFFER_FALLBACK_MS = 250;
 const MAX_CANCELLED_RESPONSE_IDS = 32;
 
 function stableStringify(value: unknown): string {
@@ -319,6 +324,8 @@ interface AgentSession {
   lastSyncedSeq: number;
   lastConnectOpts: VoiceAgentConnectOptions;
   geminiKeepaliveTimer: number | null;
+  claudeKeepaliveTimer: number | null;
+  claudeOfferFallbackTimer: number | null;
   reconnectTimer: number | null;
   reconnectAttempts: number;
   lastWsSendAt: number;
@@ -359,6 +366,7 @@ interface AgentSession {
 export interface VoiceRoomEngineOptions {
   thinkingTimeoutMs?: number;
   geminiKeepaliveMs?: number;
+  claudeKeepaliveMs?: number;
   geminiReconnectDelayMs?: number;
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
@@ -450,6 +458,7 @@ export class VoiceRoomEngine {
   private roundUserTranscript: string | null = null;
   private thinkingTimeoutMs: number;
   private geminiKeepaliveMs: number;
+  private claudeKeepaliveMs: number;
   private reconnectBaseDelayMs: number;
   private reconnectMaxDelayMs: number;
   private maxReconnectAttempts: number;
@@ -495,6 +504,7 @@ export class VoiceRoomEngine {
     this.apiClient = apiClient;
     this.thinkingTimeoutMs = options?.thinkingTimeoutMs ?? THINKING_WATCHDOG_MS;
     this.geminiKeepaliveMs = options?.geminiKeepaliveMs ?? GEMINI_KEEPALIVE_INTERVAL_MS;
+    this.claudeKeepaliveMs = options?.claudeKeepaliveMs ?? CLAUDE_KEEPALIVE_INTERVAL_MS;
     this.reconnectBaseDelayMs =
       options?.reconnectBaseDelayMs ?? options?.geminiReconnectDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
     this.reconnectMaxDelayMs = options?.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS;
@@ -1059,7 +1069,7 @@ export class VoiceRoomEngine {
   private sendWire(session: AgentSession, payload: Record<string, unknown>): boolean {
     if (session.closed) return false;
     let target: { send(data: string): void } | null = null;
-    if (session.agent.provider === "gemini") {
+    if (session.agent.provider === "gemini" || session.agent.provider === "claude") {
       if (session.ws?.readyState === WebSocket.OPEN) target = session.ws;
     } else if (session.dc?.readyState === "open") {
       target = session.dc;
@@ -1079,7 +1089,9 @@ export class VoiceRoomEngine {
     }
     this.debug.frame("out", payload, { agent: session.agent.id, provider: session.agent.provider });
     target.send(JSON.stringify(payload));
-    if (session.agent.provider === "gemini") session.lastWsSendAt = Date.now();
+    if (session.agent.provider === "gemini" || session.agent.provider === "claude") {
+      session.lastWsSendAt = Date.now();
+    }
     return true;
   }
 
@@ -1098,7 +1110,7 @@ export class VoiceRoomEngine {
   }
 
   private isSessionTransportOpen(session: AgentSession): boolean {
-    if (session.agent.provider === "gemini") {
+    if (session.agent.provider === "gemini" || session.agent.provider === "claude") {
       return session.ws?.readyState === WebSocket.OPEN;
     }
     return session.dc?.readyState === "open" || session.ws?.readyState === WebSocket.OPEN;
@@ -1746,6 +1758,8 @@ export class VoiceRoomEngine {
       lastSyncedSeq: this.roomTurnSeq,
       lastConnectOpts: opts,
       geminiKeepaliveTimer: null,
+      claudeKeepaliveTimer: null,
+      claudeOfferFallbackTimer: null,
       reconnectTimer: null,
       reconnectAttempts: 0,
       lastWsSendAt: Date.now(),
@@ -1798,7 +1812,9 @@ export class VoiceRoomEngine {
         this.canonicalLog.length > 0
           ? { ...opts, instructions: this.buildSessionInstructionsWithCheckpoint(session, true) }
           : opts;
-      if (remoteSession.transport === "webrtc") {
+      if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
+        await this.connectClaudeVoice(session, remoteSession, initialConnectOpts, gen);
+      } else if (remoteSession.transport === "webrtc") {
         await this.connectCodexWebRtc(session, remoteSession, initialConnectOpts, gen);
       } else if (remoteSession.provider === "gemini") {
         await this.connectGeminiWebSocket(session, remoteSession, initialConnectOpts, gen);
@@ -2197,7 +2213,11 @@ export class VoiceRoomEngine {
       if (shouldRespond && session.hasActiveResponse) {
         this.cancelAgentResponse(session);
       }
-      if (session.agent.provider === "gemini") {
+      if (session.agent.provider === "claude") {
+        if (shouldRespond) {
+          this.enterThinking(session);
+        }
+      } else if (session.agent.provider === "gemini") {
         if (this.sendWire(session, { realtimeInput: { audioStreamEnd: true } })) {
           if (shouldRespond) {
             session.hasActiveResponse = true;
@@ -2217,6 +2237,19 @@ export class VoiceRoomEngine {
 
   private sendTextContext(session: AgentSession, text: string, triggerResponse: boolean): void {
     if (session.closed) return;
+    if (session.agent.provider === "claude") {
+      this.sendWire(session, {
+        type: "agent_peer",
+        data: {
+          type: triggerResponse ? "agent.written" : "agent.news",
+          text,
+        },
+      });
+      if (triggerResponse) {
+        session.hasActiveResponse = true;
+      }
+      return;
+    }
     if (session.agent.provider === "gemini") {
       if (triggerResponse && session.discardUntilBoundary) {
         // The previous model turn is still draining. Sending now would let its boundary frame
@@ -2292,6 +2325,23 @@ export class VoiceRoomEngine {
     responseInstructions?: string,
   ): void {
     if (session.closed) return;
+    if (session.agent.provider === "claude") {
+      if (session.ws?.readyState !== WebSocket.OPEN) {
+        this.releaseFloor(session.agent.id);
+        return;
+      }
+      this.enterThinking(session);
+      session.hasActiveResponse = true;
+      const prompt = optionalPrompt ?? "Please respond concisely to the conversation now.";
+      this.sendWire(session, {
+        type: "agent_peer",
+        data: {
+          type: "agent.written",
+          text: prompt,
+        },
+      });
+      return;
+    }
     if (session.agent.provider === "gemini") {
       if (session.ws?.readyState !== WebSocket.OPEN) {
         this.releaseFloor(session.agent.id);
@@ -2387,7 +2437,7 @@ export class VoiceRoomEngine {
     if (session.closed) return;
     this.resetToolState(session, true);
     session.queuedResponseCreate = null;
-    if (session.agent.provider === "gemini") {
+    if (session.agent.provider === "gemini" || session.agent.provider === "claude") {
       session.hasActiveResponse = false;
       return;
     }
@@ -2764,6 +2814,13 @@ export class VoiceRoomEngine {
       deadWs.onmessage = null;
       deadWs.onerror = null;
       deadWs.onclose = null;
+      if (session.agent.provider === "claude" && deadWs.readyState === WebSocket.OPEN) {
+        try {
+          deadWs.send(JSON.stringify({ type: "close_stream" }));
+        } catch {
+          // ignore
+        }
+      }
       try {
         deadWs.close();
       } catch {
@@ -3428,6 +3485,14 @@ export class VoiceRoomEngine {
         clientContent: {
           turns: [{ role: "user", parts: [{ text: `[Room rules & identity refresh]\n${refreshed}` }] }],
           turnComplete: false,
+        },
+      });
+    } else if (session.agent.provider === "claude") {
+      this.sendWire(session, {
+        type: "agent_peer",
+        data: {
+          type: "agent.news",
+          text: `[Room rules & identity refresh]\n${refreshed}`,
         },
       });
     }
@@ -4766,6 +4831,14 @@ export class VoiceRoomEngine {
       window.clearInterval(session.geminiKeepaliveTimer);
       session.geminiKeepaliveTimer = null;
     }
+    if (session.claudeKeepaliveTimer !== null) {
+      window.clearInterval(session.claudeKeepaliveTimer);
+      session.claudeKeepaliveTimer = null;
+    }
+    if (session.claudeOfferFallbackTimer !== null) {
+      window.clearTimeout(session.claudeOfferFallbackTimer);
+      session.claudeOfferFallbackTimer = null;
+    }
     if (session.reconnectTimer !== null) {
       window.clearTimeout(session.reconnectTimer);
       session.reconnectTimer = null;
@@ -4838,6 +4911,13 @@ export class VoiceRoomEngine {
       deadWs.onmessage = null;
       deadWs.onerror = null;
       deadWs.onclose = null;
+      if (session.agent.provider === "claude" && deadWs.readyState === WebSocket.OPEN) {
+        try {
+          deadWs.send(JSON.stringify({ type: "close_stream" }));
+        } catch {
+          // ignore
+        }
+      }
       try {
         deadWs.close();
       } catch {
@@ -4967,7 +5047,9 @@ export class VoiceRoomEngine {
             ...session.lastConnectOpts,
             instructions: checkpointInstructions,
           };
-          if (remoteSession.transport === "webrtc") {
+          if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
+            await this.connectClaudeVoice(session, remoteSession, reconnectOpts, reconnectGen);
+          } else if (remoteSession.transport === "webrtc") {
             await this.connectCodexWebRtc(session, remoteSession, reconnectOpts, reconnectGen);
           } else if (remoteSession.provider === "gemini") {
             await this.connectGeminiWebSocket(session, remoteSession, reconnectOpts, reconnectGen);
@@ -5466,6 +5548,470 @@ export class VoiceRoomEngine {
     if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
     await pc.setRemoteDescription({ type: "answer", sdp: answer.sdp });
     if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
+  }
+
+  private startClaudeKeepalive(session: AgentSession, ws: WebSocket, gen: number): void {
+    if (session.claudeKeepaliveTimer !== null) {
+      window.clearInterval(session.claudeKeepaliveTimer);
+      session.claudeKeepaliveTimer = null;
+    }
+    if (this.claudeKeepaliveMs <= 0) return;
+    session.claudeKeepaliveTimer = window.setInterval(() => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) {
+        if (session.claudeKeepaliveTimer !== null) {
+          window.clearInterval(session.claudeKeepaliveTimer);
+          session.claudeKeepaliveTimer = null;
+        }
+        return;
+      }
+      if (!session.setupComplete || ws.readyState !== WebSocket.OPEN) return;
+      this.sendWire(session, { type: "keep_alive" });
+    }, this.claudeKeepaliveMs);
+  }
+
+  private extractClaudeMessageSseDelta(msg: Record<string, unknown>): string {
+    const readFromObject = (obj: Record<string, unknown>): string => {
+      const delta = obj.delta;
+      if (delta && typeof delta === "object" && !Array.isArray(delta)) {
+        const deltaText = (delta as Record<string, unknown>).text;
+        if (typeof deltaText === "string" && deltaText.length > 0) return deltaText;
+      } else if (typeof delta === "string" && delta.length > 0) {
+        return delta;
+      }
+      if (typeof obj.text === "string" && obj.text.length > 0) return obj.text;
+      const contentBlock = obj.content_block;
+      if (contentBlock && typeof contentBlock === "object" && !Array.isArray(contentBlock)) {
+        const blockText = (contentBlock as Record<string, unknown>).text;
+        if (typeof blockText === "string" && blockText.length > 0) return blockText;
+      }
+      return "";
+    };
+
+    const direct = readFromObject(msg);
+    if (direct) return direct;
+
+    const rawData = msg.data;
+    if (rawData && typeof rawData === "object" && !Array.isArray(rawData)) {
+      return readFromObject(rawData as Record<string, unknown>);
+    }
+    if (typeof rawData === "string") {
+      const trimmed = rawData.trim();
+      if (!trimmed || trimmed === "[DONE]") return "";
+      const jsonCandidate = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
+      if (!jsonCandidate || jsonCandidate === "[DONE]") return "";
+      if (jsonCandidate.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(jsonCandidate) as unknown;
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            return readFromObject(parsed as Record<string, unknown>);
+          }
+        } catch {
+          return "";
+        }
+      }
+      return rawData;
+    }
+    return "";
+  }
+
+  private formatClaudeVoiceError(msg: Record<string, unknown>): string {
+    const nested =
+      msg.error && typeof msg.error === "object" && !Array.isArray(msg.error)
+        ? (msg.error as Record<string, unknown>)
+        : undefined;
+    const rawCode =
+      typeof msg.code === "string"
+        ? msg.code
+        : typeof msg.error_code === "string"
+          ? msg.error_code
+          : typeof nested?.code === "string"
+            ? nested.code
+            : typeof msg.reason === "string"
+              ? msg.reason
+              : "";
+    const code = rawCode.trim().toLowerCase();
+    const rawMessage =
+      typeof msg.message === "string"
+        ? msg.message
+        : typeof nested?.message === "string"
+          ? nested.message
+          : typeof msg.error === "string"
+            ? msg.error
+            : "";
+    const detail = rawMessage.trim();
+
+    if (code === "bad_credential" || detail.toLowerCase().includes("user:voice")) {
+      return detail
+        ? `Claude Voice authentication failed (${detail}). Ensure your Claude account has the user:voice OAuth scope.`
+        : "Claude Voice authentication failed. Ensure your Claude account has the user:voice OAuth scope (run /login in Claude Code if needed).";
+    }
+    if (code === "allow_voice_call" || detail.toLowerCase().includes("allow_voice_call")) {
+      return detail
+        ? `Claude Voice is disabled by organization policy (${detail}).`
+        : "Claude Voice calls are disabled by your organization policy (allow_voice_call).";
+    }
+    if (code === "voice_unavailable") {
+      return detail
+        ? `Claude Voice is unavailable: ${detail}`
+        : "Claude Voice is currently unavailable for this account or organization policy.";
+    }
+    if (code === "offer_refused") {
+      return detail
+        ? `Claude Voice refused the WebRTC media offer: ${detail}`
+        : "Claude Voice refused the WebRTC media offer. Check network connectivity and retry.";
+    }
+    if (detail && code) return `Claude Voice error (${code}): ${detail}`;
+    if (detail) return `Claude Voice error: ${detail}`;
+    if (code) return `Claude Voice error: ${code}`;
+    return "Claude Voice session error";
+  }
+
+  private handleClaudeJsonEvent(session: AgentSession, msg: Record<string, unknown>, gen: number): void {
+    if (session.closed || gen !== session.connectGen) return;
+    const type = typeof msg.type === "string" ? msg.type : "";
+    this.debug.frame("in", msg, { agent: session.agent.id, provider: session.agent.provider });
+
+    if (type === "transcription_start") {
+      const startingFresh = !this.userSpeaking;
+      this.userSpeaking = true;
+      this.touchUserSpeakingSafety();
+      if (startingFresh) {
+        this.beginUserTurn();
+      }
+      this.emitSnapshot();
+      return;
+    }
+
+    if (type === "transcript_empty") {
+      if (this.userSpeaking) {
+        this.userSpeaking = false;
+        this.touchUserSpeakingSafety();
+        this.emitSnapshot();
+      }
+      return;
+    }
+
+    if (type === "message_sse") {
+      const delta = this.extractClaudeMessageSseDelta(msg);
+      if (delta) {
+        session.lastOutputChunkAt = this.nowFn();
+        session.hasActiveResponse = true;
+        this.clearThinkingTimer(session);
+        session.assistantDraft += delta;
+        this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
+      }
+      return;
+    }
+
+    if (type === "text_reply_end") {
+      const finalText = session.assistantDraft.trim();
+      session.assistantDraft = "";
+      session.hasActiveResponse = false;
+      if (finalText) {
+        this.callbacks.onAssistantTranscript(session.agent.id, finalText, true);
+        const turn = this.appendCanonicalTurn({
+          turnId: `turn-${this.roomTurnSeq + 1}`,
+          speakerType: "agent",
+          speakerId: session.agent.id,
+          speakerName: session.agent.name,
+          status: "completed",
+          text: finalText,
+        });
+        const canonicalLine = formatCanonicalTurnLine(turn);
+        for (const peer of this.getActiveLiveSessions()) {
+          if (peer.agent.id === session.agent.id) continue;
+          this.sendTextContext(peer, canonicalLine, false);
+          peer.lastSyncedSeq = turn.seq;
+        }
+        session.lastSyncedSeq = turn.seq;
+        this.maybeRefreshLongCallInstructions();
+      }
+      if (!session.webrtcSpeaking && session.state !== "listening") {
+        session.state = "listening";
+        this.releaseFloor(session.agent.id);
+        this.emitSnapshot();
+      }
+      return;
+    }
+
+    if (type === "playback_start") {
+      session.hasActiveResponse = true;
+      session.webrtcSpeaking = true;
+      this.clearThinkingTimer(session);
+      if (session.remoteGate && !session.suppressedTurn) {
+        session.remoteGate.gain.value = 1;
+      }
+      session.state = "speaking";
+      this.grantFloor(session.agent.id);
+      this.emitSnapshot();
+      return;
+    }
+
+    if (type === "playback_stop" || type === "playback_end") {
+      session.webrtcSpeaking = false;
+      session.hasActiveResponse = false;
+      this.sendWire(session, { type: "playback_complete" });
+      if (session.state === "speaking") {
+        session.state = "listening";
+      }
+      this.releaseFloor(session.agent.id);
+      this.emitSnapshot();
+      return;
+    }
+
+    if (type === "server_interrupt") {
+      if (session.remoteGate) {
+        session.remoteGate.gain.value = 0;
+      }
+      this.handleAgentBargeIn(session, { providerBoundary: true });
+      if (session.remoteGate && !session.suppressedTurn) {
+        session.remoteGate.gain.value = 1;
+      }
+      return;
+    }
+
+    if (type === "agent_peer") {
+      const data =
+        msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)
+          ? (msg.data as Record<string, unknown>)
+          : undefined;
+      const peerType = typeof data?.type === "string" ? data.type : "";
+      if (peerType === "agent.task" || peerType === "agent.user_turn") {
+        const taskId =
+          typeof data?.id === "string"
+            ? data.id
+            : typeof data?.task_id === "string"
+              ? data.task_id
+              : typeof data?.taskId === "string"
+                ? data.taskId
+                : undefined;
+        const rawSummary =
+          typeof data?.text === "string"
+            ? data.text
+            : typeof data?.prompt === "string"
+              ? data.prompt
+              : typeof data?.task === "string"
+                ? data.task
+                : typeof data?.message === "string"
+                  ? data.message
+                  : "";
+        const summary = rawSummary.trim();
+        if (peerType === "agent.user_turn" && summary) {
+          this.callbacks.onUserTranscript(summary, {
+            turnId: this.activeUserTurnId ?? `turn-${++this.userTurnSeq}`,
+            isFinal: true,
+          });
+        }
+        this.callbacks.onToolStatus?.(
+          session.agent.id,
+          summary ? `${peerType}: ${summary}` : peerType,
+        );
+        this.sendWire(session, {
+          type: "agent_peer",
+          data: {
+            type: "agent.ack",
+            ...(taskId ? { id: taskId } : {}),
+            received: peerType,
+          },
+        });
+        if (peerType === "agent.task") {
+          this.sendWire(session, {
+            type: "agent_peer",
+            data: {
+              type: "agent.result",
+              ...(taskId ? { id: taskId } : {}),
+              ok: true,
+              status: "acknowledged",
+            },
+          });
+        }
+      }
+      return;
+    }
+
+    if (type === "error") {
+      this.handleAgentDrop(session, this.formatClaudeVoiceError(msg));
+    }
+  }
+
+  private async connectClaudeVoice(
+    session: AgentSession,
+    remoteSession: VoiceSessionInfo,
+    opts: VoiceAgentConnectOptions,
+    gen: number,
+  ): Promise<void> {
+    if (session.closed || gen !== session.connectGen) return;
+
+    const pc = new RTCPeerConnection();
+    session.pc = pc;
+
+    if (this.micStream) {
+      const tracks = this.micStream.getAudioTracks();
+      if (tracks.length > 0) {
+        const baseTrack = tracks[0];
+        const perPeerTrack = typeof baseTrack.clone === "function" ? baseTrack.clone() : baseTrack;
+        session.micTrack = perPeerTrack;
+        session.ownsMicTrack = perPeerTrack !== baseTrack;
+        perPeerTrack.enabled = this.shouldForwardMicToSession(session);
+        pc.addTrack(perPeerTrack, this.micStream);
+      }
+    }
+
+    pc.ontrack = (ev) => {
+      if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
+      const stream = ev.streams[0];
+      if (!stream || !this.audioCtx || !session.outputGain) return;
+      const audioEl = new Audio();
+      audioEl.autoplay = true;
+      audioEl.muted = true;
+      audioEl.srcObject = stream;
+      audioEl.play().catch(() => undefined);
+      session.remoteAudioEl = audioEl;
+
+      const remoteAnalyser = this.audioCtx.createAnalyser();
+      remoteAnalyser.fftSize = 256;
+      remoteAnalyser.smoothingTimeConstant = 0.75;
+      session.remoteAnalyser = remoteAnalyser;
+
+      const remoteSource = this.audioCtx.createMediaStreamSource(stream);
+      session.remoteSource = remoteSource;
+      const remoteGate = this.audioCtx.createGain();
+      remoteGate.gain.value = session.suppressedTurn ? 0 : 1;
+      session.remoteGate = remoteGate;
+      remoteSource.connect(remoteGate);
+      remoteGate.connect(remoteAnalyser);
+      remoteAnalyser.connect(session.outputGain);
+      this.startWebRtcOutputMonitor(session, gen);
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
+      if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+        this.scheduleSessionReconnect(session, gen, "Claude Voice WebRTC connection dropped");
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
+      if (pc.iceConnectionState === "failed" || pc.iceConnectionState === "disconnected") {
+        this.scheduleSessionReconnect(session, gen, "Claude Voice WebRTC ICE disconnected");
+      }
+    };
+
+    const protocols = remoteSession.token ? [`claude-client-secret.${remoteSession.token}`] : undefined;
+    const ws = protocols ? new WebSocket(remoteSession.url, protocols) : new WebSocket(remoteSession.url);
+    session.ws = ws;
+
+    let offerSent = false;
+    const sendMediaOffer = async (): Promise<void> => {
+      if (offerSent || session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) {
+        return;
+      }
+      offerSent = true;
+      if (session.claudeOfferFallbackTimer !== null) {
+        window.clearTimeout(session.claudeOfferFallbackTimer);
+        session.claudeOfferFallbackTimer = null;
+      }
+      try {
+        const offer = await pc.createOffer();
+        if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
+        await pc.setLocalDescription(offer);
+        if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
+        await this.waitForIceGathering(pc, 2_000);
+        if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
+        const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
+        this.sendWire(session, { type: "media_offer", sdp: localSdp });
+      } catch (err) {
+        if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
+        const message = err instanceof Error ? err.message : "Failed to create Claude Voice WebRTC offer";
+        this.handleAgentDrop(session, message);
+      }
+    };
+
+    ws.onopen = () => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (!offerSent && session.claudeOfferFallbackTimer === null) {
+        session.claudeOfferFallbackTimer = window.setTimeout(() => {
+          session.claudeOfferFallbackTimer = null;
+          if (session.closed || gen !== session.connectGen || session.ws !== ws || offerSent) return;
+          void sendMediaOffer();
+        }, CLAUDE_OFFER_FALLBACK_MS);
+      }
+    };
+
+    ws.onmessage = (ev) => {
+      if (
+        session.closed ||
+        gen !== session.connectGen ||
+        session.ws !== ws ||
+        typeof ev.data !== "string"
+      ) {
+        return;
+      }
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(ev.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const type = typeof msg.type === "string" ? msg.type : "";
+      if (type === "session_server_initialized") {
+        void sendMediaOffer();
+        return;
+      }
+      if (type === "media_answer") {
+        const answerObj =
+          msg.answer && typeof msg.answer === "object" && !Array.isArray(msg.answer)
+            ? (msg.answer as Record<string, unknown>)
+            : undefined;
+        const sdp =
+          typeof msg.sdp === "string"
+            ? msg.sdp
+            : typeof answerObj?.sdp === "string"
+              ? answerObj.sdp
+              : "";
+        if (!sdp) return;
+        void (async () => {
+          try {
+            await pc.setRemoteDescription({ type: "answer", sdp });
+            if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
+            this.sendWire(session, buildClaudeAgentHello(opts.instructions, this.canonicalLog.slice(-12)));
+            session.setupComplete = true;
+            session.reconnectAttempts = 0;
+            session.lastSyncedSeq = this.roomTurnSeq;
+            session.state = "listening";
+            this.startClaudeKeepalive(session, ws, gen);
+            this.syncTurnDetectionForAllSessions();
+            this.syncTrackEnabled();
+            this.emitSnapshot();
+          } catch (err) {
+            if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
+            const message = err instanceof Error ? err.message : "Failed to apply Claude Voice WebRTC answer";
+            this.handleAgentDrop(session, message);
+          }
+        })();
+        return;
+      }
+      this.handleClaudeJsonEvent(session, msg, gen);
+    };
+
+    ws.onerror = () => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (!session.setupComplete && session.reconnectAttempts === 0) {
+        this.handleAgentDrop(session, "Claude Voice WebSocket connection error");
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      const reason = typeof ev.reason === "string" && ev.reason.trim() ? `: ${ev.reason.trim()}` : "";
+      const detail = `Claude Voice WebSocket closed (${ev.code}${reason})`;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, detail);
+      } else {
+        this.handleAgentDrop(session, detail);
+      }
+    };
   }
 
   private handleRealtimeJsonEvent(

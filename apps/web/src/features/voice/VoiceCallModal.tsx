@@ -397,7 +397,7 @@ function VoiceCallModalBody({
     const lockedProvider = editingInCall && existingEditing ? existingEditing.provider : provider;
     const displayName =
       name.trim() ||
-      `${lockedProvider === "grok" ? "Grok" : lockedProvider === "gemini" ? "Gemini" : "Codex"} ${effectiveVoice}`;
+      `${lockedProvider === "grok" ? "Grok" : lockedProvider === "gemini" ? "Gemini" : lockedProvider === "claude" ? "Claude" : "Codex"} ${effectiveVoice}`;
     const trimmedTeam = team.trim();
     const parsedTags = parseCommaSeparatedList(tagsInput);
     const trimmedTextModel = textModel.trim();
@@ -698,7 +698,13 @@ function VoiceCallModalBody({
               >
                 {providers.map((p) => (
                   <option key={p.id} value={p.id}>
-                    {providerLabel(p.id)} ({p.transport === "webrtc" ? "WebRTC" : "WebSocket"})
+                    {providerLabel(p.id)} (
+                    {p.transport === "webrtc"
+                      ? "WebRTC"
+                      : p.transport === "ws-webrtc"
+                        ? "WebSocket + WebRTC"
+                        : "WebSocket"}
+                    )
                   </option>
                 ))}
               </select>
@@ -901,7 +907,7 @@ function VoiceCallModalBody({
                 id="call-new-name"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={`${provider === "grok" ? "Grok" : provider === "gemini" ? "Gemini" : "Codex"} ${effectiveVoice}`}
+                placeholder={`${provider === "grok" ? "Grok" : provider === "gemini" ? "Gemini" : provider === "claude" ? "Claude" : "Codex"} ${effectiveVoice}`}
                 className="border-white/15 bg-zinc-950 text-zinc-100 placeholder:text-zinc-500"
               />
             </div>

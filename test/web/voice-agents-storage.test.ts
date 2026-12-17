@@ -296,4 +296,37 @@ describe("initializeVoiceAgents starter default seeding", () => {
     expect(cached[0]!.textProviderInstanceId).toBe("claude-pool");
     expect(cached[0]!.metadata).toEqual({ role: "Systems Designer" });
   });
+
+  test("preserves claude voice agents in cache and DTO conversion", () => {
+    const storage = makeMemoryStorage();
+    const dto: VoiceAgentDto = {
+      id: "agent-claude-1",
+      name: "Claude Voice",
+      provider: "claude",
+      model: "claude-voice",
+      voice: "default",
+      paletteId: "",
+      customPrompt: "Be concise",
+      systemPrompt: "",
+      tags: [],
+      textOptions: {},
+      toolboxes: [],
+      metadata: {},
+      sortOrder: 0,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    };
+
+    const slot = agentDtoToSlot(dto);
+    expect(slot.provider).toBe("claude");
+    expect(slot.paletteId).toBe("gold");
+
+    writeVoiceAgentsCache([slot], storage);
+    const cached = readVoiceAgentsCache(storage);
+    expect(cached).toHaveLength(1);
+    expect(cached[0]!.provider).toBe("claude");
+    expect(cached[0]!.model).toBe("claude-voice");
+    expect(cached[0]!.voice).toBe("default");
+    expect(cached[0]!.paletteId).toBe("gold");
+  });
 });

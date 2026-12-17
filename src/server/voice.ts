@@ -96,8 +96,8 @@ export type {
   VoiceWebSearchResponse,
 };
 
-export type VoiceProviderId = "grok" | "gemini" | "codex";
-export type VoiceTransport = "websocket" | "webrtc";
+export type VoiceProviderId = "grok" | "gemini" | "codex" | "claude";
+export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc";
 
 export interface VoiceProviderSpec {
   id: VoiceProviderId;
@@ -202,6 +202,16 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
     voices: ["alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse", "marin", "cedar"],
     pathSuffix: "/realtime/calls",
     voicesPathSuffix: "/settings/voices",
+  },
+  {
+    id: "claude",
+    label: "Claude Voice",
+    transport: "ws-webrtc",
+    defaultModel: "claude-voice",
+    models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
+    defaultVoice: "default",
+    voices: ["default"],
+    pathSuffix: "/api/ws/voice/webrtc",
   },
 ] as const;
 
@@ -593,7 +603,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   app.get("/api/voice/preview", async (c) => {
     const providerRaw = c.req.query("provider")?.trim();
     if (!isVoiceProvider(providerRaw)) {
-      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
     }
     const spec = VOICE_PROVIDER_MAP.get(providerRaw)!;
     const voiceRaw = c.req.query("voice")?.trim();
@@ -669,6 +679,32 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
           model: spec.defaultModel,
           offerUrl: "/api/voice/codex/offer",
           message: "Codex voice preview uses browser WebRTC via POST /api/voice/codex/offer.",
+        },
+        200,
+        noStore,
+      );
+    }
+
+    if (providerRaw === "claude" && !deps.preview?.synthesize && !deps.preview?.connectWebSocket) {
+      const cachedWav = await previewService.readCachedPreview("claude", canonicalVoice);
+      if (cachedWav) {
+        return new Response(cachedWav, {
+          status: 200,
+          headers: {
+            "content-type": "audio/wav",
+            "content-length": String(cachedWav.byteLength),
+            "cache-control": "private, max-age=86400",
+            "x-voice-preview-cache": "hit",
+          },
+        });
+      }
+      return c.json(
+        {
+          mode: "ws-webrtc",
+          provider: "claude",
+          voice: canonicalVoice,
+          model: spec.defaultModel,
+          message: "Claude voice preview uses live WebSocket + WebRTC audio and has no server-side preview synthesis.",
         },
         200,
         noStore,
@@ -931,7 +967,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   app.post("/api/voice/session", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     if (!isVoiceProvider(body.provider)) {
-      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
     const model =
@@ -977,7 +1013,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         : await mintInstanceToken(admin, chosen.name, fetchImpl);
     const appBaseHttp = `${browserGatewayBase}/${encodeURIComponent(chosen.name)}`;
     const url =
-      spec.transport === "websocket"
+      spec.transport === "websocket" || spec.transport === "ws-webrtc"
         ? `${toWebSocketBase(appBaseHttp)}${spec.pathSuffix}`
         : `${appBaseHttp}${spec.pathSuffix}`;
 
@@ -1078,7 +1114,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     }
     const body = raw as Record<string, unknown>;
     if (!isVoiceProvider(body.provider)) {
-      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex');
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
     let rawId: string;

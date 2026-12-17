@@ -534,6 +534,34 @@ describe("HA fail-closed guard, pooler options, and validation boundaries", () =
     expect(loaded[0]!.toolboxes).toEqual(["web", "t3_read", "t3_write"]);
     expect(loaded[0]!.metadata).toEqual({ role: "Narrative Lead" });
   });
+
+  test("accepts claude provider and defaults palette to gold", async () => {
+    const normalized = normalizeVoiceAgentInput({
+      id: "agent-claude-voice",
+      name: "Claude Voice",
+      provider: "claude",
+      model: "claude-voice",
+      voice: "default",
+    });
+    expect(normalized.provider).toBe("claude");
+    expect(normalized.paletteId).toBe("gold");
+
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-agents-claude-"));
+    tempDirs.push(dir);
+    const fileStore = new FileVoiceAgentsStore(join(dir, "agents.json"));
+    const saved = await fileStore.upsertVoiceAgent({
+      id: "agent-claude-voice",
+      name: "Claude Voice",
+      provider: "claude",
+      model: "claude-voice",
+      voice: "default",
+    });
+    expect(saved.provider).toBe("claude");
+    expect(saved.paletteId).toBe("gold");
+    const loaded = await fileStore.listVoiceAgents();
+    expect(loaded).toHaveLength(1);
+    expect(loaded[0]!.provider).toBe("claude");
+  });
 });
 
 describe("resolveVoiceAgentsDatabaseUrl", () => {
