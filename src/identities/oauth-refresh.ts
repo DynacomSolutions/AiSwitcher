@@ -852,7 +852,12 @@ export async function readEffectiveGrant(
   options: { claudeRegistryPath?: string } = {},
 ): Promise<{ grant: OAuthGrant; source: string } | undefined> {
   const found = await freshestGrant(tool, identity, options.claudeRegistryPath);
-  return found ? { grant: found.grant, source: found.source } : undefined;
+  if (!found) return undefined;
+  if (tool === "claude" && !found.grant.scopes) {
+    const scopes = claudeExistingScopes(found.rawEntry);
+    if (scopes) return { grant: { ...found.grant, scopes }, source: found.source };
+  }
+  return { grant: found.grant, source: found.source };
 }
 
 /** READ-ONLY: every file whose change can alter readEffectiveGrant's answer

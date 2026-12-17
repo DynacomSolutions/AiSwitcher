@@ -6,6 +6,7 @@ import { computeAuraLayout } from "../../apps/web/src/features/voice/aura-layout
 import {
   isAgentActiveInRoom,
   isInterruptedTranscriptItem,
+  providerSupportsVoicePreview,
   selectActiveAuraAgents,
 } from "../../apps/web/src/features/voice/model";
 import {
@@ -211,6 +212,17 @@ describe("voice call-app flow and Direct/Group removal contract", () => {
     expect(modalSource).toContain("In room");
     expect(modalSource).toContain("onJoinAgent");
     expect(modalSource).toContain("onLeaveAgent");
+  });
+
+  test("VoiceCallModal hides voice preview controls for providers without server-side preview synthesis", () => {
+    expect(providerSupportsVoicePreview("claude")).toBe(false);
+    expect(providerSupportsVoicePreview("personaplex")).toBe(false);
+    expect(providerSupportsVoicePreview("grok")).toBe(true);
+    expect(providerSupportsVoicePreview("gemini")).toBe(true);
+    expect(providerSupportsVoicePreview("codex")).toBe(true);
+    expect(modalSource).toContain("providerSupportsVoicePreview(provider)");
+    expect(modalSource).toContain("{supportsPreview ? (() => {");
+    expect(modalSource).toContain("{supportsPreview ? (\n                        <button");
   });
 
   test("live captions include prominent provider icon and speaker badge with high-contrast text", () => {

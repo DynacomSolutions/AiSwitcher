@@ -18,6 +18,8 @@ export interface ProviderCredential {
   apiKey?: string;
   /** Grok Build: optional expiry timestamp of `apiKey` in ms since Unix epoch, checked against the clock on cached reads. */
   apiKeyExpiresAtMs?: number;
+  /** Granted OAuth scopes for this credential, when known (e.g. Claude `claudeAiOauth.scopes`). */
+  scopes?: readonly string[];
 }
 
 /** A client request adapted for the provider (Gemini: the same call, with the serving member's project in the body). */

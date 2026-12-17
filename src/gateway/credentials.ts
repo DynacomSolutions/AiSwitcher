@@ -389,6 +389,7 @@ async function readCredential(provider: GatewayProvider, id: Identity, registry?
         accessToken: grant.access_token,
         ...(accountId ? { accountId } : {}),
         ...(grant.expires_at !== undefined ? { expiresAtMs: grant.expires_at * 1000 } : {}),
+        ...(grant.scopes && grant.scopes.length > 0 ? { scopes: grant.scopes } : {}),
       };
     }
     case "zai": {
@@ -483,6 +484,23 @@ export class CredentialCache {
       const id = await this.resolve(GEMINI_PROVIDER, identity);
       const grant = await readGeminiGrant(id.name, geminiRoot(id));
       return grant ? (grant.route ?? "antigravity") : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Cheap read-only scope lookup for pool candidate prioritisation (never refreshes or hits the network). */
+  async scopesOf(provider: GatewayProvider, identity: string): Promise<readonly string[] | undefined> {
+    try {
+      const id = await this.resolve(provider, identity);
+      const key = `${provider}\u0000${id.name}`;
+      const signature = await mtimeSignature(provider, id, this.deps.claudeRegistryPath);
+      const cached = this.entries.get(key);
+      if (cached && signature !== undefined && cached.signature === signature) {
+        return cached.cred.scopes;
+      }
+      const cred = await readCredential(provider, id, this.deps.claudeRegistryPath, (this.deps.now ?? Date.now)());
+      return cred?.scopes;
     } catch {
       return undefined;
     }
