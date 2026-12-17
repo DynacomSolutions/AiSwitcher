@@ -850,7 +850,7 @@ describe("Claude voice websockets", () => {
     const token = { value: "" };
     const g = await boot(token, { name: "cvoice", provider: "claude", style: "anthropic" });
     for (const [label, path, wantPath, offered, expectUpstreamProto, expect101Proto] of [
-      ["webrtc with claude-client-secret", "/api/ws/voice/webrtc?session=abc", "/api/ws/voice/webrtc?session=abc", `claude-client-secret.${token.value}`, [], null],
+      ["webrtc with claude-client-secret", "/api/ws/voice/webrtc?session=abc", "/api/ws/voice/webrtc?session=abc", `claude-client-secret.${token.value}`, [], `claude-client-secret.${token.value}`],
       ["webrtc with extra protocol", "/api/ws/voice/webrtc", "/api/ws/voice/webrtc", `claude-client-secret.${token.value}, voice-v1`, ["voice-v1"], "voice-v1"],
       ["stt voice_stream with bare token", "/api/ws/speech_to_text/voice_stream?encoding=linear16", "/api/ws/speech_to_text/voice_stream?encoding=linear16", token.value, [], null],
     ] as const) {
@@ -1210,6 +1210,85 @@ describe("Claude voice websockets", () => {
     } finally {
       console.info = origInfo;
     }
+  });
+
+  test("echoes claude-client-secret.<token> for sole subprotocol browser WebSocket client without sending it upstream", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "cvoice-subproto", provider: "claude", style: "anthropic" });
+    const offered = `claude-client-secret.${token.value}`;
+    const ws = await new Promise<WebSocket>((resolve, reject) => {
+      const sock = new WebSocket(`ws://127.0.0.1:${g.port}/cvoice-subproto/api/ws/voice/webrtc`, [offered]);
+      sock.onopen = () => resolve(sock);
+      sock.onerror = () => reject(new Error("ws error"));
+    });
+    expect(ws.protocol).toBe(offered);
+    ws.close();
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.protocols).toEqual([]);
+    expect(JSON.stringify([...upgrades[0]!.headers.entries()])).not.toContain(token.value);
+    expect(JSON.stringify([...upgrades[0]!.headers.entries()])).not.toContain("claude-client-secret");
+  });
+
+  test("realtimeUpstreamHeaders strips browser sec-ch-ua* client-hint headers", async () => {
+    const { realtimeUpstreamHeaders } = await import("../../src/gateway/realtime-proxy.ts");
+    const { adapterFor } = await import("../../src/gateway/providers/index.ts");
+    const adapter = adapterFor("claude");
+    const incoming = new Headers({
+      "sec-ch-ua": '"Chromium";v="140", "Not=A?Brand";v="24"',
+      "sec-ch-ua-mobile": "?0",
+      "sec-ch-ua-platform": '"Linux"',
+      "sec-ch-ua-full-version-list": '"Chromium";v="140.0"',
+      "sec-fetch-mode": "websocket",
+      "anthropic-beta": "custom-beta-1",
+    });
+    const out = realtimeUpstreamHeaders(adapter, { identity: "id1", accessToken: MEMBER_LOGIN }, incoming);
+    expect(out["sec-ch-ua"]).toBeUndefined();
+    expect(out["sec-ch-ua-mobile"]).toBeUndefined();
+    expect(out["sec-ch-ua-platform"]).toBeUndefined();
+    expect(out["sec-ch-ua-full-version-list"]).toBeUndefined();
+    expect(out["sec-fetch-mode"]).toBeUndefined();
+    expect(out["anthropic-version"]).toBe("2023-06-01");
+    expect(out["x-app"]).toBe("cli");
+    expect(out["user-agent"]).toMatch(/^claude-cli\//);
+  });
+
+  test("probeClaude403Detail ignores 404 non-upgrade responses and only returns 403/401 details", async () => {
+    const { probeClaude403Detail } = await import("../../src/gateway/realtime-proxy.ts");
+    const url = "wss://api.anthropic.com/api/ws/voice/webrtc";
+    const headers = { authorization: `Bearer ${MEMBER_LOGIN}` };
+
+    const notFoundDetail = await probeClaude403Detail(
+      url,
+      headers,
+      (async () =>
+        new Response(JSON.stringify({ type: "error", error: { type: "not_found_error", message: "Not found" } }), {
+          status: 404,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    );
+    expect(notFoundDetail).toBeUndefined();
+
+    const forbiddenDetail = await probeClaude403Detail(
+      url,
+      headers,
+      (async () =>
+        new Response(JSON.stringify({ type: "error", error: { type: "permission_error", message: "missing user:voice scope" } }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    );
+    expect(forbiddenDetail).toContain("missing user:voice scope");
+
+    const unauthDetail = await probeClaude403Detail(
+      url,
+      headers,
+      (async () =>
+        new Response(JSON.stringify({ type: "error", error: { type: "authentication_error", message: "invalid bearer token" } }), {
+          status: 401,
+          headers: { "content-type": "application/json" },
+        })) as unknown as typeof fetch,
+    );
+    expect(unauthDetail).toContain("invalid bearer token");
   });
 });
 

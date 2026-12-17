@@ -87,13 +87,14 @@ function isCredentialSubprotocol(p: string): boolean {
   return SUBPROTOCOL_TOKEN_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
 }
 
-function personaplexClientSecretSubprotocol(req: Request): string | undefined {
+function clientSecretSubprotocol(req: Request, prefix: string): string | undefined {
   const raw = req.headers.get("sec-websocket-protocol");
   if (!raw) return undefined;
+  const lowerPrefix = prefix.endsWith(".") ? prefix.toLowerCase() : `${prefix.toLowerCase()}.`;
   for (const part of raw.split(",")) {
     const p = part.trim();
-    if (!p || !/^personaplex-client-secret\./i.test(p)) continue;
-    const candidate = p.replace(/^personaplex-client-secret\./i, "").trim();
+    if (!p || !p.toLowerCase().startsWith(lowerPrefix)) continue;
+    const candidate = p.slice(lowerPrefix.length).trim();
     if (parseToken(candidate) !== undefined) return p;
   }
   return undefined;
@@ -121,7 +122,7 @@ const CLAUDE_403_PROBE_TIMEOUT_MS = 3_000;
 export function realtimeUpstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers, targetUrl?: string): Record<string, string> {
   const headers = upstreamHeaders(adapter, cred, incoming, targetUrl);
   for (const name of [...headers.keys()]) {
-    if (name.startsWith("sec-websocket-") || name.startsWith("sec-fetch-")) headers.delete(name);
+    if (name.startsWith("sec-websocket-") || name.startsWith("sec-fetch-") || name.startsWith("sec-ch-")) headers.delete(name);
   }
   for (const h of ["accept-encoding", "origin", "referer", "host", "upgrade", "connection"]) headers.delete(h);
   if (adapter.provider === "claude") {
@@ -135,17 +136,23 @@ export function realtimeUpstreamHeaders(adapter: ProviderAdapter, cred: Provider
 
 /**
  * Best-effort HTTP diagnostic probe when a real Claude realtime WebSocket upgrade fails with 403.
- * Returns a sanitised body snippet (no tokens or query strings) or undefined on error/timeout.
+ * Returns a sanitised body snippet (no tokens or query strings) only when the probe itself returns
+ * 403 or 401; returns undefined for other statuses (e.g. a non-upgrade HTTP/2 404) or on error/timeout.
  */
-async function probeClaude403Detail(wsUrl: string, headers: Record<string, string>): Promise<string | undefined> {
+export async function probeClaude403Detail(
+  wsUrl: string,
+  headers: Record<string, string>,
+  fetchFn: typeof fetch = fetch,
+): Promise<string | undefined> {
   try {
     const httpUrl = wsUrl.replace(/^wss:/i, "https:").replace(/^ws:/i, "http:");
-    const res = await fetch(httpUrl, {
+    const res = await fetchFn(httpUrl, {
       method: "GET",
       headers,
       signal: AbortSignal.timeout(CLAUDE_403_PROBE_TIMEOUT_MS),
       redirect: "error",
     });
+    if (res.status !== 403 && res.status !== 401) return undefined;
     const text = (await res.text()).trim();
     return sanitiseHandshakeDetail(text || `HTTP ${res.status}`);
   } catch {
@@ -595,7 +602,12 @@ export async function prepareRealtime(
       }
       const negotiated = upstream.protocol
         ? (!isCredentialSubprotocol(upstream.protocol) ? upstream.protocol : undefined)
-        : (protocols[0] ?? (app.provider === "basalt" ? personaplexClientSecretSubprotocol(req) : undefined));
+        : (protocols[0] ??
+          (app.provider === "basalt"
+            ? clientSecretSubprotocol(req, "personaplex-client-secret")
+            : app.provider === "claude"
+              ? clientSecretSubprotocol(req, "claude-client-secret")
+              : undefined));
       return {
         kind: "upgrade",
         session: {
