@@ -835,7 +835,7 @@ describe("agy pinned tarball install", () => {
     const { deps } = fakeDeps({
       shimExists: async () => false,
       managedBinaryExists: async () => installed,
-      capture: async () => version(installed ? "1.5.25" : "0.0.1"),
+      capture: async () => version(installed ? "1.5.32" : "0.0.1"),
       installAgy: async () => {
         installs++;
         installed = true;
@@ -852,7 +852,7 @@ describe("agy pinned tarball install", () => {
     let installs = 0;
     const { deps, logs } = fakeDeps({
       shimExists: async () => false,
-      capture: async () => version("1.5.25"),
+      capture: async () => version("1.5.32"),
       installAgy: async () => {
         installs++;
         return { exitCode: 0, stdout: "", stderr: "" };
@@ -873,7 +873,7 @@ describe("agy pinned tarball install", () => {
     });
     const summary = await runUpgradeWithDeps(deps, [agy()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
     expect(summary.failed).toBe(1);
-    expect(reasons.join("\n")).toContain("reports 1.4.0 after installing 1.5.25");
+    expect(reasons.join("\n")).toContain("reports 1.4.0 after installing 1.5.32");
   });
 
   test("a checksum failure of the installer is a failed row with its reason", async () => {
@@ -882,7 +882,7 @@ describe("agy pinned tarball install", () => {
       shimExists: async () => false,
       managedBinaryExists: async () => false,
       installAgy: async () => {
-        throw new Error("agy 1.5.25 archive checksum mismatch");
+        throw new Error("agy 1.5.32 archive checksum mismatch");
       },
     });
     const summary = await runUpgradeWithDeps(deps, [agy()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
@@ -1137,7 +1137,7 @@ describe("zcode pinned deb install", () => {
     const { deps } = fakeDeps({
       shimExists: async () => false,
       managedBinaryExists: async () => installed,
-      capture: async () => version(installed ? "0.17.1" : "0.0.1"),
+      capture: async () => version(installed ? "0.18.4" : "0.0.1"),
       installZcode: async () => {
         installs++;
         installed = true;
@@ -1153,7 +1153,7 @@ describe("zcode pinned deb install", () => {
     let installs = 0;
     const { deps, logs } = fakeDeps({
       shimExists: async () => false,
-      capture: async () => version("0.17.1"),
+      capture: async () => version("0.18.4"),
       installZcode: async () => {
         installs++;
         return { exitCode: 0, stdout: "", stderr: "" };
@@ -1166,12 +1166,12 @@ describe("zcode pinned deb install", () => {
   });
 
   test("exit 0 with another version after the install is a failure, and so is a newer one (a pin is exact)", async () => {
-    for (const reported of ["0.16.0", "0.18.0"]) {
+    for (const reported of ["0.17.0", "0.19.0"]) {
       const reasons: string[] = [];
       const { deps, hooks } = fakeDeps({ shimExists: async () => false, managedBinaryExists: async () => false, capture: async () => version(reported) });
       const summary = await runUpgradeWithDeps(deps, [zcode()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
       expect(summary.failed).toBe(1);
-      expect(reasons.join("\n")).toContain(`reports ${reported} after installing the pin 0.17.1`);
+      expect(reasons.join("\n")).toContain(`reports ${reported} after installing the pin 0.18.4`);
     }
   });
 
@@ -1189,7 +1189,7 @@ describe("zcode pinned deb install", () => {
       shimExists: async () => false,
       managedBinaryExists: async () => false,
       resolve: () => "/elsewhere/zcode",
-      capture: async (command) => version(command.startsWith("/elsewhere") ? "0.9.0" : "0.17.1"),
+      capture: async (command) => version(command.startsWith("/elsewhere") ? "0.9.0" : "0.18.4"),
     });
     const summary = await runUpgradeWithDeps(deps, [zcode()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
     expect(summary.failed).toBe(1);
@@ -1197,7 +1197,7 @@ describe("zcode pinned deb install", () => {
   });
 
   test("a checksum failure, a missing Node or a wrong platform is a failed row with its reason", async () => {
-    for (const message of ["zcode 3.18.2 deb checksum mismatch", "zcode needs Node.js with node:sqlite", "no pinned zcode 3.18.2 build for plan9-mips"]) {
+    for (const message of ["zcode 4.2.1 deb checksum mismatch", "zcode needs Node.js with node:sqlite", "no pinned zcode 4.2.1 build for plan9-mips"]) {
       const reasons: string[] = [];
       const { deps, hooks } = fakeDeps({
         shimExists: async () => false,
@@ -1218,7 +1218,7 @@ describe("zcode-acp exact npm pin", () => {
   const version = (v: string) => ({ stdout: `${v}\n`, stderr: "", exitCode: 0, timedOut: false });
 
   test("the spec pins the exact version, never runs install scripts and has no native updater", () => {
-    expect(oneSpec("zcode-acp")).toMatchObject({ installer: "npm", npmPackage: "zcode-acp-server", pinnedNpmVersion: "0.88.1", ignoreScripts: true });
+    expect(oneSpec("zcode-acp")).toMatchObject({ installer: "npm", npmPackage: "zcode-acp-server", pinnedNpmVersion: "0.118.1", ignoreScripts: true });
     expect(oneSpec("zcode-acp").nativeUpdateArgs).toBeUndefined();
     expect(oneSpec("zcode-acp").allowedScriptPackages).toBeUndefined();
   });
@@ -1229,7 +1229,7 @@ describe("zcode-acp exact npm pin", () => {
     const { deps, spawns } = fakeDeps({
       shimExists: async () => false,
       managedBinaryExists: async () => installed,
-      managedNpmVersion: async () => (installed ? "0.88.1" : undefined),
+      managedNpmVersion: async () => (installed ? "0.118.1" : undefined),
       latestNpmVersion: async () => {
         lookups++;
         return "9.9.9";
@@ -1239,23 +1239,23 @@ describe("zcode-acp exact npm pin", () => {
         installed = true;
         return { exitCode: 0, stdout: "", stderr: "" };
       },
-      capture: async () => version("0.88.1"),
+      capture: async () => version("0.118.1"),
     });
     const summary = await runUpgradeWithDeps(deps, [acp()]);
     expect(summary).toMatchObject({ failed: 0, checked: 1 });
     expect(lookups).toBe(0);
     const args = spawns.at(-1)!.args;
-    expect(args).toContain("zcode-acp-server@0.88.1");
+    expect(args).toContain("zcode-acp-server@0.118.1");
     expect(args).toContain("--ignore-scripts");
     expect(args.join(" ")).not.toMatch(/allow-scripts|dangerously/);
   });
 
   test("a binary at the pin is left alone, and a newer one is reinstalled", async () => {
-    for (const [reported, installs] of [["0.88.1", 0], ["0.98.0", 1]] as const) {
+    for (const [reported, installs] of [["0.118.1", 0], ["0.128.0", 1]] as const) {
       let spawned = 0;
       const { deps } = fakeDeps({
         shimExists: async () => false,
-        managedNpmVersion: async () => "0.88.1",
+        managedNpmVersion: async () => "0.118.1",
         spawn: async () => {
           spawned++;
           return { exitCode: 0, stdout: "", stderr: "" };
@@ -1269,10 +1269,10 @@ describe("zcode-acp exact npm pin", () => {
 
   test("a binary that reports another version after the install is a failure", async () => {
     const reasons: string[] = [];
-    const { deps, hooks } = fakeDeps({ shimExists: async () => false, managedNpmVersion: async () => "0.88.1", capture: async () => version("0.98.0") });
+    const { deps, hooks } = fakeDeps({ shimExists: async () => false, managedNpmVersion: async () => "0.118.1", capture: async () => version("0.128.0") });
     const summary = await runUpgradeWithDeps(deps, [acp()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
     expect(summary.failed).toBe(1);
-    expect(reasons.join("\n")).toContain("reports 0.98.0 after installing the pin 0.88.1");
+    expect(reasons.join("\n")).toContain("reports 0.128.0 after installing the pin 0.118.1");
   });
 
   test("a failed npm install or a missing npm is a failure, never a fallback to latest", async () => {
