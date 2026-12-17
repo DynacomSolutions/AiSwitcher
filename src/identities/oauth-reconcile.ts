@@ -213,6 +213,9 @@ async function readNativeAnthropic(path: string): Promise<StoreCopy | undefined>
     if (!usableToken(auth.refreshToken)) return undefined;
     return { side: "native", path, grant: { access_token: auth.accessToken, refresh_token: auth.refreshToken, expires_at: 0 }, rawEntry: auth };
   }
+  const scopes = Array.isArray(auth.scopes)
+    ? auth.scopes.filter((s): s is string => typeof s === "string" && s.trim() !== "").map((s) => s.trim())
+    : undefined;
   return {
     side: "native",
     path,
@@ -220,6 +223,7 @@ async function readNativeAnthropic(path: string): Promise<StoreCopy | undefined>
       access_token: auth.accessToken,
       ...(usableToken(auth.refreshToken) ? { refresh_token: auth.refreshToken } : {}),
       ...(typeof auth.expiresAt === "number" ? { expires_at: secondsFromMs(auth.expiresAt) } : {}),
+      ...(scopes && scopes.length > 0 ? { scopes } : {}),
     },
     rawEntry: auth,
   };

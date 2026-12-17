@@ -62,6 +62,28 @@ describe("CredentialCache", () => {
     expect((await c.get("claude", "id1")).expiresAtMs).toBe(1893456000000);
   });
 
+  test("populates claude scopes from claudeAiOauth.scopes and exposes scopesOf without refreshing", async () => {
+    await writeFile(
+      claudeFile(),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "SYNTHETIC_FIXTURE-claude-voice-access",
+          refreshToken: "SYNTHETIC_FIXTURE-claude-refresh-0001",
+          expiresAt: 1893456000000,
+          scopes: ["user:inference", "user:profile", "user:voice"],
+        },
+      }),
+    );
+    let refreshCalls = 0;
+    const c = makeCache(async () => {
+      refreshCalls += 1;
+      return refreshed();
+    });
+    expect(await c.scopesOf("claude", "id1")).toEqual(["user:inference", "user:profile", "user:voice"]);
+    expect((await c.get("claude", "id1")).scopes).toEqual(["user:inference", "user:profile", "user:voice"]);
+    expect(refreshCalls).toBe(0);
+  });
+
   test("cache reloads after mtime change", async () => {
     await writeClaude("SYNTHETIC_FIXTURE-claude-access-0001", 1_800_000_000);
     const c = makeCache();

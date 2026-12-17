@@ -958,6 +958,82 @@ describe("Claude voice websockets", () => {
     expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${secondMemberToken}`);
   });
 
+  test("prioritises Claude pool members with user:voice scope ahead of 6+ members lacking it on /api/ws/voice/webrtc", async () => {
+    const dialedTokens: string[] = [];
+    const voiceMemberToken = ["claude", "voice", "m7", "SYNTHETIC_FIXTURE"].join("-");
+    const tokenFor = (identity: string) =>
+      identity === "m7" ? voiceMemberToken : ["claude", "novoice", identity, "SYNTHETIC_FIXTURE"].join("-");
+
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const auth = req.headers.get("authorization") ?? "";
+        dialedTokens.push(auth);
+        if (auth !== `Bearer ${voiceMemberToken}`) {
+          return new Response("missing user:voice scope", { status: 403 });
+        }
+        upgrades.push({ path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+
+    const token = { value: "" };
+    const g = await boot(
+      token,
+      { name: "cvoice-scope", provider: "claude", style: "anthropic", target: { kind: "pool" } },
+      {
+        poolMembers: async () => ["m1", "m2", "m3", "m4", "m5", "m6", "m7"],
+        creds: {
+          get: async (_p: string, identity: string) => ({
+            identity,
+            accessToken: tokenFor(identity),
+            scopes: identity === "m7" ? ["user:inference", "user:profile", "user:voice"] : ["user:inference", "user:profile"],
+          }),
+          refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: tokenFor(identity) }),
+        } as unknown as GatewayHooks["creds"],
+      },
+    );
+
+    const ws = await open(`ws://127.0.0.1:${g.port}/cvoice-scope/api/ws/voice/webrtc`, {
+      authorization: `Bearer ${token.value}`,
+    });
+    ws.close();
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${voiceMemberToken}`);
+    expect(dialedTokens).toEqual([`Bearer ${voiceMemberToken}`]);
+  });
+
+  test("preserves existing pool order on /api/ws/voice/webrtc when no Claude member reports user:voice", async () => {
+    const firstToken = ["claude", "unknown", "m1", "SYNTHETIC_FIXTURE"].join("-");
+    const secondToken = ["claude", "unknown", "m2", "SYNTHETIC_FIXTURE"].join("-");
+
+    const token = { value: "" };
+    const g = await boot(
+      token,
+      { name: "cvoice-noscope", provider: "claude", style: "anthropic", target: { kind: "pool" } },
+      {
+        poolMembers: async () => ["m1", "m2"],
+        creds: {
+          get: async (_p: string, identity: string) => ({
+            identity,
+            accessToken: identity === "m1" ? firstToken : secondToken,
+          }),
+          refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: firstToken }),
+        } as unknown as GatewayHooks["creds"],
+      },
+    );
+
+    const ws = await open(`ws://127.0.0.1:${g.port}/cvoice-noscope/api/ws/voice/webrtc`, {
+      authorization: `Bearer ${token.value}`,
+    });
+    ws.close();
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${firstToken}`);
+  });
+
   test("passively meters Claude message_sse usage (including 1h cache write) without logging transcripts", async () => {
     const secretTranscript = "CONFIDENTIAL_VOICE_TRANSCRIPT_DO_NOT_LOG";
     chatgpt.stop(true);

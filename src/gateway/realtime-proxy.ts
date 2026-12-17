@@ -22,6 +22,7 @@ import { collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./rou
 import { clientFamily, sessionKeyFromHeaders } from "./session-key.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
 import { GatewayCredentialError } from "./credentials.ts";
+import { CLAUDE_VOICE_SCOPE } from "../identities/oauth-refresh.ts";
 import { redactText } from "./upstream-error.ts";
 import { estimateCostWarn } from "./usage.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
@@ -443,7 +444,33 @@ export async function prepareRealtime(
   const timeoutMs = opts.timeoutMs ?? REALTIME_CONNECT_TIMEOUT_MS;
   const protocols = offeredProtocols(req);
   const upstreamUrl = target + url.search;
-  const candidates = members.slice(0, MAX_REALTIME_FAILOVER_MEMBERS);
+  const prefetchedCreds = new Map<string, ProviderCredential>();
+  let orderedMembers = members;
+  if (app.provider === "claude" && route === "claude:voice" && members.length > 1) {
+    const scopeChecks = await Promise.all(
+      members.map(async (member) => {
+        let scopes: readonly string[] | undefined;
+        if (typeof deps.creds.scopesOf === "function") {
+          scopes = await deps.creds.scopesOf(app.provider, member).catch(() => undefined);
+        } else {
+          const cred = await deps.creds.get(app.provider, member).catch(() => undefined);
+          if (cred) prefetchedCreds.set(member, cred);
+          scopes = cred?.scopes;
+        }
+        return { member, hasVoiceScope: scopes?.includes(CLAUDE_VOICE_SCOPE) === true };
+      }),
+    );
+    const withVoiceScope: string[] = [];
+    const withoutVoiceScope: string[] = [];
+    for (const entry of scopeChecks) {
+      if (entry.hasVoiceScope) withVoiceScope.push(entry.member);
+      else withoutVoiceScope.push(entry.member);
+    }
+    if (withVoiceScope.length > 0) {
+      orderedMembers = [...withVoiceScope, ...withoutVoiceScope];
+    }
+  }
+  const candidates = orderedMembers.slice(0, MAX_REALTIME_FAILOVER_MEMBERS);
   const queryModel = url.searchParams.get("model")?.trim() || undefined;
   const sessionKey = sessionKeyFromHeaders(req.headers);
   const client = clientFamily(req.headers.get("user-agent"));
@@ -461,21 +488,26 @@ export async function prepareRealtime(
     if (app.provider === "basalt") {
       cred = { identity: member, accessToken: "" };
     } else {
-      try {
-        cred = await deps.creds.get(app.provider, member);
-      } catch (err) {
-        lastErr = err;
-        if (!(err instanceof GatewayCredentialError)) allCredErrors = false;
-        log(JSON.stringify({
-          event: "realtime_handshake_failed",
-          app: app.name,
-          provider: app.provider,
-          identity: member,
-          reason: err instanceof GatewayCredentialError ? `credential:${err.code}` : "credential_error",
-          action: hasNext ? "failover" : "abort",
-        }));
-        if (hasNext) continue;
-        break;
+      const prefetched = prefetchedCreds.get(member);
+      if (prefetched) {
+        cred = prefetched;
+      } else {
+        try {
+          cred = await deps.creds.get(app.provider, member);
+        } catch (err) {
+          lastErr = err;
+          if (!(err instanceof GatewayCredentialError)) allCredErrors = false;
+          log(JSON.stringify({
+            event: "realtime_handshake_failed",
+            app: app.name,
+            provider: app.provider,
+            identity: member,
+            reason: err instanceof GatewayCredentialError ? `credential:${err.code}` : "credential_error",
+            action: hasNext ? "failover" : "abort",
+          }));
+          if (hasNext) continue;
+          break;
+        }
       }
     }
     const dial = async (c: ProviderCredential): Promise<WebSocket> => {
