@@ -1818,7 +1818,6 @@ export class VoiceRoomEngine {
         provider: agent.provider,
         model: agent.model,
         voice: normalizeVoiceForProvider(agent.provider, agent.voice),
-        app: agent.app,
       });
       if (session.closed || session.connectGen !== gen) return;
 
@@ -5220,7 +5219,6 @@ export class VoiceRoomEngine {
             provider: session.agent.provider,
             model: session.agent.model,
             voice: normalizeVoiceForProvider(session.agent.provider, session.agent.voice),
-            app: session.agent.app,
           });
           if (session.closed || reconnectGen !== session.connectGen) return;
           await this.syncCheckpointFromServer();

@@ -351,7 +351,7 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
   }
   const voice = validateIdentifier(input.voice, "voice");
 
-  const app = optionalIdentifier(input.app, "app");
+  // Voice agents always use the provider's dedicated AIS Voice gateway app; never persist custom app overrides.
   const paletteId =
     optionalIdentifier(input.paletteId, "paletteId") ?? defaultPaletteForVoiceProvider(provider);
   const customPrompt = normalizePrompt(input.customPrompt, "customPrompt");
@@ -381,7 +381,6 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
     provider,
     model,
     voice,
-    ...(app ? { app } : {}),
     paletteId,
     customPrompt,
     systemPrompt,
@@ -494,7 +493,6 @@ function rowToRecord(row: PgVoiceAgentRow): VoiceAgentRecord {
     provider,
     model: String(row.model),
     voice: String(row.voice),
-    ...(row.app ? { app: String(row.app) } : {}),
     paletteId: row.palette_id?.trim() || defaultPaletteForVoiceProvider(provider),
     customPrompt: typeof row.custom_prompt === "string" ? row.custom_prompt : "",
     systemPrompt: typeof row.system_prompt === "string" ? row.system_prompt : "",
@@ -902,7 +900,6 @@ export class FileVoiceAgentsStore implements VoiceAgentsStore {
           provider: rec.provider as VoiceAgentProviderId,
           model: typeof rec.model === "string" ? rec.model : "",
           voice: typeof rec.voice === "string" ? rec.voice : "",
-          app: typeof rec.app === "string" ? rec.app : undefined,
           paletteId: typeof rec.paletteId === "string" ? rec.paletteId : undefined,
           customPrompt: typeof rec.customPrompt === "string" ? rec.customPrompt : "",
           systemPrompt: typeof rec.systemPrompt === "string" ? rec.systemPrompt : "",

@@ -722,6 +722,35 @@ test("HA Console admits voice read and write routes", async () => {
   // Admitted by HA router; reaches the voice handler which reports 503 when unconfigured
   expect(sessionRes.status).toBe(503);
   expect(await sessionRes.json()).toEqual({ error: "gateway admin or proxy URL is not configured for voice sessions" });
+
+  // When gateway is configured in HA mode, /api/voice/config only exposes dedicated ais-voice-<provider> apps.
+  const configuredServer = app({
+    ha: shared,
+    voice: {
+      adminConfig: async () => ({ url: "https://admin.example.com", token: "admin-SYNTHETIC_FIXTURE" }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      t3Config: async () => undefined,
+      fetch: (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://admin.example.com/apps") {
+          return Response.json({
+            apps: [
+              { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+              { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+              { name: "t3-claude-solo", provider: "claude", target: { kind: "pin", identity: "solo" }, state: "active" },
+            ],
+          });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch,
+    },
+  });
+  const haCfg = (await getJson(configuredServer, "/api/voice/config")) as {
+    apps: Array<{ name: string; provider: string; target?: unknown; state?: string }>;
+  };
+  expect(haCfg.apps).toEqual([
+    { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
+  ]);
 });
 
 test("HA Console admits /api/voice/agents CRUD routes and fails closed with 503 without Postgres URL", async () => {

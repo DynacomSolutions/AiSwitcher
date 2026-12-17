@@ -243,7 +243,7 @@ describe("PostgresVoiceAgentsStore", () => {
     expect(created.id).toBe("agent-grok-custom");
     expect(created.customPrompt).toBe("Speak concisely and challenge assumptions.");
     expect(created.systemPrompt).toBe("Always check edge cases.");
-    expect(created.app).toBe("agents-grok");
+    expect(created.app).toBeUndefined();
     expect(created.color).toBe("#f97316");
     expect(created.t3EnvironmentId).toBe("env-primary");
     expect(created.t3ThreadId).toBe("thread-123");
@@ -427,10 +427,10 @@ describe("HA fail-closed guard, pooler options, and validation boundaries", () =
       normalizeVoiceAgentInput({ ...base, provider: "anthropic" as VoiceAgentInput["provider"] }),
     ).toThrow(HttpError);
 
+    // Legacy/custom app overrides are ignored and cleared
+    expect(normalizeVoiceAgentInput({ ...base, app: "agents-grok" }).app).toBeUndefined();
+    expect(normalizeVoiceAgentInput({ ...base, app: 123 as unknown as string }).app).toBeUndefined();
     // Non-string / non-number optional fields rejected
-    expect(() =>
-      normalizeVoiceAgentInput({ ...base, app: 123 as unknown as string }),
-    ).toThrow(HttpError);
     expect(() =>
       normalizeVoiceAgentInput({ ...base, sortOrder: "first" as unknown as number }),
     ).toThrow(HttpError);

@@ -49,7 +49,7 @@ export interface VoiceCallModalProps {
   inCallAgentIds: readonly string[];
   providers: readonly VoiceProviderSpec[];
   codexVoices: readonly string[];
-  apps: readonly VoiceAppSummary[];
+  apps?: readonly VoiceAppSummary[];
   /** Called when the user saves a newly created agent inside the modal. */
   onSaveNewAgent: (agent: VoiceAgentSlot) => Promise<VoiceAgentSlot> | VoiceAgentSlot;
   /** Optional handler to update an existing saved agent. */
@@ -71,7 +71,6 @@ function VoiceCallModalBody({
   inCallAgentIds,
   providers,
   codexVoices,
-  apps,
   onSaveNewAgent,
   onUpdateAgent,
   onDeleteAgent,
@@ -104,11 +103,9 @@ function VoiceCallModalBody({
       ? Array.from(new Set([...(spec?.voices ?? []), ...validCodexVoices]))
       : spec?.voices ?? [];
   const modelsForProvider = spec?.models ?? [];
-  const appsForProvider = apps.filter((a) => a.provider === provider && a.state === "active");
 
   const [model, setModel] = useState<string>(spec?.defaultModel ?? "");
   const [voice, setVoice] = useState<string>(voicesForProvider[0] ?? spec?.defaultVoice ?? "");
-  const [app, setApp] = useState<string>("");
   const [name, setName] = useState<string>("");
   const [customPrompt, setCustomPrompt] = useState<string>("");
   const [team, setTeam] = useState<string>("");
@@ -163,7 +160,6 @@ function VoiceCallModalBody({
   const effectiveVoice = voicesForProvider.includes(voice)
     ? voice
     : normalizeVoiceForProvider(provider, voice, providers);
-  const effectiveApp = appsForProvider.some((a) => a.name === app) ? app : "";
 
   const handleTogglePreview = useCallback(
     async (targetProvider: VoiceProviderId, targetVoice: string) => {
@@ -185,7 +181,6 @@ function VoiceCallModalBody({
         const handle = startCodexWebRtcPreview({
           voice: targetVoice,
           model: targetProvider === provider ? effectiveModel : targetSpec?.defaultModel,
-          app: targetProvider === provider && effectiveApp ? effectiveApp : undefined,
           exchangeOffer: api.exchangeVoiceCodexOffer,
           onPlaying: () => {
             if (previewSeqRef.current !== seq) return;
@@ -217,7 +212,6 @@ function VoiceCallModalBody({
           {
             provider: targetProvider,
             voice: targetVoice,
-            identity: targetProvider === provider && effectiveApp ? effectiveApp : undefined,
           },
           controller.signal,
         );
@@ -248,7 +242,7 @@ function VoiceCallModalBody({
         setPreviewError(detail);
       }
     },
-    [effectiveApp, effectiveModel, previewKey, previewStatus, provider, providers, stopPreview],
+    [effectiveModel, previewKey, previewStatus, provider, providers, stopPreview],
   );
 
   const pendingJoinSet = new Set(pendingJoinIds);
@@ -319,7 +313,6 @@ function VoiceCallModalBody({
           : nextSpec.voices;
       setVoice(nextVoices[0] ?? nextSpec.defaultVoice);
     }
-    setApp("");
     setPaletteId(pickNextPalette(agents, next));
   };
 
@@ -335,7 +328,6 @@ function VoiceCallModalBody({
           : nextSpec.voices;
       setVoice(nextVoices[0] ?? nextSpec.defaultVoice);
     }
-    setApp("");
     setName("");
     setCustomPrompt("");
     setTeam("");
@@ -355,7 +347,6 @@ function VoiceCallModalBody({
     setProvider(agent.provider);
     setModel(agent.model);
     setVoice(normalizeVoiceForProvider(agent.provider, agent.voice, providers));
-    setApp(agent.app ?? "");
     setName(agent.name);
     setCustomPrompt(agent.customPrompt ?? "");
     setTeam(agent.team ?? "");
@@ -411,7 +402,7 @@ function VoiceCallModalBody({
       provider: lockedProvider,
       model: effectiveModel,
       voice: effectiveVoice,
-      ...(effectiveApp ? { app: effectiveApp } : { app: undefined }),
+      app: undefined,
       paletteId,
       customPrompt: customPrompt.trim(),
       team: trimmedTeam || undefined,
@@ -880,27 +871,6 @@ function VoiceCallModalBody({
               ) : null}
             </div>
 
-            {appsForProvider.length > 0 ? (
-              <div className="space-y-1.5">
-                <Label htmlFor="call-new-app" className="text-xs text-zinc-300">
-                  Gateway app (optional)
-                </Label>
-                <select
-                  id="call-new-app"
-                  value={effectiveApp}
-                  onChange={(e) => setApp(e.target.value)}
-                  className="h-9 w-full rounded-md border border-white/15 bg-zinc-950 px-3 text-sm text-zinc-100 outline-none focus:border-white/35"
-                >
-                  <option value="">Auto (default pool app)</option>
-                  {appsForProvider.map((a) => (
-                    <option key={a.name} value={a.name}>
-                      {a.name} ({a.target.kind === "pin" ? a.target.identity : "pool"})
-                    </option>
-                  ))}
-                </select>
-              </div>
-            ) : null}
-
             <div className="space-y-1.5">
               <Label htmlFor="call-new-name" className="text-xs text-zinc-300">
                 Display name
@@ -1173,7 +1143,6 @@ export function VoiceCallModal(props: VoiceCallModalProps) {
           inCallAgentIds={props.inCallAgentIds}
           providers={props.providers}
           codexVoices={props.codexVoices}
-          apps={props.apps}
           onSaveNewAgent={props.onSaveNewAgent}
           onUpdateAgent={props.onUpdateAgent}
           onDeleteAgent={props.onDeleteAgent}

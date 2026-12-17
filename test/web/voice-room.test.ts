@@ -2922,4 +2922,68 @@ describe("VoiceRoomEngine", () => {
 
     engine.disconnectAll();
   });
+
+  test("VoiceRoomEngine omits legacy agent.app when calling createVoiceSession and VoiceCallModal removes the gateway app picker", async () => {
+    installFakeBrowser();
+    const VoiceRoomEngine = await loadVoiceRoomEngineCtor();
+    const createSessionCalls: Array<Record<string, unknown>> = [];
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => undefined,
+        onError: () => undefined,
+        onUserTranscript: () => undefined,
+        onAssistantTranscript: () => undefined,
+        onToolSendToThread: async () => ({ ok: true, detail: "Sent" }),
+        onAnalysersReady: () => undefined,
+      },
+      {
+        createVoiceSession: async (body) => {
+          createSessionCalls.push(body as unknown as Record<string, unknown>);
+          return {
+            session: {
+              provider: body.provider,
+              transport: "websocket" as const,
+              model: body.model ?? "grok-voice-realtime",
+              voice: body.voice ?? "Eve",
+              app: "ais-voice-grok",
+              url: "wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime",
+              token: "tok-SYNTHETIC_FIXTURE",
+              expiresIn: 60,
+            },
+          };
+        },
+        exchangeVoiceCodexOffer: async () => ({ sdp: "v=0", app: "ais-voice-codex", model: "gpt-realtime-1.5", voice: "alloy" }),
+      },
+    );
+
+    const legacyAgent: VoiceAgentSlot = {
+      ...makeAgent("agent-grok-legacy", "Legacy Grok", "grok"),
+      app: "agents-grok",
+    };
+
+    await engine.joinAgent({
+      agent: legacyAgent,
+      instructions: "Test",
+      micMode: "open",
+      muted: true,
+      roomMode: "round-table",
+    });
+
+    expect(createSessionCalls).toHaveLength(1);
+    expect(createSessionCalls[0]).toEqual({
+      provider: "grok",
+      model: legacyAgent.model,
+      voice: legacyAgent.voice,
+    });
+    expect("app" in createSessionCalls[0]!).toBe(false);
+    expect(FakeWebSocket.instances.length).toBeGreaterThanOrEqual(1);
+
+    const modalSource = await Bun.file(
+      new URL("../../apps/web/src/features/voice/VoiceCallModal.tsx", import.meta.url),
+    ).text();
+    expect(modalSource).not.toContain("Gateway app (optional)");
+    expect(modalSource).not.toContain("call-new-app");
+
+    engine.disconnectAll();
+  });
 });
