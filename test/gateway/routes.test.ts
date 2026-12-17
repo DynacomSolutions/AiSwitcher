@@ -1992,6 +1992,15 @@ describe("grok voice stack and client_secrets security fix", () => {
     expect(realtimeSocketUrl("grok", "/xai/v1/chat/completions")).toBeUndefined();
   });
 
+  test("realtimeSocketUrl supports claude voice webrtc and speech_to_text voice_stream paths", () => {
+    expect(realtimeSocketUrl("claude", "/api/ws/voice/webrtc")).toBe("wss://api.anthropic.com/api/ws/voice/webrtc");
+    expect(realtimeSocketUrl("claude", "/api/ws/voice/webrtc/")).toBe("wss://api.anthropic.com/api/ws/voice/webrtc");
+    expect(realtimeSocketUrl("claude", "/api/ws/speech_to_text/voice_stream")).toBe("wss://api.anthropic.com/api/ws/speech_to_text/voice_stream");
+    expect(realtimeSocketUrl("claude", "/v1/messages")).toBeUndefined();
+    expect(realtimeSocketUrl("claude", "/api/ws/other")).toBeUndefined();
+    expect(realtimeSocketUrl("claude", "/api/oauth/token")).toBeUndefined();
+  });
+
   test("POST /xai/v1/stt forwards multipart audio to api.x.ai and bypasses model allowlist", async () => {
     await addApp("gv", "grok", "openai", { models: ["grok-only-chat"] });
     reply = () => Response.json({ text: "hello world" });

@@ -114,6 +114,8 @@ export const OPENAI_CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token";
  * platform.claude.com — the installed binary uses the platform host). */
 export const ANTHROPIC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // gitleaks:allow
 export const ANTHROPIC_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
+/** Scope required for Claude two-way voice calls (`/api/ws/voice/webrtc`). */
+export const CLAUDE_VOICE_SCOPE = "user:voice";
 
 export const REFRESH_TIMEOUT_MS = 15_000;
 
@@ -165,6 +167,7 @@ interface TokenResponseWire {
   access_token?: string;
   refresh_token?: string;
   expires_in?: number;
+  scope?: string;
   /** RFC 6749 string code, or the object shape `{ code, message }` some endpoints (Codex) send. */
   error?: string | { code?: string; message?: string };
 }
@@ -228,7 +231,9 @@ export async function postRefreshTokenGrant(
     const code = oauthErrorCode(parsed);
     // Unchanged for the RFC string shape. The object shape ({ error: { code } }) marks revoked only for the dead codes, so AIS's own refresher keeps its old behaviour for invalid_client.
     const legacyCode = typeof parsed.error === "string" ? parsed.error : undefined;
-    const revoked = response.status === 400 || response.status === 401 || legacyCode === "invalid_grant" || legacyCode === "invalid_client" || (code !== undefined && DEAD_REFRESH_CODES.has(code));
+    const revoked =
+      code !== "invalid_scope" &&
+      (response.status === 400 || response.status === 401 || legacyCode === "invalid_grant" || legacyCode === "invalid_client" || (code !== undefined && DEAD_REFRESH_CODES.has(code)));
     // A 5xx (an origin error, or an edge in front of it such as 502, 504 or 520-524) may come after the origin rotated the token.
     const serverSide = response.status >= 500;
     throw new OAuthRefreshError(
@@ -293,6 +298,10 @@ export function grantFromTokenResponse(
 ): OAuthGrant {
   // A success answer without an access token may still carry a rotated refresh token that is lost: unknown outcome.
   if (!response.access_token) throw new OAuthRefreshError("token refresh returned no access_token", false, undefined, undefined, true, undefined, "bad-answer");
+  const scopes =
+    typeof response.scope === "string"
+      ? response.scope.split(/\s+/).map((s) => s.trim()).filter(Boolean)
+      : undefined;
   return {
     access_token: response.access_token,
     refresh_token: response.refresh_token ?? previous.refresh_token,
@@ -302,6 +311,7 @@ export function grantFromTokenResponse(
         ? { expires_at: jwtExpSeconds(response.access_token) }
         : {}),
     minted_at: nowSeconds,
+    ...(scopes && scopes.length > 0 ? { scopes } : {}),
   };
 }
 
@@ -643,7 +653,14 @@ async function freshestWithPools(
     const copy = await readProviderGrantCopy(tool as NativeReconcilableTool, dir);
     if (copy && (!best || recency(copy.grant) > recency(best.grant))) best = copy;
   }
-  return best ? { grant: best.grant, source: `${tool} store:${best.path}` } : undefined;
+  return best
+    ? {
+        grant: best.grant,
+        ...(best.entryKey !== undefined ? { entryKey: best.entryKey } : {}),
+        ...(best.rawEntry !== undefined ? { rawEntry: best.rawEntry } : {}),
+        source: `${tool} store:${best.path}`,
+      }
+    : undefined;
 }
 
 /** Makes the member's own store and every pool store hold the same (freshest)
@@ -1063,6 +1080,14 @@ function tokenDigest(token: string): string {
   return createHash("sha256").update(token).digest("hex");
 }
 
+function claudeExistingScopes(rawEntry: Record<string, unknown> | undefined): string[] | undefined {
+  if (!rawEntry || !Array.isArray(rawEntry.scopes)) return undefined;
+  const scopes = rawEntry.scopes
+    .filter((s): s is string => typeof s === "string" && s.trim() !== "")
+    .map((s) => s.trim());
+  return scopes.length > 0 ? scopes : undefined;
+}
+
 async function refreshGrantUnlocked(
   tool: RefreshableTool,
   identity: Identity,
@@ -1159,11 +1184,35 @@ async function refreshGrantUnlocked(
       );
       grant = grantFromTokenResponse(freshest.grant, response, nowSeconds());
     } else if (tool === "claude") {
-      const response = await postRefreshTokenGrant(
-        ANTHROPIC_TOKEN_URL,
-        { client_id: ANTHROPIC_CLIENT_ID, grant_type: "refresh_token", refresh_token: freshest.grant.refresh_token },
-        { fetchImpl: options.fetchImpl },
-      );
+      const existingScopes = claudeExistingScopes(freshest.rawEntry);
+      const wantsVoiceExpansion = existingScopes !== undefined && !existingScopes.includes(CLAUDE_VOICE_SCOPE);
+      let response: TokenResponseWire;
+      if (wantsVoiceExpansion) {
+        const expandedScope = [...existingScopes, CLAUDE_VOICE_SCOPE].join(" ");
+        try {
+          response = await postRefreshTokenGrant(
+            ANTHROPIC_TOKEN_URL,
+            { client_id: ANTHROPIC_CLIENT_ID, grant_type: "refresh_token", refresh_token: freshest.grant.refresh_token, scope: expandedScope },
+            { fetchImpl: options.fetchImpl },
+          );
+        } catch (err) {
+          if (err instanceof OAuthRefreshError && !err.revoked && err.httpStatus === 400 && err.oauthCode === "invalid_scope") {
+            response = await postRefreshTokenGrant(
+              ANTHROPIC_TOKEN_URL,
+              { client_id: ANTHROPIC_CLIENT_ID, grant_type: "refresh_token", refresh_token: freshest.grant.refresh_token },
+              { fetchImpl: options.fetchImpl },
+            );
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        response = await postRefreshTokenGrant(
+          ANTHROPIC_TOKEN_URL,
+          { client_id: ANTHROPIC_CLIENT_ID, grant_type: "refresh_token", refresh_token: freshest.grant.refresh_token },
+          { fetchImpl: options.fetchImpl },
+        );
+      }
       grant = grantFromTokenResponse(freshest.grant, response, nowSeconds());
     } else {
       const rawEntry = freshest.rawEntry;

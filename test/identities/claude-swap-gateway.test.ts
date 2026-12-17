@@ -94,7 +94,7 @@ describe("swap into a gateway-routed pool", () => {
     expect(r.to).toBe("b");
     const file = join(poolDir(), ".credentials.json");
     expect(await read(file)).toEqual({
-      claudeAiOauth: { accessToken: GW, refreshToken: null, expiresAt: 4_102_444_800_000, scopes: ["user:inference", "user:profile"], subscriptionType: "max" },
+      claudeAiOauth: { accessToken: GW, refreshToken: null, expiresAt: 4_102_444_800_000, scopes: ["user:inference", "user:profile", "user:voice"], subscriptionType: "max" },
     });
     expect((await stat(file)).mode & 0o777).toBe(0o600);
     // member stores are untouched
@@ -132,7 +132,7 @@ describe("swap into a gateway-routed pool", () => {
   test("with the usage proxy, the written entry keeps user:profile (limits stay visible)", async () => {
     await routeWithUsageProxy();
     await performSwap({ registryPath: registry, ledgerPath: ledger, pool: "pool", target: "b", reason: "manual" });
-    expect((await read(join(poolDir(), ".credentials.json"))).claudeAiOauth.scopes).toEqual(["user:inference", "user:profile"]);
+    expect((await read(join(poolDir(), ".credentials.json"))).claudeAiOauth.scopes).toEqual(["user:inference", "user:profile", "user:voice"]);
   });
 
   test("with the usage proxy, an entry that lost user:profile is repaired, not kept", async () => {
@@ -140,7 +140,7 @@ describe("swap into a gateway-routed pool", () => {
     await performSwap({ registryPath: registry, ledgerPath: ledger, pool: "pool", target: "b", reason: "manual" });
     await writeFile(join(poolDir(), ".credentials.json"), gatewayEntryText(GW));
     await performSwap({ registryPath: registry, ledgerPath: ledger, pool: "pool", target: "a", reason: "manual" });
-    expect((await read(join(poolDir(), ".credentials.json"))).claudeAiOauth.scopes).toEqual(["user:inference", "user:profile"]);
+    expect((await read(join(poolDir(), ".credentials.json"))).claudeAiOauth.scopes).toEqual(["user:inference", "user:profile", "user:voice"]);
   });
 
   test("no gateway token in ~/.secrets: the swap refuses and leaves the pool alone", async () => {

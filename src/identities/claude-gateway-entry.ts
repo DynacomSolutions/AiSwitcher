@@ -19,7 +19,7 @@ export const GATEWAY_CLAUDE_APP = "agents-claude";
 export const GATEWAY_TOKEN_PREFIX = "aisg_";
 /** 2100-01-01T00:00:00Z in ms: Claude Code never tries to refresh the entry. */
 export const GATEWAY_ENTRY_EXPIRES_AT_MS = 4_102_444_800_000;
-export const GATEWAY_ENTRY_SCOPES = ["user:inference", "user:profile"];
+export const GATEWAY_ENTRY_SCOPES = ["user:inference", "user:profile", "user:voice"];
 
 export const isGatewayAccessToken = (token: unknown): boolean => typeof token === "string" && token.startsWith(GATEWAY_TOKEN_PREFIX);
 

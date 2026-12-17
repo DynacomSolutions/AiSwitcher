@@ -529,6 +529,95 @@ describe("refreshIdentityOAuthGrant: anthropic", () => {
     const pi = await readJson<Record<string, { refresh: string }>>(PI_AUTH());
     expect(pi.anthropic!.refresh).toBe("rt-new-1");
   });
+
+  test("requests user:voice scope expansion when missing and saves returned scopes", async () => {
+    await json(CLAUDE_FILE(), {
+      claudeAiOauth: {
+        accessToken: "at-syn-cla",
+        refreshToken: "rt-old-1",
+        expiresAt: (NOW - 3600) * 1000,
+        scopes: ["user:inference", "user:profile"],
+        subscriptionType: "max",
+      },
+    });
+    const { calls, fetchImpl } = stubFetch([
+      tokenResponse({ refresh_token: "rt-v-1", scope: "user:inference user:profile user:voice" }),
+    ]);
+    const result = await refreshIdentityOAuthGrant("claude", identityIn(dirs.claude), { force: true, fetchImpl, now: () => NOW * 1000 });
+    expect(result.outcome).toBe("refreshed");
+    expect(calls).toHaveLength(1);
+    const body = new URLSearchParams(String(calls[0]!.init.body));
+    expect(body.get("scope")).toBe("user:inference user:profile user:voice");
+
+    const native = await readJson<{ claudeAiOauth: Record<string, unknown> }>(CLAUDE_FILE());
+    expect(native.claudeAiOauth.refreshToken).toBe("rt-v-1");
+    expect(native.claudeAiOauth.scopes).toEqual(["user:inference", "user:profile", "user:voice"]);
+  });
+
+  test("falls back cleanly to unscoped refresh when scope expansion fails with 400 invalid_scope", async () => {
+    await json(CLAUDE_FILE(), {
+      claudeAiOauth: {
+        accessToken: "at-syn-cla",
+        refreshToken: "rt-old-1",
+        expiresAt: (NOW - 3600) * 1000,
+        scopes: ["user:inference", "user:profile"],
+        subscriptionType: "max",
+      },
+    });
+    const { calls, fetchImpl } = stubFetch(
+      [{ error: "invalid_scope" }, tokenResponse({ refresh_token: "rt-fb-1" })],
+      [400, 200],
+    );
+    const result = await refreshIdentityOAuthGrant("claude", identityIn(dirs.claude), { force: true, fetchImpl, now: () => NOW * 1000 });
+    expect(result.outcome).toBe("refreshed");
+    expect(calls).toHaveLength(2);
+    const firstBody = new URLSearchParams(String(calls[0]!.init.body));
+    const secondBody = new URLSearchParams(String(calls[1]!.init.body));
+    expect(firstBody.get("scope")).toBe("user:inference user:profile user:voice");
+    expect(secondBody.has("scope")).toBe(false);
+
+    const native = await readJson<{ claudeAiOauth: Record<string, unknown> }>(CLAUDE_FILE());
+    expect(native.claudeAiOauth.refreshToken).toBe("rt-fb-1");
+    expect(native.claudeAiOauth.scopes).toEqual(["user:inference", "user:profile"]);
+  });
+
+  test("does not retry scoped refresh on 5xx or 400 invalid_grant", async () => {
+    for (const [status, wire, expectRevoked] of [
+      [503, { error: "server_error" }, false],
+      [400, { error: "invalid_grant" }, true],
+    ] as const) {
+      await json(CLAUDE_FILE(), {
+        claudeAiOauth: {
+          accessToken: "at-syn-cla",
+          refreshToken: "rt-old-1",
+          expiresAt: (NOW - 3600) * 1000,
+          scopes: ["user:inference"],
+        },
+      });
+      const { calls, fetchImpl } = stubFetch([wire, tokenResponse({ refresh_token: "rt-no-1" })], [status, 200]);
+      const err = (await refreshIdentityOAuthGrant("claude", identityIn(dirs.claude), { force: true, fetchImpl, now: () => NOW * 1000 }).catch((e: unknown) => e)) as OAuthRefreshError;
+      expect(err).toBeInstanceOf(OAuthRefreshError);
+      expect(err.revoked).toBe(expectRevoked);
+      expect(calls).toHaveLength(1);
+    }
+  });
+
+  test("skips scope parameter when user:voice is already present", async () => {
+    await json(CLAUDE_FILE(), {
+      claudeAiOauth: {
+        accessToken: "at-syn-cla",
+        refreshToken: "rt-old-1",
+        expiresAt: (NOW - 3600) * 1000,
+        scopes: ["user:inference", "user:profile", "user:voice"],
+      },
+    });
+    const { calls, fetchImpl } = stubFetch([tokenResponse({ refresh_token: "rt-new-2" })]);
+    const result = await refreshIdentityOAuthGrant("claude", identityIn(dirs.claude), { force: true, fetchImpl, now: () => NOW * 1000 });
+    expect(result.outcome).toBe("refreshed");
+    expect(calls).toHaveLength(1);
+    const body = new URLSearchParams(String(calls[0]!.init.body));
+    expect(body.has("scope")).toBe(false);
+  });
 });
 
 describe("refreshIdentityOAuthGrant: anthropic swap pool locking", () => {
