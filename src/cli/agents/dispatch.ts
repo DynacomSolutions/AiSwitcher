@@ -23,7 +23,7 @@ export interface ConsoleConnection {
   token?: string;
 }
 
-const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex", "claude"]);
+const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex", "claude", "personaplex"]);
 
 function trimTrailingSlash(url: string): string {
   return url.replace(/\/+$/, "");
@@ -185,7 +185,7 @@ function buildPayloadFromFlags(
 
   const rawProvider = stringFlag(flags, "provider") ?? base?.provider ?? "grok";
   if (!VALID_PROVIDERS.has(rawProvider as VoiceAgentProviderId)) {
-    throw new CliUsageError('--provider must be one of: grok, gemini, codex, claude.');
+    throw new CliUsageError('--provider must be one of: grok, gemini, codex, claude, personaplex.');
   }
 
   const payload: Record<string, unknown> = {

@@ -811,6 +811,21 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     voices: ["default"],
     pathSuffix: "/api/ws/voice/webrtc",
   },
+  {
+    id: "personaplex",
+    label: "PersonaPlex (Local)",
+    transport: "personaplex-ws",
+    defaultModel: "nvidia/personaplex-7b-v1",
+    models: ["nvidia/personaplex-7b-v1"],
+    defaultVoice: "NATF2",
+    voices: [
+      "NATF0", "NATF1", "NATF2", "NATF3",
+      "NATM0", "NATM1", "NATM2", "NATM3",
+      "VARF0", "VARF1", "VARF2", "VARF3", "VARF4",
+      "VARM0", "VARM1", "VARM2", "VARM3", "VARM4",
+    ],
+    pathSuffix: "/personaplex/api/chat",
+  },
 ];
 
 /** Legacy voice names mapped to canonical voices so saved configs remain valid. */
@@ -908,6 +923,7 @@ export function defaultPaletteForProvider(provider: VoiceProviderId): string {
   if (provider === "grok") return "ember";
   if (provider === "gemini") return "sapphire";
   if (provider === "claude") return "gold";
+  if (provider === "personaplex") return "violet";
   return "emerald";
 }
 
@@ -956,6 +972,7 @@ export function providerLabel(provider: VoiceProviderId): string {
   if (provider === "grok") return "Grok Realtime";
   if (provider === "gemini") return "Gemini Live";
   if (provider === "claude") return "Claude Voice";
+  if (provider === "personaplex") return "PersonaPlex (Local)";
   return "ChatGPT / Codex Realtime";
 }
 
@@ -963,6 +980,7 @@ export function providerFamilyLabel(provider: VoiceProviderId): string {
   if (provider === "grok") return "xAI / Grok";
   if (provider === "gemini") return "Google / Gemini";
   if (provider === "claude") return "Anthropic / Claude";
+  if (provider === "personaplex") return "NVIDIA / PersonaPlex";
   return "OpenAI / ChatGPT";
 }
 

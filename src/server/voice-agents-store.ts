@@ -16,7 +16,7 @@ import { aisVoiceAgentsPath } from "../shared/ais-home.ts";
 import { consoleHaEnabled } from "./console-ha.ts";
 import { HttpError } from "./types.ts";
 
-export type VoiceAgentProviderId = "grok" | "gemini" | "codex" | "claude";
+export type VoiceAgentProviderId = "grok" | "gemini" | "codex" | "claude" | "personaplex";
 
 export interface VoiceAgentRecord {
   id: string;
@@ -91,7 +91,7 @@ export const VOICE_AGENT_DB_URL_ENVS = [
   "AIS_GATEWAY_STORE_DATABASE_URL",
 ] as const;
 
-const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex", "claude"]);
+const VALID_PROVIDERS = new Set<VoiceAgentProviderId>(["grok", "gemini", "codex", "claude", "personaplex"]);
 const RESERVED_AGENT_IDS = new Set(["export"]);
 const MAX_ID_CHARS = 128;
 const MAX_NAME_CHARS = 160;
@@ -110,6 +110,7 @@ export function defaultPaletteForVoiceProvider(provider: VoiceAgentProviderId): 
   if (provider === "grok") return "ember";
   if (provider === "gemini") return "sapphire";
   if (provider === "claude") return "gold";
+  if (provider === "personaplex") return "violet";
   return "emerald";
 }
 
@@ -145,8 +146,12 @@ function validateModel(value: string): string {
   if (trimmed.length === 0 || trimmed.length > MAX_ID_CHARS) {
     throw new HttpError(400, "invalid model");
   }
-  if (trimmed.startsWith("models/")) {
-    validateIdentifier(trimmed.slice("models/".length), "model", MAX_ID_CHARS - "models/".length);
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx !== -1) {
+    const prefix = trimmed.slice(0, slashIdx);
+    const rest = trimmed.slice(slashIdx + 1);
+    validateIdentifier(prefix, "model", MAX_ID_CHARS);
+    validateIdentifier(rest, "model", MAX_ID_CHARS - prefix.length - 1);
     return trimmed;
   }
   return validateIdentifier(trimmed, "model", MAX_ID_CHARS);
@@ -332,7 +337,7 @@ export function normalizeVoiceAgentInput(input: VoiceAgentInput): Required<
   }
 
   if (typeof input.provider !== "string" || !VALID_PROVIDERS.has(input.provider as VoiceAgentProviderId)) {
-    throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
+    throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude, personaplex');
   }
   const provider = input.provider as VoiceAgentProviderId;
 

@@ -85,9 +85,9 @@ async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, o
     drain: { settleQuietMs: 30, settleMaxMs: 300 },
     ...over,
     realtimeConnect: over.realtimeConnect ?? ((url, headers, protocols) => {
-      // Fake upstream: map chatgpt.com, api.x.ai or api.anthropic.com to the local server, keeping path and query.
+      // Fake upstream: map chatgpt.com, api.x.ai, api.anthropic.com or PersonaPlex cluster service to the local server, keeping path and query.
       const u = new URL(url);
-      expect(["chatgpt.com", "api.x.ai", "api.anthropic.com"]).toContain(u.host);
+      expect(["chatgpt.com", "api.x.ai", "api.anthropic.com", "personaplex.local-llm.svc.cluster.local:8998"]).toContain(u.host);
       return new WebSocket(`ws://127.0.0.1:${chatgpt.port}${u.pathname}${u.search}`, { headers: { ...headers, "x-test-host": u.host }, ...(protocols.length > 0 ? { protocols } : {}) } as never);
     }),
   };
@@ -1044,5 +1044,115 @@ describe("Claude voice websockets", () => {
     } finally {
       console.info = origInfo;
     }
+  });
+});
+
+describe("PersonaPlex (basalt) voice websockets", () => {
+  test("upgrades /personaplex/api/chat via personaplex-client-secret.<token>, forwards query, echoes subprotocol, and relays binary frames unchanged", async () => {
+    const receivedBinary: Uint8Array[] = [];
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        const rawProto = req.headers.get("sec-websocket-protocol");
+        const protocols = rawProto ? rawProto.split(",").map((p) => p.trim()).filter(Boolean) : [];
+        upgrades.push({ path: u.pathname + u.search, headers: req.headers, protocols });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          // Send 0x03 status, 0x00 ready handshake, 0x01 PCM16 audio, and 0x02 text token.
+          const statusBytes = new TextEncoder().encode(JSON.stringify({ status: "starting", message: "Waking GPU" }));
+          const statusFrame = new Uint8Array(1 + statusBytes.length);
+          statusFrame[0] = 0x03;
+          statusFrame.set(statusBytes, 1);
+          ws.send(statusFrame);
+          ws.send(new Uint8Array([0x00]));
+          ws.send(new Uint8Array([0x01, 0x10, 0x00, 0xf0, 0xff]));
+          const textBytes = new TextEncoder().encode("Hello");
+          const textFrame = new Uint8Array(1 + textBytes.length);
+          textFrame[0] = 0x02;
+          textFrame.set(textBytes, 1);
+          ws.send(textFrame);
+        },
+        message(_ws, data) {
+          if (data instanceof Uint8Array) {
+            receivedBinary.push(new Uint8Array(data));
+          }
+        },
+      },
+    });
+
+    const token = { value: "" };
+    const g = await boot(
+      token,
+      { name: "agents-basalt", provider: "basalt", style: "openai" },
+      {
+        creds: {
+          get: async () => {
+            throw new Error("basalt must not perform OAuth/key lookup");
+          },
+          refreshAfter401: async () => {
+            throw new Error("basalt is not refreshable");
+          },
+        },
+      },
+    );
+
+    const offeredSubprotocol = `personaplex-client-secret.${token.value}`;
+    const query = "?voice_prompt=NATF2.pt&text_prompt=You%20are%20helpful.&format=pcm16";
+    const res = await fetch(`http://127.0.0.1:${g.port}/agents-basalt/personaplex/api/chat${query}`, {
+      headers: {
+        upgrade: "websocket",
+        connection: "Upgrade",
+        "sec-websocket-version": "13",
+        "sec-websocket-key": WS_KEY,
+        "sec-websocket-protocol": offeredSubprotocol,
+      },
+    });
+    expect(res.status).toBe(101);
+    expect(res.headers.get("sec-websocket-protocol")).toBe(offeredSubprotocol);
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.headers.get("x-test-host")).toBe("personaplex.local-llm.svc.cluster.local:8998");
+    expect(upgrades[0]!.path).toBe(`/api/chat${query}`);
+    expect(upgrades[0]!.headers.get("authorization")).toBeNull();
+    expect(upgrades[0]!.protocols).toEqual([]);
+    expect(JSON.stringify([...upgrades[0]!.headers.entries()])).not.toContain(token.value);
+    expect(JSON.stringify([...upgrades[0]!.headers.entries()])).not.toContain("personaplex-client-secret");
+
+    // End-to-end binary relay in both directions.
+    const ws = new WebSocket(`ws://127.0.0.1:${g.port}/agents-basalt/personaplex/api/chat${query}`, [offeredSubprotocol]);
+    ws.binaryType = "arraybuffer";
+    const clientFrames: Uint8Array[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timed out waiting for PersonaPlex frames")), 3000);
+      ws.onopen = () => {
+        ws.send(new Uint8Array([0x01, 0x01, 0x02, 0x03, 0x04]));
+      };
+      ws.onmessage = (e) => {
+        if (e.data instanceof ArrayBuffer) {
+          clientFrames.push(new Uint8Array(e.data));
+          if (clientFrames.length >= 4) {
+            clearTimeout(timer);
+            resolve();
+          }
+        }
+      };
+      ws.onerror = () => {
+        clearTimeout(timer);
+        reject(new Error("ws error"));
+      };
+    });
+    const deadline = Date.now() + 2000;
+    while (receivedBinary.length === 0 && Date.now() < deadline) await Bun.sleep(10);
+    ws.close();
+
+    expect(clientFrames.map((f) => f[0])).toEqual([0x03, 0x00, 0x01, 0x02]);
+    expect(Array.from(clientFrames[2]!)).toEqual([0x01, 0x10, 0x00, 0xf0, 0xff]);
+    expect(new TextDecoder().decode(clientFrames[3]!.subarray(1))).toBe("Hello");
+    expect(receivedBinary).toHaveLength(1);
+    expect(Array.from(receivedBinary[0]!)).toEqual([0x01, 0x01, 0x02, 0x03, 0x04]);
   });
 });

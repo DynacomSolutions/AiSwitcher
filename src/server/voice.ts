@@ -96,8 +96,8 @@ export type {
   VoiceWebSearchResponse,
 };
 
-export type VoiceProviderId = "grok" | "gemini" | "codex" | "claude";
-export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc";
+export type VoiceProviderId = "grok" | "gemini" | "codex" | "claude" | "personaplex";
+export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc" | "personaplex-ws";
 
 export interface VoiceProviderSpec {
   id: VoiceProviderId;
@@ -212,6 +212,21 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
     defaultVoice: "default",
     voices: ["default"],
     pathSuffix: "/api/ws/voice/webrtc",
+  },
+  {
+    id: "personaplex",
+    label: "PersonaPlex (Local)",
+    transport: "personaplex-ws",
+    defaultModel: "nvidia/personaplex-7b-v1",
+    models: ["nvidia/personaplex-7b-v1"],
+    defaultVoice: "NATF2",
+    voices: [
+      "NATF0", "NATF1", "NATF2", "NATF3",
+      "NATM0", "NATM1", "NATM2", "NATM3",
+      "VARF0", "VARF1", "VARF2", "VARF3", "VARF4",
+      "VARM0", "VARM1", "VARM2", "VARM3", "VARM4",
+    ],
+    pathSuffix: "/personaplex/api/chat",
   },
 ] as const;
 
@@ -333,8 +348,12 @@ function validateModelName(value: string): string {
   if (trimmed.length === 0 || trimmed.length > MAX_IDENTIFIER_CHARS) {
     throw new HttpError(400, "invalid model");
   }
-  if (trimmed.startsWith("models/")) {
-    validateSafeIdentifier(trimmed.slice("models/".length), "model", MAX_IDENTIFIER_CHARS - "models/".length);
+  const slashIdx = trimmed.indexOf("/");
+  if (slashIdx !== -1) {
+    const prefix = trimmed.slice(0, slashIdx);
+    const rest = trimmed.slice(slashIdx + 1);
+    validateSafeIdentifier(prefix, "model", MAX_IDENTIFIER_CHARS);
+    validateSafeIdentifier(rest, "model", MAX_IDENTIFIER_CHARS - prefix.length - 1);
     return trimmed;
   }
   return validateSafeIdentifier(trimmed, "model", MAX_IDENTIFIER_CHARS);
@@ -495,7 +514,14 @@ async function fetchGatewayVoiceApps(
   const rawList = Array.isArray(data) ? data : Array.isArray(data?.apps) ? data.apps : [];
   const result: VoiceAppSummary[] = [];
   for (const item of rawList) {
-    if (typeof item?.name !== "string" || !isVoiceProvider(item?.provider)) continue;
+    if (typeof item?.name !== "string") continue;
+    const mappedProvider: VoiceProviderId | undefined =
+      item.provider === "basalt"
+        ? "personaplex"
+        : isVoiceProvider(item.provider)
+          ? item.provider
+          : undefined;
+    if (!mappedProvider) continue;
     const state = item.state === "revoked" ? "revoked" : "active";
     if (state !== "active") continue;
     const rawTarget = item.target as { kind?: unknown; identity?: unknown } | undefined;
@@ -503,7 +529,7 @@ async function fetchGatewayVoiceApps(
       rawTarget?.kind === "pin" && typeof rawTarget.identity === "string"
         ? { kind: "pin", identity: rawTarget.identity }
         : { kind: "pool" };
-    result.push({ name: item.name, provider: item.provider, target, state });
+    result.push({ name: item.name, provider: mappedProvider, target, state });
   }
   return result;
 }
@@ -513,7 +539,8 @@ function pickDefaultApp(apps: readonly VoiceAppSummary[], provider: VoiceProvide
   if (requested) {
     return matching.find((a) => a.name === requested);
   }
-  const standardPool = matching.find((a) => a.name === `agents-${provider}`);
+  const standardPoolName = provider === "personaplex" ? "agents-basalt" : `agents-${provider}`;
+  const standardPool = matching.find((a) => a.name === standardPoolName);
   if (standardPool) return standardPool;
   const anyPool = matching.find((a) => a.target.kind === "pool");
   if (anyPool) return anyPool;
@@ -603,7 +630,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   app.get("/api/voice/preview", async (c) => {
     const providerRaw = c.req.query("provider")?.trim();
     if (!isVoiceProvider(providerRaw)) {
-      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude, personaplex');
     }
     const spec = VOICE_PROVIDER_MAP.get(providerRaw)!;
     const voiceRaw = c.req.query("voice")?.trim();
@@ -705,6 +732,32 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
           voice: canonicalVoice,
           model: spec.defaultModel,
           message: "Claude voice preview uses live WebSocket + WebRTC audio and has no server-side preview synthesis.",
+        },
+        200,
+        noStore,
+      );
+    }
+
+    if (providerRaw === "personaplex" && !deps.preview?.synthesize && !deps.preview?.connectWebSocket) {
+      const cachedWav = await previewService.readCachedPreview("personaplex", canonicalVoice);
+      if (cachedWav) {
+        return new Response(cachedWav, {
+          status: 200,
+          headers: {
+            "content-type": "audio/wav",
+            "content-length": String(cachedWav.byteLength),
+            "cache-control": "private, max-age=86400",
+            "x-voice-preview-cache": "hit",
+          },
+        });
+      }
+      return c.json(
+        {
+          mode: "personaplex-ws",
+          provider: "personaplex",
+          voice: canonicalVoice,
+          model: spec.defaultModel,
+          message: "PersonaPlex voice preview uses live local WebSocket audio and has no server-side preview synthesis.",
         },
         200,
         noStore,
@@ -967,7 +1020,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
   app.post("/api/voice/session", async (c) => {
     const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
     if (!isVoiceProvider(body.provider)) {
-      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude, personaplex');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
     const model =
@@ -1013,7 +1066,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
         : await mintInstanceToken(admin, chosen.name, fetchImpl);
     const appBaseHttp = `${browserGatewayBase}/${encodeURIComponent(chosen.name)}`;
     const url =
-      spec.transport === "websocket" || spec.transport === "ws-webrtc"
+      spec.transport === "websocket" || spec.transport === "ws-webrtc" || spec.transport === "personaplex-ws"
         ? `${toWebSocketBase(appBaseHttp)}${spec.pathSuffix}`
         : `${appBaseHttp}${spec.pathSuffix}`;
 
@@ -1114,7 +1167,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     }
     const body = raw as Record<string, unknown>;
     if (!isVoiceProvider(body.provider)) {
-      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude');
+      throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude, personaplex');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
     let rawId: string;

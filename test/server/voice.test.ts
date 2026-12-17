@@ -56,7 +56,7 @@ describe("voice console API", () => {
     expect(body.apps).toEqual([]);
     expect(body.t3.configured).toBe(false);
     expect(body.t3.note).toContain("AIS_T3_API_URL");
-    expect(body.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex", "claude"]);
+    expect(body.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex", "claude", "personaplex"]);
     expect(body.providers.find((p) => p.id === "grok")?.voices).toEqual(["Eve", "Ara", "Rex", "Sal", "Leo"]);
     expect(body.providers.find((p) => p.id === "gemini")?.models).toEqual([
       "models/antigravity-voice",
@@ -72,6 +72,16 @@ describe("voice console API", () => {
       voices: ["default"],
       pathSuffix: "/api/ws/voice/webrtc",
     });
+    expect(body.providers.find((p) => p.id === "personaplex")).toMatchObject({
+      id: "personaplex",
+      label: "PersonaPlex (Local)",
+      transport: "personaplex-ws",
+      defaultModel: "nvidia/personaplex-7b-v1",
+      models: ["nvidia/personaplex-7b-v1"],
+      defaultVoice: "NATF2",
+      pathSuffix: "/personaplex/api/chat",
+    });
+    expect(body.providers.find((p) => p.id === "personaplex")?.voices).toHaveLength(18);
   });
 
   test("POST /api/voice/session enforces X-AIS-Console: 1 and issues short-lived tokens for all 3 providers", async () => {
@@ -2219,6 +2229,114 @@ describe("voice console API", () => {
         model: "claude-voice",
         voice: "default",
         paletteId: "gold",
+      });
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("PersonaPlex voice provider maps basalt apps, mints personaplex-ws sessions, returns preview fallback, and supports agent CRUD", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-voice-personaplex-"));
+    try {
+      const mintedFor: string[] = [];
+      const mockFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url === "https://admin.example.com/apps") {
+          return Response.json({
+            apps: [
+              { name: "agents-basalt", provider: "basalt", target: { kind: "pool" }, state: "active" },
+              { name: "basalt-revoked", provider: "basalt", target: { kind: "pool" }, state: "revoked" },
+            ],
+          });
+        }
+        const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
+        if (mintMatch) {
+          const appName = decodeURIComponent(mintMatch[1]!);
+          mintedFor.push(appName);
+          return Response.json({ token: `${INSTANCE_TOKEN}-${appName}`, expiresAt: "2026-12-31T00:00:00Z" });
+        }
+        return new Response("not found", { status: 404 });
+      }) as typeof fetch;
+
+      const app = makeApp(
+        {
+          adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+          proxyUrl: async () => "http://ais-gateway.ai.svc.cluster.local:47200",
+          publicGatewayUrl: async () => "https://gw.example.com/gateway",
+          fetch: mockFetch,
+          agentsFilePath: join(dir, "agents.json"),
+          preview: { cacheDir: join(dir, "previews") },
+        },
+        new Set(["console.example.com", "127.0.0.1:47291"]),
+      );
+
+      const cfgRes = await app.request("/api/voice/config", { headers: authedHeaders() });
+      expect(cfgRes.status).toBe(200);
+      const cfg = (await cfgRes.json()) as {
+        apps: Array<{ name: string; provider: string; target?: { kind: string }; state: string }>;
+      };
+      expect(cfg.apps).toEqual([
+        { name: "agents-basalt", provider: "personaplex", target: { kind: "pool" }, state: "active" },
+      ]);
+
+      const sessionRes = await app.request("/api/voice/session", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({ provider: "personaplex", voice: "VARM2" }),
+      });
+      expect(sessionRes.status).toBe(200);
+      const sessionBody = (await sessionRes.json()) as {
+        session: {
+          provider: string;
+          transport: string;
+          model: string;
+          voice: string;
+          app: string;
+          url: string;
+          token?: string;
+        };
+      };
+      expect(sessionBody.session).toMatchObject({
+        provider: "personaplex",
+        transport: "personaplex-ws",
+        model: "nvidia/personaplex-7b-v1",
+        voice: "VARM2",
+        app: "agents-basalt",
+        url: "wss://gw.example.com/gateway/agents-basalt/personaplex/api/chat",
+        token: `${INSTANCE_TOKEN}-agents-basalt`,
+      });
+      expect(mintedFor).toEqual(["agents-basalt"]);
+
+      const previewRes = await app.request("/api/voice/preview?provider=personaplex&voice=NATF2", {
+        headers: authedHeaders(),
+      });
+      expect(previewRes.status).toBe(200);
+      const previewBody = (await previewRes.json()) as { mode: string; provider: string; voice: string };
+      expect(previewBody).toMatchObject({
+        mode: "personaplex-ws",
+        provider: "personaplex",
+        voice: "NATF2",
+      });
+
+      const createRes = await app.request("/api/voice/agents", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({
+          id: "agent-personaplex-1",
+          name: "PersonaPlex Local",
+          provider: "personaplex",
+        }),
+      });
+      expect(createRes.status).toBe(201);
+      const created = (await createRes.json()) as {
+        agent: { id: string; provider: string; model: string; voice: string; paletteId: string };
+      };
+      expect(created.agent).toMatchObject({
+        id: "agent-personaplex-1",
+        provider: "personaplex",
+        model: "nvidia/personaplex-7b-v1",
+        voice: "NATF2",
+        paletteId: "violet",
       });
     } finally {
       await rm(dir, { recursive: true, force: true });

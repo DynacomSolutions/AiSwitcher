@@ -329,4 +329,37 @@ describe("initializeVoiceAgents starter default seeding", () => {
     expect(cached[0]!.voice).toBe("default");
     expect(cached[0]!.paletteId).toBe("gold");
   });
+
+  test("preserves personaplex voice agents in cache and DTO conversion", () => {
+    const storage = makeMemoryStorage();
+    const dto: VoiceAgentDto = {
+      id: "agent-personaplex-1",
+      name: "PersonaPlex Local",
+      provider: "personaplex",
+      model: "nvidia/personaplex-7b-v1",
+      voice: "NATF2",
+      paletteId: "",
+      customPrompt: "Be friendly",
+      systemPrompt: "",
+      tags: [],
+      textOptions: {},
+      toolboxes: [],
+      metadata: {},
+      sortOrder: 0,
+      createdAt: "2026-12-17T00:00:00.000Z",
+      updatedAt: "2026-12-17T00:00:00.000Z",
+    };
+
+    const slot = agentDtoToSlot(dto);
+    expect(slot.provider).toBe("personaplex");
+    expect(slot.paletteId).toBe("violet");
+
+    writeVoiceAgentsCache([slot], storage);
+    const cached = readVoiceAgentsCache(storage);
+    expect(cached).toHaveLength(1);
+    expect(cached[0]!.provider).toBe("personaplex");
+    expect(cached[0]!.model).toBe("nvidia/personaplex-7b-v1");
+    expect(cached[0]!.voice).toBe("NATF2");
+    expect(cached[0]!.paletteId).toBe("violet");
+  });
 });

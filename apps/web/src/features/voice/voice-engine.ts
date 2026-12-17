@@ -216,14 +216,18 @@ export interface VoiceAgentConnectOptions {
   roomMode: RoomMode;
 }
 
-function float32ToPcm16Base64(input: Float32Array): string {
+function float32ToPcm16Bytes(input: Float32Array): Uint8Array {
   const buffer = new ArrayBuffer(input.length * 2);
   const view = new DataView(buffer);
   for (let i = 0; i < input.length; i++) {
     const s = Math.max(-1, Math.min(1, input[i]));
     view.setInt16(i * 2, s < 0 ? s * 0x8000 : s * 0x7fff, true);
   }
-  const bytes = new Uint8Array(buffer);
+  return new Uint8Array(buffer);
+}
+
+function float32ToPcm16Base64(input: Float32Array): string {
+  const bytes = float32ToPcm16Bytes(input);
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -232,18 +236,22 @@ function float32ToPcm16Base64(input: Float32Array): string {
   return btoa(binary);
 }
 
+function pcm16BytesToFloat32(bytes: Uint8Array): Float32Array<ArrayBuffer> {
+  const sampleCount = Math.floor(bytes.byteLength / 2);
+  const out = new Float32Array(new ArrayBuffer(sampleCount * 4));
+  const view = new DataView(bytes.buffer, bytes.byteOffset, sampleCount * 2);
+  for (let i = 0; i < sampleCount; i++) {
+    out[i] = view.getInt16(i * 2, true) / 0x8000;
+  }
+  return out;
+}
+
 function base64Pcm16ToFloat32(b64: string): Float32Array<ArrayBuffer> {
   const binary = atob(b64);
   const len = binary.length;
   const bytes = new Uint8Array(len);
   for (let i = 0; i < len; i++) bytes[i] = binary.charCodeAt(i);
-  const view = new DataView(bytes.buffer);
-  const sampleCount = Math.floor(len / 2);
-  const out = new Float32Array(new ArrayBuffer(sampleCount * 4));
-  for (let i = 0; i < sampleCount; i++) {
-    out[i] = view.getInt16(i * 2, true) / 0x8000;
-  }
-  return out;
+  return pcm16BytesToFloat32(bytes);
 }
 
 function downsample(buffer: Float32Array, fromRate: number, toRate: number): Float32Array {
@@ -303,6 +311,7 @@ interface AgentSession {
   lastFinalizedTranscript: string | null;
   pcmRate: number | null;
   onPcmChunk: ((pcm16Base64: string) => void) | null;
+  onPcm24kBytes: ((pcm16Bytes: Uint8Array) => void) | null;
   suppressedTurn: boolean;
   pendingToolCalls: number;
   toolCallCountsThisTurn: Map<string, number>;
@@ -1110,7 +1119,11 @@ export class VoiceRoomEngine {
   }
 
   private isSessionTransportOpen(session: AgentSession): boolean {
-    if (session.agent.provider === "gemini" || session.agent.provider === "claude") {
+    if (
+      session.agent.provider === "gemini" ||
+      session.agent.provider === "claude" ||
+      session.agent.provider === "personaplex"
+    ) {
       return session.ws?.readyState === WebSocket.OPEN;
     }
     return session.dc?.readyState === "open" || session.ws?.readyState === WebSocket.OPEN;
@@ -1737,6 +1750,7 @@ export class VoiceRoomEngine {
       lastFinalizedTranscript: null,
       pcmRate: null,
       onPcmChunk: null,
+      onPcm24kBytes: null,
       suppressedTurn: false,
       pendingToolCalls: 0,
       toolCallCountsThisTurn: new Map(),
@@ -1812,7 +1826,9 @@ export class VoiceRoomEngine {
         this.canonicalLog.length > 0
           ? { ...opts, instructions: this.buildSessionInstructionsWithCheckpoint(session, true) }
           : opts;
-      if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
+      if (remoteSession.transport === "personaplex-ws" || session.agent.provider === "personaplex") {
+        await this.connectPersonaPlexWebSocket(session, remoteSession, initialConnectOpts, gen);
+      } else if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
         await this.connectClaudeVoice(session, remoteSession, initialConnectOpts, gen);
       } else if (remoteSession.transport === "webrtc") {
         await this.connectCodexWebRtc(session, remoteSession, initialConnectOpts, gen);
@@ -2213,7 +2229,11 @@ export class VoiceRoomEngine {
       if (shouldRespond && session.hasActiveResponse) {
         this.cancelAgentResponse(session);
       }
-      if (session.agent.provider === "claude") {
+      if (session.agent.provider === "personaplex") {
+        if (shouldRespond) {
+          this.enterThinking(session);
+        }
+      } else if (session.agent.provider === "claude") {
         if (shouldRespond) {
           this.enterThinking(session);
         }
@@ -2237,6 +2257,7 @@ export class VoiceRoomEngine {
 
   private sendTextContext(session: AgentSession, text: string, triggerResponse: boolean): void {
     if (session.closed) return;
+    if (session.agent.provider === "personaplex") return;
     if (session.agent.provider === "claude") {
       this.sendWire(session, {
         type: "agent_peer",
@@ -2325,6 +2346,10 @@ export class VoiceRoomEngine {
     responseInstructions?: string,
   ): void {
     if (session.closed) return;
+    if (session.agent.provider === "personaplex") {
+      this.releaseFloor(session.agent.id);
+      return;
+    }
     if (session.agent.provider === "claude") {
       if (session.ws?.readyState !== WebSocket.OPEN) {
         this.releaseFloor(session.agent.id);
@@ -2437,7 +2462,11 @@ export class VoiceRoomEngine {
     if (session.closed) return;
     this.resetToolState(session, true);
     session.queuedResponseCreate = null;
-    if (session.agent.provider === "gemini" || session.agent.provider === "claude") {
+    if (
+      session.agent.provider === "gemini" ||
+      session.agent.provider === "claude" ||
+      session.agent.provider === "personaplex"
+    ) {
       session.hasActiveResponse = false;
       return;
     }
@@ -2762,6 +2791,7 @@ export class VoiceRoomEngine {
     session.closed = true;
     session.connectGen += 1;
     session.onPcmChunk = null;
+    session.onPcm24kBytes = null;
     session.pcmRate = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
@@ -3046,15 +3076,24 @@ export class VoiceRoomEngine {
         this.speakerDiarizer.pushAudio(downsampled16k);
         let pcm16k: string | null = null;
         let pcm24k: string | null = null;
+        let downsampled24k: Float32Array | null = null;
+        let pcm24kBytes: Uint8Array | null = null;
         for (const s of this.sessions.values()) {
-          if (s.closed || !s.onPcmChunk || !s.pcmRate) continue;
+          if (s.closed || (!s.onPcmChunk && !s.onPcm24kBytes) || !s.pcmRate) continue;
           if (!this.shouldForwardMicToSession(s)) continue;
-          if (s.pcmRate === 16_000) {
-            if (pcm16k === null) pcm16k = float32ToPcm16Base64(downsampled16k);
-            s.onPcmChunk(pcm16k);
-          } else {
-            if (pcm24k === null) pcm24k = float32ToPcm16Base64(downsample(input, sampleRate, 24_000));
-            s.onPcmChunk(pcm24k);
+          if (s.onPcm24kBytes && s.pcmRate === 24_000) {
+            if (downsampled24k === null) downsampled24k = downsample(input, sampleRate, 24_000);
+            if (pcm24kBytes === null) pcm24kBytes = float32ToPcm16Bytes(downsampled24k);
+            s.onPcm24kBytes(pcm24kBytes);
+          } else if (s.onPcmChunk) {
+            if (s.pcmRate === 16_000) {
+              if (pcm16k === null) pcm16k = float32ToPcm16Base64(downsampled16k);
+              s.onPcmChunk(pcm16k);
+            } else {
+              if (downsampled24k === null) downsampled24k = downsample(input, sampleRate, 24_000);
+              if (pcm24k === null) pcm24k = float32ToPcm16Base64(downsampled24k);
+              s.onPcmChunk(pcm24k);
+            }
           }
         }
       };
@@ -3120,11 +3159,19 @@ export class VoiceRoomEngine {
   }
 
   private playPcm16Chunk(session: AgentSession, base64Audio: string, sampleRate: number): void {
+    const samples = base64Pcm16ToFloat32(base64Audio);
+    this.playPcm16Samples(session, samples, sampleRate);
+  }
+
+  private playPcm16Samples(
+    session: AgentSession,
+    samples: Float32Array<ArrayBuffer>,
+    sampleRate: number,
+  ): void {
     if (!this.audioCtx || !session.outputGain || session.closed || session.suppressedTurn) return;
     if (!this.claimOrQueueFloor(session)) return;
     this.noteOutputChunk(session);
 
-    const samples = base64Pcm16ToFloat32(base64Audio);
     if (samples.length === 0) return;
 
     const audioBuffer = this.audioCtx.createBuffer(1, samples.length, sampleRate);
@@ -3214,12 +3261,24 @@ export class VoiceRoomEngine {
       if (session.closed || session.connectGen !== gen) return;
       session.speakingResetTimer = null;
       if (session.hasActiveResponse) {
-        if (session.agent.provider === "gemini") {
+        if (session.agent.provider === "gemini" || session.agent.provider === "personaplex") {
           const drained = !this.audioCtx || session.nextPlayTime <= this.audioCtx.currentTime + 0.05;
           const idleMs = Date.now() - session.lastOutputChunkAt;
           if (drained && idleMs >= this.geminiEndOfTurnIdleMs) {
-            this.debugEvent("gemini-end-of-turn-idle", session.agent.id, `idle=${idleMs}ms`);
+            this.debugEvent(
+              session.agent.provider === "personaplex"
+                ? "personaplex-end-of-turn-idle"
+                : "gemini-end-of-turn-idle",
+              session.agent.id,
+              `idle=${idleMs}ms`,
+            );
             session.hasActiveResponse = false;
+            if (session.agent.provider === "personaplex" && session.assistantDraft.trim()) {
+              const finalText = session.assistantDraft.trim();
+              session.assistantDraft = "";
+              this.onAgentTranscriptFinal(session, finalText);
+              return;
+            }
             this.finishAgentSpeaking(session);
             return;
           }
@@ -4826,6 +4885,129 @@ export class VoiceRoomEngine {
     };
   }
 
+  private async connectPersonaPlexWebSocket(
+    session: AgentSession,
+    remoteSession: VoiceSessionInfo,
+    opts: VoiceAgentConnectOptions,
+    gen: number,
+  ): Promise<void> {
+    if (session.closed || gen !== session.connectGen) return;
+    if (!remoteSession.token) {
+      throw new Error("PersonaPlex voice session did not include an authentication token");
+    }
+    const baseWsUrl = assertSecureUrl(remoteSession.url, "PersonaPlex WebSocket");
+    const parsedUrl = new URL(baseWsUrl);
+    const voiceName = normalizeVoiceForProvider("personaplex", remoteSession.voice);
+    const voicePrompt = voiceName.endsWith(".pt") ? voiceName : `${voiceName}.pt`;
+    parsedUrl.searchParams.set("voice_prompt", voicePrompt);
+    const textPrompt = opts.instructions.trim();
+    if (textPrompt) {
+      parsedUrl.searchParams.set("text_prompt", textPrompt);
+    }
+    parsedUrl.searchParams.set("format", "pcm16");
+
+    const ws = new WebSocket(parsedUrl.toString(), [`personaplex-client-secret.${remoteSession.token}`]);
+    ws.binaryType = "arraybuffer";
+    session.ws = ws;
+
+    const decoder = new TextDecoder();
+
+    const handleBinaryFrame = (bytes: Uint8Array): void => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (bytes.byteLength === 0) return;
+      const kind = bytes[0];
+      const payload = bytes.subarray(1);
+      if (kind === 0x00) {
+        session.setupComplete = true;
+        session.reconnectAttempts = 0;
+        session.lastSyncedSeq = this.roomTurnSeq;
+        session.pcmRate = 24_000;
+        session.onPcm24kBytes = (pcmBytes) => {
+          if (
+            !session.closed &&
+            gen === session.connectGen &&
+            session.ws === ws &&
+            ws.readyState === WebSocket.OPEN &&
+            session.setupComplete &&
+            pcmBytes.byteLength > 0
+          ) {
+            const frame = new Uint8Array(1 + pcmBytes.byteLength);
+            frame[0] = 0x01;
+            frame.set(pcmBytes, 1);
+            ws.send(frame);
+            session.lastWsSendAt = Date.now();
+          }
+        };
+        session.state = "listening";
+        this.syncTrackEnabled();
+        this.emitSnapshot();
+        return;
+      }
+      if (kind === 0x01) {
+        if (payload.byteLength < 2) return;
+        session.hasActiveResponse = true;
+        const samples = pcm16BytesToFloat32(payload);
+        this.playPcm16Samples(session, samples, 24_000);
+        return;
+      }
+      if (kind === 0x02) {
+        const tokenText = decoder.decode(payload);
+        if (!tokenText) return;
+        session.hasActiveResponse = true;
+        this.noteOutputChunk(session);
+        session.assistantDraft += tokenText;
+        if (!session.suppressedTurn) {
+          this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
+        }
+        this.armSpeakingWatchdog(session, this.geminiEndOfTurnIdleMs);
+        return;
+      }
+      if (kind === 0x03) {
+        const rawJson = decoder.decode(payload).trim();
+        let statusText = rawJson;
+        try {
+          const parsed = JSON.parse(rawJson) as { status?: unknown; message?: unknown };
+          const msg = typeof parsed.message === "string" && parsed.message.trim() ? parsed.message.trim() : "";
+          const status = typeof parsed.status === "string" && parsed.status.trim() ? parsed.status.trim() : "";
+          statusText = msg || (status ? `PersonaPlex ${status}…` : "PersonaPlex starting…");
+        } catch {
+          statusText = rawJson || "PersonaPlex starting…";
+        }
+        this.callbacks.onToolStatus?.(session.agent.id, statusText);
+      }
+    };
+
+    ws.onmessage = (event) => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      const data = event.data;
+      if (data instanceof ArrayBuffer) {
+        handleBinaryFrame(new Uint8Array(data));
+      } else if (ArrayBuffer.isView(data)) {
+        handleBinaryFrame(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+      } else if (typeof Blob !== "undefined" && data instanceof Blob) {
+        void data.arrayBuffer().then((buf) => handleBinaryFrame(new Uint8Array(buf)));
+      }
+    };
+
+    ws.onerror = () => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, "PersonaPlex WebSocket connection failed");
+      } else {
+        this.handleAgentDrop(session, "PersonaPlex WebSocket connection failed");
+      }
+    };
+
+    ws.onclose = () => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, "PersonaPlex WebSocket closed");
+      } else {
+        this.handleAgentDrop(session);
+      }
+    };
+  }
+
   private clearSessionTimers(session: AgentSession): void {
     if (session.geminiKeepaliveTimer !== null) {
       window.clearInterval(session.geminiKeepaliveTimer);
@@ -4874,6 +5056,7 @@ export class VoiceRoomEngine {
     this.clearThinkingTimer(session);
     this.stopAgentPlayback(session);
     session.onPcmChunk = null;
+    session.onPcm24kBytes = null;
     session.pcmRate = null;
     session.setupComplete = false;
     session.hasActiveResponse = false;
@@ -5047,7 +5230,9 @@ export class VoiceRoomEngine {
             ...session.lastConnectOpts,
             instructions: checkpointInstructions,
           };
-          if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
+          if (remoteSession.transport === "personaplex-ws" || session.agent.provider === "personaplex") {
+            await this.connectPersonaPlexWebSocket(session, remoteSession, reconnectOpts, reconnectGen);
+          } else if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
             await this.connectClaudeVoice(session, remoteSession, reconnectOpts, reconnectGen);
           } else if (remoteSession.transport === "webrtc") {
             await this.connectCodexWebRtc(session, remoteSession, reconnectOpts, reconnectGen);
