@@ -796,6 +796,12 @@ process.stdin.on("data", (d) => {
         send({ jsonrpc: "2.0", id: openPromptId, result: { stopReason: "end_turn" } });
         openPromptId = null;
       }
+      if (mode === "midstream-400" && text !== "continue") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_thought_chunk", content: { type: "text", text: "thinking" } } } });
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "tool_call", toolCallId: "tc-1" } } });
+        send({ jsonrpc: "2.0", id: m.id, error: { code: -32603, message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." } });
+        continue;
+      }
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "reply:" + text + ":run" + run } } } });
       send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
       if (mode === "exit0-idle" && run === 1 && text === "first") {
@@ -1055,6 +1061,25 @@ process.stdin.on("end", () => process.exit(0));
     await a.next(1);
 
     process.emit("SIGTERM");
+    expect(await a.exit).toBe(0);
+    expect(await a.runs()).toBe(1);
+  }, 30_000);
+
+  test("mid-stream generic INVALID_ARGUMENT (code 400) after output recovers in-place with continue", async () => {
+    const a = await startAgy("midstream-400", "midstream-400", { recoverMidstreamInvalidArgument: true });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.next(1);
+
+    a.prompt(2, "do-work");
+    const [thought, toolCall, continued, done] = await a.next(4);
+    expect(thought!.params.update.sessionUpdate).toBe("agent_thought_chunk");
+    expect(toolCall!.params.update.sessionUpdate).toBe("tool_call");
+    expect(continued!.params.update.content.text).toBe("reply:continue:run1");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+
+    a.stdin.end();
     expect(await a.exit).toBe(0);
     expect(await a.runs()).toBe(1);
   }, 30_000);

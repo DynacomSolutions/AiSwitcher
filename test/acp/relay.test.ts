@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, mayBeLimitMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, limitTextAtEnd, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, mayBeLimitMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
@@ -1264,5 +1264,146 @@ describe("an empty turn the client cancelled or steered", () => {
     r.fromClient(prompt(1));
     const out = await r.fromAgent(endTurn(1));
     expect(JSON.parse(out[0]!).params.update.content.text).toBe(EMPTY_TURN_NOTICE);
+  });
+});
+
+describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => {
+  const generic400 = (id: number | string, message = "INVALID_ARGUMENT (code 400): Request contains an invalid argument.") =>
+    JSON.stringify({ jsonrpc: "2.0", id, error: { code: TURN_FAILED_CODE, message } });
+  const generic400InData = (id: number | string) =>
+    JSON.stringify({ jsonrpc: "2.0", id, error: { code: TURN_FAILED_CODE, message: "Internal error", data: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." } });
+
+  function setup(opts: { recover?: boolean; maxRetries?: number } = {}) {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (line) => toAgent.push(line),
+      log: (line) => logs.push(line),
+      recoverMidstreamInvalidArgument: opts.recover ?? true,
+      ...(opts.maxRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxRetries } : {}),
+    });
+    return { r, toAgent, logs };
+  }
+
+  test("matcher recognises generic INVALID_ARGUMENT (code 400) and rejects specific 400s", () => {
+    expect(isGenericMidstreamInvalidArgument("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")).toBe(true);
+    expect(isGenericMidstreamInvalidArgument("invalid_argument: request contains an invalid argument")).toBe(true);
+    expect(isGenericMidstreamInvalidArgument("code 400: Request contains an invalid argument.")).toBe(true);
+    expect(isGenericMidstreamInvalidArgument("INVALID_ARGUMENT (code 400): Request contains an invalid argument: unsupported mime type")).toBe(false);
+    expect(isGenericMidstreamInvalidArgument("INVALID_ARGUMENT (code 400): Request payload size exceeds the limit")).toBe(false);
+    expect(isGenericMidstreamInvalidArgument("INVALID_ARGUMENT (code 400): Invalid tool schema in declaration")).toBe(false);
+    expect(isGenericMidstreamInvalidArgument("Request contains an invalid argument.")).toBe(false);
+  });
+
+  test("recovers in-place with continue after model output or tool calls and completes the turn cleanly", async () => {
+    const { r, toAgent, logs } = setup();
+    r.fromClient(prompt(7));
+    expect((await r.fromAgent(update("agent_thought_chunk"))).length).toBe(1);
+    expect((await r.fromAgent(update("tool_call"))).length).toBe(1);
+
+    // Mid-stream generic 400 is swallowed and replaced with an in-place "continue" prompt.
+    expect(await r.fromAgent(generic400(7))).toEqual([]);
+    expect(r.hasPrompt(7)).toBe(true);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+    expect(retryReq).toMatchObject({
+      jsonrpc: "2.0",
+      method: "session/prompt",
+      params: { sessionId: "s1", prompt: [{ type: "text", text: "continue" }] },
+    });
+
+    // Continued turn streams more output and finishes cleanly with the client's original prompt id.
+    expect((await r.fromAgent(update("agent_message_chunk"))).length).toBe(1);
+    const finalOut = await r.fromAgent(endTurn(retryReq.id));
+    expect(finalOut).toHaveLength(1);
+    expect(JSON.parse(finalOut[0]!)).toEqual({ jsonrpc: "2.0", id: 7, result: { stopReason: "end_turn" } });
+    expect(r.hasPrompt(7)).toBe(false);
+    expect(logs.some((l) => l.includes('retrying in-place with "continue" (attempt 1/'))).toBe(true);
+  });
+
+  test("recovers when generic 400 detail arrives in JSON-RPC error.data", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(8));
+    await r.fromAgent(update("agent_message_chunk"));
+    expect(await r.fromAgent(generic400InData(8))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+    const finalOut = await r.fromAgent(endTurn(retryReq.id));
+    expect(JSON.parse(finalOut[0]!)).toEqual({ jsonrpc: "2.0", id: 8, result: { stopReason: "end_turn" } });
+  });
+
+  test("pre-model generic 400 (no output or tool calls yet) fails honestly without retry", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(9));
+    const errLine = generic400(9);
+    const out = await r.fromAgent(errLine);
+    expect(out).toEqual([errLine]);
+    expect(toAgent).toEqual([]);
+    expect(r.hasPrompt(9)).toBe(false);
+  });
+
+  test("specific non-generic 400 after model output fails honestly without retry", async () => {
+    const { r, toAgent } = setup();
+    for (const [id, msg] of [
+      [10, "INVALID_ARGUMENT (code 400): Request payload size exceeds the limit."],
+      [11, "INVALID_ARGUMENT (code 400): Invalid tool schema."],
+      [12, "INVALID_ARGUMENT (code 400): Unsupported MIME type: application/octet-stream"],
+    ] as const) {
+      r.fromClient(prompt(id));
+      await r.fromAgent(update("agent_message_chunk"));
+      const errLine = generic400(id, msg);
+      const out = await r.fromAgent(errLine);
+      expect(out).toEqual([errLine]);
+      expect(toAgent).toEqual([]);
+      expect(r.hasPrompt(id)).toBe(false);
+    }
+  });
+
+  test("exhausted retry bound fails honestly with the client prompt id", async () => {
+    const { r, toAgent, logs } = setup({ maxRetries: 2 });
+    r.fromClient(prompt(13));
+    await r.fromAgent(update("tool_call"));
+
+    // First failure -> retry 1/2.
+    expect(await r.fromAgent(generic400(13))).toEqual([]);
+    const retry1 = JSON.parse(toAgent[0]!);
+
+    // Second failure -> retry 2/2.
+    expect(await r.fromAgent(generic400(retry1.id))).toEqual([]);
+    const retry2 = JSON.parse(toAgent[1]!);
+
+    // Third failure -> exhausted, returns error mapped back to original prompt id 13.
+    const out = await r.fromAgent(generic400(retry2.id));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 13,
+      error: { code: TURN_FAILED_CODE, message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." },
+    });
+    expect(toAgent).toHaveLength(2);
+    expect(r.hasPrompt(13)).toBe(false);
+    expect(logs.some((l) => l.includes("persisted after 2 retries"))).toBe(true);
+  });
+
+  test("default retry cap matches MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES and option off passes through unchanged", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(14));
+    await r.fromAgent(update("agent_message_chunk"));
+    let currentId: number | string = 14;
+    for (let i = 0; i < MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES; i++) {
+      expect(await r.fromAgent(generic400(currentId))).toEqual([]);
+      currentId = JSON.parse(toAgent[i]!).id;
+    }
+    const out = await r.fromAgent(generic400(currentId));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!).id).toBe(14);
+    expect(toAgent).toHaveLength(MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES);
+
+    const disabled = setup({ recover: false });
+    disabled.r.fromClient(prompt(15));
+    await disabled.r.fromAgent(update("agent_message_chunk"));
+    const errLine = generic400(15);
+    expect(await disabled.r.fromAgent(errLine)).toEqual([errLine]);
+    expect(disabled.toAgent).toEqual([]);
   });
 });
