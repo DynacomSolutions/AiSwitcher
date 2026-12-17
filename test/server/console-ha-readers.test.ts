@@ -712,7 +712,7 @@ test("HA Console admits voice read and write routes", async () => {
   });
   const cfg = await getJson(server, "/api/voice/config") as { providers: Array<{ id: string }>; gatewayConfigured: boolean };
   expect(cfg.gatewayConfigured).toBe(false);
-  expect(cfg.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex"]);
+  expect(cfg.providers.map((p) => p.id)).toEqual(["grok", "gemini", "codex", "claude"]);
 
   const sessionRes = await server.request("/api/voice/session", {
     method: "POST",
