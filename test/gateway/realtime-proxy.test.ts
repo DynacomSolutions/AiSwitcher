@@ -85,9 +85,9 @@ async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, o
     drain: { settleQuietMs: 30, settleMaxMs: 300 },
     ...over,
     realtimeConnect: over.realtimeConnect ?? ((url, headers, protocols) => {
-      // Fake upstream: map chatgpt.com or api.x.ai to the local server, keeping path and query.
+      // Fake upstream: map chatgpt.com, api.x.ai or api.anthropic.com to the local server, keeping path and query.
       const u = new URL(url);
-      expect(["chatgpt.com", "api.x.ai"]).toContain(u.host);
+      expect(["chatgpt.com", "api.x.ai", "api.anthropic.com"]).toContain(u.host);
       return new WebSocket(`ws://127.0.0.1:${chatgpt.port}${u.pathname}${u.search}`, { headers: { ...headers, "x-test-host": u.host }, ...(protocols.length > 0 ? { protocols } : {}) } as never);
     }),
   };
@@ -841,6 +841,208 @@ describe("Grok voice websockets and browser subprotocol auth", () => {
       expect(lines[0]!.provider).toBe("grok");
       expect(lines[0]!.reason).toBe(route);
       expect(lines[0]!.http).toBe(101);
+    }
+  });
+});
+
+describe("Claude voice websockets", () => {
+  test("upgrades /api/ws/voice/webrtc and /api/ws/speech_to_text/voice_stream via claude-client-secret.<token> with Bearer and anthropic-beta", async () => {
+    const token = { value: "" };
+    const g = await boot(token, { name: "cvoice", provider: "claude", style: "anthropic" });
+    for (const [label, path, wantPath, offered, expectUpstreamProto, expect101Proto] of [
+      ["webrtc with claude-client-secret", "/api/ws/voice/webrtc?session=abc", "/api/ws/voice/webrtc?session=abc", `claude-client-secret.${token.value}`, [], null],
+      ["webrtc with extra protocol", "/api/ws/voice/webrtc", "/api/ws/voice/webrtc", `claude-client-secret.${token.value}, voice-v1`, ["voice-v1"], "voice-v1"],
+      ["stt voice_stream with bare token", "/api/ws/speech_to_text/voice_stream?encoding=linear16", "/api/ws/speech_to_text/voice_stream?encoding=linear16", token.value, [], null],
+    ] as const) {
+      upgrades.length = 0;
+      const res = await fetch(`http://127.0.0.1:${g.port}/cvoice${path}`, {
+        headers: {
+          upgrade: "websocket",
+          connection: "Upgrade",
+          "sec-websocket-version": "13",
+          "sec-websocket-key": WS_KEY,
+          "sec-websocket-protocol": offered,
+          "anthropic-beta": "custom-beta-1",
+        },
+      });
+      expect(res.status, label).toBe(101);
+      expect(res.headers.get("sec-websocket-protocol"), label).toBe(expect101Proto);
+      expect(upgrades, label).toHaveLength(1);
+      expect(upgrades[0]!.headers.get("x-test-host"), label).toBe("api.anthropic.com");
+      expect(upgrades[0]!.path, label).toBe(wantPath);
+      expect(upgrades[0]!.headers.get("authorization"), label).toBe(`Bearer ${MEMBER_LOGIN}`);
+      const betas = (upgrades[0]!.headers.get("anthropic-beta") ?? "").split(",").map((b) => b.trim());
+      expect(betas, label).toContain("oauth-2025-04-20");
+      expect(betas, label).toContain("custom-beta-1");
+      expect(upgrades[0]!.protocols, label).toEqual([...expectUpstreamProto]);
+      expect(JSON.stringify([...upgrades[0]!.headers.entries()]), label).not.toContain(token.value);
+      expect(JSON.stringify([...upgrades[0]!.headers.entries()]), label).not.toContain("claude-client-secret");
+    }
+  });
+
+  test("401 refresh retries with refreshed Claude OAuth token and pool failover switches member", async () => {
+    const staleToken = ["claude", "stale", "SYNTHETIC_FIXTURE"].join("-");
+    const freshToken = ["claude", "fresh", "SYNTHETIC_FIXTURE"].join("-");
+    const secondMemberToken = ["claude", "member2", "SYNTHETIC_FIXTURE"].join("-");
+
+    // Case 1: 401 on first dial -> refreshAfter401 -> succeeds on second dial.
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        if (req.headers.get("authorization") === `Bearer ${staleToken}`) {
+          return new Response("expired", { status: 401 });
+        }
+        upgrades.push({ path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+    let refreshedCount = 0;
+    const token1 = { value: "" };
+    const g1 = await boot(
+      token1,
+      { name: "cvoice-refresh", provider: "claude", style: "anthropic" },
+      {
+        creds: {
+          get: async (_p: string, identity: string) => ({ identity, accessToken: staleToken }),
+          refreshAfter401: async (_p: string, identity: string) => {
+            refreshedCount += 1;
+            return { identity, accessToken: freshToken };
+          },
+        } as unknown as GatewayHooks["creds"],
+      },
+    );
+    const ws1 = await open(`ws://127.0.0.1:${g1.port}/cvoice-refresh/api/ws/voice/webrtc`, {
+      authorization: `Bearer ${token1.value}`,
+    });
+    ws1.close();
+    expect(refreshedCount).toBe(1);
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${freshToken}`);
+    expect(upgrades[0]!.headers.get("anthropic-beta")).toContain("oauth-2025-04-20");
+
+    // Case 2: pool failover when member m1 fails with 503 -> dials member m2 and succeeds.
+    upgrades.length = 0;
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        if (req.headers.get("authorization") === `Bearer ${staleToken}`) {
+          return new Response("unavailable", { status: 503 });
+        }
+        upgrades.push({ path: new URL(req.url).pathname + new URL(req.url).search, headers: req.headers });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+    const token2 = { value: "" };
+    const g2 = await boot(
+      token2,
+      { name: "cvoice-pool", provider: "claude", style: "anthropic", target: { kind: "pool" } },
+      {
+        poolMembers: async () => ["m1", "m2"],
+        creds: {
+          get: async (_p: string, identity: string) => ({ identity, accessToken: identity === "m1" ? staleToken : secondMemberToken }),
+          refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: staleToken }),
+        } as unknown as GatewayHooks["creds"],
+      },
+    );
+    const ws2 = await open(`ws://127.0.0.1:${g2.port}/cvoice-pool/api/ws/voice/webrtc`, {
+      authorization: `Bearer ${token2.value}`,
+    });
+    ws2.close();
+    expect(upgrades).toHaveLength(1);
+    expect(upgrades[0]!.headers.get("authorization")).toBe(`Bearer ${secondMemberToken}`);
+  });
+
+  test("passively meters Claude message_sse usage (including 1h cache write) without logging transcripts", async () => {
+    const secretTranscript = "CONFIDENTIAL_VOICE_TRANSCRIPT_DO_NOT_LOG";
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: {
+        open(ws) {
+          ws.send(JSON.stringify({
+            type: "session_server_initialized",
+            voice_model: "claude-sonnet-4-6",
+          }));
+          ws.send(JSON.stringify({
+            type: "message_sse",
+            data: {
+              type: "message_delta",
+              text: secretTranscript,
+              delta: { stop_reason: "end_turn" },
+              usage: {
+                input_tokens: 400,
+                output_tokens: 120,
+                cache_read_input_tokens: 2000,
+                cache_creation_input_tokens: 500,
+                cache_creation: {
+                  ephemeral_1h_input_tokens: 300,
+                },
+              },
+            },
+          }));
+        },
+        message() {},
+      },
+    });
+    const recordedRows: Array<import("../../src/gateway/types.ts").UsageRow> = [];
+    const origAppend = store.appendUsage.bind(store);
+    store.appendUsage = async (rows) => {
+      recordedRows.push(...rows);
+      await origAppend(rows);
+    };
+    const logs: string[] = [];
+    const origInfo = console.info;
+    console.info = (...args: unknown[]) => {
+      logs.push(args.map(String).join(" "));
+    };
+    try {
+      const token = { value: "" };
+      const g = await boot(
+        token,
+        { name: "cvoice-meter", provider: "claude", style: "anthropic" },
+        { ledger: { max: 1, flushMs: 50 } },
+      );
+      const ws = await open(`ws://127.0.0.1:${g.port}/cvoice-meter/api/ws/voice/webrtc`, {
+        authorization: `Bearer ${token.value}`,
+      });
+      let frames = 0;
+      await new Promise<void>((resolve) => {
+        ws.onmessage = () => {
+          frames += 1;
+          if (frames >= 2) resolve();
+        };
+      });
+      ws.close();
+      const deadline = Date.now() + 3000;
+      while (recordedRows.length === 0 && Date.now() < deadline) await Bun.sleep(20);
+      expect(recordedRows).toHaveLength(1);
+      expect(recordedRows[0]).toMatchObject({
+        app: "cvoice-meter",
+        provider: "claude",
+        model: "claude-sonnet-4-6",
+        inputTokens: 400,
+        outputTokens: 120,
+        cacheReadTokens: 2000,
+        cacheWriteTokens: 500,
+        cacheWrite1hTokens: 300,
+        stopReason: "end_turn",
+        routeKind: "model",
+      });
+      expect(recordedRows[0]!.estCostUsd).toBeGreaterThan(0);
+      expect(logs.join("\n")).not.toContain(secretTranscript);
+      expect(JSON.stringify(recordedRows)).not.toContain(secretTranscript);
+    } finally {
+      console.info = origInfo;
     }
   });
 });

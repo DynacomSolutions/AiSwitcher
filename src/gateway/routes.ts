@@ -441,15 +441,22 @@ export function chatgptCallerRoute(route: Route | undefined, app: string, header
 }
 
 /**
- * A websocket upgrade of a codex or grok app that names a voice/realtime route:
+ * A websocket upgrade of a claude, codex or grok app that names a voice/realtime route:
+ * - claude: `/api/ws/voice/webrtc` or `/api/ws/speech_to_text/voice_stream` -> `wss://api.anthropic.com/...`.
  * - codex: `realtime` under the ChatGPT backend (`/backend-api/...`) or under the codex base (`/v1/realtime`, `/codex/v1/realtime`).
  * - grok: `/xai/(v1/)?realtime|stt|tts` or bare `/(v1/)?realtime|stt|tts` -> `wss://api.x.ai/v1/{realtime|stt|tts}`.
  * Returns the `wss://` URL, or undefined when the path is no realtime/voice socket route. The query is added by the caller.
  */
 export function realtimeSocketUrl(provider: GatewayProvider, rest: string): string | undefined {
-  if (provider !== "codex" && provider !== "grok") return undefined;
-  const { n } = classifiedPath(rest);
+  if (provider !== "claude" && provider !== "codex" && provider !== "grok") return undefined;
+  const { n, path } = classifiedPath(rest);
   if (!n) return undefined;
+  if (provider === "claude") {
+    if (path === "/api/ws/voice/webrtc" || path === "/api/ws/speech_to_text/voice_stream") {
+      return `${adapterFor("claude").upstreamBase("anthropic").replace(/^https:/, "wss:")}${path}`;
+    }
+    return undefined;
+  }
   if (provider === "grok") {
     const tail = n.nsegs[1] === "xai" ? n.nsegs.slice(2) : n.nsegs.slice(1);
     const endpoint = tail[0] === "v1" ? tail.slice(1) : tail;

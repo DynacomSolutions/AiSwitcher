@@ -49,6 +49,8 @@ export interface OAuthGrant {
    * expires_at comparison stays the signal where only expiries exist
    * (anthropic, kimi). */
   minted_at?: number;
+  /** Granted OAuth scopes returned by the token endpoint, when present. */
+  scopes?: string[];
 }
 
 interface StoreCopy {
@@ -209,7 +211,7 @@ async function readNativeAnthropic(path: string): Promise<StoreCopy | undefined>
     // converged the gateway entry over a real login. The refresh token is the only live part, so keep it and report the
     // access token as long expired: it loses every freshest-copy comparison and is never sent upstream or written elsewhere.
     if (!usableToken(auth.refreshToken)) return undefined;
-    return { side: "native", path, grant: { access_token: auth.accessToken, refresh_token: auth.refreshToken, expires_at: 0 } };
+    return { side: "native", path, grant: { access_token: auth.accessToken, refresh_token: auth.refreshToken, expires_at: 0 }, rawEntry: auth };
   }
   return {
     side: "native",
@@ -219,6 +221,7 @@ async function readNativeAnthropic(path: string): Promise<StoreCopy | undefined>
       ...(usableToken(auth.refreshToken) ? { refresh_token: auth.refreshToken } : {}),
       ...(typeof auth.expiresAt === "number" ? { expires_at: secondsFromMs(auth.expiresAt) } : {}),
     },
+    rawEntry: auth,
   };
 }
 
@@ -239,6 +242,7 @@ async function writeNativeAnthropic(path: string, grant: OAuthGrant, backups: Se
       // the old value is conservative (claude re-mints it on its own next
       // refresh).
       ...(grant.expires_at !== undefined ? { expiresAt: grant.expires_at * 1000 } : {}),
+      ...(grant.scopes && grant.scopes.length > 0 ? { scopes: [...grant.scopes] } : {}),
     },
   });
 }

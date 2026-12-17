@@ -79,13 +79,13 @@ const defaultConnect: ConnectUpstream = (url, headers, protocols) => {
 /** Maximum eligible pool members tried for one realtime upgrade before returning 502. */
 export const MAX_REALTIME_FAILOVER_MEMBERS = 5;
 
-const SUBPROTOCOL_TOKEN_PREFIX = /^(?:xai-client-secret|openai-insecure-api-key|gemini-api-key)\./i;
+const SUBPROTOCOL_TOKEN_PREFIX = /^(?:xai-client-secret|openai-insecure-api-key|gemini-api-key|claude-client-secret)\./i;
 
 function isCredentialSubprotocol(p: string): boolean {
   return SUBPROTOCOL_TOKEN_PREFIX.test(p) || parseToken(p) !== undefined || p.toLowerCase().includes("aisg_");
 }
 
-/** Extracts a gateway token from `Sec-WebSocket-Protocol` (`xai-client-secret.<token>`, `openai-insecure-api-key.<token>`, `gemini-api-key.<token>`, or bare `<aisg_...>`). */
+/** Extracts a gateway token from `Sec-WebSocket-Protocol` (`xai-client-secret.<token>`, `openai-insecure-api-key.<token>`, `gemini-api-key.<token>`, `claude-client-secret.<token>`, or bare `<aisg_...>`). */
 export function extractSubprotocolToken(req: Request): string | undefined {
   const raw = req.headers.get("sec-websocket-protocol");
   if (!raw) return undefined;
@@ -361,10 +361,15 @@ export async function prepareRealtime(
     };
   }
 
-  if (app.provider !== "codex" && app.provider !== "grok") return { kind: "none" };
+  if (app.provider !== "claude" && app.provider !== "codex" && app.provider !== "grok") return { kind: "none" };
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
-  const route = app.provider === "grok" ? `grok:${target.slice(target.lastIndexOf("/") + 1)}` : "codex:realtime";
+  const route =
+    app.provider === "grok"
+      ? `grok:${target.slice(target.lastIndexOf("/") + 1)}`
+      : app.provider === "claude"
+        ? `claude:${target.endsWith("/voice_stream") ? "stt" : "voice"}`
+        : "codex:realtime";
   const style = app.style;
   const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
   let valid = false;
@@ -559,11 +564,119 @@ const closeCode = (code: number): number => (code === 1000 || code === 1001 || c
 const isObj = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const nonNegInt = (v: unknown): number | undefined => (typeof v === "number" && Number.isFinite(v) && v >= 0 ? Math.floor(v) : undefined);
 
+const nonEmptyString = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v.trim() : undefined);
+
+/**
+ * Passively inspects an upstream Claude voice text frame for model updates (`session_server_initialized`, `message_sse`)
+ * and Anthropic token usage (`message_sse`). Never logs or stores any audio or transcript content.
+ */
+function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
+  if (!text.includes('"message_sse"') && !text.includes('"session_server_initialized"')) return;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!isObj(parsed) || typeof parsed.type !== "string") return;
+    if (parsed.type === "session_server_initialized") {
+      const model =
+        nonEmptyString(parsed.voice_model) ??
+        nonEmptyString(parsed.model) ??
+        (isObj(parsed.session) ? (nonEmptyString(parsed.session.voice_model) ?? nonEmptyString(parsed.session.model)) : undefined) ??
+        (isObj(parsed.config) ? (nonEmptyString(parsed.config.voice_model) ?? nonEmptyString(parsed.config.model)) : undefined);
+      if (model) s.model = model;
+      return;
+    }
+    if (parsed.type !== "message_sse") return;
+    let payload: Record<string, unknown> = parsed;
+    if (isObj(parsed.data)) {
+      payload = parsed.data;
+    } else if (typeof parsed.data === "string" && parsed.data.trimStart().startsWith("{")) {
+      const inner: unknown = JSON.parse(parsed.data);
+      if (isObj(inner)) payload = inner;
+    } else if (isObj(parsed.event)) {
+      payload = parsed.event;
+    }
+    const msg = isObj(payload.message) ? payload.message : undefined;
+    const frameModel =
+      nonEmptyString(payload.voice_model) ??
+      nonEmptyString(payload.model) ??
+      (msg ? nonEmptyString(msg.model) : undefined) ??
+      nonEmptyString(parsed.voice_model) ??
+      nonEmptyString(parsed.model);
+    if (frameModel) s.model = frameModel;
+    if (!s.ledger) return;
+    const usage = isObj(payload.usage)
+      ? payload.usage
+      : msg && isObj(msg.usage)
+        ? msg.usage
+        : isObj(parsed.usage)
+          ? parsed.usage
+          : undefined;
+    if (!usage) return;
+    const rawIn = nonNegInt(usage.input_tokens);
+    const rawOut = nonNegInt(usage.output_tokens);
+    const rawCacheRead = nonNegInt(usage.cache_read_input_tokens);
+    const rawCacheWrite = nonNegInt(usage.cache_creation_input_tokens);
+    const rawCacheWrite1h = isObj(usage.cache_creation) ? nonNegInt(usage.cache_creation.ephemeral_1h_input_tokens) : undefined;
+    if (rawIn === undefined && rawOut === undefined && rawCacheRead === undefined && rawCacheWrite === undefined && rawCacheWrite1h === undefined) return;
+    const inputTokens = rawIn ?? 0;
+    const outputTokens = rawOut ?? 0;
+    const cacheReadTokens = rawCacheRead ?? 0;
+    const cacheWrite1hTokens = rawCacheWrite1h !== undefined && rawCacheWrite1h > 0 ? rawCacheWrite1h : undefined;
+    const cacheWriteTokens = Math.max(rawCacheWrite ?? 0, cacheWrite1hTokens ?? 0);
+    const turnModel = frameModel ?? s.model;
+    const cost = estimateCostWarn(
+      s.provider,
+      {
+        ...(turnModel ? { model: turnModel } : {}),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        ...(cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens } : {}),
+      },
+      s.log,
+    );
+    const rawStop =
+      nonEmptyString(payload.stop_reason) ??
+      (isObj(payload.delta) ? nonEmptyString(payload.delta.stop_reason) : undefined) ??
+      (msg ? nonEmptyString(msg.stop_reason) : undefined);
+    const stopReason = rawStop?.slice(0, 64);
+    s.ledger.push({
+      ts: (s.now ? s.now() : new Date()).toISOString(),
+      app: s.app,
+      provider: s.provider,
+      identity: s.identity,
+      ...(turnModel ? { model: turnModel } : {}),
+      inputTokens,
+      outputTokens,
+      cacheReadTokens,
+      cacheWriteTokens,
+      ...(cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens } : {}),
+      ...(cost !== undefined ? { estCostUsd: cost } : {}),
+      status: "ok",
+      httpStatus: 200,
+      latencyMs: 0,
+      streamed: true,
+      ...(s.sessionKey ? { sessionKey: s.sessionKey } : {}),
+      ...(s.clientFamily ? { client: s.clientFamily } : {}),
+      ...(s.project ? { project: s.project } : {}),
+      ...(stopReason ? { stopReason } : {}),
+      routeKind: "model",
+    });
+  } catch {
+    // Passive metering must never disrupt frame relay.
+  }
+}
+
 /**
  * Passively inspects an upstream realtime text frame for model updates (`session.created`, `session.updated`)
- * and completed response token usage (`response.done`). Never logs or stores any audio or transcript content.
+ * and completed response token usage (`response.done`), or Claude voice `session_server_initialized` / `message_sse` frames.
+ * Never logs or stores any audio or transcript content.
  */
 function observeRealtimeFrame(s: RealtimeSession, text: string): void {
+  if (s.provider === "claude") {
+    observeClaudeRealtimeFrame(s, text);
+    return;
+  }
   if (!text.includes('"response.done"') && !text.includes('"session.created"') && !text.includes('"session.updated"')) return;
   try {
     const parsed: unknown = JSON.parse(text);

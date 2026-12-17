@@ -60,7 +60,7 @@ test("claude create writes instance, folder files and keeps others", async () =>
   expect(fs.other).toBeUndefined();
   const cred = JSON.parse(await readFile(join(folder, ".credentials.json"), "utf8"));
   expect(cred.claudeAiOauth.accessToken).toBe(TOKEN);
-  expect(cred.claudeAiOauth.scopes).toEqual(["user:inference", "user:profile"]);
+  expect(cred.claudeAiOauth.scopes).toEqual(["user:inference", "user:profile", "user:voice"]);
   expect(await mode(join(folder, ".credentials.json"))).toBe(0o600);
   expect(await mode(folder)).toBe(0o700);
   expect(await readFile(join(folder, ".claude.json"), "utf8")).toContain("hasCompletedOnboarding");
