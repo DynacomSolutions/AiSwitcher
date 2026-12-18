@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { hostSyncOnce } from "../../src/gateway/host-sync.ts";
+import { hostSyncOnce, isPiAuthPath } from "../../src/gateway/host-sync.ts";
 import { sha256Hex, type HomeFileKind, type HomeFileMeta, type HomeFileRow, type PgHomeStore, type PutResult } from "../../src/gateway/home-store.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 import { isStickyOwned, recordOwned } from "../../src/identities/gateway-owned.ts";
@@ -136,6 +136,36 @@ describe("host sync and sticky ownership", () => {
     expect(r2.wrote).toBe(0);
     expect(await readFile(join(home, claudeMember), "utf8")).toBe(claudeStale);
     expect(await readFile(join(home, codexMember), "utf8")).toBe(codexStale);
+  });
+
+  test("host-sync never writes pi auth.json credentials onto host disks", async () => {
+    expect(isPiAuthPath(".pi/identities/acme/auth.json")).toBe(true);
+    expect(isPiAuthPath(".pi/agent/auth.json")).toBe(true);
+    expect(isPiAuthPath(".pi/identities/acme/settings.json")).toBe(false);
+
+    const home = await tmp();
+    const store = new FakeStore();
+    const piIdentityAuth = ".pi/identities/acme/auth.json";
+    const piAgentAuth = ".pi/agent/auth.json";
+    const piLive = JSON.stringify({
+      "openai-codex": { type: "oauth", access: "SYNTHETIC_FIXTURE-at-x", refresh: "SYNTHETIC_FIXTURE-rt-x-live", expires: 2_100_000_000_000 },
+    });
+    store.seed(piIdentityAuth, piLive, "codex/acme", "login");
+    store.seed(piAgentAuth, piLive, "codex/acme", "login");
+
+    const r = await sync(home, store);
+    expect(r.wrote).toBe(0);
+    await expect(readFile(join(home, piIdentityAuth), "utf8")).rejects.toThrow();
+    await expect(readFile(join(home, piAgentAuth), "utf8")).rejects.toThrow();
+
+    // Even when a stale file already exists on disk, host-sync does not overwrite it.
+    const piStale = JSON.stringify({
+      "openai-codex": { type: "oauth", access: "SYNTHETIC_FIXTURE-at-old", refresh: "SYNTHETIC_FIXTURE-rt-old", expires: 1_900_000_000_000 },
+    });
+    await put(home, piIdentityAuth, piStale);
+    const r2 = await sync(home, store);
+    expect(r2.wrote).toBe(0);
+    expect(await readFile(join(home, piIdentityAuth), "utf8")).toBe(piStale);
   });
 });
 

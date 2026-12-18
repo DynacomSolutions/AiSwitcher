@@ -67,7 +67,8 @@ import {
   refuseConsoleRefresh,
   type GatewayRegistryDeps,
 } from "./gateway-registry.ts";
-import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
+import { buildRenewalRows, loadGatewayRefreshAttempts, loadGatewayRenewal, type GatewayRefreshAttemptsView, type GatewayRenewalView } from "./gateway-renewal.ts";
+import type { RefreshAttemptQuery } from "../gateway/refresh-guard.ts";
 import { isSwapPool } from "../identities/pool/swap-pool.ts";
 import * as claudeResets from "./claude-resets.ts";
 import { buildLedgerSeries, ledgerEtag, ledgerRevisionKey } from "./breakdown-ledger.ts";
@@ -201,6 +202,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayEnsure?: GatewayEnsureLike;
   /** Test seam for the gateway renewal state on GET /api/auth/refresh; defaults to the gateway admin API. */
   gatewayRenewal?: () => Promise<GatewayRenewalView>;
+  /** Test seam for recent gateway refresh attempts on GET /api/auth/refresh-attempts; defaults to the gateway admin API. */
+  gatewayRefreshAttempts?: (query: RefreshAttemptQuery) => Promise<GatewayRefreshAttemptsView>;
   /** Test seam for GET /api/identities; defaults to the wrapped tools' registries plus the gateway-only providers (gemini). */
   registries?: () => Promise<RegistriesDto>;
   /** Test seam: "tool/identity" keys of pools (they hold no login); defaults to the registries. */
@@ -1315,6 +1318,21 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       (deps.poolKeys ?? registryPoolKeys)().catch(() => new Set<string>()),
     ]);
     return c.json({ results, gateway, rows: buildRenewalRows(results, gateway, pools) });
+  });
+
+  app.get("/api/auth/refresh-attempts", async (c) => {
+    const provider = queryValue(c, "provider")?.trim() || undefined;
+    const identity = queryValue(c, "identity")?.trim() || undefined;
+    const rawLimit = queryValue(c, "limit");
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) throw new HttpError(400, "limit must be a whole number from 1 to 200");
+      limit = parsed;
+    }
+    const query: RefreshAttemptQuery = { ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(limit !== undefined ? { limit } : {}) };
+    const result = await (deps.gatewayRefreshAttempts ?? ((q) => loadGatewayRefreshAttempts(q)))(query);
+    return c.json(result);
   });
 
   app.post("/api/auth/refresh", async (c) => {

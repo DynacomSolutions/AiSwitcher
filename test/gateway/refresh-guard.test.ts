@@ -541,4 +541,75 @@ describe("refresh guard", () => {
     expect((await guard("claude", ID, { force: true })).outcome).toBe("refreshed");
     expect(failed).toEqual(["claude/acct1"]);
   });
+
+  test("re-pulls and adopts when OpenAI returns refresh_token_reused or refresh_token_invalidated and a newer token is in store", async () => {
+    for (const code of ["refresh_token_reused", "refresh_token_invalidated"] as const) {
+      let grant: OAuthGrant = { access_token: "SYNTHETIC_FIXTURE-at-1", refresh_token: "SYNTHETIC_FIXTURE-rt-1", expires_at: 1000 };
+      const oldFp = grantFingerprint(grant);
+      const backend = new MemoryRefreshBackend();
+      const deadCalls: string[] = [];
+      let pulls = 0;
+      const sync = {
+        run: <T,>(_a: unknown, fn: () => Promise<T>) => fn(),
+        pull: async () => {
+          pulls += 1;
+          // On the post-error re-pull (2nd pull), the store now holds a rotated token written by another replica.
+          if (pulls >= 2) grant = { access_token: "SYNTHETIC_FIXTURE-at-2", refresh_token: "SYNTHETIC_FIXTURE-rt-2", expires_at: 2000 };
+        },
+        push: async () => {},
+      };
+      const inner = (async (_tool: string, _id: unknown, o?: { beforePost?: (i: { fingerprint: string }) => Promise<void> }) => {
+        await o?.beforePost?.({ fingerprint: oldFp });
+        throw new OAuthRefreshError(`HTTP 401 ${code}`, true, oldFp, code);
+      }) as never;
+      const guard = guardRefresh(inner, {
+        backend,
+        metrics: metricsOf(),
+        readGrant: async () => ({ ...grant }),
+        sync,
+        onDead: (_a, info) => void deadCalls.push(info.code),
+        warn: () => {},
+      });
+      const res = await guard("codex", ID, { force: true });
+      expect(res.outcome).toBe("skipped-fresh");
+      expect(res.detail).toContain("adopted");
+      expect(pulls).toBe(2);
+      expect(deadCalls).toEqual([]);
+      expect(backend.entries[0]?.outcome).toBe("recovered");
+      expect(backend.entries[0]?.newFp).toBe(grantFingerprint(grant));
+      const attempts = await backend.recentAttempts({ provider: "codex" });
+      expect(attempts[0]?.outcome).toBe("adopted");
+      expect(attempts[0]?.oldFpPrefix).toBe(oldFp.slice(0, 8));
+      expect(attempts[0]?.newFpPrefix).toBe(grantFingerprint(grant).slice(0, 8));
+    }
+  });
+
+  test("marks login dead when re-pull after refresh_token_invalidated still holds the same dead fingerprint", async () => {
+    const grant: OAuthGrant = { access_token: "SYNTHETIC_FIXTURE-at-1", refresh_token: "SYNTHETIC_FIXTURE-rt-1", expires_at: 1000 };
+    const oldFp = grantFingerprint(grant);
+    const backend = new MemoryRefreshBackend();
+    const deadCalls: string[] = [];
+    let pulls = 0;
+    const sync = {
+      run: <T,>(_a: unknown, fn: () => Promise<T>) => fn(),
+      pull: async () => { pulls += 1; },
+      push: async () => {},
+    };
+    const inner = (async (_tool: string, _id: unknown, o?: { beforePost?: (i: { fingerprint: string }) => Promise<void> }) => {
+      await o?.beforePost?.({ fingerprint: oldFp });
+      throw new OAuthRefreshError("HTTP 401 refresh_token_invalidated", true, oldFp, "refresh_token_invalidated");
+    }) as never;
+    const guard = guardRefresh(inner, {
+      backend,
+      metrics: metricsOf(),
+      readGrant: async () => ({ ...grant }),
+      sync,
+      onDead: (_a, info) => void deadCalls.push(info.code),
+      warn: () => {},
+    });
+    await expect(guard("codex", ID, { force: true })).rejects.toBeInstanceOf(OAuthRefreshError);
+    expect(pulls).toBe(2);
+    expect(deadCalls).toEqual(["refresh_token_invalidated"]);
+    expect(backend.entries[0]?.outcome).toBe("dead");
+  });
 });

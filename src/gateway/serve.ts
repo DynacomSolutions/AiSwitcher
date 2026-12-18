@@ -8,7 +8,7 @@ import { DEAD_REFRESH_CODES, DEFAULT_ACCESS_TOKEN_LIFETIME_S, effectiveGrantPath
 import { readFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir, hostname } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join } from "node:path";
 import { ClusterBrowserHub, RELAY_PATH } from "./browser/cluster.ts";
 import { HomeMirror, isScratchHome } from "./home-mirror.ts";
 import { STORE_META_PATH } from "./home-import.ts";
@@ -101,7 +101,7 @@ import type { IdentitiesFile, Identity } from "../identities/types.ts";
 import { readHeartbeat, writeHeartbeat, type GatewayHeartbeat } from "../identities/gateway-heartbeat.ts";
 import { enableMemberStore, hasMemberCopy, isMemberStoreTool, memberDir, memberLoginFile, memberStoreEnabled, setLocalWriteHook } from "../identities/gateway-members.ts";
 import { clearLoginRevoked, readLoginRevoked, recordLoginRevoked } from "../identities/gateway-revoked.ts";
-import { grantFingerprint } from "../identities/oauth-reconcile.ts";
+import { grantFingerprint, nativeStorePathFor } from "../identities/oauth-reconcile.ts";
 import { buildRenewalReport } from "./renewal.ts";
 import { useClaudeReset } from "../server/claude-resets.ts";
 import { CodexResetFenced, consumeCodexResetForIdentity, type BeforeCodexPost, type CodexCreditSelection, type CodexRedemptionGuard } from "./account.ts";
@@ -689,7 +689,9 @@ const KIMI_RETRY_MS = 60_000;
 
 /** Short-lived access tokens: the gateway renews these ahead of expiry (claude at 75%, grok at 50%). */
 const RENEW_AHEAD_TOOLS: ReadonlySet<string> = new Set(["claude", "grok"]);
-/** Bounds (ms) for deterministic per-account stagger between consecutive Claude keep-alive refreshes. */
+/** Tools whose consecutive keep-alive refreshes are staggered so accounts do not burst back-to-back. */
+const STAGGERED_KEEP_ALIVE_TOOLS: ReadonlySet<string> = new Set(["claude", "codex"]);
+/** Bounds (ms) for deterministic per-account stagger between consecutive Claude/Codex keep-alive refreshes. */
 export const KEEP_ALIVE_STAGGER_MIN_MS = 5_000;
 export const KEEP_ALIVE_STAGGER_MAX_MS = 20_000;
 
@@ -742,7 +744,7 @@ export async function keepAliveOnce(deps: {
   shouldStop?: () => boolean;
   /** Renew claude and grok logins at this share of the access-token lifetime (default 0.75 for claude, 0.5 for grok). Codex and kimi keep their own rules. */
   renewFraction?: number;
-  /** Delay helper used for per-account stagger between consecutive Claude refreshes (injectable in tests). */
+  /** Delay helper used for per-account stagger between consecutive Claude/Codex refreshes (injectable in tests). */
   sleep?: (ms: number) => Promise<void>;
 }): Promise<{ retryTools: string[] }> {
   // A grant diagnosed revoked is remembered by fingerprint and not POSTed again until a re-login mints a different one.
@@ -758,7 +760,7 @@ export async function keepAliveOnce(deps: {
     let staggerNext = false;
     for (const account of await deps.accounts(tool).catch(() => [] as Identity[])) {
       if (deps.shouldStop?.()) break;
-      if (staggerNext && tool === "claude") {
+      if (staggerNext && STAGGERED_KEEP_ALIVE_TOOLS.has(tool)) {
         await sleep(keepAliveStaggerMs(tool, account.name));
         if (deps.shouldStop?.()) break;
         staggerNext = false;
@@ -815,12 +817,39 @@ export async function keepAliveOnce(deps: {
 }
 
 /**
- * Files to push after a refresh: the grant paths, the labels the write-through lists, and the member store login when the
+ * Normalises a label returned by `writeGrantThroughStores` into an absolute file path accepted by `HomeMirror.push()`.
+ * Directory labels (`native:<dir>`, `pool:<dir>`, `member:<dir>`) map to their login file; `pi:<path>` is already a file path.
+ * Summary labels (e.g. "(kimi native + pi stores)") return undefined because `grantPaths` already lists those files.
+ */
+export function normalizeWrittenPushPath(tool: RefreshableTool, entry: string): string | undefined {
+  if (entry.startsWith("pi:")) {
+    const target = entry.slice(3);
+    return isAbsolute(target) ? target : undefined;
+  }
+  if (entry.startsWith("member:")) {
+    const dir = entry.slice(7);
+    return isMemberStoreTool(tool) && isAbsolute(dir) ? join(dir, memberLoginFile(tool)) : undefined;
+  }
+  if (entry.startsWith("native:") || entry.startsWith("pool:")) {
+    const dir = entry.slice(entry.indexOf(":") + 1);
+    if (!dir || tool === "kimi") return undefined;
+    const target = nativeStorePathFor(tool, dir);
+    return isAbsolute(target) ? target : undefined;
+  }
+  return isAbsolute(entry) ? entry : undefined;
+}
+
+/**
+ * Files to push after a refresh: the grant paths, the normalized file paths from write-through labels, and the member store login when the
  * account has one (a refresh of an identity with no member copy makes it, and the grant paths name the identity's own folder).
  */
 export async function refreshPushPaths(tool: RefreshableTool, identity: Identity, written: string[], grantPaths: (tool: RefreshableTool, identity: Identity) => Promise<string[]>): Promise<string[]> {
   const member = isMemberStoreTool(tool) && hasMemberCopy(tool, identity.name) ? [join(memberDir(tool, identity.name), memberLoginFile(tool))] : [];
-  return [...new Set([...(await grantPaths(tool, identity)), ...written, ...member])];
+  const normalized = written.flatMap((entry) => {
+    const resolved = normalizeWrittenPushPath(tool, entry);
+    return resolved ? [resolved] : [];
+  });
+  return [...new Set([...(await grantPaths(tool, identity)), ...normalized, ...member])];
 }
 
 /**
@@ -1649,6 +1678,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     devicePair: { ...(process.env.AIS_GATEWAY_PAIR_PROXY_URL?.trim() ? { proxyUrl: process.env.AIS_GATEWAY_PAIR_PROXY_URL.trim() } : {}) },
     ...(opts.instances ? { instances: { namespaces: opts.instances.namespaces, log: (line: string) => console.info(line) } } : {}),
     renewal: () => buildRenewalReport({ tools: GATEWAY_REFRESH_TOOLS, accounts: renewalAccounts, summary: () => refreshBackend.summary?.() ?? Promise.resolve([]), isRevoked: (tool, name, fingerprint) => fingerprint !== undefined && deadLogins.get(`${tool}/${name}`)?.fingerprint === fingerprint, now }),
+    ...(refreshBackend.recentAttempts ? { refreshAttempts: (query) => refreshBackend.recentAttempts!(query) } : {}),
     ...(homeStore
       ? {
           // Host credential sync over HTTP (admin-store.ts): the host never opens a database connection of its own.

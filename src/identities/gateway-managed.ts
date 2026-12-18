@@ -1,5 +1,6 @@
 import { isGatewayRoutedDir } from "./claude-gateway-entry.ts";
 import { expandPath } from "./match.ts";
+import { isCodexGatewayPoolDir } from "./pool/gateway-pool.ts";
 import { poolsOf } from "./pool/swap-pool.ts";
 import { heartbeatHolds } from "./gateway-heartbeat.ts";
 import { hasMemberCopy, isMemberStoreTool } from "./gateway-members.ts";
@@ -104,7 +105,9 @@ async function routedElsewhere(tool: string, identityName: string, registryPath?
   if (!isMemberStoreTool(tool)) return false;
   try {
     const identity = (await loadIdentitiesFile(registryPath ?? registryOf(tool))).identities.find((i) => i.name === identityName);
-    return identity !== undefined && folderHoldsGatewayEntry(tool, identity);
+    if (!identity) return false;
+    if (folderHoldsGatewayEntry(tool, identity)) return true;
+    return tool === "codex" && isCodexGatewayPoolDir(identity.configDir);
   } catch {
     return false;
   }

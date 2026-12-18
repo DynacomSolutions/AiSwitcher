@@ -18,6 +18,7 @@ import { instanceIdsForApp } from "../t3/instances/plan.ts";
 import type { FavouritesService } from "./chat/favourites.ts";
 import type { GatewayMetrics } from "./metrics.ts";
 import type { LoginRenewal } from "./renewal.ts";
+import { fpPrefix8, type RefreshAttemptDto, type RefreshAttemptQuery } from "./refresh-guard.ts";
 import { adapterFor } from "./providers/index.ts";
 import { generateToken, INSTANCE_PREFIX_MARK, isInstancePrefix } from "./tokens.ts";
 import { foldSessionUsage, sessionUsageTotals, validSessionText } from "./session-usage.ts";
@@ -102,6 +103,8 @@ export interface AdminDeps {
   onBindingRevoked?(binding: string, before?: number): Promise<void>;
   /** Who renews each gateway login and when (GET /logins/renewal); absent when the gateway has no refresh journal. */
   renewal?(): Promise<LoginRenewal[]>;
+  /** Read-only recent refresh attempts (GET /logins/refresh-attempts); absent when the gateway has no refresh backend. */
+  refreshAttempts?(query: RefreshAttemptQuery): Promise<RefreshAttemptDto[]>;
   /** The credential store behind the host sync routes (/store/*, admin-store.ts); absent when the gateway has no credential store. */
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
@@ -529,6 +532,35 @@ export function createAdminApp(deps: AdminDeps): Hono {
   hono.get("/logins/renewal", async (c) => {
     if (!deps.renewal) return err(404, "renewal data is not available");
     return c.json({ logins: await deps.renewal() });
+  });
+
+  // Read-only non-secret diagnostic view of recent OAuth refresh attempts (8-char fingerprint prefixes only).
+  hono.get("/logins/refresh-attempts", async (c) => {
+    if (!deps.refreshAttempts) return err(404, "refresh attempts data is not available");
+    const provider = c.req.query("provider")?.trim() || undefined;
+    const identity = c.req.query("identity")?.trim() || undefined;
+    const rawLimit = c.req.query("limit");
+    let limit: number | undefined;
+    if (rawLimit !== undefined && rawLimit !== "") {
+      const parsed = Number(rawLimit);
+      if (!Number.isInteger(parsed) || parsed < 1 || parsed > 200) return err(400, "limit must be a whole number from 1 to 200");
+      limit = parsed;
+    }
+    const rows = await deps.refreshAttempts({ ...(provider ? { provider } : {}), ...(identity ? { identity } : {}), ...(limit !== undefined ? { limit } : {}) });
+    const attempts: RefreshAttemptDto[] = rows.map((r) => ({
+      provider: r.provider,
+      identity: r.identity,
+      replica: r.replica,
+      claimTs: r.claimTs ?? null,
+      outcome: r.outcome ?? null,
+      status: r.status ?? null,
+      code: r.code ?? null,
+      reason: r.reason ? r.reason.slice(0, 120) : null,
+      oldFpPrefix: fpPrefix8(r.oldFpPrefix),
+      newFpPrefix: fpPrefix8(r.newFpPrefix),
+      durationMs: r.durationMs ?? null,
+    }));
+    return c.json({ attempts });
   });
 
   /** The identities that `GET /limits` reads: every managed identity of the provider (or of every provider) with its pool membership. */

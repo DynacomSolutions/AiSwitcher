@@ -521,7 +521,13 @@ export async function writeGrantThroughStores(
       failed.push({ path: `member:${dir}`, error: err instanceof Error ? err.message : String(err) });
     }
   }
-  const piDir = options.piDir ?? (await piIdentityFor(identity.name))?.configDir;
+  // Gateway-owned single-use OAuth refresh tokens (claude, codex) must never be
+  // projected into ~/.pi/identities/<name>/auth.json, where a host pi session could
+  // spend the single-use refresh token and trigger provider family revocation.
+  const skipPiForGateway =
+    isMemberStoreTool(tool) &&
+    ((memberStoreEnabled() && isGatewayOwnerProcess()) || isUnderMemberStore(identity.configDir) || hasMemberCopy(tool, identity.name) || folderHoldsGatewayEntry(tool, identity));
+  const piDir = skipPiForGateway ? undefined : (options.piDir ?? (await piIdentityFor(identity.name))?.configDir);
   if (piDir && !skip(join(expandPath(piDir), "auth.json"))) {
     const provider = tool === "claude" ? "anthropic" : tool === "codex" ? "openai-codex" : "xai";
     try {

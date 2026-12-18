@@ -2,7 +2,7 @@ import { SQL } from "bun";
 import { SwapLockError } from "../identities/claude-swap-lock.ts";
 import { type DatabaseMetrics, databaseMetrics } from "./pg-db-metrics.ts";
 import { pgPoolOptions } from "./pg-pool.ts";
-import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOrigin, type JournalOutcome, type AttemptRecord, type RefreshAccount, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
+import { bounded, BACKEND_CALL_TIMEOUT_MS, EVIDENCE_RETENTION_FACTOR, fpPrefix8, JOURNAL_KEEP_PER_ACCOUNT, type JournalEntry, type JournalOrigin, type JournalOutcome, type AttemptRecord, type RefreshAccount, type RefreshAttemptDto, type RefreshAttemptQuery, type RefreshGuardBackend, type RefreshLockHandle, type RefreshSummaryRow } from "./refresh-guard.ts";
 
 const POLL_MS = 100;
 /** Pause before the next attempt on a fresh connection after a slow or failed lock call. */
@@ -373,6 +373,38 @@ export class PgRefreshBackend implements RefreshGuardBackend {
       "journal read",
     );
     return rows.map(toEntry);
+  }
+
+  /** Read-only recent refresh attempts (transaction route, no lock). Never returns raw tokens or full fingerprints. */
+  async recentAttempts(query: RefreshAttemptQuery = {}): Promise<RefreshAttemptDto[]> {
+    const limit = Math.max(1, Math.min(200, Math.trunc(query.limit ?? 50)));
+    const provider = query.provider?.trim() || null;
+    const identity = query.identity?.trim() || null;
+    const rows = await bounded(
+      this.txSql`
+        SELECT provider, identity, replica, claim_ts, outcome, status, code, reason, old_fp, new_fp, duration_ms
+        FROM gateway_refresh_attempts
+        WHERE (${provider}::text IS NULL OR provider = ${provider})
+          AND (${identity}::text IS NULL OR identity = ${identity})
+        ORDER BY COALESCE(response_ts, claim_ts, updated_at) DESC
+        LIMIT ${limit}`,
+      10_000,
+      "refresh attempts read",
+    );
+    // biome-ignore lint/suspicious/noExplicitAny: driver rows are untyped
+    return (rows as any[]).map((r) => ({
+      provider: String(r.provider),
+      identity: String(r.identity),
+      replica: String(r.replica),
+      claimTs: r.claim_ts ? iso(r.claim_ts) : null,
+      outcome: typeof r.outcome === "string" ? r.outcome : null,
+      status: r.status !== null && r.status !== undefined ? Number(r.status) : null,
+      code: typeof r.code === "string" ? r.code : null,
+      reason: typeof r.reason === "string" ? r.reason.slice(0, 120) : null,
+      oldFpPrefix: fpPrefix8(typeof r.old_fp === "string" ? r.old_fp : null),
+      newFpPrefix: fpPrefix8(typeof r.new_fp === "string" ? r.new_fp : null),
+      durationMs: r.duration_ms !== null && r.duration_ms !== undefined ? Number(r.duration_ms) : null,
+    }));
   }
 
   /** Newest `refreshed` row and newest `failed` or `dead` row per account (index scan per account, no lock). */

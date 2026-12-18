@@ -1,4 +1,5 @@
 import { Admin } from "../cli/gateway/apps.ts";
+import { fpPrefix8, type RefreshAttemptDto, type RefreshAttemptQuery } from "../gateway/refresh-guard.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import type { RefreshStatusDto } from "./auth-refresh.ts";
 
@@ -91,6 +92,57 @@ export function gatewayOwnership(load: () => Promise<GatewayRenewalView> = () =>
     cache = { at: now(), set: new Set(view.logins.map((l) => `${l.provider}/${l.identity}`)) };
     return cache.set;
   };
+}
+
+export interface GatewayRefreshAttemptsView {
+  state: "ok" | "unconfigured" | "unavailable";
+  attempts: RefreshAttemptDto[];
+  error?: string;
+}
+
+const numOrNull = (v: unknown): number | null => (typeof v === "number" && Number.isFinite(v) ? v : null);
+
+/** Maps one admin refresh attempt row into the strict non-secret DTO (8-char fingerprint prefixes only). */
+export function mapGatewayRefreshAttempt(raw: unknown): RefreshAttemptDto | undefined {
+  const r = raw as Record<string, unknown> | null;
+  if (!r || typeof r.provider !== "string" || r.provider === "" || typeof r.identity !== "string" || r.identity === "" || typeof r.replica !== "string") return undefined;
+  return {
+    provider: r.provider,
+    identity: r.identity,
+    replica: r.replica,
+    claimTs: strOrNull(r.claimTs),
+    outcome: strOrNull(r.outcome),
+    status: numOrNull(r.status),
+    code: strOrNull(r.code),
+    reason: typeof r.reason === "string" && r.reason !== "" ? r.reason.slice(0, 120) : null,
+    oldFpPrefix: fpPrefix8(strOrNull(r.oldFpPrefix)),
+    newFpPrefix: fpPrefix8(strOrNull(r.newFpPrefix)),
+    durationMs: numOrNull(r.durationMs),
+  };
+}
+
+/** Reads recent non-secret OAuth refresh attempts from the gateway admin API. Never throws. */
+export async function loadGatewayRefreshAttempts(query: RefreshAttemptQuery = {}, deps: GatewayAppsDeps = {}): Promise<GatewayRefreshAttemptsView> {
+  const cfg = await gatewayAdminConfig(deps).catch(() => undefined);
+  if (!cfg) return { state: "unconfigured", attempts: [] };
+  const inner = deps.fetch ?? fetch;
+  const ms = deps.timeoutMs ?? RENEWAL_TIMEOUT_MS;
+  const timed = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => inner(input, { ...init, signal: AbortSignal.timeout(ms) })) as typeof fetch;
+  const params = new URLSearchParams();
+  if (query.provider) params.set("provider", query.provider);
+  if (query.identity) params.set("identity", query.identity);
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const qs = params.toString();
+  const path = qs ? `/logins/refresh-attempts?${qs}` : "/logins/refresh-attempts";
+  try {
+    const { json } = await new Admin(cfg.url, cfg.token, timed).call("GET", path);
+    if (!Array.isArray(json.attempts)) return { state: "unavailable", attempts: [], error: "gateway refresh attempts answer was not understood" };
+    return { state: "ok", attempts: json.attempts.flatMap((row) => mapGatewayRefreshAttempt(row) ?? []) };
+  } catch (e) {
+    const message = e instanceof Error ? e.message : String(e);
+    const status = /\((\d{3})\)/.exec(message)?.[1];
+    return { state: "unavailable", attempts: [], error: status === "404" ? "gateway has no refresh attempts route yet" : message.includes("unreachable") ? "gateway admin unreachable" : `gateway admin answered ${status ?? "with an error"}` };
+  }
 }
 
 /** Who renews a login. `pool`: a pool holds no login of its own. */

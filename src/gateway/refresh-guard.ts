@@ -115,6 +115,8 @@ export interface RefreshGuardBackend {
   findByOldFp?(account: RefreshAccount, fp: string): Promise<JournalEntry[]>;
   /** Upserts the attempt row by id. Best effort: the guard never waits on it for long and never fails a refresh because of it. */
   recordAttempt?(rec: AttemptRecord): Promise<void>;
+  /** Lock-free read of recent refresh attempts with non-secret columns only. */
+  recentAttempts?(query?: RefreshAttemptQuery): Promise<RefreshAttemptDto[]>;
   close?(): Promise<void>;
 }
 
@@ -148,6 +150,30 @@ export interface AttemptRecord {
   durationMs?: number;
 }
 
+export interface RefreshAttemptQuery {
+  provider?: string;
+  identity?: string;
+  limit?: number;
+}
+
+/** Non-secret diagnostic projection of `gateway_refresh_attempts` (8-char fingerprint prefixes only). */
+export interface RefreshAttemptDto {
+  provider: string;
+  identity: string;
+  replica: string;
+  claimTs: string | null;
+  outcome: string | null;
+  status: number | null;
+  code: string | null;
+  reason: string | null;
+  oldFpPrefix: string | null;
+  newFpPrefix: string | null;
+  durationMs: number | null;
+}
+
+export const fpPrefix8 = (fp: string | null | undefined): string | null =>
+  typeof fp === "string" && fp.length > 0 ? fp.slice(0, 8) : null;
+
 /** A guard failure that a later attempt can succeed at: never a reason to tell the owner a login is dead. */
 export class RefreshGuardRetryable extends Error {
   constructor(message: string, readonly why: "retryable" | "shutdown" = "retryable") {
@@ -177,6 +203,9 @@ function failureCodeOf(err: unknown): string {
   }
   return "other";
 }
+
+/** OpenAI single-use refresh errors that may indicate another holder rotated the grant just before this request. */
+const REPULL_ADOPT_DEAD_CODES: ReadonlySet<string> = new Set(["refresh_token_reused", "refresh_token_invalidated"]);
 
 /** Attempt outcomes that prove no token request went out (or that the provider answered with a plain refusal): the claim is closed as failed. */
 const NOT_SENT_OUTCOMES = new Set(["failed", "retryable", "aborted-by-shutdown", "refused-dead", "refused-ambiguous", "refused-rotated-out"]);
@@ -209,6 +238,30 @@ export class MemoryRefreshBackend implements RefreshGuardBackend {
     const merged = { ...have };
     for (const [k, v] of Object.entries(rec)) if (v !== undefined) (merged as Record<string, unknown>)[k] = v;
     this.attempts.set(rec.attemptId, merged);
+  }
+
+  async recentAttempts(query: RefreshAttemptQuery = {}): Promise<RefreshAttemptDto[]> {
+    const limit = Math.max(1, Math.min(200, Math.trunc(query.limit ?? 50)));
+    const provider = query.provider?.trim() || undefined;
+    const identity = query.identity?.trim() || undefined;
+    const tsOf = (r: AttemptRecord): string => r.responseTs ?? r.claimTs ?? r.sendTs ?? r.podStartedAt ?? "";
+    return [...this.attempts.values()]
+      .filter((r) => (!provider || r.provider === provider) && (!identity || r.identity === identity))
+      .sort((a, b) => tsOf(b).localeCompare(tsOf(a)))
+      .slice(0, limit)
+      .map((r) => ({
+        provider: r.provider,
+        identity: r.identity,
+        replica: r.replica,
+        claimTs: r.claimTs ?? null,
+        outcome: r.outcome ?? null,
+        status: r.status ?? null,
+        code: r.code ?? null,
+        reason: r.reason ? r.reason.slice(0, 120) : null,
+        oldFpPrefix: fpPrefix8(r.oldFp),
+        newFpPrefix: fpPrefix8(r.newFp),
+        durationMs: r.durationMs ?? null,
+      }));
   }
 
   async acquire(account: RefreshAccount, timeoutMs: number): Promise<RefreshLockHandle> {
@@ -779,7 +832,23 @@ export function guardRefresh(refresh: RefreshFn, deps: GuardDeps): RefreshFn {
             finish(`refused-${name}`, msg);
           }
         } else if (dead !== undefined) {
-          await recordDead((err as OAuthRefreshError).refreshFingerprint ?? lastFp ?? "", dead);
+          const failedFp = (err as OAuthRefreshError).refreshFingerprint ?? attempt.old ?? lastFp ?? "";
+          if (REPULL_ADOPT_DEAD_CODES.has(dead)) {
+            if (deps.sync) await bounded(deps.sync.pull(tool, identity), callMs * 2, "credential store read").catch(() => undefined);
+            const reread = await read(tool, identity, opts?.claudeRegistryPath).catch(() => undefined);
+            const rereadFp = reread?.refresh_token ? grantFingerprint(reread) : undefined;
+            if (rereadFp !== undefined && rereadFp !== failedFp) {
+              if (claim !== undefined) {
+                await resolveClaim(claim, "recovered", rereadFp, dead).catch((e) => warn(`refresh journal write failed (${reason(e)})`));
+              }
+              deps.onGrantSeen?.(account, rereadFp);
+              track({ newFp: rereadFp });
+              finish("adopted", dead, { oldFingerprint: failedFp || null, newFingerprint: rereadFp });
+              if (!degraded) deps.onHealthy?.(account);
+              return settle(adopted(tool, identity, rereadFp));
+            }
+          }
+          await recordDead(failedFp, dead);
           finish("dead", dead);
         } else if (claim !== undefined && err instanceof OAuthRefreshError && err.timedOut) {
           // The request was sent and no usable answer came: the provider may have rotated the token. Closed as interrupted; the token is never sent again.

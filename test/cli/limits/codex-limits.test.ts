@@ -139,6 +139,48 @@ describe("the plan on each limits path", () => {
     expect(placeholder.result.status).toBe("live");
     expect("plan" in placeholder.result).toBe(false);
   });
+
+  test("a gateway-managed Codex entry without a member file never falls through to codex app-server", async () => {
+    const bin = join(scratch, "bin");
+    const marker = join(scratch, "app-server-invoked");
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "codex"), `#!/bin/sh\ntouch "${marker}"\nexit 1\n`, { mode: 0o755 });
+    process.env.PATH = bin;
+
+    const savedOwned = process.env.AIS_GATEWAY_OWNED;
+    const savedMemberStore = process.env.AIS_GATEWAY_MEMBER_STORE;
+    process.env.AIS_GATEWAY_OWNED = join(scratch, "gateway-owned.json");
+    process.env.AIS_GATEWAY_MEMBER_STORE = "0";
+    try {
+      const { recordOwned } = await import("../../../src/identities/gateway-owned.ts");
+      await recordOwned(["codex/member"], "2026-12-18T00:00:00.000Z", process.env.AIS_GATEWAY_OWNED);
+      const secretsPath = join(scratch, "secrets");
+      await writeFile(secretsPath, "AIS_GATEWAY_ADMIN_URL=http://gw.invalid\nAIS_GATEWAY_ADMIN_TOKEN=SYNTHETIC_FIXTURE_token\n");
+      const gatewayFetch = (async () =>
+        Response.json({
+          limits: [{
+            provider: "codex",
+            identity: "member",
+            status: "live",
+            planLabel: "Pro",
+            capturedAt: new Date().toISOString(),
+            windows: [{ label: "session", utilization: 12, resetsAt: "2026-12-18T12:00:00.000Z" }],
+          }],
+        })) as unknown as typeof fetch;
+
+      // No local member copy exists under memberRoot(), yet fetchCodexLimits routes to gateway and never spawns codex.
+      const r = await fetchCodexLimits(member(), { memberRoot: memberRoot(), gateway: { secretsPath, fetch: gatewayFetch } });
+      expect(r.status).toBe("live");
+      expect(r.plan).toBe("Pro");
+      const { existsSync } = await import("node:fs");
+      expect(existsSync(marker)).toBe(false);
+    } finally {
+      if (savedOwned === undefined) delete process.env.AIS_GATEWAY_OWNED;
+      else process.env.AIS_GATEWAY_OWNED = savedOwned;
+      if (savedMemberStore === undefined) delete process.env.AIS_GATEWAY_MEMBER_STORE;
+      else process.env.AIS_GATEWAY_MEMBER_STORE = savedMemberStore;
+    }
+  });
 });
 
 describe("a rejected store login", () => {

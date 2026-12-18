@@ -188,6 +188,7 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/transcripts/transcript",
   "/api/auth",
   "/api/auth/refresh",
+  "/api/auth/refresh-attempts",
   "/api/widgets",
   "/api/widgets/:id",
   "/api/voice/config",

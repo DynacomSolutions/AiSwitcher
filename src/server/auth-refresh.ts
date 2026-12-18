@@ -15,8 +15,16 @@ import { grantFingerprint, withReadErrorProbe } from "../identities/oauth-reconc
 import { isRetired } from "../identities/retired.ts";
 import type { Identity } from "../identities/types.ts";
 import { consoleWebDir } from "./state.ts";
-import { gatewayOwnership } from "./gateway-renewal.ts";
-import { GATEWAY_REFRESH_TOOLS } from "../identities/gateway-managed.ts";
+import { gatewayOwnership, loadGatewayRenewal, type GatewayRenewalView } from "./gateway-renewal.ts";
+import { gatewayAdminConfig } from "./gateway-apps.ts";
+import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
+import { GATEWAY_REFRESH_TOOLS, isGatewayOwnerProcess } from "../identities/gateway-managed.ts";
+import { hasMemberCopy, isMemberStoreTool } from "../identities/gateway-members.ts";
+import { isStickyOwned, ownedPath } from "../identities/gateway-owned.ts";
+import { folderHoldsGatewayEntry } from "../identities/gateway-routed.ts";
+import { isCodexGatewayPoolDir } from "../identities/pool/gateway-pool.ts";
+import { STORE_KEY_ENV } from "../gateway/home-store.ts";
+import { STORE_KEY_FILE_KEY } from "../gateway/host-sync.ts";
 import { OPENCODE_GATEWAY_KEY_FILE, opencodeDerivedKeyFile } from "../gateway/home-import.ts";
 import { pushDerivedRow, type OwnerPushOptions } from "../gateway/owner-store-push.ts";
 import { OPENCODE_CONSOLE_EXPIRY_WINDOW_HOURS, opencodeConsoleFingerprint, refreshOpencodeConsoleGrant } from "../identities/opencode-console-refresh.ts";
@@ -174,10 +182,37 @@ const STORE_REFRESHED_TOOLS: ReadonlySet<string> = new Set(GATEWAY_REFRESH_TOOLS
  */
 export type StoreOwnership = () => Promise<Set<string> | undefined>;
 
-function storeOwnershipFromEnv(): StoreOwnership {
-  const url = process.env[STORE_DATABASE_ENV]?.trim();
-  if (!url) return async () => new Set<string>();
-  return gatewayOwnership();
+export interface StoreOwnershipEnvDeps {
+  env?: Record<string, string | undefined>;
+  secretsPath?: string;
+  loadRenewal?: () => Promise<GatewayRenewalView>;
+}
+
+/**
+ * Resolves gateway ownership for this host or console.
+ * Triggers gateway ownership checks (via HTTP admin `GET /logins/renewal`, failing closed when unreachable)
+ * whenever ANY gateway store/admin configuration is present:
+ * - `AIS_GATEWAY_STORE_DATABASE_URL` (legacy direct DB config), OR
+ * - `AIS_GATEWAY_STORE_KEY` / `AIS_GATEWAY_STORE_KEY_FILE` (host HTTP store sync), OR
+ * - `AIS_GATEWAY_ADMIN_URL` + `AIS_GATEWAY_ADMIN_TOKEN` (env or `~/.secrets`).
+ * Only a standalone host with none of these configured returns an empty set.
+ */
+export function storeOwnershipFromEnv(deps: StoreOwnershipEnvDeps = {}): StoreOwnership {
+  const env = deps.env ?? process.env;
+  const secretsPath = deps.secretsPath;
+  const loadRenewal = deps.loadRenewal ?? (() => loadGatewayRenewal({ ...(secretsPath ? { secretsPath } : {}) }));
+  const gwOwned = gatewayOwnership(loadRenewal);
+  if (env[STORE_DATABASE_ENV]?.trim()) return gwOwned;
+  return async () => {
+    const pick = async (key: string): Promise<string | undefined> =>
+      env[key]?.trim() || (secretsPath !== undefined || !deps.env ? (await readSecretsKey(key, secretsPath))?.trim() : undefined) || undefined;
+    const hasStoreKey = Boolean((await pick(STORE_KEY_ENV)) || (await pick(STORE_KEY_FILE_KEY)));
+    const hasAdmin =
+      Boolean((await pick("AIS_GATEWAY_ADMIN_URL")) && (await pick("AIS_GATEWAY_ADMIN_TOKEN"))) ||
+      (!deps.env && Boolean(await gatewayAdminConfig({ ...(secretsPath ? { secretsPath } : {}) }).catch(() => undefined)));
+    if (!hasStoreKey && !hasAdmin) return new Set<string>();
+    return gwOwned();
+  };
 }
 
 export function parseRefreshExpiryWindowHours(raw: string | undefined): number {
@@ -314,7 +349,7 @@ export class AuthRefreshScheduler {
     /** Injectable so tests never read real credential stores. */
     private readonly fingerprintOf: (tool: string, identity: Identity) => Promise<string | undefined> = currentGrantFingerprint,
     /** Injectable so tests never reach a database. */
-    private readonly storeOwned: StoreOwnership = storeOwnershipFromEnv(),
+    private readonly storeOwned: StoreOwnership = storeOwnershipFromEnv({ secretsPath: join(stateHome, ".secrets") }),
   ) {
     if (this.intervalMs > 0 && this.intervalMs < 60_000) this.intervalMs = 60_000;
   }
@@ -444,6 +479,21 @@ export class AuthRefreshScheduler {
           entry.lastError = null;
           entry.lastDetail = owned === undefined ? "gateway credential store unreachable; left to the gateway" : "renewed by the gateway (credential store)";
           return true;
+        }
+        // Even when storeOwned returns a set without this account, stand down if local host state
+        // shows gateway ownership (sticky gateway-owned.json, gateway-routed folder/config, or member copy).
+        if (!isGatewayOwnerProcess()) {
+          const sticky = await isStickyOwned(tool, identity.name, ownedPath(this.stateHome)).catch(() => false);
+          const routed =
+            isMemberStoreTool(tool) &&
+            (hasMemberCopy(tool, identity.name) ||
+              folderHoldsGatewayEntry(tool, identity) ||
+              (tool === "codex" && isCodexGatewayPoolDir(identity.configDir)));
+          if (sticky || routed) {
+            entry.lastError = null;
+            entry.lastDetail = "renewed by the gateway (managed account)";
+            return true;
+          }
         }
       }
       await this.clearIfSuperseded(entry, identity);

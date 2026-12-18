@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
 import type { RefreshStatusDto } from "../../src/server/auth-refresh.ts";
-import { buildRenewalRows, loadGatewayRenewal, type GatewayRenewalView } from "../../src/server/gateway-renewal.ts";
+import { buildRenewalRows, loadGatewayRefreshAttempts, loadGatewayRenewal, type GatewayRenewalView } from "../../src/server/gateway-renewal.ts";
 
 const ADMIN = { url: "http://admin.example.test", token: "admin-token-SYNTHETIC_FIXTURE" };
 
@@ -103,5 +103,70 @@ describe("GET /api/auth/refresh", () => {
     expect(res.status).toBe(200);
     expect(body.gateway.state).toBe("ok");
     expect(body.rows).toEqual([expect.objectContaining({ identity: "alpha", renewer: "gateway" })]);
+  });
+});
+
+describe("GET /api/auth/refresh-attempts and loadGatewayRefreshAttempts", () => {
+  test("reads /logins/refresh-attempts with query params and keeps only 8-char fingerprint prefixes", async () => {
+    const seen: string[] = [];
+    const doFetch = (async (input: unknown) => {
+      const url = new URL(String(input));
+      seen.push(`${url.pathname}${url.search}`);
+      return Response.json({
+        attempts: [
+          {
+            provider: "codex",
+            identity: "alpha",
+            replica: "gw-0",
+            claimTs: "2026-12-18T01:00:00.000Z",
+            outcome: "adopted",
+            status: 401,
+            code: "refresh_token_invalidated",
+            reason: "adopted newer grant",
+            oldFpPrefix: "1111222233334444",
+            newFpPrefix: "aaaabbbbccccdddd",
+            durationMs: 95,
+            rawToken: "SYNTHETIC_FIXTURE_must_not_pass",
+          },
+        ],
+      });
+    }) as unknown as typeof fetch;
+
+    const view = await loadGatewayRefreshAttempts({ provider: "codex", identity: "alpha", limit: 25 }, { admin: ADMIN, fetch: doFetch });
+    expect(seen).toEqual(["/logins/refresh-attempts?provider=codex&identity=alpha&limit=25"]);
+    expect(view.state).toBe("ok");
+    expect(view.attempts).toEqual([
+      {
+        provider: "codex",
+        identity: "alpha",
+        replica: "gw-0",
+        claimTs: "2026-12-18T01:00:00.000Z",
+        outcome: "adopted",
+        status: 401,
+        code: "refresh_token_invalidated",
+        reason: "adopted newer grant",
+        oldFpPrefix: "11112222",
+        newFpPrefix: "aaaabbbb",
+        durationMs: 95,
+      },
+    ]);
+    expect(JSON.stringify(view)).not.toContain("SYNTHETIC_FIXTURE_must_not_pass");
+  });
+
+  test("console GET /api/auth/refresh-attempts validates limit and forwards filters", async () => {
+    const queries: unknown[] = [];
+    const app = createApp({
+      token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(),
+      gatewayRefreshAttempts: async (q) => {
+        queries.push(q);
+        return { state: "ok", attempts: [] };
+      },
+    });
+    const bad = await app.request("/api/auth/refresh-attempts?limit=999", { headers: { Host: "127.0.0.1:47129" } });
+    expect(bad.status).toBe(400);
+    const ok = await app.request("/api/auth/refresh-attempts?provider=codex&identity=alpha&limit=10", { headers: { Host: "127.0.0.1:47129" } });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toEqual({ state: "ok", attempts: [] });
+    expect(queries).toEqual([{ provider: "codex", identity: "alpha", limit: 10 }]);
   });
 });

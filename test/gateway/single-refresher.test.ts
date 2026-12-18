@@ -551,4 +551,79 @@ describe("renewal metrics and the admin route", () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toEqual({ logins });
   });
+
+  test("GET /logins/refresh-attempts returns only non-secret fields with 8-char fingerprint prefixes", async () => {
+    const ADMIN = "adm-test-value-0003-0123456789abcdef";
+    const backend = new MemoryRefreshBackend();
+    await backend.recordAttempt({
+      attemptId: "att-1",
+      provider: "codex",
+      identity: "acct-a",
+      replica: "pod-1",
+      podStartedAt: "2026-12-18T00:00:00.000Z",
+      claimTs: "2026-12-18T01:00:00.000Z",
+      responseTs: "2026-12-18T01:00:01.000Z",
+      status: 200,
+      outcome: "refreshed",
+      reason: "ok",
+      oldFp: "11112222333344445555666677778888",
+      newFp: "aaaabbbbccccddddeeeeffff00001111",
+      durationMs: 420,
+    });
+    const app = createAdminApp({
+      store: new MemoryGatewayStore(),
+      adminToken: ADMIN,
+      now: () => new Date(),
+      refreshAttempts: (q) => backend.recentAttempts(q),
+    });
+    expect((await app.request("/logins/refresh-attempts")).status).toBe(401);
+    expect((await app.request("/logins/refresh-attempts?limit=0", { headers: { authorization: `Bearer ${ADMIN}` } })).status).toBe(400);
+    const ok = await app.request("/logins/refresh-attempts?provider=codex&identity=acct-a&limit=10", { headers: { authorization: `Bearer ${ADMIN}` } });
+    expect(ok.status).toBe(200);
+    const body = (await ok.json()) as { attempts: Array<Record<string, unknown>> };
+    expect(body.attempts).toHaveLength(1);
+    expect(body.attempts[0]).toEqual({
+      provider: "codex",
+      identity: "acct-a",
+      replica: "pod-1",
+      claimTs: "2026-12-18T01:00:00.000Z",
+      outcome: "refreshed",
+      status: 200,
+      code: null,
+      reason: "ok",
+      oldFpPrefix: "11112222",
+      newFpPrefix: "aaaabbbb",
+      durationMs: 420,
+    });
+    expect(JSON.stringify(body)).not.toContain("1111222233334444");
+    expect(JSON.stringify(body)).not.toContain("aaaabbbbccccdddd");
+  });
+
+  test("keepAliveOnce staggers consecutive codex refreshes and skips sleep after skipped-fresh", async () => {
+    const slept: number[] = [];
+    const accounts: Identity[] = [
+      { name: "acct-1", label: "acct-1", configDir: "/tmp/c1" },
+      { name: "acct-2", label: "acct-2", configDir: "/tmp/c2" },
+      { name: "acct-3", label: "acct-3", configDir: "/tmp/c3" },
+    ];
+    const refresh = (async (tool: string, id: Identity) => ({
+      tool,
+      identity: id.name,
+      outcome: id.name === "acct-2" ? "skipped-fresh" : "refreshed",
+      detail: "",
+      written: [],
+      writeFailures: [],
+    })) as never;
+    await keepAliveOnce({
+      refresh,
+      accounts: async () => accounts,
+      tools: ["codex"],
+      metrics: { keepAlive: () => {} },
+      sleep: async (ms) => { slept.push(ms); },
+    });
+    // Sleep only before acct-2 (after acct-1 refreshed); acct-2 was skipped-fresh so no sleep before acct-3.
+    expect(slept).toEqual([keepAliveStaggerMs("codex", "acct-2")]);
+    expect(slept[0]).toBeGreaterThanOrEqual(KEEP_ALIVE_STAGGER_MIN_MS);
+    expect(slept[0]).toBeLessThanOrEqual(KEEP_ALIVE_STAGGER_MAX_MS);
+  });
 });
