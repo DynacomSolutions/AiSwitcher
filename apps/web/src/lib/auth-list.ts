@@ -28,6 +28,12 @@ export interface AuthListRow {
   expiresMs: number | null;
   nextMs: number | null;
   canRefreshHere: boolean;
+  /** Non-secret OAuth scopes granted on the stored credential, when exposed. */
+  grantedScopes: string[];
+  /** Required OAuth scopes missing from the stored credential. */
+  missingScopes: string[];
+  /** Plain-language reason why reauthentication is recommended. */
+  needsReauthReason: string | null;
 }
 
 const DASH = "-";
@@ -58,6 +64,9 @@ export function combineAuthRows(entries: readonly AuthEntry[], renewals: readonl
     const expiresIso = gateway?.expiresAt ?? entry?.expiresAt ?? null;
     const state: AuthState = entry?.state ?? "unknown";
     const error = view?.error ?? entry?.refreshError ?? null;
+    const grantedScopes = state === "retired" ? [] : (entry?.grantedScopes ?? []);
+    const missingScopes = state === "retired" ? [] : (entry?.missingScopes ?? []);
+    const needsReauthReason = state === "retired" ? null : (entry?.needsReauthReason ?? null);
     out.push({
       key,
       tool,
@@ -69,7 +78,14 @@ export function combineAuthRows(entries: readonly AuthEntry[], renewals: readonl
       status: view?.status ?? null,
       detail: state === "retired" ? null : entry?.detail ?? null,
       retired: state === "retired",
-      attention: (!HEALTHY.has(state) || view?.status.tone === "destructive" || view?.status.tone === "warning" || error !== null) && state !== "retired",
+      attention:
+        (!HEALTHY.has(state) ||
+          view?.status.tone === "destructive" ||
+          view?.status.tone === "warning" ||
+          error !== null ||
+          missingScopes.length > 0 ||
+          needsReauthReason !== null) &&
+        state !== "retired",
       expires: view && view.expires !== DASH ? view.expires : expiresIso ? relUntil(expiresIso, nowMs) : DASH,
       lastRenewal: view && view.lastRefresh !== DASH ? view.lastRefresh : entry?.lastRefreshAt ? relTime(entry.lastRefreshAt, nowMs) : DASH,
       nextRenewal: view?.nextRefresh ?? DASH,
@@ -78,6 +94,9 @@ export function combineAuthRows(entries: readonly AuthEntry[], renewals: readonl
       expiresMs: ms(expiresIso),
       nextMs: ms(gateway?.nextRefreshAt),
       canRefreshHere: view?.canRefreshHere ?? false,
+      grantedScopes,
+      missingScopes,
+      needsReauthReason,
     });
   };
   for (const entry of entries) {

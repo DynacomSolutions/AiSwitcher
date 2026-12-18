@@ -98,6 +98,33 @@ function LoginSection({ account, state }: { account: Account; state: SectionStat
           {row?.error ? <span className="block break-words text-destructive" title={row.error}>{row.error}</span> : row?.detail ? null : DASH}
           {row?.detail ? <span className="mt-0.5 block break-words text-muted-foreground">{row.detail}</span> : null}
         </Cell>
+        {(row?.missingScopes.length ?? 0) > 0 || row?.needsReauthReason || (row?.grantedScopes.length ?? 0) > 0 ? (
+          <Cell label="Permissions" className="col-span-2">
+            {(row?.missingScopes.length ?? 0) > 0 || row?.needsReauthReason ? (
+              <div className="min-w-0 space-y-1">
+                <Badge
+                  variant="warning"
+                  data-slot="missing-scopes-badge"
+                  className="max-w-full shrink whitespace-normal break-words text-left"
+                >
+                  {(row?.missingScopes.length ?? 0) > 0
+                    ? `Missing permissions: ${row!.missingScopes.join(", ")}`
+                    : "Reauthentication needed"}
+                </Badge>
+                {row?.needsReauthReason ? (
+                  <span data-slot="reauth-reason" className="block min-w-0 break-words text-xs text-amber-600 dark:text-amber-400">
+                    {row.needsReauthReason}
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
+            {(row?.grantedScopes.length ?? 0) > 0 ? (
+              <span className="block min-w-0 break-words font-mono text-caption text-muted-foreground">
+                Granted: {row!.grantedScopes.join(", ")}
+              </span>
+            ) : null}
+          </Cell>
+        ) : null}
       </div>
       <LoginActions account={account} />
     </div>
@@ -380,6 +407,9 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
   const compact = variant === "compact";
   const result = account.primaryLimit;
   const authEntry = account.auth?.entry ?? null;
+  const missingScopes = account.auth?.missingScopes ?? [];
+  const needsReauthReason = account.auth?.needsReauthReason ?? null;
+  const hasMissingScopes = missingScopes.length > 0 || needsReauthReason !== null;
   const hasApiKeyAction = authEntry !== null && (supportsFix(authEntry, "subq-key") || supportsFix(authEntry, "zai-key") || supportsFix(authEntry, "bedrock-key"));
   const hasAccountWarning = Boolean(account.accountInfo?.mismatch || (account.accountInfo?.sharedWith?.length ?? 0) > 0);
   // On narrow viewports (360/390 px), late badges (Cached/Unavailable) or login actions (Set API key / Log in) can wrap the header row.
@@ -437,6 +467,16 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
           {compact ? (
             <>
               {sections.login === "loading" ? <Skeleton className="h-5 w-20" /> : <AuthStateBadge state={account.state} />}
+              {sections.login !== "loading" && hasMissingScopes ? (
+                <Badge
+                  variant="warning"
+                  data-slot="missing-scopes-badge"
+                  title={needsReauthReason ?? undefined}
+                  className="max-w-full shrink whitespace-normal break-words text-left"
+                >
+                  {missingScopes.length > 0 ? `Missing permissions: ${missingScopes.join(", ")}` : "Reauthentication needed"}
+                </Badge>
+              ) : null}
               {/* A live reading is the normal state and needs no badge. A cached or missing one tells the reader why a bar may be old. */}
               {result && result.status !== "live" ? <StatusBadge status={result.status} quotaUnknown={result.quotaUnknown === true} /> : null}
             </>
@@ -460,6 +500,9 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             {hasAccountWarning ? <div className="mt-1 space-y-0.5 text-xs"><AccountWarnings account={account.accountInfo} /></div> : null}
             {account.auth?.error ? (
               <p data-slot="auth-error" className="mt-1 break-words text-xs text-destructive" title={account.auth.error}>{account.auth.error}</p>
+            ) : null}
+            {needsReauthReason ? (
+              <p data-slot="reauth-reason" className="mt-1 min-w-0 break-words text-xs text-amber-600 dark:text-amber-400">{needsReauthReason}</p>
             ) : null}
           </>
         ) : (

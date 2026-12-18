@@ -74,9 +74,21 @@ async function portalLogin(t: Tool) {
     spawn: () => {
       return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: writeSignIn(t).then(() => 0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
     },
+    oauthFetch: (async () =>
+      Response.json({
+        access_token: "at-SYNTHETIC_FIXTURE-new",
+        refresh_token: "rt-SYNTHETIC_FIXTURE-new",
+        expires_in: 3600,
+        scope: "org:create_api_key user:profile user:inference user:voice",
+        account: { uuid: "SYNTHETIC_FIXTURE-uuid", email_address: "work@example.com" },
+      })) as unknown as typeof fetch,
     adoptLogin: (tool, name, dir, key) => adoptLoginIntoGateway(tool, name, dir, routeOpts, key),
   });
   const flow = await m.start(t, "work");
+  if (t === "claude") {
+    const state = new URL(flow.authUrl!).searchParams.get("state")!;
+    await m.submit(flow.flowId, `code-SYNTHETIC_FIXTURE#${state}`);
+  }
   for (let i = 0; i < 300 && m.get(flow.flowId).status !== "completed" && m.get(flow.flowId).status !== "failed"; i++) await Bun.sleep(10);
   return { started: flow, done: m.get(flow.flowId), list: m.list() };
 }

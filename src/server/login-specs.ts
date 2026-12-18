@@ -20,7 +20,7 @@ import type { ToolConfig } from "../identities/types.ts";
  */
 export interface LoginFlowSpec {
   args: string[];
-  mode: "pty" | "pipes";
+  mode: "pty" | "pipes" | "oauth";
   acceptsPaste: boolean;
   /** Shown in the WebUI next to the paste box. */
   instruction?: string;
@@ -45,10 +45,10 @@ export const CODEX_BROWSER_SPEC: LoginFlowSpec = {
 export const LOGIN_FLOW_SPECS: Partial<Record<ToolConfig["toolName"], LoginFlowSpec>> = {
   claude: {
     args: ["auth", "login"],
-    mode: "pty",
+    mode: "oauth",
     acceptsPaste: true,
     instruction:
-      "Open the URL, sign in, and paste the code shown on the redirect page (or the full redirect URL) here.",
+      "Open the URL, sign in, and paste the code shown on the redirect page (code#state, plain code, or full callback URL) here.",
   },
   codex: {
     args: ["login", "--device-auth"],

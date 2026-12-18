@@ -6,11 +6,14 @@ import { join } from "node:path";
 import {
   ANTHROPIC_TOKEN_URL,
   CLAUDE_EXPIRY_WINDOW_HOURS,
+  CLAUDE_OAUTH_SCOPES,
+  CLAUDE_VOICE_SCOPE,
   DEFAULT_EXPIRY_WINDOW_HOURS,
   OPENAI_CODEX_CLIENT_ID,
   OPENAI_CODEX_TOKEN_URL,
   OAuthRefreshError,
   grantFromTokenResponse,
+  missingClaudeScopes,
   postRefreshTokenGrant,
   refreshIdentityOAuthGrant,
   shouldAttemptOAuthRefresh,
@@ -180,6 +183,42 @@ describe("grantFromTokenResponse", () => {
 
   test("rejects a response without an access token", () => {
     expect(() => grantFromTokenResponse({ access_token: "old" }, {}, NOW)).toThrow(OAuthRefreshError);
+  });
+
+  test("preserves previous.scopes when response.scope is omitted or empty", () => {
+    const kept = grantFromTokenResponse(
+      { access_token: "old", refresh_token: "rt-1", scopes: ["user:profile", "user:inference", "user:voice"] },
+      { access_token: fakeJwt({ exp: NOW + 3600 }), expires_in: 3600 },
+      NOW,
+    );
+    expect(kept.scopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+
+    const keptEmpty = grantFromTokenResponse(
+      { access_token: "old", refresh_token: "rt-1", scopes: ["user:profile", "user:voice"] },
+      { access_token: fakeJwt({ exp: NOW + 3600 }), scope: "   " },
+      NOW,
+    );
+    expect(keptEmpty.scopes).toEqual(["user:profile", "user:voice"]);
+
+    const replaced = grantFromTokenResponse(
+      { access_token: "old", refresh_token: "rt-1", scopes: ["user:profile"] },
+      { access_token: fakeJwt({ exp: NOW + 3600 }), scope: "user:profile user:inference user:voice" },
+      NOW,
+    );
+    expect(replaced.scopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+  });
+});
+
+describe("missingClaudeScopes", () => {
+  test("treats undefined or empty scopes as missing user:voice", () => {
+    expect(missingClaudeScopes(undefined)).toEqual([CLAUDE_VOICE_SCOPE]);
+    expect(missingClaudeScopes([])).toEqual([CLAUDE_VOICE_SCOPE]);
+  });
+
+  test("reports missing user:voice and core scopes accurately", () => {
+    expect(missingClaudeScopes(["user:profile", "user:inference"])).toEqual([CLAUDE_VOICE_SCOPE]);
+    expect(missingClaudeScopes(["user:profile"])).toEqual(["user:inference", CLAUDE_VOICE_SCOPE]);
+    expect(missingClaudeScopes(CLAUDE_OAUTH_SCOPES)).toEqual([]);
   });
 });
 

@@ -14,6 +14,7 @@ import { hasMemberCopy, memberDir, memberStoreRoot, type MemberStoreTool } from 
 import { collectAccounts, accountKey } from "../identities/account-info.ts";
 import { folderHoldsGatewayEntry } from "../identities/gateway-routed.ts";
 import { readLoginRevoked } from "../identities/gateway-revoked.ts";
+import { CLAUDE_VOICE_SCOPE, missingClaudeScopes } from "../identities/oauth-refresh.ts";
 import { LOGIN_FLOW_SPECS, type LoginFlowSpec } from "./login-specs.ts";
 import { loadGatewayRenewal, type GatewayRenewalLoginDto, type GatewayRenewalView } from "./gateway-renewal.ts";
 import type { RefreshStatusDto } from "./auth-refresh.ts";
@@ -43,6 +44,39 @@ interface ProbeResult {
   selfRefreshing?: boolean;
   /** The result describes the gateway's member-store login: the host's own refresher never touches it (it skips gateway-managed logins), so its status says nothing about this login. */
   viaGateway?: boolean;
+  grantedScopes?: string[];
+  missingScopes?: string[];
+  needsReauthReason?: string;
+}
+
+/** Extracts non-secret OAuth scopes from a parsed Claude `.credentials.json` object. */
+export function extractClaudeScopes(raw: unknown): string[] | undefined {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const oauth = (raw as { claudeAiOauth?: unknown }).claudeAiOauth;
+  if (!oauth || typeof oauth !== "object" || Array.isArray(oauth)) return undefined;
+  const scopes = (oauth as { scopes?: unknown }).scopes;
+  if (!Array.isArray(scopes)) return undefined;
+  const cleaned = scopes
+    .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
+    .map((s) => s.trim());
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+/** Builds the non-secret scope status fields for an authenticated Claude account. */
+export function claudeScopeFields(
+  granted: readonly string[] | undefined,
+): Pick<AuthEntryDto, "grantedScopes" | "missingScopes" | "needsReauthReason"> {
+  const missing = missingClaudeScopes(granted);
+  const reason =
+    missing.length > 0
+      ? missing.length === 1 && missing[0] === CLAUDE_VOICE_SCOPE
+        ? "Reauthenticate to grant voice access (user:voice)"
+        : `Reauthenticate to grant missing permissions (${missing.join(", ")})`
+      : undefined;
+  return {
+    ...(granted && granted.length > 0 ? { grantedScopes: [...granted] } : {}),
+    ...(missing.length > 0 ? { missingScopes: missing, needsReauthReason: reason } : {}),
+  };
 }
 
 function exists(path: string): Promise<boolean> {
@@ -162,9 +196,10 @@ async function probeClaude(configDir: string): Promise<ProbeResult> {
   if (raw === undefined) {
     return { kind: "oauth", state: "unknown", detail: ".credentials.json unreadable", fixable: ["login"] };
   }
+  const scopeFields = claudeScopeFields(extractClaudeScopes(raw));
   const expiry = findExpiry(raw) ?? jwtExpiry(raw);
   if (expiry === undefined) {
-    return { kind: "oauth", state: "ok", detail: ".credentials.json present (no parsable expiry)", fixable: ["login"] };
+    return { kind: "oauth", state: "ok", detail: ".credentials.json present (no parsable expiry)", fixable: ["login"], ...scopeFields };
   }
   const derived = stateFromExpiry(expiry, hasRefreshToken(raw));
   return {
@@ -174,6 +209,7 @@ async function probeClaude(configDir: string): Promise<ProbeResult> {
     fixable: ["login"],
     expiresAt: toIso(expiry),
     ...(derived.selfRefreshing ? { selfRefreshing: true } : {}),
+    ...scopeFields,
   };
 }
 
@@ -380,6 +416,13 @@ export async function authStatus(
             const row = renewalRowFor(renewal, cfg.toolName, identity);
             if (row) {
               result = probeFromGatewayRow(row);
+              if (cfg.toolName === "claude" && result.state !== "missing") {
+                const root = memberStoreRoot();
+                if (hasMemberCopy("claude", identity.name, root)) {
+                  const raw = await readJsonCredential(join(memberDir("claude", identity.name, root), ".credentials.json"));
+                  if (raw !== undefined) result = { ...result, ...claudeScopeFields(extractClaudeScopes(raw)) };
+                }
+              }
             } else if (renewal?.state !== "ok" && renewal?.state !== "unconfigured" && folderHoldsGatewayEntry(cfg.toolName, identity)) {
               // The gateway holds this login but cannot be asked: a stale host copy must not say "expired".
               result = { kind: "oauth", state: "unknown", viaGateway: true, detail: "gateway admin unreachable", fixable: ["login"] };
@@ -433,6 +476,9 @@ export async function authStatus(
         ...(refresh?.lastSuccessAt ? { lastRefreshAt: refresh.lastSuccessAt } : {}),
         ...(refresh?.lastError ? { refreshError: refresh.lastError } : {}),
         ...(accounts.get(accountKey(cfg.toolName, identity.name)) ? { account: accounts.get(accountKey(cfg.toolName, identity.name))! } : {}),
+        ...(result.grantedScopes ? { grantedScopes: result.grantedScopes } : {}),
+        ...(result.missingScopes ? { missingScopes: result.missingScopes } : {}),
+        ...(result.needsReauthReason ? { needsReauthReason: result.needsReauthReason } : {}),
       });
     }
   }

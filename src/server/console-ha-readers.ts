@@ -14,6 +14,7 @@ import { grokbuildFingerprint, isGrokbuildKeyExpired, parseGrokbuildKey } from "
 import { parseSubqKey, subqKeyFingerprint } from "../identities/subq-key.ts";
 import type { Identity } from "../identities/types.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
+import { claudeScopeFields, extractClaudeScopes } from "./auth.ts";
 import { loadBrowserBindings } from "./browser-bindings.ts";
 import type { AuthorizeTargets } from "./browser-authorize.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
@@ -175,6 +176,24 @@ async function staticKeyStatus(deps: GatewayRegistryDeps, snapshot: RegistrySnap
   return keys;
 }
 
+async function claudeScopeMap(deps: GatewayRegistryDeps, snapshot: RegistrySnapshot): Promise<Map<string, string[] | undefined>> {
+  const metas = accountRows(snapshot, (row) =>
+    row.kind === "login" && row.account?.startsWith("claude/") && basename(row.path) === ".credentials.json",
+  );
+  const rows = await checkedRows(deps, metas);
+  const ordered = rows
+    .map((row) => ({
+      account: row.account!,
+      scopes: extractClaudeScopes(parseObject(row.content)),
+      member: row.path.includes("/gateway-members/"),
+      version: row.version,
+    }))
+    .sort((a, b) => Number(a.member) - Number(b.member) || a.version - b.version);
+  const result = new Map<string, string[] | undefined>();
+  for (const row of ordered) result.set(row.account, row.scopes);
+  return result;
+}
+
 // The existing parsers accept missing arrays for old clients. Require the expected envelope on portable reads.
 const collections: Record<string, string> = {
   "/apps": "apps",
@@ -328,7 +347,11 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
     },
     auth: async () => {
       const [snapshot, gateway] = await Promise.all([readRegistry(), renewal()]);
-      const [accounts, keys] = await Promise.all([accountMetadata(store, snapshot), staticKeyStatus(store, snapshot)]);
+      const [accounts, keys, claudeScopes] = await Promise.all([
+        accountMetadata(store, snapshot),
+        staticKeyStatus(store, snapshot),
+        claudeScopeMap(store, snapshot),
+      ]);
       const stored = new Set(snapshot.files.filter((row) =>
         row.kind === "login" && basename(row.path) !== ".claude.json" ||
         row.kind === "hostfile" && row.account?.startsWith("opencode/") && basename(row.path) === "auth.json" ||
@@ -350,6 +373,8 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
           return { ...base, kind: "apikey", state: entry ? entry.state : "missing", detail: entry?.detail ?? "No gateway key stored", fixable: [`${tool}-key`], ...(account ? { account } : {}) };
         }
         const unavailable = login?.revoked || revoked.has(key);
+        const hasClaudeLogin = tool === "claude" && (hasLogin || Boolean(login?.expiresAt || login?.lastRefreshAt));
+        const scopeFields = hasClaudeLogin ? claudeScopeFields(claudeScopes.get(key)) : {};
         return {
           ...base,
           kind: "oauth",
@@ -359,6 +384,7 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
           ...(account ? { account } : {}),
           ...(login?.expiresAt ? { expiresAt: login.expiresAt } : {}),
           ...(login?.lastRefreshAt ? { lastRefreshAt: login.lastRefreshAt } : {}),
+          ...scopeFields,
         };
       }));
       return { entries };

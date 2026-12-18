@@ -176,24 +176,105 @@ describe("LoginFlowManager", () => {
     h.children[0].resolveExit(0);
   });
 
-  test("start builds a script PTY command for claude", async () => {
-    const h = harness();
-    await h.manager.start("claude", "work");
-    const cmd = h.commands[0];
-    expect(cmd[0]).toBe("/usr/bin/script");
-    expect(cmd.slice(1, 4)).toEqual(["-qfec", "'/usr/bin/env-test-binary' 'auth' 'login'", "/dev/null"]);
-    h.children[0].resolveExit(0);
+  test("start builds a direct PKCE OAuth authorize URL for claude with user:voice and no PTY", async () => {
+    const h = harness({ scriptBin: undefined, resolveBin: () => undefined });
+    const flow = await h.manager.start("claude", "work");
+    expect(h.commands).toEqual([]);
+    expect(flow.status).toBe("waiting");
+    expect(flow.mode).toBe("oauth");
+    expect(flow.acceptsPaste).toBe(true);
+    expect(flow.authUrl).toBeDefined();
+    const url = new URL(flow.authUrl!);
+    expect(`${url.origin}${url.pathname}`).toBe("https://claude.com/cai/oauth/authorize");
+    expect(url.searchParams.get("code")).toBe("true");
+    expect(url.searchParams.get("response_type")).toBe("code");
+    expect(url.searchParams.get("redirect_uri")).toBe("https://platform.claude.com/oauth/code/callback");
+    expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+    expect(url.searchParams.get("code_challenge")).toBeTruthy();
+    expect(url.searchParams.get("state")).toBeTruthy();
+    const scopes = (url.searchParams.get("scope") ?? "").split(" ");
+    expect(scopes).toContain("user:voice");
+    expect(scopes).toContain("user:inference");
+    expect(scopes).toContain("user:profile");
+    h.manager.cancel(flow.flowId);
   });
 
-  test("claude flow surfaces the auth URL from output and enters waiting", async () => {
-    const h = harness();
+  test("claude PKCE submit parses code#state, exchanges token, writes .credentials.json with scopes, and calls adoptLogin", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-claude-pkce-"));
+    await Bun.write(join(dir, ".credentials.json"), JSON.stringify({ customKey: "keep-me" }));
+    const exchanges: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const adopted: Array<{ tool: string; identity: string; configDir: string }> = [];
+    const h = harness({
+      now: () => 1_700_000_000_000,
+      resolveIdentity: async () => ({
+        cfg: {
+          toolName: "claude",
+          realBinaryName: "claude",
+          envVarName: "CLAUDE_CONFIG_DIR",
+          globalMemoryProjection: "claude-append-file",
+          identitiesJsonPath: "/tmp/does-not-matter.json",
+          identitiesRootDir: "/tmp/does-not-matter",
+        },
+        configDir: dir,
+        identityName: "work",
+      }),
+      oauthFetch: (async (url: string, init?: RequestInit) => {
+        exchanges.push({ url, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+        return Response.json({
+          access_token: "sk-ant-oat01-SYNTHETIC_FIXTURE_ACCESS",
+          refresh_token: "sk-ant-ort01-SYNTHETIC_FIXTURE_REFRESH",
+          expires_in: 28800,
+          scope: "org:create_api_key user:profile user:inference user:voice",
+          account: { uuid: "acct-SYNTHETIC_FIXTURE", email_address: "work@example.com" },
+        });
+      }) as unknown as typeof fetch,
+      adoptLogin: async (tool: string, identity: string, configDir: string) => {
+        adopted.push({ tool, identity, configDir });
+        return { outcome: "adopted", message: "adopted into gateway" };
+      },
+    });
     const flow = await h.manager.start("claude", "work");
-    h.children[0].push("If the browser didn't open, visit: \x1b]8;;https://claude.com/cai/oauth/authorize?code=true&client_id=abc\x1b\\\n");
-    await waitFor(() => h.manager.get(flow.flowId).status === "waiting");
-    const dto = h.manager.get(flow.flowId);
-    expect(dto.authUrl).toBe("https://claude.com/cai/oauth/authorize?code=true&client_id=abc");
-    expect(dto.acceptsPaste).toBe(true);
-    h.children[0].resolveExit(0);
+    const state = new URL(flow.authUrl!).searchParams.get("state")!;
+
+    // Mismatched state is rejected with 400 and leaves the flow open.
+    await expect(h.manager.submit(flow.flowId, "code-123#wrong-state")).rejects.toThrow(HttpError);
+    expect(h.manager.get(flow.flowId).status).toBe("waiting");
+
+    const done = await h.manager.submit(flow.flowId, `auth-code-SYNTHETIC_FIXTURE#${state}`);
+    expect(done.status).toBe("completed");
+    expect(done.gateway?.outcome).toBe("adopted");
+    expect(exchanges).toHaveLength(1);
+    expect(exchanges[0]!.url).toBe("https://platform.claude.com/v1/oauth/token");
+    expect(exchanges[0]!.body.grant_type).toBe("authorization_code");
+    expect(exchanges[0]!.body.code).toBe("auth-code-SYNTHETIC_FIXTURE");
+    expect(exchanges[0]!.body.state).toBe(state);
+    expect(exchanges[0]!.body.code_verifier).toBeTruthy();
+
+    const creds = JSON.parse(await Bun.file(join(dir, ".credentials.json")).text()) as Record<string, unknown>;
+    expect(creds.customKey).toBe("keep-me");
+    const oauth = creds.claudeAiOauth as Record<string, unknown>;
+    expect(oauth.accessToken).toBe("sk-ant-oat01-SYNTHETIC_FIXTURE_ACCESS");
+    expect(oauth.refreshToken).toBe("sk-ant-ort01-SYNTHETIC_FIXTURE_REFRESH");
+    expect(oauth.expiresAt).toBe(1_700_000_000_000 + 28800 * 1000);
+    expect(oauth.scopes).toEqual(["org:create_api_key", "user:profile", "user:inference", "user:voice"]);
+
+    const claudeJson = JSON.parse(await Bun.file(join(dir, ".claude.json")).text()) as { oauthAccount?: Record<string, unknown> };
+    expect(claudeJson.oauthAccount?.emailAddress).toBe("work@example.com");
+    expect(adopted).toEqual([{ tool: "claude", identity: "work", configDir: dir }]);
+  });
+
+  test("claude PKCE submit marks the flow failed with honest provider error on token rejection", async () => {
+    const h = harness({
+      oauthFetch: (async () =>
+        Response.json({ error: "invalid_scope", error_description: "scope user:voice not allowed" }, { status: 400 })) as unknown as typeof fetch,
+    });
+    const flow = await h.manager.start("claude", "work");
+    const state = new URL(flow.authUrl!).searchParams.get("state")!;
+    const done = await h.manager.submit(flow.flowId, `bad-code#${state}`);
+    expect(done.status).toBe("failed");
+    expect(done.errorCode).toBe("invalid_scope");
+    expect(done.error).toContain("invalid_scope");
+    expect(done.error).toContain("HTTP 400");
   });
 
   test("codex flow surfaces the device URL and one-time code", async () => {
@@ -204,17 +285,6 @@ describe("LoginFlowManager", () => {
     const dto = h.manager.get(flow.flowId);
     expect(dto.authUrl).toBe("https://auth.openai.com/codex/device");
     expect(dto.status).toBe("waiting");
-    h.children[0].resolveExit(0);
-  });
-
-  test("submit injects the pasted code plus newline on stdin", async () => {
-    const h = harness();
-    const flow = await h.manager.start("claude", "work");
-    h.children[0].push("visit \x1b]8;;https://claude.com/cai/oauth/authorize?code=true&client_id=abc\x1b\\");
-    await waitFor(() => h.manager.get(flow.flowId).status === "waiting");
-    h.manager.submit(flow.flowId, "https://platform.claude.com/oauth/code/callback?code=XYZ&state=s");
-    await waitFor(() => h.children[0].writes.length > 0);
-    expect(h.children[0].writes[0]).toBe("XYZ\n");
     h.children[0].resolveExit(0);
   });
 

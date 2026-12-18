@@ -130,7 +130,9 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
               ? "Open the link to sign in. Your browser returns to AIS Console automatically. Manual paste stays below if you sign in on another device."
               : flow?.toolName === "gemini"
                 ? "Google One AI (Antigravity) sign-in. Your browser is not on this machine, so open the link on any device that is, then paste the address it lands on."
-                : "The daemon is running this tool's own login flow. Your browser is not on this machine, so open the link on any device that is."}
+                : flow?.mode === "oauth" && flow?.toolName === "claude"
+                  ? "Claude OAuth sign-in. Open the link on any device, sign in, and paste the code shown on the redirect page."
+                  : "The daemon is running this tool's own login flow. Your browser is not on this machine, so open the link on any device that is."}
           </DialogDescription>
         </DialogHeader>
 
