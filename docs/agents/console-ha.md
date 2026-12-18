@@ -99,6 +99,7 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `GET /api/transcripts/transcript` | Direct. Transcript index and object store. |
 | `GET /api/auth` | Change. Wrapped tools load local registries, credentials and account metadata. Use store metadata and gateway renewal state. Mark host-only logins unavailable separately. |
 | `GET /api/auth/refresh` | Change. Gateway renewal plus local scheduler reconciliation and pool lookup. Separate gateway results from any reported host status. |
+| `GET /api/auth/refresh-attempts` | Direct. Gateway admin read of recent non-secret OAuth refresh attempts with 8-character fingerprint prefixes. |
 | `POST /api/auth/zai-key` | Direct in gateway mode. Writes the gateway key row. Local console writes the Crush config. |
 | `POST /api/auth/subq-key` | Change. Encrypted gateway key row. Dispatch to the host service for app provisioning until the single worker owns that job. |
 | `POST /api/auth/bedrock-key` | Direct in gateway mode. Encrypted key and region row. |
@@ -147,6 +148,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/transcripts/transcript` | Transcript archive index and object store | Read the requested generation and tail. |
 | `GET /api/auth` | Gateway registry, renewal and redacted account metadata | Report stored login state. Mark host login state unavailable. |
 | `GET /api/auth/refresh` | Gateway renewal and pool registry | Report gateway renewers and mark host scheduler status unavailable. |
+| `GET /api/auth/refresh-attempts` | Gateway admin refresh attempts log | Return recent non-secret OAuth refresh attempts with 8-character fingerprint prefixes. |
 | `GET /api/widgets` | Static panel catalogue | List panel names and links. |
 | `GET /api/widgets/:id` | Portable panel loaders or private host dispatch | Dispatch only Claude swap and spend guard. |
 | `GET /api/voice/config` | Gateway admin, proxy URL and T3 API config | Report voice providers, apps and T3 status. |
