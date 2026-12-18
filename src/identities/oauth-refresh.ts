@@ -127,7 +127,6 @@ export const CLAUDE_OAUTH_SCOPES: readonly string[] = [
   "user:mcp_servers",
   "user:file_upload",
   "user:plugins",
-  "user:private_plugins",
   CLAUDE_VOICE_SCOPE,
 ];
 /** Scopes required for full Claude functionality (core inference/profile plus voice). */
