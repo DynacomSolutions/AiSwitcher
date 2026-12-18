@@ -297,11 +297,12 @@ describe("Claude voice model helpers and storage validation", () => {
       transport: "ws-webrtc",
       defaultModel: "claude-voice",
       defaultVoice: "buttery",
-      voices: ["buttery", "airy", "glassy", "rounded"],
+      voices: ["buttery", "airy", "mellow", "glassy", "rounded"],
       pathSuffix: "/api/ws/voice/webrtc",
     });
     expect(normalizeVoiceForProvider("claude", "default")).toBe("buttery");
     expect(normalizeVoiceForProvider("claude", "airy")).toBe("airy");
+    expect(normalizeVoiceForProvider("claude", "mellow")).toBe("mellow");
     expect(normalizeVoiceForProvider("claude", "")).toBe("buttery");
     expect(defaultPaletteForProvider("claude")).toBe("gold");
     expect(providerLabel("claude")).toBe("Claude Voice");
@@ -351,6 +352,7 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
     const snapshots: VoiceRoomSnapshot[] = [];
     const userTranscripts: Array<{ text: string; isFinal?: boolean }> = [];
     const transcripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
+    const playbackEvents: Array<{ agentId: string; isSpeaking: boolean; spokenCharIndex?: number }> = [];
     const interrupted: Array<{ agentId: string; text: string }> = [];
     const toolStatuses: Array<{ agentId: string; text: string }> = [];
     const errors: Array<{ agentId: string; message: string }> = [];
@@ -363,6 +365,12 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
           userTranscripts.push({ text, isFinal: meta?.isFinal }),
         onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) =>
           transcripts.push({ agentId, text, isFinal }),
+        onPlaybackProgress: (progress: { agentId: string; isSpeaking: boolean; spokenCharIndex?: number }) =>
+          playbackEvents.push({
+            agentId: progress.agentId,
+            isSpeaking: progress.isSpeaking,
+            spokenCharIndex: progress.spokenCharIndex,
+          }),
         onAssistantInterrupted: (agentId: string, truncatedText: string) =>
           interrupted.push({ agentId, text: truncatedText }),
         onToolStatus: (agentId: string, text: string) => toolStatuses.push({ agentId, text }),
@@ -470,24 +478,35 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
     await new Promise((resolve) => setTimeout(resolve, 60));
     expect(ws.sentJson().some((m) => m.type === "keep_alive")).toBe(true);
 
-    // Stream assistant text via message_sse (multiple shapes + unknown shape) and commit on text_reply_end
+    // Stream assistant text via message_sse (multiple shapes including content_block_delta + unknown shape) and commit on text_reply_end
     ws.emitJson({ type: "message_sse", delta: { text: "Hello " } });
-    ws.emitJson({ type: "message_sse", data: JSON.stringify({ delta: { text: "from Claude." } }) });
+    ws.emitJson({ type: "message_sse", event: { type: "content_block_delta", delta: { text: "world " } } });
+    ws.emitJson({ type: "message_sse", event: { type: "content_block_delta", data: { delta: { text: "again " } } } });
+    ws.emitJson({ type: "message_sse", data: JSON.stringify({ type: "content_block_delta", delta: { text: "from Claude." } }) });
     ws.emitJson({ type: "message_sse", data: { unknown: 123 } });
     ws.emitJson({ type: "text_reply_end" });
 
     expect(transcripts).toEqual([
       { agentId: CLAUDE_AGENT.id, text: "Hello ", isFinal: false },
-      { agentId: CLAUDE_AGENT.id, text: "Hello from Claude.", isFinal: false },
-      { agentId: CLAUDE_AGENT.id, text: "Hello from Claude.", isFinal: true },
+      { agentId: CLAUDE_AGENT.id, text: "Hello world ", isFinal: false },
+      { agentId: CLAUDE_AGENT.id, text: "Hello world again ", isFinal: false },
+      { agentId: CLAUDE_AGENT.id, text: "Hello world again from Claude.", isFinal: false },
+      { agentId: CLAUDE_AGENT.id, text: "Hello world again from Claude.", isFinal: true },
     ]);
 
-    // Playback start/end updates speaking state and sends playback_complete
+    // Playback start, tts_word progress, and playback_end update speaking state and send playback_complete
     ws.emitJson({ type: "playback_start" });
     expect(engine.getSnapshot().agents[CLAUDE_AGENT.id]?.state).toBe("speaking");
+    ws.emitJson({ type: "tts_word", word: "world", char_index: 6 });
+    expect(playbackEvents).toContainEqual({
+      agentId: CLAUDE_AGENT.id,
+      isSpeaking: true,
+      spokenCharIndex: 6,
+    });
     ws.emitJson({ type: "playback_end" });
     expect(engine.getSnapshot().agents[CLAUDE_AGENT.id]?.state).toBe("listening");
     expect(ws.sentJson().some((m) => m.type === "playback_complete")).toBe(true);
+    expect(playbackEvents.some((e) => e.agentId === CLAUDE_AGENT.id && !e.isSpeaking)).toBe(true);
 
     // Server interrupt triggers barge-in
     ws.emitJson({ type: "playback_start" });

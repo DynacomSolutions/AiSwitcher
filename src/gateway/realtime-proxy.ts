@@ -124,6 +124,15 @@ const CLAUDE_ORG_CACHE_TTL_MS = 15 * 60_000;
 
 const claudeOrgUuidCache = new Map<string, { uuid: string; expiresAt: number }>();
 
+/** True when a Claude realtime target URL is one of the WebRTC voice routes (bare, org, app/org, or app/org/agent_chat). */
+export function isClaudeVoiceWebrtcPath(target: string): boolean {
+  return (
+    target.endsWith("/api/ws/voice/webrtc") ||
+    /\/api\/ws\/voice\/webrtc\/organizations\/[A-Za-z0-9_-]{1,128}$/.test(target) ||
+    /\/api\/ws\/voice\/webrtc\/app\/organizations\/[A-Za-z0-9_-]{1,128}(?:\/agent_chat)?$/.test(target)
+  );
+}
+
 /** Clears the in-memory Claude organization UUID cache (for tests). */
 export function clearClaudeOrgUuidCache(): void {
   claudeOrgUuidCache.clear();
@@ -477,13 +486,14 @@ export async function prepareRealtime(
   if (app.provider !== "basalt" && app.provider !== "claude" && app.provider !== "codex" && app.provider !== "grok") return { kind: "none" };
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
+  const isClaudeWebrtc = app.provider === "claude" && isClaudeVoiceWebrtcPath(target);
   const route =
     app.provider === "basalt"
       ? "basalt:personaplex"
       : app.provider === "grok"
         ? `grok:${target.slice(target.lastIndexOf("/") + 1)}`
         : app.provider === "claude"
-          ? `claude:${target.endsWith("/voice_stream") ? "stt" : "voice"}`
+          ? `claude:${isClaudeWebrtc ? "voice" : "stt"}`
           : "codex:realtime";
   const style = app.style;
   const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
@@ -547,7 +557,7 @@ export async function prepareRealtime(
   const isBareClaudeWebrtc = app.provider === "claude" && target.endsWith("/api/ws/voice/webrtc");
   const prefetchedCreds = new Map<string, ProviderCredential>();
   let orderedMembers = members;
-  if (app.provider === "claude" && route === "claude:voice" && members.length > 1) {
+  if (isClaudeWebrtc && members.length > 1) {
     const scopeChecks = await Promise.all(
       members.map(async (member) => {
         let scopes: readonly string[] | undefined;
@@ -626,6 +636,7 @@ export async function prepareRealtime(
           const wsOrigin = target.slice(0, -"/api/ws/voice/webrtc".length);
           const encodedOrg = encodeURIComponent(orgUuid);
           candidateUrls = [
+            `${wsOrigin}/api/ws/voice/webrtc/app/organizations/${encodedOrg}/agent_chat${url.search}`,
             `${wsOrigin}/api/ws/voice/webrtc/organizations/${encodedOrg}${url.search}`,
             `${wsOrigin}/api/ws/voice/webrtc/app/organizations/${encodedOrg}${url.search}`,
           ];
@@ -650,8 +661,8 @@ export async function prepareRealtime(
           return await connectOnce(connect, candidateUrl, headers, protocols, timeoutMs);
         } catch (err) {
           lastCandidateErr = err;
-          const is403Or404 = err instanceof RealtimeHandshakeError && (err.httpStatus === 403 || err.httpStatus === 404);
-          if (is403Or404 && j + 1 < candidateUrls.length) {
+          const is404 = err instanceof RealtimeHandshakeError && err.httpStatus === 404;
+          if (is404 && j + 1 < candidateUrls.length) {
             continue;
           }
           throw err;

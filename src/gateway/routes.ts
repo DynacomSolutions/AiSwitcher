@@ -447,7 +447,8 @@ export const CLAUDE_ORG_UUID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 /**
  * A websocket upgrade of a basalt, claude, codex or grok app that names a voice/realtime route:
  * - basalt: `/personaplex/api/chat` -> `ws(s)://<personaplexBase>/api/chat` (when `personaplexBase()` is non-empty).
- * - claude: `/api/ws/voice/webrtc`, `/api/ws/voice/webrtc/organizations/<orgUuid>`, `/api/ws/voice/webrtc/app/organizations/<orgUuid>`,
+ * - claude: `/api/ws/voice/webrtc`, `/api/ws/voice/webrtc/organizations/<orgUuid>`,
+ *   `/api/ws/voice/webrtc/app/organizations/<orgUuid>`, `/api/ws/voice/webrtc/app/organizations/<orgUuid>/agent_chat`,
  *   or `/api/ws/speech_to_text/voice_stream` -> `wss://api.anthropic.com/...`.
  * - codex: `realtime` under the ChatGPT backend (`/backend-api/...`) or under the codex base (`/v1/realtime`, `/codex/v1/realtime`).
  * - grok: `/xai/(v1/)?realtime|stt|tts` or bare `/(v1/)?realtime|stt|tts` -> `wss://api.x.ai/v1/{realtime|stt|tts}`.
@@ -494,6 +495,21 @@ export function realtimeSocketUrl(provider: GatewayProvider, rest: string): stri
       const orgUuid = n.segs[7];
       if (orgUuid && CLAUDE_ORG_UUID_RE.test(orgUuid)) {
         return `${wsBase}/api/ws/voice/webrtc/app/organizations/${orgUuid}`;
+      }
+    }
+    if (
+      n.nsegs.length === 9 &&
+      n.nsegs[1] === "api" &&
+      n.nsegs[2] === "ws" &&
+      n.nsegs[3] === "voice" &&
+      n.nsegs[4] === "webrtc" &&
+      n.nsegs[5] === "app" &&
+      n.nsegs[6] === "organizations" &&
+      n.nsegs[8] === "agent_chat"
+    ) {
+      const orgUuid = n.segs[7];
+      if (orgUuid && CLAUDE_ORG_UUID_RE.test(orgUuid)) {
+        return `${wsBase}/api/ws/voice/webrtc/app/organizations/${orgUuid}/agent_chat`;
       }
     }
     return undefined;

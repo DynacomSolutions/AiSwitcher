@@ -233,7 +233,7 @@ export const VOICE_PROVIDERS: readonly VoiceProviderSpec[] = [
     defaultModel: "claude-voice",
     models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
     defaultVoice: "buttery",
-    voices: ["buttery", "airy", "glassy", "rounded"],
+    voices: ["buttery", "airy", "mellow", "glassy", "rounded"],
     pathSuffix: "/api/ws/voice/webrtc",
   },
   {

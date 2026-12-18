@@ -5757,7 +5757,24 @@ export class VoiceRoomEngine {
   }
 
   private extractClaudeMessageSseDelta(msg: Record<string, unknown>): string {
-    const readFromObject = (obj: Record<string, unknown>): string => {
+    const readFromObject = (obj: Record<string, unknown>, depth = 0): string => {
+      if (depth > 3) return "";
+      const objType = typeof obj.type === "string" ? obj.type : "";
+      if (objType === "content_block_delta") {
+        const delta = obj.delta;
+        if (delta && typeof delta === "object" && !Array.isArray(delta)) {
+          const deltaText = (delta as Record<string, unknown>).text;
+          if (typeof deltaText === "string" && deltaText.length > 0) return deltaText;
+        }
+        const nestedData = obj.data;
+        if (nestedData && typeof nestedData === "object" && !Array.isArray(nestedData)) {
+          const nestedDelta = (nestedData as Record<string, unknown>).delta;
+          if (nestedDelta && typeof nestedDelta === "object" && !Array.isArray(nestedDelta)) {
+            const deltaText = (nestedDelta as Record<string, unknown>).text;
+            if (typeof deltaText === "string" && deltaText.length > 0) return deltaText;
+          }
+        }
+      }
       const delta = obj.delta;
       if (delta && typeof delta === "object" && !Array.isArray(delta)) {
         const deltaText = (delta as Record<string, unknown>).text;
@@ -5771,6 +5788,16 @@ export class VoiceRoomEngine {
         const blockText = (contentBlock as Record<string, unknown>).text;
         if (typeof blockText === "string" && blockText.length > 0) return blockText;
       }
+      const nestedEvent = obj.event;
+      if (nestedEvent && typeof nestedEvent === "object" && !Array.isArray(nestedEvent)) {
+        const fromEvent = readFromObject(nestedEvent as Record<string, unknown>, depth + 1);
+        if (fromEvent) return fromEvent;
+      }
+      const nestedData = obj.data;
+      if (nestedData && typeof nestedData === "object" && !Array.isArray(nestedData)) {
+        const fromData = readFromObject(nestedData as Record<string, unknown>, depth + 1);
+        if (fromData) return fromData;
+      }
       return "";
     };
 
@@ -5778,13 +5805,16 @@ export class VoiceRoomEngine {
     if (direct) return direct;
 
     const rawData = msg.data;
-    if (rawData && typeof rawData === "object" && !Array.isArray(rawData)) {
-      return readFromObject(rawData as Record<string, unknown>);
-    }
     if (typeof rawData === "string") {
       const trimmed = rawData.trim();
       if (!trimmed || trimmed === "[DONE]") return "";
-      const jsonCandidate = trimmed.startsWith("data:") ? trimmed.slice(5).trim() : trimmed;
+      const dataLines = trimmed
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => line.startsWith("data:"))
+        .map((line) => line.slice(5).trim())
+        .filter((line) => line.length > 0 && line !== "[DONE]");
+      const jsonCandidate = dataLines.length > 0 ? dataLines.join("\n") : trimmed;
       if (!jsonCandidate || jsonCandidate === "[DONE]") return "";
       if (jsonCandidate.startsWith("{")) {
         try {
@@ -5796,7 +5826,7 @@ export class VoiceRoomEngine {
           return "";
         }
       }
-      return rawData;
+      return dataLines.length > 0 ? jsonCandidate : rawData;
     }
     return "";
   }
@@ -5902,6 +5932,7 @@ export class VoiceRoomEngine {
       session.assistantDraft = "";
       session.hasActiveResponse = false;
       if (finalText) {
+        session.lastFinalizedTranscript = finalText;
         this.callbacks.onAssistantTranscript(session.agent.id, finalText, true);
         const turn = this.appendCanonicalTurn({
           turnId: `turn-${this.roomTurnSeq + 1}`,
@@ -5929,21 +5960,75 @@ export class VoiceRoomEngine {
     }
 
     if (type === "playback_start") {
+      session.lastOutputChunkAt = this.nowFn();
       session.hasActiveResponse = true;
       session.webrtcSpeaking = true;
+      if (session.webrtcPlaybackStartWallMs === null) {
+        session.webrtcPlaybackStartWallMs = this.nowFn();
+      }
       this.clearThinkingTimer(session);
       if (session.remoteGate && !session.suppressedTurn) {
         session.remoteGate.gain.value = 1;
       }
       session.state = "speaking";
       this.grantFloor(session.agent.id);
+      this.startPlaybackProgressMonitor(session);
       this.emitSnapshot();
+      return;
+    }
+
+    if (type === "tts_word") {
+      session.lastOutputChunkAt = this.nowFn();
+      session.hasActiveResponse = true;
+      if (!session.webrtcSpeaking) {
+        session.webrtcSpeaking = true;
+        if (session.webrtcPlaybackStartWallMs === null) {
+          session.webrtcPlaybackStartWallMs = this.nowFn();
+        }
+      }
+      this.clearThinkingTimer(session);
+      if (this.callbacks.onPlaybackProgress) {
+        const dataObj =
+          msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)
+            ? (msg.data as Record<string, unknown>)
+            : undefined;
+        const rawCharIndex =
+          typeof msg.char_index === "number"
+            ? msg.char_index
+            : typeof msg.charIndex === "number"
+              ? msg.charIndex
+              : typeof dataObj?.char_index === "number"
+                ? dataObj.char_index
+                : typeof dataObj?.charIndex === "number"
+                  ? dataObj.charIndex
+                  : undefined;
+        if (rawCharIndex !== undefined && Number.isFinite(rawCharIndex) && rawCharIndex >= 0) {
+          const activeText =
+            session.assistantDraft || session.pendingFinalTranscript || session.lastFinalizedTranscript || "";
+          const spokenCharIndex = Math.round(rawCharIndex);
+          const spokenRatio =
+            activeText.length > 0 ? Math.max(0, Math.min(1, spokenCharIndex / activeText.length)) : 0;
+          this.callbacks.onPlaybackProgress({
+            agentId: session.agent.id,
+            spokenMs: this.getElapsedPlaybackMs(session),
+            totalAudioMs: session.totalQueuedAudioMs > 0 ? Math.round(session.totalQueuedAudioMs) : null,
+            spokenRatio,
+            spokenCharIndex,
+            isSpeaking: true,
+          });
+        } else {
+          this.emitPlaybackProgress(session, true);
+        }
+      }
       return;
     }
 
     if (type === "playback_stop" || type === "playback_end") {
       session.webrtcSpeaking = false;
+      session.webrtcPlaybackStartWallMs = null;
       session.hasActiveResponse = false;
+      this.stopPlaybackProgressMonitor(session);
+      this.emitPlaybackProgress(session, false);
       this.sendWire(session, { type: "playback_complete" });
       if (session.state === "speaking") {
         session.state = "listening";

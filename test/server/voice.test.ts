@@ -69,7 +69,7 @@ describe("voice console API", () => {
       defaultModel: "claude-voice",
       models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
       defaultVoice: "buttery",
-      voices: ["buttery", "airy", "glassy", "rounded"],
+      voices: ["buttery", "airy", "mellow", "glassy", "rounded"],
       pathSuffix: "/api/ws/voice/webrtc",
     });
     expect(body.providers.find((p) => p.id === "personaplex")).toMatchObject({
