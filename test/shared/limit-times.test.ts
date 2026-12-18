@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
-import { formatLimitTimes, formatResetLabel, limitTimeZonesFromEnv } from "../../src/shared/limit-times.ts";
-import { formatResetTimes } from "../../apps/web/src/lib/reset-time.ts";
+import { formatLimitTimes, formatResetLabel, limitTimeZonesFromEnv, normalizeZoneLabel } from "../../src/shared/limit-times.ts";
+import { formatResetTimes, normalizeZoneLabel as normalizeWebZoneLabel } from "../../apps/web/src/lib/reset-time.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
 
 const cases: Array<[string, string]> = [
@@ -63,4 +63,23 @@ describe("formatResetLabel (the resetsAt label of a limits window)", () => {
     expect(formatResetLabel(8.64e15 + 1)).toBeUndefined();
     expect(formatResetLabel(undefined)).toBeUndefined();
   });
+});
+
+describe("normalizeZoneLabel", () => {
+  for (const [name, fn] of [
+    ["src/shared/limit-times", normalizeZoneLabel],
+    ["apps/web/src/lib/reset-time", normalizeWebZoneLabel],
+  ] as const) {
+    test(`${name} normalizes Europe/London offsets and keeps other zones unchanged`, () => {
+      expect(fn("Europe/London", "GMT+0")).toBe("GMT");
+      expect(fn("Europe/London", "UTC")).toBe("GMT");
+      expect(fn("Europe/London", "GMT")).toBe("GMT");
+      expect(fn("Europe/London", "GMT+1")).toBe("BST");
+      expect(fn("Europe/London", "BST")).toBe("BST");
+      expect(fn("Asia/Bangkok", "GMT+7")).toBe("ICT");
+      expect(fn("Asia/Bangkok", "ICT")).toBe("ICT");
+      expect(fn("America/New_York", "EST")).toBe("EST");
+      expect(fn("Europe/Paris", "GMT+1")).toBe("GMT+1");
+    });
+  }
 });

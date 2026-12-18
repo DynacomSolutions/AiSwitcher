@@ -8,6 +8,20 @@ export const DEFAULT_LIMIT_TIME_ZONES = ["Asia/Bangkok", "Europe/London"];
 /** Zones whose short name Intl does not give as a word (Intl says "GMT+7" for Bangkok). */
 const FIXED_LABELS: Record<string, string> = { "Asia/Bangkok": "ICT" };
 
+/**
+ * Normalize the short zone label from `Intl.DateTimeFormat`.
+ * Newer ICU builds (for example Chrome 159) emit `"GMT+0"` for `Europe/London` in winter.
+ */
+export function normalizeZoneLabel(zone: string, rawLabel: string): string {
+  const fixed = FIXED_LABELS[zone];
+  if (fixed !== undefined) return fixed;
+  if (zone === "Europe/London") {
+    if (rawLabel === "GMT+0" || rawLabel === "UTC") return "GMT";
+    if (rawLabel === "GMT+1") return "BST";
+  }
+  return rawLabel;
+}
+
 function validZone(zone: string): boolean {
   try {
     new Intl.DateTimeFormat("en-GB", { timeZone: zone });
@@ -27,7 +41,7 @@ export function limitTimeZonesFromEnv(env: Record<string, string | undefined> = 
 export function formatInZone(ms: number, zone: string): string {
   const parts = new Intl.DateTimeFormat("en-GB", { timeZone: zone, weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hourCycle: "h23", timeZoneName: "short" }).formatToParts(new Date(ms));
   const get = (type: string): string => parts.find((p) => p.type === type)?.value ?? "";
-  const label = FIXED_LABELS[zone] ?? get("timeZoneName");
+  const label = normalizeZoneLabel(zone, get("timeZoneName"));
   return `${get("hour")}:${get("minute")} ${label} ${get("weekday")} ${get("day")} ${get("month")}`;
 }
 
