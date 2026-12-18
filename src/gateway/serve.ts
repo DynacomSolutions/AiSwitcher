@@ -56,7 +56,7 @@ import type { HomeStoreClient } from "./home-store.ts";
 import { createWarmGate, positiveIntEnv } from "../shared/warm-gate.ts";
 import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier } from "./alerts.ts";
 import { weeklyUtilisation } from "./native-limit.ts";
-import { resetRealtimeDrain, closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
+import { abortPendingRealtime, resetRealtimeDrain, closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
 import { geminiLiveClose, geminiLiveMessage, geminiLiveOpen, type GeminiLiveOptions } from "./gemini-live-bridge.ts";
 import { createGatewayApp, markGatewayResponse, styleForPath, type GatewayDeps } from "./app.ts";
 import { authBrowserToken } from "./browser/auth.ts";
@@ -2011,11 +2011,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           if (rt.kind === "upgrade" && draining) {
             // The drain began while the upstream handshake ran: close it and send the client to another replica.
             if (rt.session.kind === "realtime") {
-              try {
-                rt.session.upstream.close(1001);
-              } catch {
-                // already closed
-              }
+              abortPendingRealtime(rt.session, 1001);
             }
             const style = rt.session.kind === "gemini-live" ? rt.session.app.style : "openai";
             const retry = providerError(style, 503, "this gateway replica is restarting, retry the request", "draining");
@@ -2033,11 +2029,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
             }
             logRealtimeUpgrade((line) => console.info(line), rt.session, false);
             if (rt.session.kind === "realtime") {
-              try {
-                rt.session.upstream.close();
-              } catch {
-                // already closed
-              }
+              abortPendingRealtime(rt.session);
             }
             return markGatewayResponse(new Response("AIS gateway: websocket upgrade failed\n", { status: 426, headers: { [GATEWAY_ERROR_HEADER]: "upgrade_required" } }));
           }
