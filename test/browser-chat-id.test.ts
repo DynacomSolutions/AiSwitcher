@@ -38,4 +38,20 @@ describe("stable chat id", () => {
     expect(forwardedSession(b, "alice", "s1", "Mail chat")).toEqual({ id: "s1", identity: "alice", label: "Mail chat" });
     expect(forwardedSession(b, "alice", "s1", "Mail chat", "thread-1")).toEqual({ id: "s1", identity: "alice", label: "Mail chat", chatId: "thread-1" });
   });
+
+  test("pool binding with empty label forwards empty string instead of shortSessionId", () => {
+    const pool = { target: { kind: "pool", pool: "main" } } as never;
+    expect(forwardedSession(pool, "alice", "e4e80912-1234-5678-9abc-def012345678", "")).toEqual({
+      id: "e4e80912-1234-5678-9abc-def012345678",
+      identity: "pool:main",
+      label: "",
+    });
+    expect(forwardedSession(pool, "alice", "e4e80912-1234-5678-9abc-def012345678", "Root chat", "c1", "r1")).toEqual({
+      id: "e4e80912-1234-5678-9abc-def012345678",
+      identity: "pool:main",
+      label: "Root chat",
+      chatId: "c1",
+      rootChatId: "r1",
+    });
+  });
 });

@@ -3,12 +3,57 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ToolListChangedNotificationSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { stableChatId } from "../browser/chat-id.ts";
+import { launchHeaders } from "../browser/mcp-launch.ts";
+import { launchSessionLabel } from "../browser/session-label.ts";
+import { resolveRootThread, type T3Root } from "../browser/t3-root-thread.ts";
+import { t3ThreadTitle } from "../browser/t3-thread-title.ts";
 import { expandPath } from "../identities/match.ts";
 import type { Upstream } from "./config.ts";
 import { fullName, type CatalogueTool } from "./search.ts";
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
 export const DEFAULT_CALL_TIMEOUT_MS = 120_000;
+export const TERMINATE_SESSION_TIMEOUT_MS = 3_000;
+
+/** True when an HTTP upstream URL points at the AIS browser MCP endpoint. */
+export function isBrowserMcpUrl(url: URL): boolean {
+  return url.pathname.endsWith("/browser/mcp") || url.pathname.endsWith("/browser/mcp/");
+}
+
+function detectTool(env: NodeJS.ProcessEnv): string {
+  const fromWrapper = env.AI_PROFILE_SWITCHER_TOOL?.trim().toLowerCase();
+  if (fromWrapper) return fromWrapper;
+  if (env.CLAUDE_CONFIG_DIR || env.CLAUDE_CODE_SESSION_ID || env.CLAUDE_SESSION_ID) return "claude";
+  if (env.CODEX_HOME || env.CODEX_SESSION_ID) return "codex";
+  if (env.KIMI_HOME) return "kimi";
+  if (env.GROK_HOME) return "grok";
+  if (env.OPENCODE_CONFIG_DIR) return "opencode";
+  if (env.CRUSH_GLOBAL_CONFIG) return "zai";
+  if (env.GEMINI_CLI_HOME) return "gemini";
+  return "agent";
+}
+
+export interface BrowserUpstreamHeaderDeps {
+  env?: NodeJS.ProcessEnv;
+  cwd?: string;
+  resolveRoot?: (env: NodeJS.ProcessEnv) => Promise<T3Root | undefined> | T3Root | undefined;
+  readThreadTitle?: (env: NodeJS.ProcessEnv) => string | undefined;
+  resolveLabel?: typeof launchSessionLabel;
+}
+
+/** Resolves `X-AIS-*` browser session headers for an AIS browser MCP upstream. */
+export async function resolveBrowserUpstreamHeaders(deps: BrowserUpstreamHeaderDeps = {}): Promise<Record<string, string>> {
+  const env = deps.env ?? process.env;
+  const cwd = deps.cwd ?? process.cwd();
+  const tool = detectTool(env);
+  const chatId = stableChatId(env);
+  const root = chatId === undefined ? undefined : await Promise.resolve((deps.resolveRoot ?? resolveRootThread)(env)).catch(() => undefined);
+  const readTitle = deps.readThreadTitle ?? t3ThreadTitle;
+  const title = root?.title || readTitle(env);
+  const label = title || (await (deps.resolveLabel ?? launchSessionLabel)(env, tool, cwd, () => undefined).catch(() => "")) || undefined;
+  return launchHeaders({ label, chatId, rootChatId: root?.chatId });
+}
 
 /** What the pool needs from one connected upstream. The SDK client provides it; tests supply fakes. */
 export interface UpstreamClient {
@@ -45,41 +90,53 @@ async function withTimeout<T>(work: Promise<T>, ms: number, what: string): Promi
 }
 
 /** Connects with the official SDK: a child process for stdio, Streamable HTTP with a bearer token from its file for http. */
-export const sdkConnector: Connector = async (upstream) => {
-  const client = new Client({ name: "ais-mcp-gateway", version: "1" }, { capabilities: {} });
-  if (upstream.kind === "stdio") {
-    const env: Record<string, string> = { ...getDefaultEnvironment() };
-    for (const key of upstream.env) {
-      const value = process.env[key];
-      if (value !== undefined) env[key] = value;
+export function createSdkConnector(deps: BrowserUpstreamHeaderDeps = {}): Connector {
+  return async (upstream) => {
+    const client = new Client({ name: "ais-mcp-gateway", version: "1" }, { capabilities: {} });
+    let httpTransport: StreamableHTTPClientTransport | undefined;
+    if (upstream.kind === "stdio") {
+      const env: Record<string, string> = { ...getDefaultEnvironment() };
+      for (const key of upstream.env) {
+        const value = process.env[key];
+        if (value !== undefined) env[key] = value;
+      }
+      await client.connect(new StdioClientTransport({ command: expandPath(upstream.command), args: upstream.args, env, stderr: "ignore" }));
+    } else {
+      const url = new URL(upstream.url);
+      const headers: Record<string, string> = isBrowserMcpUrl(url) ? await resolveBrowserUpstreamHeaders(deps) : {};
+      if (upstream.tokenFile) {
+        const token = (await readFile(expandPath(upstream.tokenFile), "utf8")).trim();
+        if (token === "") throw new Error("the token file is empty");
+        headers.Authorization = `Bearer ${token}`;
+      }
+      httpTransport = new StreamableHTTPClientTransport(url, { requestInit: { headers } });
+      await client.connect(httpTransport);
     }
-    await client.connect(new StdioClientTransport({ command: expandPath(upstream.command), args: upstream.args, env, stderr: "ignore" }));
-  } else {
-    const headers: Record<string, string> = {};
-    if (upstream.tokenFile) {
-      const token = (await readFile(expandPath(upstream.tokenFile), "utf8")).trim();
-      if (token === "") throw new Error("the token file is empty");
-      headers.Authorization = `Bearer ${token}`;
-    }
-    await client.connect(new StreamableHTTPClientTransport(new URL(upstream.url), { requestInit: { headers } }));
-  }
-  return {
-    listTools: async () => {
-      const tools: Tool[] = [];
-      let cursor: string | undefined;
-      do {
-        const page = await client.listTools(cursor ? { cursor } : {});
-        tools.push(...page.tools);
-        cursor = page.nextCursor;
-      } while (cursor);
-      return tools;
-    },
-    callTool: async (tool, args, opts) =>
-      (await client.callTool({ name: tool, arguments: args }, undefined, { timeout: opts.timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) })) as CallToolResult,
-    onToolsChanged: (listener) => client.setNotificationHandler(ToolListChangedNotificationSchema, async () => listener()),
-    close: () => client.close(),
+    return {
+      listTools: async () => {
+        const tools: Tool[] = [];
+        let cursor: string | undefined;
+        do {
+          const page = await client.listTools(cursor ? { cursor } : {});
+          tools.push(...page.tools);
+          cursor = page.nextCursor;
+        } while (cursor);
+        return tools;
+      },
+      callTool: async (tool, args, opts) =>
+        (await client.callTool({ name: tool, arguments: args }, undefined, { timeout: opts.timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) })) as CallToolResult,
+      onToolsChanged: (listener) => client.setNotificationHandler(ToolListChangedNotificationSchema, async () => listener()),
+      close: async () => {
+        if (httpTransport) {
+          await withTimeout(httpTransport.terminateSession(), TERMINATE_SESSION_TIMEOUT_MS, "terminating session").catch(() => undefined);
+        }
+        await client.close();
+      },
+    };
   };
-};
+}
+
+export const sdkConnector: Connector = createSdkConnector();
 
 interface Slot {
   upstream: Upstream;
