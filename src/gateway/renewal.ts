@@ -16,6 +16,8 @@ export interface LoginRenewal {
   expiresAt: string | null;
   nextRefreshAt: string | null;
   revoked: boolean;
+  /** Non-secret OAuth scope names granted to this login, when present. */
+  scopes?: string[];
 }
 
 const iso = (seconds: number): string => new Date(seconds * 1000).toISOString();
@@ -86,6 +88,7 @@ export async function buildRenewalReport(deps: {
         expiresAt: grant?.expires_at !== undefined ? iso(grant.expires_at) : null,
         nextRefreshAt: revoked || next === undefined ? null : iso(next),
         revoked,
+        ...(grant?.scopes && grant.scopes.length > 0 ? { scopes: [...grant.scopes] } : {}),
       });
     }
   }

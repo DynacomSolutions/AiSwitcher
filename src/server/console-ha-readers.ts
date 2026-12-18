@@ -374,7 +374,8 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
         }
         const unavailable = login?.revoked || revoked.has(key);
         const hasClaudeLogin = tool === "claude" && (hasLogin || Boolean(login?.expiresAt || login?.lastRefreshAt));
-        const scopeFields = hasClaudeLogin ? claudeScopeFields(claudeScopes.get(key)) : {};
+        const liveScopes = login?.scopes && login.scopes.length > 0 ? login.scopes : claudeScopes.get(key);
+        const scopeFields = hasClaudeLogin ? claudeScopeFields(liveScopes) : {};
         return {
           ...base,
           kind: "oauth",

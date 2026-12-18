@@ -731,6 +731,46 @@ test("HA Console /api/auth reports Claude grantedScopes and missingScopes withou
   expect(voiceEntry?.needsReauthReason).toBeUndefined();
 });
 
+test("HA Console /api/auth prefers live gateway renewal scopes when present", async () => {
+  const fake = fixture();
+  fake.files.push(
+    wireRow(".ais/gateway-members/claude/sample-user/.credentials.json", "login", "claude/sample-user", {
+      claudeAiOauth: {
+        accessToken: "sk-ant-oat01-SYNTHETIC_FIXTURE_ha_old2",
+        refreshToken: "sk-ant-ort01-SYNTHETIC_FIXTURE_ha_old2",
+        expiresAt: Date.now() + 3_600_000,
+        scopes: ["user:profile", "user:inference"],
+      },
+    }),
+  );
+  fake.payload["/logins/renewal"] = {
+    logins: [
+      {
+        provider: "claude",
+        identity: accountName,
+        renewedBy: "gateway",
+        lastRefreshAt: "2026-11-23T12:00:00Z",
+        lastRefreshReplica: "gw-0",
+        lastError: null,
+        expiresAt: "2026-11-23T18:23:00Z",
+        nextRefreshAt: "2026-11-23T17:00:00Z",
+        revoked: false,
+        scopes: ["user:profile", "user:inference", "user:voice"],
+      },
+    ],
+  };
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const res = await server.request("/api/auth", { headers });
+  expect(res.status).toBe(200);
+  const body = (await res.json()) as {
+    entries: Array<{ toolName: string; identity: string; grantedScopes?: string[]; missingScopes?: string[]; needsReauthReason?: string }>;
+  };
+  const entry = body.entries.find((e) => e.toolName === "claude" && e.identity === accountName);
+  expect(entry?.grantedScopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+  expect(entry?.missingScopes).toBeUndefined();
+  expect(entry?.needsReauthReason).toBeUndefined();
+});
+
 test("HA Console admits voice read and write routes", async () => {
   for (const path of [
     "/api/voice/config",
