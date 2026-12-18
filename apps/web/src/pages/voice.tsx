@@ -45,8 +45,11 @@ import {
 import {
   buildThreadContextPrompt,
   computeCaptionHighlight,
+  connectStatusIncludesEta,
   createDefaultAgents,
   FALLBACK_PROVIDERS,
+  formatConnectingElapsed,
+  formatConnectingEta,
   isAgentActiveInRoom,
   paletteById,
   providerLabel,
@@ -326,6 +329,25 @@ export function VoicePage() {
     [joinedAgents, focusedAgent?.id],
   );
 
+  const connectingAgents = useMemo(
+    () =>
+      joinedAgents.filter((a) => {
+        const state = roomSnapshot.agents[a.id]?.state;
+        return state === "connecting" || state === "reconnecting";
+      }),
+    [joinedAgents, roomSnapshot.agents],
+  );
+  const hasConnectingAgent = connectingAgents.length > 0;
+  const [connectClockMs, setConnectClockMs] = useState<number>(() => Date.now());
+
+  useEffect(() => {
+    if (!hasConnectingAgent) return;
+    const id = window.setInterval(() => {
+      setConnectClockMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [hasConnectingAgent]);
+
   const auraAgents: VoiceAuraAgent[] = useMemo(
     () =>
       joinedAgents.map((a) => ({
@@ -335,8 +357,32 @@ export function VoicePage() {
         palette: paletteById(a.paletteId),
         state: roomSnapshot.agents[a.id]?.state ?? "idle",
         isFocused: a.id === focusedAgent?.id,
+        connectStatus:
+          roomSnapshot.agents[a.id]?.state === "connecting" ||
+          roomSnapshot.agents[a.id]?.state === "reconnecting"
+            ? roomSnapshot.agents[a.id]?.connectStatus
+            : undefined,
+        connectElapsedText:
+          (roomSnapshot.agents[a.id]?.state === "connecting" ||
+            roomSnapshot.agents[a.id]?.state === "reconnecting") &&
+          roomSnapshot.agents[a.id]?.connectStartedAt !== undefined
+            ? formatConnectingElapsed(
+                Math.max(
+                  0,
+                  (Math.max(connectClockMs, roomSnapshot.agents[a.id]!.connectStartedAt!) -
+                    roomSnapshot.agents[a.id]!.connectStartedAt!) /
+                    1000,
+                ),
+              )
+            : undefined,
+        connectEtaText:
+          (roomSnapshot.agents[a.id]?.state === "connecting" ||
+            roomSnapshot.agents[a.id]?.state === "reconnecting") &&
+          !connectStatusIncludesEta(roomSnapshot.agents[a.id]?.connectStatus)
+            ? formatConnectingEta(roomSnapshot.agents[a.id]?.connectEtaSeconds)
+            : null,
       })),
-    [joinedAgents, roomSnapshot.agents, focusedAgent?.id],
+    [joinedAgents, roomSnapshot.agents, focusedAgent?.id, connectClockMs],
   );
 
   const isSomeoneBusy = overallVoiceState === "speaking" || overallVoiceState === "thinking";
@@ -1690,6 +1736,53 @@ export function VoicePage() {
               ) : null}
             </div>
 
+            {/* Live connecting / cold-start progress sub-label (wraps cleanly, never overflows) */}
+            {connectingAgents.length > 0 ? (
+              <div
+                data-slot="voice-connecting-status"
+                role="status"
+                aria-live="polite"
+                className="flex w-full max-w-md min-w-0 flex-col gap-1 rounded-xl border border-white/12 bg-zinc-950/78 px-3 py-2 text-xs text-zinc-200 shadow-lg backdrop-blur-xl"
+              >
+                {connectingAgents.map((agent) => {
+                  const snap = roomSnapshot.agents[agent.id];
+                  const elapsedText =
+                    snap?.connectStartedAt !== undefined
+                      ? formatConnectingElapsed(
+                          Math.max(0, (Math.max(connectClockMs, snap.connectStartedAt) - snap.connectStartedAt) / 1000),
+                        )
+                      : null;
+                  const etaText = !connectStatusIncludesEta(snap?.connectStatus)
+                    ? formatConnectingEta(snap?.connectEtaSeconds)
+                    : null;
+                  const statusMessage =
+                    [snap?.connectStatus, etaText].filter(Boolean).join(" · ") ||
+                    (snap?.state === "reconnecting" ? "Reconnecting…" : "Establishing connection…");
+                  return (
+                    <div
+                      key={agent.id}
+                      className="flex min-w-0 items-baseline justify-between gap-2"
+                    >
+                      <span className="min-w-0 flex-1 leading-snug break-words text-zinc-200">
+                        {connectingAgents.length > 1 ? (
+                          <span className="font-medium text-zinc-100">{agent.name}: </span>
+                        ) : null}
+                        {statusMessage}
+                      </span>
+                      {elapsedText ? (
+                        <span
+                          data-slot="voice-connecting-elapsed"
+                          className="shrink-0 font-mono text-[11px] tabular-nums text-zinc-400"
+                        >
+                          {elapsedText}
+                        </span>
+                      ) : null}
+                    </div>
+                  );
+                })}
+              </div>
+            ) : null}
+
             {/* Dismissible error toast strictly at top under status pill — never overlaps bottom controls */}
             {errorBanner ? (
               <div
@@ -2480,6 +2573,7 @@ export function VoicePage() {
         onOpenChange={setCallModalOpen}
         agents={agents}
         inCallAgentIds={joinedAgents.map((a) => a.id)}
+        agentSnapshots={roomSnapshot.agents}
         providers={providers}
         codexVoices={codexVoices}
         apps={gatewayApps}

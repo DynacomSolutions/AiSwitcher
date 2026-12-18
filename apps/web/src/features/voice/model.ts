@@ -417,6 +417,157 @@ export interface AgentConnectionSnapshot {
   agentId: string;
   state: VoiceState;
   error: string | null;
+  connectStartedAt?: number;
+  connectStatus?: string;
+  connectPhase?: string;
+  connectQueuePosition?: number;
+  connectEtaSeconds?: number;
+}
+
+export const PERSONAPLEX_TEXT_PROMPT_MAX_CHARS = 600;
+
+/**
+ * Builds a concise PersonaPlex `text_prompt` from the agent's own persona
+ * (`customPrompt` / `systemPrompt`), falling back to a brief conversational default.
+ * Deliberately excludes the multi-KB Voice Room / T3 tool-calling prompt so it stays
+ * within PersonaPlex's 512-frame KV pin limit and aiohttp's 8 KB URL line limit.
+ */
+export function buildPersonaPlexTextPrompt(
+  agent: Pick<VoiceAgentSlot, "name" | "customPrompt" | "systemPrompt">,
+): string {
+  const persona = agent.customPrompt?.trim() || agent.systemPrompt?.trim();
+  const raw =
+    persona ||
+    `You are ${agent.name.trim() || "PersonaPlex"}, a helpful, natural conversational voice assistant.`;
+  if (raw.length <= PERSONAPLEX_TEXT_PROMPT_MAX_CHARS) {
+    return raw;
+  }
+  return raw.slice(0, PERSONAPLEX_TEXT_PROMPT_MAX_CHARS).trimEnd();
+}
+
+export interface ParsedPersonaPlexStatus {
+  statusText: string;
+  phase?: string;
+  queuePosition?: number;
+  elapsedSeconds?: number;
+  etaSeconds?: number;
+}
+
+const STATUS_HAS_QUEUE_POS_RE = /\b(?:position|pos)\s*#?\s*\d+|\bqueue\s*#\s*\d+/i;
+const STATUS_HAS_ETA_RE = /\b(?:eta|remaining|left)\b/i;
+
+/** Formats a non-negative duration in seconds into a concise elapsed string (e.g. "42s", "1m 15s", "2m"). */
+export function formatConnectingElapsed(seconds: number): string {
+  if (!Number.isFinite(seconds) || seconds <= 0) return "0s";
+  const total = Math.floor(seconds);
+  if (total < 60) return `${total}s`;
+  const hours = Math.floor(total / 3600);
+  const mins = Math.floor((total % 3600) / 60);
+  const secs = total % 60;
+  if (hours > 0) {
+    return mins > 0 ? `${hours}h ${mins}m` : `${hours}h`;
+  }
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
+/** Formats an optional ETA in seconds (e.g. "~2m remaining", "~45s remaining"). Returns null when unset/non-positive. */
+export function formatConnectingEta(etaSeconds: number | undefined): string | null {
+  if (typeof etaSeconds !== "number" || !Number.isFinite(etaSeconds) || etaSeconds <= 0) {
+    return null;
+  }
+  const rounded = Math.max(1, Math.round(etaSeconds));
+  return `~${formatConnectingElapsed(rounded)} remaining`;
+}
+
+/** True when a status string already mentions an ETA/remaining duration so callers do not duplicate it. */
+export function connectStatusIncludesEta(statusText: string | undefined): boolean {
+  return Boolean(statusText && STATUS_HAS_ETA_RE.test(statusText));
+}
+
+/**
+ * Parses a PersonaPlex `0x03` UTF-8 JSON progress frame (`{ status, phase, message, queue_position, elapsed_secs, eta_secs }`)
+ * into structured fields and a concise, non-duplicated status string.
+ */
+export function parsePersonaPlexStatusFrame(rawPayload: string): ParsedPersonaPlexStatus {
+  const trimmed = rawPayload.trim();
+  if (!trimmed) {
+    return { statusText: "PersonaPlex starting…" };
+  }
+
+  let parsed: Record<string, unknown>;
+  try {
+    const value: unknown = JSON.parse(trimmed);
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      return { statusText: trimmed };
+    }
+    parsed = value as Record<string, unknown>;
+  } catch {
+    return { statusText: trimmed };
+  }
+
+  const rawMessage = typeof parsed.message === "string" ? parsed.message.trim() : "";
+  const rawStatus = typeof parsed.status === "string" ? parsed.status.trim() : "";
+  const rawPhase = typeof parsed.phase === "string" ? parsed.phase.trim() : "";
+  const phase = rawPhase || rawStatus || undefined;
+
+  const queuePosition =
+    typeof parsed.queue_position === "number" &&
+    Number.isFinite(parsed.queue_position) &&
+    parsed.queue_position > 0
+      ? Math.floor(parsed.queue_position)
+      : undefined;
+
+  const elapsedSeconds =
+    typeof parsed.elapsed_secs === "number" &&
+    Number.isFinite(parsed.elapsed_secs) &&
+    parsed.elapsed_secs >= 0
+      ? parsed.elapsed_secs
+      : undefined;
+
+  const etaSeconds =
+    typeof parsed.eta_secs === "number" &&
+    Number.isFinite(parsed.eta_secs) &&
+    parsed.eta_secs > 0
+      ? parsed.eta_secs
+      : undefined;
+
+  let base = rawMessage;
+  if (!base) {
+    const normalizedPhase = phase?.toLowerCase();
+    if (normalizedPhase === "queued") {
+      base = queuePosition !== undefined ? `Queued (position ${queuePosition})…` : "Queued…";
+    } else if (normalizedPhase === "starting") {
+      base = "Starting GPU worker…";
+    } else if (phase) {
+      base = `PersonaPlex ${phase}…`;
+    } else {
+      base = "PersonaPlex starting…";
+    }
+  }
+
+  let statusText = base;
+  if (queuePosition !== undefined && !STATUS_HAS_QUEUE_POS_RE.test(statusText)) {
+    const endsWithEllipsis = statusText.endsWith("…") || statusText.endsWith("...");
+    if (endsWithEllipsis) {
+      const stripped = statusText.replace(/(?:…|\.\.\.)$/, "").trimEnd();
+      statusText = `${stripped} (position ${queuePosition})…`;
+    } else {
+      statusText = `${statusText} (position ${queuePosition})`;
+    }
+  }
+
+  const etaLabel = formatConnectingEta(etaSeconds);
+  if (etaLabel && !STATUS_HAS_ETA_RE.test(statusText)) {
+    statusText = `${statusText} · ${etaLabel}`;
+  }
+
+  return {
+    statusText,
+    phase,
+    queuePosition,
+    elapsedSeconds,
+    etaSeconds,
+  };
 }
 
 export interface VoiceRoomSnapshot {
