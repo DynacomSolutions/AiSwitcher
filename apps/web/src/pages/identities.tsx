@@ -11,7 +11,7 @@ import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { GlobalUsageCards } from "@/components/usage-counter";
 import { BackToIdentities, AccountDetail, DetailMissing, DetailSkeleton, PoolDetail } from "@/features/accounts/detail";
-import { CreateIdentityDialog, AddGatewayIdentityDialog } from "@/features/accounts/dialogs/identity-dialogs";
+import { AddGatewayIdentityDialog } from "@/features/accounts/dialogs/identity-dialogs";
 import { DetailSheet } from "@/features/accounts/detail-sheet";
 import { IDENTITIES_PATH, parseAccountRoute, toolForProvider, viewBehindDetail } from "@/features/accounts/paths";
 import { RefreshProvider } from "@/features/accounts/refresh-context";
@@ -51,7 +51,6 @@ export function IdentitiesPage() {
   const narrow = useIsNarrow();
   const [state, setState] = usePageFilters("identities", accountsSchema, { canonical: true, exclude: IDENTITIES_NO_SAVE });
   const data = useAccounts();
-  const [creating, setCreating] = useState(false);
   const [adding, setAdding] = useState(false);
   const backRef = useRef<HTMLAnchorElement>(null);
 
@@ -61,10 +60,8 @@ export function IdentitiesPage() {
   const wanted = [...new Set(state.provider.map(toolForProvider))];
   const filters = { provider: effectiveProviders(wanted, model.providers), status: state.status, q: state.q, sort: state.sort };
   const activeCount = activeFilterCount(filters);
-  const wrappedTools = data.registries.filter((r) => r.readOnly !== true).map((r) => r.toolName as ToolName);
   // The Gemini registry is read-only for the wrapper actions, but the console adds Gemini accounts to its own registry.
   const gatewayRegistries = data.registries.filter((r) => canAddGatewayIdentity(r.toolName));
-  const firstWrapped = (filters.provider.find((p) => wrappedTools.includes(p as ToolName)) ?? wrappedTools[0] ?? "claude") as ToolName;
   const firstGateway = (filters.provider.find((p) => gatewayRegistries.some((r) => r.toolName === p)) ?? gatewayRegistries[0]?.toolName ?? "claude") as ToolName | GatewayOnlyTool;
 
   // An unknown provider in the address (an old link, a hand edit) reads as "all providers". Once every read has answered,
@@ -152,15 +149,6 @@ export function IdentitiesPage() {
                     </Button>
                   </span>
                 )}
-                <Button
-                  size="sm"
-                  variant={gatewayRegistries.length > 0 ? "outline" : "default"}
-                  disabled={wrappedTools.length === 0}
-                  onClick={() => setCreating(true)}
-                >
-                  <Plus aria-hidden />
-                  New identity
-                </Button>
               </div>
             }
           />
@@ -218,7 +206,6 @@ export function IdentitiesPage() {
             </DetailSheet>
           ) : null}
           {adding ? <AddGatewayIdentityDialog registries={gatewayRegistries} initialTool={firstGateway} onClose={() => setAdding(false)} /> : null}
-          {creating ? <CreateIdentityDialog tools={wrappedTools} initialTool={firstWrapped} onClose={() => setCreating(false)} /> : null}
         </div>
       )}
     </RefreshProvider>

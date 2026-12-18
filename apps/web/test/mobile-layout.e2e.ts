@@ -1050,12 +1050,12 @@ for (const vp of VIEWPORTS) {
       await checkLimitsCards(vp.width, vp.height, "/identities?view=pools", { lines: 0, notes: 0, plans: 0, poolLines: 2, wrappedAtLeast: 0 });
     }, 40_000);
 
-    test("the New identity dialog fits the viewport", async () => {
+    test("the Add identity dialog fits the viewport", async () => {
       await setViewport(vp.width, vp.height);
       await open("/identities");
-      // The button is off until the registries have loaded.
-      await waitFor("the New identity button", 8_000, () => page.eval<boolean>(`[...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'New identity' && !b.disabled)`));
-      await page.eval(`[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'New identity').click()`);
+      // The button appears once the gateway registries have loaded.
+      await waitFor("the Add identity button", 8_000, () => page.eval<boolean>(`[...document.querySelectorAll('main button')].some(b => b.textContent.trim() === 'Add identity' && !b.disabled && !b.closest('[aria-hidden="true"]'))`));
+      await page.eval(`[...document.querySelectorAll('main button')].find(b => b.textContent.trim() === 'Add identity' && !b.disabled && !b.closest('[aria-hidden="true"]')).click()`);
       await waitFor("dialog", 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=dialog]')`));
       await sleep(400); // open animation
       const r = await page.eval<{ left: number; right: number; top: number; bottom: number; vw: number; vh: number; scrollWidth: number }>(

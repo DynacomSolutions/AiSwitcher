@@ -319,8 +319,8 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
     needs attention. `full` (the detail sheet and page, `variant="full"`) adds the plan, auth and renewal detail, notes, overage, holds, the
     per-credit reset detail with its spend buttons, the last claim and every login action. The skeleton of each variant has the height of its
     card (`COMPACT_MIN`, `LOGIN_MIN`, `LIMITS_MIN`), so a read arriving moves nothing. Edit, directory patterns, aliases, the Google One AI
-    sign-in, retire and delete are in the menu. The dialogs live in `features/accounts/dialogs/`. The provider of a new identity is chosen
-    inside the "New identity" and "Add identity" dialogs.
+    sign-in, retire and delete are in the menu. The dialogs live in `features/accounts/dialogs/`. The Identities page is gateway-only
+    (owner rule) and shows only the "Add identity" button; the provider of a new identity is chosen inside the "Add identity" dialog.
   - Reset lines (owner rule, 2 Dec 2026: "We should also not show reset lines if we don't have any of that specific type"). One pure
     function, `visibleResetLines` (`features/accounts/reset-lines.ts`), decides every reset line of an account; the compact summary, the
     detail block (`ResetCreditsDetail`) and the last claim all read it. A Claude grant with `resetsLeft` 0, an empty grant list, a Codex
@@ -402,7 +402,7 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
   `limits:<pool-group|direct|identity|pool-detail>:<account>` (`PoolPlace`, `CardPlace`). Before, the Pools view and the pool page overwrote the height of the Provider view
   at the same window width (pool box 766 px then 750 px at 1440 px). (2) The header always holds the place of "Add identity": the button when a gateway registry exists, else an
   invisible, `aria-hidden`, unfocusable copy of the same size (`add-identity-spacer`). A spacer that is removed when the registry answers `[]` wraps the header again (24 px at 360 and
-  390 px), so it stays. "New identity" keeps the style of the code before PR 1249 (`default` when there is no gateway registry, else `outline`). (3) `useRememberHeight(name, settled)`
+  390 px), so it stays. (3) `useRememberHeight(name, settled)`
   stores a height only while `settled` is true (every read answered, no error line, no partial usage, bars present) and batches writes (250 ms, flushed on unmount), so a resize drag is
   one write per height and an error line or a partial block is never stored. (4) The push toggle card holds no tallest-variant slot. A state known at once (no push API, blocked
   permission) renders at once; otherwise the card has the shape of the last settled state of the tab (`ais.push-toggle.state`, default "off") with its words and controls invisible.

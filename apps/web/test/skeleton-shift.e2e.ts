@@ -308,9 +308,9 @@ const RECORDER = `(() => { window.__f = []; window.__ls = 0;
 
 
 /**
- * The second recorder (round 4). Per frame: how many "Add identity" buttons a reader or a screen reader can reach, the "New identity"
- * button (top and background), the title and filter bar tops, and the push toggle card (top, height, and the bottom of its visible
- * content). It also counts every write of a stored skeleton height.
+ * The second recorder (round 4). Per frame: how many "Add identity" buttons a reader or a screen reader can reach, the header spacer
+ * top, the title and filter bar tops, and the push toggle card (top, height, and the bottom of its visible content). It also counts
+ * every write of a stored skeleton height.
  */
 const RECORDER2 = `(() => { window.__g = []; window.__writes = 0; window.__wk = {};
   const set = Storage.prototype.setItem;
@@ -320,7 +320,7 @@ const RECORDER2 = `(() => { window.__g = []; window.__writes = 0; window.__wk = 
   const f = () => { const m = document.querySelector('main'); if (m) {
     const buttons = [...m.querySelectorAll('button')];
     const add = buttons.filter((b) => b.textContent.includes('Add identity'));
-    const nb = buttons.find((b) => b.textContent.trim() === 'New identity');
+    const spacer = m.querySelector('[data-slot=add-identity-spacer]');
     const top = (el) => (el ? r(el.getBoundingClientRect().top) : null);
     const card = [...m.querySelectorAll('[data-slot=card]')].find((c) => c.textContent.includes('Reset and pool notifications'));
     let push = null;
@@ -335,11 +335,11 @@ const RECORDER2 = `(() => { window.__g = []; window.__writes = 0; window.__wk = 
       const desc = card.querySelector('.text-xs');
       push = { top: r(box().top), h: r(box().height), content: r(bottom - box().top), descH: desc ? r(desc.getBoundingClientRect().height) : 0, busy: card.getAttribute('aria-busy') === 'true' };
     }
-    window.__g.push({ t: performance.now(), add: add.filter(visible).length, addAny: add.length, nb: nb ? { top: top(nb), bg: getComputedStyle(nb).backgroundColor } : null, h1: top(m.querySelector('h1')), fl: top(m.querySelector('[role=group][aria-label=Filters]')), push });
+    window.__g.push({ t: performance.now(), add: add.filter(visible).length, addAny: add.length, spacerTop: top(spacer), h1: top(m.querySelector('h1')), fl: top(m.querySelector('[role=group][aria-label=Filters]')), push });
   } requestAnimationFrame(f); };
   requestAnimationFrame(f); })();`;
 
-type Frame2 = { t: number; add: number; addAny: number; nb: { top: number; bg: string } | null; h1: number | null; fl: number | null; push: { top: number; h: number; content: number; descH: number; busy: boolean } | null };
+type Frame2 = { t: number; add: number; addAny: number; spacerTop: number | null; h1: number | null; fl: number | null; push: { top: number; h: number; content: number; descH: number; busy: boolean } | null };
 
 type Frame = { hh: Record<string, number | string>; t: number; bottom: number | null; rows: number; rowH: number | null; skel: number; doc: number; k: Record<string, number> };
 
@@ -585,7 +585,7 @@ describe("Identities: a pool page visit does not set the height of the list skel
 
 describe("Identities: a console with no gateway registry (review point 2)", () => {
   for (const [width, height, mobile] of VIEWPORTS) {
-    test(`${width} px: no visible "Add identity" at any time, the header row moves 0 px, "New identity" keeps its style`, async () => {
+    test(`${width} px: no visible "Add identity" at any time, the header row moves 0 px`, async () => {
       resetFlags();
       registryEmpty = true;
       await setViewport(width, height, mobile);
@@ -597,17 +597,15 @@ describe("Identities: a console with no gateway registry (review point 2)", () =
       const at = (await page.eval<Frame2[]>("window.__g")).length;
       await waitFor("frames after the answer", 10_000, async () => (await page.eval<Frame2[]>("window.__g")).length > at + 15);
       const frames = await page.eval<Frame2[]>("window.__g");
-      const withBar = frames.filter((f) => f.nb && f.h1 !== null && f.fl !== null);
+      const withBar = frames.filter((f) => f.spacerTop !== null && f.h1 !== null && f.fl !== null);
       const shift = await page.eval<number>("window.__ls");
-      const style = new Set(withBar.map((f) => f.nb!.bg));
-      console.log(`${width}px no registry: ${withBar.length} frames, visible Add identity max ${Math.max(...frames.map((f) => f.add))}, title ${spread(withBar.map((f) => f.h1!))} px, buttons ${spread(withBar.map((f) => f.nb!.top))} px, filters ${spread(withBar.map((f) => f.fl!))} px, styles ${[...style].join(" | ")}, shift ${shift.toFixed(4)}`);
+      console.log(`${width}px no registry: ${withBar.length} frames, visible Add identity max ${Math.max(...frames.map((f) => f.add))}, title ${spread(withBar.map((f) => f.h1!))} px, spacer ${spread(withBar.map((f) => f.spacerTop!))} px, filters ${spread(withBar.map((f) => f.fl!))} px, shift ${shift.toFixed(4)}`);
       await shot(`identities-no-registry-${width}.png`);
       expect(withBar.length).toBeGreaterThan(30);
       expect(Math.max(...frames.map((f) => f.add)), "visible Add identity buttons in any frame").toBe(0);
       expect(spread(withBar.map((f) => f.h1!)), "title top").toBeLessThanOrEqual(0.5);
-      expect(spread(withBar.map((f) => f.nb!.top)), "header buttons top").toBeLessThanOrEqual(0.5);
+      expect(spread(withBar.map((f) => f.spacerTop!)), "header spacer top").toBeLessThanOrEqual(0.5);
       expect(spread(withBar.map((f) => f.fl!)), "filter bar top").toBeLessThanOrEqual(0.5);
-      expect([...style], "background of New identity").toHaveLength(1);
       expect(shift, "cumulative layout shift").toBeLessThan(0.005);
     }, 90_000);
   }
