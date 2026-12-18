@@ -16,6 +16,7 @@ import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "@/types/api";
+import { startClaudeWebRtcPreview } from "./claude-webrtc-preview";
 import { startCodexWebRtcPreview } from "./codex-webrtc-preview";
 import {
   applyRosterToggle,
@@ -186,6 +187,33 @@ function VoiceCallModalBody({
       setPreviewStatus("loading");
       const seq = previewSeqRef.current;
       const targetSpec = providers.find((p) => p.id === targetProvider);
+
+      if (targetProvider === "claude" || targetSpec?.transport === "ws-webrtc") {
+        const handle = startClaudeWebRtcPreview({
+          voice: targetVoice,
+          model: targetProvider === provider ? effectiveModel : targetSpec?.defaultModel,
+          createSession: api.createVoiceSession,
+          onPlaying: () => {
+            if (previewSeqRef.current !== seq) return;
+            setPreviewStatus("playing");
+          },
+        });
+        stopWebRtcPreviewRef.current = handle.stop;
+        try {
+          await handle.done;
+          if (previewSeqRef.current !== seq) return;
+          stopPreview();
+        } catch (err) {
+          if (previewSeqRef.current !== seq) return;
+          stopPreview();
+          const detail =
+            err instanceof Error && err.message.trim().length > 0
+              ? err.message.trim()
+              : `Voice preview failed for ${targetVoice}.`;
+          setPreviewError(detail);
+        }
+        return;
+      }
 
       if (targetProvider === "codex" || targetSpec?.transport === "webrtc") {
         const handle = startCodexWebRtcPreview({

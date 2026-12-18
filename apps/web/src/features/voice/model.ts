@@ -1144,10 +1144,9 @@ export function shortModelName(model: string): string {
 
 /**
  * Returns true when the voice provider supports audio preview in the agent form.
- * Claude Voice (ws-webrtc) has no server-side preview synthesis and requires a live session.
  */
-export function providerSupportsVoicePreview(provider: VoiceProviderId): boolean {
-  return provider !== "claude";
+export function providerSupportsVoicePreview(_provider: VoiceProviderId): boolean {
+  return true;
 }
 
 /**
@@ -1834,4 +1833,79 @@ export function buildClaudeAgentHello(
     type: "agent_peer",
     data,
   };
+}
+
+function firstNonEmptyString(...values: readonly unknown[]): string {
+  for (const value of values) {
+    if (typeof value === "string") {
+      const trimmed = value.trim();
+      if (trimmed.length > 0) return trimmed;
+    }
+  }
+  return "";
+}
+
+/**
+ * Formats a Claude Voice WebSocket `error` frame into a user-facing error message,
+ * inspecting top-level fields, `msg.error`, and nested `msg.data` (e.g. `error_fatal`
+ * frames carrying `data.error_code` and `data.display_message`).
+ */
+export function formatClaudeVoiceError(msg: Record<string, unknown>): string {
+  const nested =
+    msg.error && typeof msg.error === "object" && !Array.isArray(msg.error)
+      ? (msg.error as Record<string, unknown>)
+      : undefined;
+  const data =
+    msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)
+      ? (msg.data as Record<string, unknown>)
+      : undefined;
+
+  const code = firstNonEmptyString(
+    msg.code,
+    msg.error_code,
+    nested?.code,
+    nested?.error_code,
+    data?.error_code,
+    data?.code,
+    msg.reason,
+    nested?.reason,
+    data?.reason,
+  ).toLowerCase();
+
+  const detail = firstNonEmptyString(
+    msg.display_message,
+    msg.message,
+    nested?.display_message,
+    nested?.message,
+    data?.display_message,
+    data?.message,
+    data?.detail,
+    msg.detail,
+    msg.error,
+  );
+
+  if (code === "bad_credential" || detail.toLowerCase().includes("user:voice")) {
+    return detail
+      ? `Claude Voice authentication failed (${detail}). Ensure your Claude account has the user:voice OAuth scope.`
+      : "Claude Voice authentication failed. Ensure your Claude account has the user:voice OAuth scope (run /login in Claude Code if needed).";
+  }
+  if (code === "allow_voice_call" || detail.toLowerCase().includes("allow_voice_call")) {
+    return detail
+      ? `Claude Voice is disabled by organization policy (${detail}).`
+      : "Claude Voice calls are disabled by your organization policy (allow_voice_call).";
+  }
+  if (code === "voice_unavailable") {
+    return detail
+      ? `Claude Voice is unavailable: ${detail}`
+      : "Claude Voice is currently unavailable for this account or organization policy.";
+  }
+  if (code === "offer_refused") {
+    return detail
+      ? `Claude Voice refused the WebRTC media offer: ${detail}`
+      : "Claude Voice refused the WebRTC media offer. Check network connectivity and retry.";
+  }
+  if (detail && code) return `Claude Voice error (${code}): ${detail}`;
+  if (detail) return `Claude Voice error: ${detail}`;
+  if (code) return `Claude Voice error: ${code}`;
+  return "Claude Voice session error";
 }
