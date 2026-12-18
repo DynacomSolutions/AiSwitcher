@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, mayBeLimitMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, mayBeInvalidArgMessage, mayBeLimitMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
@@ -1405,5 +1405,171 @@ describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => 
     const errLine = generic400(15);
     expect(await disabled.r.fromAgent(errLine)).toEqual([errLine]);
     expect(disabled.toAgent).toEqual([]);
+  });
+
+  const textChunk = (text: string, sessionId = "s1") =>
+    JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+
+  test("warning matcher and hold-back helper accept agy warning variants and reject specific 400s and prose", () => {
+    expect(isInvalidArgWarningLine("\n⚠ Request contains an invalid argument.\n")).toBe(true);
+    expect(isInvalidArgWarningLine("⚠\uFE0F Request contains an invalid argument")).toBe(true);
+    expect(isInvalidArgWarningLine("INVALID_ARGUMENT (code 400): Request contains an invalid argument.")).toBe(true);
+    expect(isInvalidArgWarningLine("\n⚠ INVALID_ARGUMENT (code 400): Request contains an invalid argument.\n")).toBe(true);
+    expect(isInvalidArgWarningLine("Request contains an invalid argument.")).toBe(false);
+    expect(isInvalidArgWarningLine("⚠ Request contains an invalid argument: invalid schema")).toBe(false);
+    expect(isGenericMidstreamInvalidArgument("\n⚠ Request contains an invalid argument.\n")).toBe(true);
+    expect(isGenericMidstreamInvalidArgument("⚠ Request contains an invalid argument: invalid schema")).toBe(false);
+
+    expect(mayBeInvalidArgMessage("\n⚠ ")).toBe(true);
+    expect(mayBeInvalidArgMessage("\n⚠ Request contains an ")).toBe(true);
+    expect(mayBeInvalidArgMessage("\n⚠ Request contains an invalid argument.\n")).toBe(true);
+    expect(mayBeInvalidArgMessage("\n⚠\uFE0F Request contains an invalid argument")).toBe(true);
+    expect(mayBeInvalidArgMessage("INVALID_ARGUMENT (code 400): Request contains an ")).toBe(true);
+    expect(mayBeInvalidArgMessage("⚠ Warning: check the logs")).toBe(false);
+    expect(mayBeInvalidArgMessage("⚠ Request contains an invalid argument: bad schema")).toBe(false);
+    expect(mayBeInvalidArgMessage("\n", true)).toBe(false);
+    expect(mayBeInvalidArgMessage("\n⚠ ", true)).toBe(true);
+  });
+
+  test("suppresses leaked warning chunk when agy emits tool_call + warning + JSON-RPC INVALID_ARGUMENT (code 400)", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(20));
+    expect((await r.fromAgent(update("tool_call"))).length).toBe(1);
+    // Warning chunk is held back, never forwarded to client.
+    expect(await r.fromAgent(textChunk("\n⚠ Request contains an invalid argument.\n"))).toEqual([]);
+    // JSON-RPC error triggers recovery and discards the held warning.
+    expect(await r.fromAgent(generic400(20))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+    expect(retryReq.params).toEqual({ sessionId: "s1", prompt: [{ type: "text", text: "continue" }] });
+    // Recovered turn outputs cleanly and finishes with original prompt id.
+    const good = textChunk("Recovered cleanly.");
+    expect(await r.fromAgent(good)).toEqual([good]);
+    const finalOut = await r.fromAgent(endTurn(retryReq.id));
+    expect(finalOut).toHaveLength(1);
+    expect(JSON.parse(finalOut[0]!)).toEqual({ jsonrpc: "2.0", id: 20, result: { stopReason: "end_turn" } });
+  });
+
+  test("suppresses warning chunk and recovers when agy emits tool_call + warning + end_turn (no JSON-RPC error)", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(21));
+    expect((await r.fromAgent(update("tool_call"))).length).toBe(1);
+    expect(await r.fromAgent(textChunk("\n⚠ Request contains an invalid argument.\n"))).toEqual([]);
+    expect(await r.fromAgent(endTurn(21))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+    expect(retryReq.params).toEqual({ sessionId: "s1", prompt: [{ type: "text", text: "continue" }] });
+    const good = textChunk("All done.");
+    expect(await r.fromAgent(good)).toEqual([good]);
+    const finalOut = await r.fromAgent(endTurn(retryReq.id));
+    expect(JSON.parse(finalOut[0]!)).toEqual({ jsonrpc: "2.0", id: 21, result: { stopReason: "end_turn" } });
+  });
+
+  test("holds and suppresses chunked warning delivery across multiple agent_message_chunk updates", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(22));
+    expect((await r.fromAgent(update("tool_call"))).length).toBe(1);
+    expect(await r.fromAgent(textChunk("\n⚠ "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("Request contains an "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("invalid argument.\n"))).toEqual([]);
+    expect(await r.fromAgent(generic400(22))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+    const finalOut = await r.fromAgent(endTurn(retryReq.id));
+    expect(JSON.parse(finalOut[0]!)).toEqual({ jsonrpc: "2.0", id: 22, result: { stopReason: "end_turn" } });
+  });
+
+  test("suppresses warning chunk arriving mid-message after normal prose", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(23));
+    const prose = textChunk("Working on it.");
+    expect(await r.fromAgent(prose)).toEqual([prose]);
+    expect(await r.fromAgent(textChunk("\n⚠ "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("Request contains an invalid argument.\n"))).toEqual([]);
+    expect(await r.fromAgent(endTurn(23))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+    const finalOut = await r.fromAgent(endTurn(retryReq.id));
+    expect(JSON.parse(finalOut[0]!)).toEqual({ jsonrpc: "2.0", id: 23, result: { stopReason: "end_turn" } });
+  });
+
+  test("retries exhausted surfaces the error honestly for both JSON-RPC error and end_turn warning", async () => {
+    // JSON-RPC error path
+    const rpc = setup({ maxRetries: 1 });
+    rpc.r.fromClient(prompt(24));
+    await rpc.r.fromAgent(update("tool_call"));
+    expect(await rpc.r.fromAgent(textChunk("\n⚠ Request contains an invalid argument.\n"))).toEqual([]);
+    expect(await rpc.r.fromAgent(generic400(24))).toEqual([]);
+    const retry1 = JSON.parse(rpc.toAgent[0]!);
+    const warnLine = textChunk("\n⚠ Request contains an invalid argument.\n");
+    expect(await rpc.r.fromAgent(warnLine)).toEqual([]);
+    const outRpc = await rpc.r.fromAgent(generic400(retry1.id));
+    expect(outRpc).toHaveLength(2);
+    expect(outRpc[0]).toBe(warnLine);
+    expect(JSON.parse(outRpc[1]!)).toMatchObject({ id: 24, error: { code: TURN_FAILED_CODE, message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." } });
+
+    // end_turn warning path converts exhausted turn into a JSON-RPC error instead of silent end_turn
+    const end = setup({ maxRetries: 1 });
+    end.r.fromClient(prompt(25));
+    await end.r.fromAgent(update("tool_call"));
+    expect(await end.r.fromAgent(textChunk("\n⚠ Request contains an invalid argument.\n"))).toEqual([]);
+    expect(await end.r.fromAgent(endTurn(25))).toEqual([]);
+    const endRetry1 = JSON.parse(end.toAgent[0]!);
+    expect(await end.r.fromAgent(textChunk("\n⚠ Request contains an invalid argument.\n"))).toEqual([]);
+    const outEnd = await end.r.fromAgent(endTurn(endRetry1.id));
+    expect(outEnd).toHaveLength(1);
+    expect(JSON.parse(outEnd[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 25,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+        data: { source: ERROR_SOURCE, code: "invalid_argument", status: 400 },
+      },
+    });
+  });
+
+  test("pre-model warning (no prior output/tool calls) and specific 400 warning are not suppressed and fail honestly", async () => {
+    // Pre-model warning (with limitInMessage enabled too, as on agy) must not count as real output and must not retry.
+    const toAgent: string[] = [];
+    const r = new AcpRelay({ toAgent: (l) => toAgent.push(l), limitInMessage: true, recoverMidstreamInvalidArgument: true });
+    r.fromClient(prompt(26));
+    const p1 = textChunk("\n⚠ ");
+    const p2 = textChunk("Request contains an invalid argument.\n");
+    expect(await r.fromAgent(p1)).toEqual([]);
+    expect(await r.fromAgent(p2)).toEqual([p1, p2]);
+    const errLine = generic400(26);
+    expect(await r.fromAgent(errLine)).toEqual([errLine]);
+    expect(toAgent).toEqual([]);
+
+    // Specific 400 after tool_call is released immediately and fails honestly without retry.
+    const spec = setup();
+    spec.r.fromClient(prompt(27));
+    await spec.r.fromAgent(update("tool_call"));
+    const specificWarn = textChunk("\n⚠ Request contains an invalid argument: invalid schema\n");
+    expect(await spec.r.fromAgent(specificWarn)).toEqual([specificWarn]);
+    const specificErr = generic400(27, "INVALID_ARGUMENT (code 400): Request contains an invalid argument: invalid schema");
+    expect(await spec.r.fromAgent(specificErr)).toEqual([specificErr]);
+    expect(spec.toAgent).toEqual([]);
+  });
+
+  test("normal prose starting with warning sign is released immediately without getting stuck", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(28));
+    await r.fromAgent(update("tool_call"));
+    const single = textChunk("⚠ Warning: check the logs");
+    expect(await r.fromAgent(single)).toEqual([single]);
+
+    // Also when split across chunks: "⚠ " then "Warning: check the logs"
+    const r2 = setup();
+    r2.r.fromClient(prompt(29));
+    await r2.r.fromAgent(update("tool_call"));
+    const c1 = textChunk("⚠ ");
+    const c2 = textChunk("Warning: check the logs");
+    expect(await r2.r.fromAgent(c1)).toEqual([]);
+    expect(await r2.r.fromAgent(c2)).toEqual([c1, c2]);
+    expect(await r2.r.fromAgent(endTurn(29))).toEqual([endTurn(29)]);
+    expect(toAgent).toEqual([]);
+    expect(r2.toAgent).toEqual([]);
   });
 });
