@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import { chmod, mkdir, rmdir, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, rename, rmdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   ANTHROPIC_AUTHORIZE_URL,
@@ -7,7 +7,18 @@ import {
   ANTHROPIC_REDIRECT_URI,
   ANTHROPIC_TOKEN_URL,
   CLAUDE_OAUTH_SCOPES,
+  OPENAI_CODEX_AUTHORIZE_URL,
+  OPENAI_CODEX_CLIENT_ID,
+  OPENAI_CODEX_DEVICE_CALLBACK_URI,
+  OPENAI_CODEX_DEVICE_TOKEN_URL,
+  OPENAI_CODEX_DEVICE_USERCODE_URL,
+  OPENAI_CODEX_DEVICE_VERIFICATION_URL,
+  OPENAI_CODEX_OAUTH_SCOPES,
+  OPENAI_CODEX_ORIGINATOR,
+  OPENAI_CODEX_REDIRECT_URI,
+  OPENAI_CODEX_TOKEN_URL,
 } from "../identities/oauth-refresh.ts";
+import { jwtAccountId } from "../identities/codex-auth.ts";
 import { credentialPathsForTool } from "./auth.ts";
 import { requireTool } from "./registries.ts";
 import { CODEX_BROWSER_SPEC, LOGIN_FLOW_SPECS, type LoginFlowSpec } from "./login-specs.ts";
@@ -24,7 +35,7 @@ import { LOCAL_GATEWAY_ROUTES } from "../gateway/local-routes.ts";
 import { pushFirstLogin, type OwnerPushOptions } from "../gateway/owner-store-push.ts";
 import { hasMemberCopy, isMemberStoreTool, memberDir, memberLoginFile, memberStoreRoot } from "../identities/gateway-members.ts";
 import { classifyLogin, isPureGatewayEntry, refreshOf } from "../identities/gateway-routed.ts";
-import { gatewayAdoptLogin, gatewayResolveLoginIdentity } from "./gateway-login.ts";
+import { gatewayAdoptLogin, gatewayAdoptLoginContent, gatewayResolveLoginIdentity } from "./gateway-login.ts";
 import { gatewayModeActive, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { HttpError, type LoginFlowDto, type LoginFlowStatus, type OAuthCallbackParams } from "./types.ts";
 
@@ -158,6 +169,125 @@ export function parseClaudeOAuthPaste(raw: string, expectedState: string): { cod
     return { code, state: state || expectedState };
   }
   return { code: trimmed, state: expectedState };
+}
+
+/** Builds OpenAI Codex's PKCE OAuth authorize URL for browser sign-in. */
+export function buildCodexAuthorizeUrl(params: {
+  codeChallenge: string;
+  state: string;
+}): string {
+  const url = new URL(OPENAI_CODEX_AUTHORIZE_URL);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("client_id", OPENAI_CODEX_CLIENT_ID);
+  url.searchParams.set("redirect_uri", OPENAI_CODEX_REDIRECT_URI);
+  url.searchParams.set("scope", OPENAI_CODEX_OAUTH_SCOPES);
+  url.searchParams.set("code_challenge", params.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("id_token_add_organizations", "true");
+  url.searchParams.set("codex_cli_simplified_flow", "true");
+  url.searchParams.set("state", params.state);
+  url.searchParams.set("originator", OPENAI_CODEX_ORIGINATOR);
+  return url.toString();
+}
+
+const CODEX_CALLBACK_PORT = Number(new URL(OPENAI_CODEX_REDIRECT_URI).port || 80);
+
+/** Validates a pasted Codex localhost callback URL and extracts `code` and
+ * `state` using constant-time state comparison. Error messages never echo the
+ * pasted value. */
+export function parseCodexOAuthCallback(raw: string, expectedState: string): { code: string; state: string } {
+  let url: URL;
+  try {
+    url = new URL(raw.trim());
+  } catch {
+    throw new HttpError(400, "paste the full address from the browser's address bar (it starts with http://localhost)");
+  }
+  if (url.protocol !== "http:" || !isLocalHost(url.hostname)) {
+    throw new HttpError(400, "the pasted address must start with http://localhost or http://127.0.0.1");
+  }
+  if (url.pathname !== "/auth/callback") {
+    throw new HttpError(400, "the pasted address must have the path /auth/callback");
+  }
+  if (Number(url.port || 80) !== CODEX_CALLBACK_PORT) {
+    throw new HttpError(400, `the pasted address must use port ${CODEX_CALLBACK_PORT}`);
+  }
+  const code = url.searchParams.get("code")?.trim();
+  const state = url.searchParams.get("state")?.trim();
+  if (!code || !state) {
+    throw new HttpError(400, "the pasted address is missing its code or state; copy the whole address");
+  }
+  if (!safeEqual(state, expectedState)) {
+    throw new HttpError(400, "the pasted address belongs to a different sign-in attempt; start again from this flow's URL");
+  }
+  return { code, state };
+}
+
+/** Builds the standard Codex `auth.json` payload from exchanged OAuth tokens,
+ * extracting `account_id` from the JWT claims when present. */
+export function buildCodexAuthPayload(
+  tokens: { id_token?: string; access_token: string; refresh_token?: string },
+  nowMs: number,
+): string {
+  const accountId = jwtAccountId(tokens.access_token) ?? jwtAccountId(tokens.id_token);
+  const payload = {
+    auth_mode: "chatgpt",
+    OPENAI_API_KEY: null,
+    tokens: {
+      id_token: tokens.id_token ?? "",
+      access_token: tokens.access_token,
+      refresh_token: tokens.refresh_token ?? "",
+      ...(accountId ? { account_id: accountId } : {}),
+    },
+    last_refresh: new Date(nowMs).toISOString(),
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+async function writeFileAtomic(path: string, content: string, mode = 0o600): Promise<void> {
+  const tmp = `${path}.tmp-${randomUUID()}`;
+  try {
+    await writeFile(tmp, content, { mode });
+    await chmod(tmp, mode);
+    await rename(tmp, path);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve(false);
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve(true);
+    }, ms);
+    timer.unref?.();
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function parseOAuthError(parsed: Record<string, unknown>): { code?: string; description?: string } {
+  const errField = parsed.error;
+  const code =
+    typeof errField === "string"
+      ? errField
+      : errField && typeof errField === "object" && typeof (errField as { code?: unknown }).code === "string"
+        ? (errField as { code: string }).code
+        : errField && typeof errField === "object" && typeof (errField as { type?: unknown }).type === "string"
+          ? (errField as { type: string }).type
+          : undefined;
+  const description =
+    typeof parsed.error_description === "string"
+      ? parsed.error_description
+      : errField && typeof errField === "object" && typeof (errField as { message?: unknown }).message === "string"
+        ? (errField as { message: string }).message
+        : undefined;
+  return { ...(code ? { code } : {}), ...(description ? { description } : {}) };
 }
 
 export interface CodexCallbackTarget {
@@ -393,6 +523,8 @@ export interface LoginFlowManagerDeps {
   gatewayStore?: GatewayRegistryDeps;
   /** Hands a finished sign-in on a routed identity to the gateway (injectable; default adoptLoginIntoGateway). Resolves to the outcome, or undefined when there was nothing to hand over. */
   adoptLogin?: (toolName: ToolConfig["toolName"], identityName: string, configDir: string, gatewayKey?: string) => Promise<AdoptResult | undefined>;
+  /** Direct-to-store adoption for pure HTTP OAuth flows in gateway mode (injectable; defaults to gatewayAdoptLoginContent when gateway mode is active and adoptLogin was not explicitly overridden). */
+  adoptLoginContent?: (toolName: ToolConfig["toolName"], identityName: string, files: Record<string, string>) => Promise<AdoptResult | undefined>;
   /** Called after a sign-in finished and the gateway took the login (the gateway apps trigger). Must not throw; the flow does not wait for it. */
   onSignedIn?: (provider: string, identity: string) => void;
   /** Ensures the identity configDir exists before spawning a login CLI (injectable). */
@@ -422,8 +554,10 @@ export interface LoginFlowManagerDeps {
     headers?: { get(name: string): string | null };
     body?: { cancel?: () => Promise<unknown> | unknown } | null;
   }>;
-  /** HTTP client for direct OAuth token exchange (claude PKCE flow, injectable). */
+  /** HTTP client for direct OAuth flows (claude PKCE, codex device & PKCE, injectable). */
   oauthFetch?: typeof fetch;
+  /** Override minimum/default polling interval (ms) for HTTP device-code flows (tests). */
+  devicePollIntervalMs?: number;
   flowTimeoutMs?: number;
   pollIntervalMs?: number;
   keepEndedMs?: number;
@@ -462,6 +596,10 @@ interface FlowRecord {
   localCallback?: boolean;
   /** PKCE state for a direct OAuth sign-in (claude). Kept in memory only; never in DTOs or logs. */
   claudeOAuth?: { codeVerifier: string; state: string };
+  /** PKCE state for a direct Codex browser OAuth sign-in. Kept in memory only; never in DTOs or logs. */
+  codexOAuth?: { codeVerifier: string; state: string };
+  /** Abort controller for a background HTTP device-code polling loop (codex device flow). */
+  deviceAbort?: AbortController;
   /** True while a direct OAuth code exchange is in flight. */
   submitting?: boolean;
   /** True once GET /auth/callback has claimed this flow. */
@@ -508,9 +646,13 @@ export class LoginFlowManager {
   private readonly resolveIdentity: typeof defaultResolveIdentity;
   private readonly resolveBin: (name: string) => string | undefined;
   private readonly adoptLogin: NonNullable<LoginFlowManagerDeps["adoptLogin"]>;
+  private readonly adoptLoginContent?: LoginFlowManagerDeps["adoptLoginContent"];
+  private readonly hasCustomAdoptLogin: boolean;
+  private readonly gatewayStoreDeps: GatewayRegistryDeps;
   private readonly onSignedIn: LoginFlowManagerDeps["onSignedIn"];
   private readonly httpFetch: NonNullable<LoginFlowManagerDeps["fetch"]>;
   private readonly oauthFetch: typeof fetch;
+  private readonly devicePollIntervalMs?: number;
   private readonly flowTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly keepEndedMs: number;
@@ -525,6 +667,10 @@ export class LoginFlowManager {
     this.scriptBin = deps.scriptBin ?? Bun.which("script") ?? undefined;
     this.now = deps.now ?? Date.now;
     const gw = deps.gatewayStore ?? {};
+    this.gatewayStoreDeps = gw;
+    this.hasCustomAdoptLogin = deps.adoptLogin !== undefined;
+    this.adoptLoginContent = deps.adoptLoginContent;
+    this.devicePollIntervalMs = deps.devicePollIntervalMs;
     this.resolveIdentity =
       deps.resolveIdentity ??
       (async (toolName, identityName) => {
@@ -612,7 +758,8 @@ export class LoginFlowManager {
     }
 
     if (spec.mode === "oauth" && toolName === "claude") {
-      const gatewayKey = await readFolderGatewayKey(toolName, configDir);
+      const directStore = await this.isDirectGatewayStore();
+      const gatewayKey = directStore ? undefined : await readFolderGatewayKey(toolName, configDir);
       const codeVerifier = randomBytes(32).toString("base64url");
       const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
       const state = randomBytes(32).toString("base64url");
@@ -647,6 +794,13 @@ export class LoginFlowManager {
       record.timeout.unref?.();
       this.prune();
       return { ...record.dto };
+    }
+
+    if (spec.mode === "oauth" && toolName === "codex") {
+      if (codexLoginMethod === "browser") {
+        return this.startCodexBrowserOAuth(canonicalName, configDir, spec);
+      }
+      return this.startCodexDeviceOAuth(canonicalName, configDir, spec);
     }
 
     const realBin = this.resolveBin(cfg.realBinaryName);
@@ -739,6 +893,7 @@ export class LoginFlowManager {
     }
     if (record.localCallback) return this.replayCodexCallback(record, code);
     if (record.claudeOAuth) return this.completeClaudeOAuth(record, code);
+    if (record.codexOAuth) return this.completeCodexBrowserOAuth(record, code);
     const child = record.child;
     if (!child) throw new HttpError(409, "login process is gone");
     const value = extractPasteValue(code);
@@ -835,8 +990,41 @@ export class LoginFlowManager {
       // RFC 6749 Section 5.1: an omitted scope means the granted scope matches the requested scope.
       const scopes = parsedScopes.length > 0 ? parsedScopes : [...CLAUDE_OAUTH_SCOPES];
 
+      const acct = parsed.account && typeof parsed.account === "object" && !Array.isArray(parsed.account)
+        ? (parsed.account as Record<string, unknown>)
+        : undefined;
+      const org = parsed.organization && typeof parsed.organization === "object" && !Array.isArray(parsed.organization)
+        ? (parsed.organization as Record<string, unknown>)
+        : undefined;
+
+      if (await this.isDirectGatewayStore()) {
+        const credsContent = `${JSON.stringify({
+          claudeAiOauth: {
+            accessToken,
+            ...(refreshToken ? { refreshToken } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+            scopes,
+          },
+        }, null, 2)}\n`;
+        const files: Record<string, string> = { ".credentials.json": credsContent };
+        if (acct || org) {
+          const oauthAccount: Record<string, unknown> = {
+            ...(typeof acct?.uuid === "string" ? { accountUuid: acct.uuid } : {}),
+            ...(typeof acct?.email_address === "string" ? { emailAddress: acct.email_address } : {}),
+            ...(typeof org?.uuid === "string" ? { organizationUuid: org.uuid } : {}),
+            ...(typeof org?.name === "string" ? { organizationName: org.name } : {}),
+          };
+          if (Object.keys(oauthAccount).length > 0) {
+            files[".claude.json"] = `${JSON.stringify({ oauthAccount }, null, 2)}\n`;
+          }
+        }
+        this.bumpStatus(record, "callback");
+        await this.completeWithContent(record, files);
+        return { ...record.dto };
+      }
+
       try {
-        await mkdir(record.configDir, { recursive: true, mode: 0o700 });
+        await this.ensureDir(record.configDir);
         const credPath = join(record.configDir, ".credentials.json");
         let existing: Record<string, unknown> = {};
         try {
@@ -860,16 +1048,9 @@ export class LoginFlowManager {
             scopes,
           },
         };
-        await writeFile(credPath, `${JSON.stringify(nextCreds, null, 2)}\n`, { mode: 0o600 });
-        await chmod(credPath, 0o600);
+        await writeFileAtomic(credPath, `${JSON.stringify(nextCreds, null, 2)}\n`, 0o600);
 
         // Preserve account/organization metadata in .claude.json when returned by the token endpoint.
-        const acct = parsed.account && typeof parsed.account === "object" && !Array.isArray(parsed.account)
-          ? (parsed.account as Record<string, unknown>)
-          : undefined;
-        const org = parsed.organization && typeof parsed.organization === "object" && !Array.isArray(parsed.organization)
-          ? (parsed.organization as Record<string, unknown>)
-          : undefined;
         if (acct || org) {
           const claudeJsonPath = join(record.configDir, ".claude.json");
           let existingClaude: Record<string, unknown> = {};
@@ -892,8 +1073,7 @@ export class LoginFlowManager {
             ...(typeof org?.name === "string" ? { organizationName: org.name } : {}),
           };
           if (Object.keys(oauthAccount).length > 0) {
-            await writeFile(claudeJsonPath, `${JSON.stringify({ ...existingClaude, oauthAccount }, null, 2)}\n`, { mode: 0o600 });
-            await chmod(claudeJsonPath, 0o600);
+            await writeFileAtomic(claudeJsonPath, `${JSON.stringify({ ...existingClaude, oauthAccount }, null, 2)}\n`, 0o600);
           }
         }
       } catch (err) {
@@ -907,6 +1087,343 @@ export class LoginFlowManager {
     } finally {
       record.submitting = false;
     }
+  }
+
+  /** Starts a pure HTTP PKCE browser OAuth flow for Codex (no local HTTP
+   * listener and no codex binary). */
+  private async startCodexBrowserOAuth(
+    canonicalName: string,
+    configDir: string,
+    spec: LoginFlowSpec,
+  ): Promise<LoginFlowDto> {
+    const directStore = await this.isDirectGatewayStore();
+    const gatewayKey = directStore ? undefined : await readFolderGatewayKey("codex", configDir);
+    const codeVerifier = randomBytes(32).toString("base64url");
+    const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+    const state = randomBytes(32).toString("base64url");
+    const authUrl = buildCodexAuthorizeUrl({ codeChallenge, state });
+    const nowIso = new Date(this.now()).toISOString();
+    const dto: LoginFlowDto = {
+      flowId: randomUUID(),
+      toolName: "codex",
+      identity: canonicalName,
+      status: "waiting",
+      mode: "oauth",
+      authUrl,
+      acceptsPaste: true,
+      ...(spec.instruction ? { instruction: spec.instruction } : {}),
+      startedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const record: FlowRecord = {
+      dto,
+      configDir,
+      credentialPaths: this.credentialPaths("codex", configDir),
+      ...(gatewayKey ? { gatewayKey } : {}),
+      codexOAuth: { codeVerifier, state },
+      outputTail: "",
+      done: false,
+    };
+    this.flows.set(dto.flowId, record);
+    record.timeout = setTimeout(() => {
+      if (record.done || record.adopting) return;
+      this.finish(record, "failed", `login flow timed out after ${Math.round(this.flowTimeoutMs / 60_000)} minutes`);
+    }, this.flowTimeoutMs);
+    record.timeout.unref?.();
+    this.prune();
+    return { ...record.dto };
+  }
+
+  /** Starts a pure HTTP device-code OAuth flow for Codex: requests a user code
+   * from OpenAI, surfaces the verification URL and one-time code, and polls in
+   * the background until approved, expired, or cancelled. */
+  private async startCodexDeviceOAuth(
+    canonicalName: string,
+    configDir: string,
+    spec: LoginFlowSpec,
+  ): Promise<LoginFlowDto> {
+    const directStore = await this.isDirectGatewayStore();
+    const gatewayKey = directStore ? undefined : await readFolderGatewayKey("codex", configDir);
+    const nowIso = new Date(this.now()).toISOString();
+    const dto: LoginFlowDto = {
+      flowId: randomUUID(),
+      toolName: "codex",
+      identity: canonicalName,
+      status: "starting",
+      mode: "oauth",
+      acceptsPaste: false,
+      ...(spec.instruction ? { instruction: spec.instruction } : {}),
+      startedAt: nowIso,
+      updatedAt: nowIso,
+    };
+    const deviceAbort = new AbortController();
+    const record: FlowRecord = {
+      dto,
+      configDir,
+      credentialPaths: this.credentialPaths("codex", configDir),
+      ...(gatewayKey ? { gatewayKey } : {}),
+      deviceAbort,
+      outputTail: "",
+      done: false,
+    };
+    this.flows.set(dto.flowId, record);
+
+    let response: Response;
+    try {
+      response = await this.oauthFetch(OPENAI_CODEX_DEVICE_USERCODE_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ client_id: OPENAI_CODEX_CLIENT_ID }),
+        redirect: "error",
+        signal: AbortSignal.any([deviceAbort.signal, AbortSignal.timeout(15_000)]),
+      });
+    } catch (err) {
+      this.finish(record, "failed", `Codex device code request failed: ${err instanceof Error ? err.message : String(err)}`);
+      this.prune();
+      return { ...record.dto };
+    }
+
+    let parsed: Record<string, unknown> = {};
+    try {
+      const raw = (await response.json()) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      // Non-JSON body handled below.
+    }
+
+    if (!response.ok) {
+      const { code, description } = parseOAuthError(parsed);
+      if (code) record.dto.errorCode = code;
+      const detail = [code, description].filter(Boolean).join(": ");
+      this.finish(
+        record,
+        "failed",
+        detail ? `Codex device code request rejected (HTTP ${response.status}): ${detail}` : `Codex device code request rejected (HTTP ${response.status})`,
+      );
+      this.prune();
+      return { ...record.dto };
+    }
+
+    const deviceAuthId = typeof parsed.device_auth_id === "string" && parsed.device_auth_id.trim() ? parsed.device_auth_id.trim() : undefined;
+    const rawUserCode = typeof parsed.user_code === "string" ? parsed.user_code : typeof parsed.usercode === "string" ? parsed.usercode : undefined;
+    const userCode = rawUserCode?.trim() || undefined;
+    if (!deviceAuthId || !userCode) {
+      this.finish(record, "failed", "Codex device code response was missing device_auth_id or user_code");
+      this.prune();
+      return { ...record.dto };
+    }
+
+    const rawInterval = typeof parsed.interval === "number" ? parsed.interval : typeof parsed.interval === "string" ? Number.parseInt(parsed.interval, 10) : NaN;
+    const intervalMs = this.devicePollIntervalMs ?? Math.max(1_000, (Number.isFinite(rawInterval) && rawInterval > 0 ? rawInterval : 5) * 1_000);
+
+    record.dto.authUrl = OPENAI_CODEX_DEVICE_VERIFICATION_URL;
+    record.dto.deviceCode = userCode;
+    this.bumpStatus(record, "waiting");
+
+    record.timeout = setTimeout(() => {
+      if (record.done || record.adopting) return;
+      deviceAbort.abort();
+      this.finish(record, "failed", `login flow timed out after ${Math.round(this.flowTimeoutMs / 60_000)} minutes`);
+    }, this.flowTimeoutMs);
+    record.timeout.unref?.();
+
+    void this.pollCodexDeviceCode(record, deviceAuthId, userCode, intervalMs, deviceAbort.signal);
+
+    this.prune();
+    return { ...record.dto };
+  }
+
+  /** Background polling loop for Codex HTTP device-code flow. */
+  private async pollCodexDeviceCode(
+    record: FlowRecord,
+    deviceAuthId: string,
+    userCode: string,
+    intervalMs: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    let waitMs = intervalMs;
+    while (!record.done && !signal.aborted) {
+      const waited = await sleepAbortable(waitMs, signal);
+      if (!waited || record.done || signal.aborted) return;
+
+      let response: Response;
+      try {
+        response = await this.oauthFetch(OPENAI_CODEX_DEVICE_TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({ device_auth_id: deviceAuthId, user_code: userCode }),
+          redirect: "error",
+          signal: AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+        });
+      } catch (err) {
+        if (signal.aborted || record.done) return;
+        this.finish(record, "failed", `Codex device polling failed: ${err instanceof Error ? err.message : String(err)}`);
+        return;
+      }
+
+      if (signal.aborted || record.done) return;
+
+      // 403 / 404 means the user has not completed authorisation yet; 429 slows down.
+      if (response.status === 403 || response.status === 404) {
+        await response.body?.cancel?.().catch(() => undefined);
+        continue;
+      }
+      if (response.status === 429) {
+        await response.body?.cancel?.().catch(() => undefined);
+        waitMs = Math.min(waitMs * 2, 30_000);
+        continue;
+      }
+
+      let parsed: Record<string, unknown> = {};
+      try {
+        const raw = (await response.json()) as unknown;
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON body handled below.
+      }
+
+      if (!response.ok) {
+        const { code, description } = parseOAuthError(parsed);
+        if (code) record.dto.errorCode = code;
+        const detail = [code, description].filter(Boolean).join(": ");
+        this.finish(
+          record,
+          "failed",
+          detail ? `Codex device authorisation failed (HTTP ${response.status}): ${detail}` : `Codex device authorisation failed (HTTP ${response.status})`,
+        );
+        return;
+      }
+
+      const authorizationCode = typeof parsed.authorization_code === "string" && parsed.authorization_code.trim() ? parsed.authorization_code.trim() : undefined;
+      const codeVerifier = typeof parsed.code_verifier === "string" && parsed.code_verifier.trim() ? parsed.code_verifier.trim() : undefined;
+      if (!authorizationCode || !codeVerifier) {
+        this.finish(record, "failed", "Codex device token response was missing authorization_code or code_verifier");
+        return;
+      }
+
+      await this.exchangeAndPersistCodexTokens(record, {
+        code: authorizationCode,
+        codeVerifier,
+        redirectUri: OPENAI_CODEX_DEVICE_CALLBACK_URI,
+      });
+      return;
+    }
+  }
+
+  /** Exchanges a pasted Codex localhost callback URL via PKCE and persists the
+   * resulting `auth.json` either directly to the gateway store or atomically to
+   * disk in local mode. */
+  private async completeCodexBrowserOAuth(record: FlowRecord, rawInput: string): Promise<LoginFlowDto> {
+    const oauth = record.codexOAuth!;
+    const { code } = parseCodexOAuthCallback(rawInput, oauth.state);
+    if (record.submitting) {
+      throw new HttpError(409, "token exchange is already in progress");
+    }
+    record.submitting = true;
+    try {
+      await this.exchangeAndPersistCodexTokens(record, {
+        code,
+        codeVerifier: oauth.codeVerifier,
+        redirectUri: OPENAI_CODEX_REDIRECT_URI,
+      });
+      return { ...record.dto };
+    } finally {
+      record.submitting = false;
+    }
+  }
+
+  /** Shared Codex OAuth authorization_code -> tokens exchange and persistence. */
+  private async exchangeAndPersistCodexTokens(
+    record: FlowRecord,
+    params: { code: string; codeVerifier: string; redirectUri: string },
+  ): Promise<void> {
+    let response: Response;
+    try {
+      response = await this.oauthFetch(OPENAI_CODEX_TOKEN_URL, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json" },
+        body: new URLSearchParams({
+          grant_type: "authorization_code",
+          code: params.code,
+          redirect_uri: params.redirectUri,
+          client_id: OPENAI_CODEX_CLIENT_ID,
+          code_verifier: params.codeVerifier,
+        }),
+        redirect: "error",
+        signal: AbortSignal.timeout(15_000),
+      });
+    } catch (err) {
+      this.finish(record, "failed", `Codex token exchange failed: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+
+    let parsed: Record<string, unknown> = {};
+    try {
+      const raw = (await response.json()) as unknown;
+      if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+        parsed = raw as Record<string, unknown>;
+      }
+    } catch {
+      // Non-JSON body handled below.
+    }
+
+    if (!response.ok) {
+      const { code, description } = parseOAuthError(parsed);
+      if (code) record.dto.errorCode = code;
+      const detail = [code, description].filter(Boolean).join(": ");
+      this.finish(
+        record,
+        "failed",
+        detail ? `Codex token exchange rejected (HTTP ${response.status}): ${detail}` : `Codex token exchange rejected (HTTP ${response.status})`,
+      );
+      return;
+    }
+
+    const accessToken = typeof parsed.access_token === "string" && parsed.access_token.trim() ? parsed.access_token.trim() : undefined;
+    if (!accessToken) {
+      this.finish(record, "failed", "Codex token exchange returned no access_token");
+      return;
+    }
+    const idToken = typeof parsed.id_token === "string" && parsed.id_token.trim() ? parsed.id_token.trim() : undefined;
+    const refreshToken = typeof parsed.refresh_token === "string" && parsed.refresh_token.trim() ? parsed.refresh_token.trim() : undefined;
+
+    const authContent = buildCodexAuthPayload(
+      {
+        ...(idToken ? { id_token: idToken } : {}),
+        access_token: accessToken,
+        ...(refreshToken ? { refresh_token: refreshToken } : {}),
+      },
+      this.now(),
+    );
+
+    if (await this.isDirectGatewayStore()) {
+      this.bumpStatus(record, "callback");
+      await this.completeWithContent(record, { "auth.json": authContent });
+      return;
+    }
+
+    try {
+      await this.ensureDir(record.configDir);
+      await writeFileAtomic(join(record.configDir, "auth.json"), authContent, 0o600);
+    } catch (err) {
+      this.finish(record, "failed", `failed to write Codex credentials: ${err instanceof Error ? err.message : String(err)}`);
+      return;
+    }
+
+    this.bumpStatus(record, "callback");
+    await this.complete(record);
+  }
+
+  /** True when pure HTTP OAuth flows should persist credentials straight into
+   * the PostgreSQL gateway store with zero pod disk writes. */
+  private async isDirectGatewayStore(): Promise<boolean> {
+    if (this.adoptLoginContent) return true;
+    if (this.hasCustomAdoptLogin) return false;
+    return gatewayModeActive(this.gatewayStoreDeps);
   }
 
   /** Validates the pasted localhost callback URL and replays it against
@@ -989,6 +1506,11 @@ export class LoginFlowManager {
     if (!matched.dto.acceptsPaste) {
       throw new HttpError(400, `${matched.dto.toolName}'s login flow does not accept an OAuth callback`);
     }
+    if (matched.codexOAuth) {
+      matched.callbackClaimed = true;
+      const callbackUrl = `${OPENAI_CODEX_REDIRECT_URI}?code=${encodeURIComponent(params.code)}&state=${encodeURIComponent(params.state)}`;
+      return this.completeCodexBrowserOAuth(matched, callbackUrl);
+    }
     if (matched.localCallback) {
       const target = matched.dto.authUrl ? codexCallbackTarget(matched.dto.authUrl) : undefined;
       if (!target) throw new HttpError(409, "codex has not printed its sign-in URL yet; wait for it to appear");
@@ -1005,6 +1527,7 @@ export class LoginFlowManager {
     if (!record) throw new HttpError(404, `unknown login flow "${flowId}"`);
     if (record.done) return { ...record.dto };
     if (record.adopting) throw new HttpError(409, "the sign-in is already finished and is being handed to the gateway; it cannot be cancelled now");
+    record.deviceAbort?.abort();
     this.killChild(record);
     this.finish(record, "cancelled");
     return { ...record.dto };
@@ -1014,6 +1537,7 @@ export class LoginFlowManager {
     for (const record of this.flows.values()) {
       this.clearTimers(record);
       if (!record.done && !record.adopting) {
+        record.deviceAbort?.abort();
         this.killChild(record);
         this.finish(record, "cancelled");
       }
@@ -1120,12 +1644,28 @@ export class LoginFlowManager {
 
   /** A sign-in finished: on a gateway-routed identity the new login is handed to the gateway before the flow reads completed. */
   private async complete(record: FlowRecord): Promise<void> {
+    await this.finishAdoption(record, () =>
+      this.adoptLogin(record.dto.toolName as ToolConfig["toolName"], record.dto.identity, record.configDir, record.gatewayKey),
+    );
+  }
+
+  /** Direct-to-store completion for pure HTTP OAuth flows in gateway mode: writes
+   * credential contents directly to PostgreSQL with zero pod disk writes. */
+  private async completeWithContent(record: FlowRecord, files: Record<string, string>): Promise<void> {
+    await this.finishAdoption(record, () =>
+      this.adoptLoginContent
+        ? this.adoptLoginContent(record.dto.toolName as ToolConfig["toolName"], record.dto.identity, files)
+        : gatewayAdoptLoginContent(record.dto.toolName as ToolConfig["toolName"], record.dto.identity, files, this.gatewayStoreDeps),
+    );
+  }
+
+  private async finishAdoption(record: FlowRecord, adopt: () => Promise<AdoptResult | undefined>): Promise<void> {
     // The switch runs to the end whatever the clock or the user says: the flow must not read "timed out" or "cancelled" meanwhile.
     record.adopting = true;
     this.clearTimers(record);
     let result: AdoptResult | undefined;
     try {
-      result = await this.adoptLogin(record.dto.toolName as ToolConfig["toolName"], record.dto.identity, record.configDir, record.gatewayKey);
+      result = await adopt();
     } catch {
       result = { outcome: "error", message: "signed in, but handing the new login to the gateway failed" };
     }

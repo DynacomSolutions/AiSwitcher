@@ -12,7 +12,8 @@ import type { ToolConfig } from "../../src/identities/types.ts";
 /** The console pod has no ~/.secrets: the hand-over must use the app key the folder held before the sign-in. */
 
 const KEYS = { codex: "aisg_SYNTHETIC_FIXTURE_console_codex", claude: "aisg_SYNTHETIC_FIXTURE_console_claude" } as const;
-const jwt = (exp: number) => `${btoa(JSON.stringify({ alg: "none" }))}.${btoa(JSON.stringify({ exp }))}.sig`;
+const jwt = (exp: number, accountId = "acct-1") =>
+  `${btoa(JSON.stringify({ alg: "none" }))}.${btoa(JSON.stringify({ exp, "https://api.openai.com/auth": { chatgpt_account_id: accountId } }))}.sig`;
 const codexLogin = (n: string, lastRefresh: string) =>
   JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: { id_token: "x", access_token: jwt(Math.floor(Date.now() / 1000) + 864_000), refresh_token: `rt-SYNTHETIC_FIXTURE-${n}`, account_id: "acct-1" }, last_refresh: lastRefresh });
 const claudeLogin = (n: string, expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: `sk-ant-SYNTHETIC_FIXTURE-${n}`, refreshToken: `rt-SYNTHETIC_FIXTURE-${n}`, expiresAt, scopes: ["user:inference"] } });
@@ -68,20 +69,32 @@ async function portalLogin(t: Tool) {
   const m = new LoginFlowManager({
     scriptBin: "/usr/bin/script",
     pollIntervalMs: 5,
+    devicePollIntervalMs: 5,
     resolveBin: () => `/usr/bin/fake-${t}`,
     resolveIdentity: async () => ({ cfg: cfg(t), configDir: folderOf(t), identityName: "work" }),
     fingerprint: async () => undefined,
     spawn: () => {
       return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: writeSignIn(t).then(() => 0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
     },
-    oauthFetch: (async () =>
-      Response.json({
+    oauthFetch: (async (url: string) => {
+      if (url.endsWith("/deviceauth/usercode")) {
+        return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "HAND-OVER", interval: 1 });
+      }
+      if (url.endsWith("/deviceauth/token")) {
+        return Response.json({ authorization_code: "ac-SYNTHETIC_FIXTURE", code_verifier: "cv-SYNTHETIC_FIXTURE" });
+      }
+      if (t === "codex") {
+        const tok = jwt(Math.floor(Date.now() / 1000) + 864_000);
+        return Response.json({ id_token: tok, access_token: tok, refresh_token: "rt-SYNTHETIC_FIXTURE-new" });
+      }
+      return Response.json({
         access_token: "at-SYNTHETIC_FIXTURE-new",
         refresh_token: "rt-SYNTHETIC_FIXTURE-new",
         expires_in: 3600,
         scope: "org:create_api_key user:profile user:inference user:voice",
         account: { uuid: "SYNTHETIC_FIXTURE-uuid", email_address: "work@example.com" },
-      })) as unknown as typeof fetch,
+      });
+    }) as unknown as typeof fetch,
     adoptLogin: (tool, name, dir, key) => adoptLoginIntoGateway(tool, name, dir, routeOpts, key),
   });
   const flow = await m.start(t, "work");

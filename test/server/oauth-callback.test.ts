@@ -381,13 +381,9 @@ describe("GET /auth/callback", () => {
   });
 
   test("completes an active Codex browser flow matched by state via /auth/callback", async () => {
-    const child = new FakeChild();
-    const replayed: string[] = [];
+    const exchanged: Array<{ url: string; body: string }> = [];
     const loginFlows = new LoginFlowManager({
-      scriptBin: "/usr/bin/script",
       pollIntervalMs: 5,
-      spawn: () => child as unknown as SpawnedChild,
-      resolveBin: () => "/usr/bin/fake-codex",
       resolveIdentity: async () => ({
         cfg: makeToolConfig("codex"),
         configDir: root,
@@ -395,10 +391,15 @@ describe("GET /auth/callback", () => {
         codexLoginMethod: "browser",
       }),
       fingerprint: async () => undefined,
-      fetch: async (url) => {
-        replayed.push(url);
-        return { status: 200 };
-      },
+      oauthFetch: (async (url: string, init?: RequestInit) => {
+        exchanged.push({ url, body: String(init?.body ?? "") });
+        return Response.json({
+          id_token: "id-SYNTHETIC_FIXTURE",
+          access_token: "at-SYNTHETIC_FIXTURE-codex",
+          refresh_token: "rt-SYNTHETIC_FIXTURE-codex",
+        });
+      }) as unknown as typeof fetch,
+      adoptLogin: async () => undefined,
     });
     const app = createApp({
       token: "t",
@@ -411,18 +412,20 @@ describe("GET /auth/callback", () => {
     });
 
     const started = await loginFlows.start("codex", "work");
-    const state = "codex-state-SYNTHETIC_FIXTURE";
-    child.push(
-      `Open https://auth.openai.com/oauth/authorize?redirect_uri=${encodeURIComponent("http://localhost:1455/auth/callback")}&state=${state}\n`,
-    );
-    await waitFor(() => Boolean(loginFlows.get(started.flowId).authUrl));
+    const state = new URL(started.authUrl!).searchParams.get("state")!;
 
     const cbRes = await app.request(
       `/auth/callback?state=${encodeURIComponent(state)}&code=codex-code-SYNTHETIC_FIXTURE`,
       { headers: { Host: `127.0.0.1:${PORT}` } },
     );
     expect(cbRes.status).toBe(200);
-    expect(replayed).toEqual([`http://127.0.0.1:1455/auth/callback?code=codex-code-SYNTHETIC_FIXTURE&state=${state}`]);
+    expect(exchanged).toHaveLength(1);
+    expect(exchanged[0]!.url).toBe("https://auth.openai.com/oauth/token");
+    const params = new URLSearchParams(exchanged[0]!.body);
+    expect(params.get("grant_type")).toBe("authorization_code");
+    expect(params.get("code")).toBe("codex-code-SYNTHETIC_FIXTURE");
+    expect(params.get("redirect_uri")).toBe("http://localhost:1455/auth/callback");
+    expect(loginFlows.get(started.flowId).status).toBe("completed");
 
     // Duplicate callback is rejected.
     const dup = await app.request(
