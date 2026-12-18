@@ -66,6 +66,8 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
     if (flow?.status === "completed" && !completedRef.current) {
       completedRef.current = true;
       void qc.invalidateQueries({ queryKey: qk.auth });
+      void qc.invalidateQueries({ queryKey: qk.authRefresh });
+      void qc.invalidateQueries({ queryKey: qk.identities });
       if (flow.gateway?.outcome === "error") toast.error("Signed in, but the gateway could not take the new login", { description: flow.gateway.message });
       else if (flow.gateway?.outcome === "attention") toast.warning("Signed in", { description: flow.gateway.message });
       else toast.success("Logged in", { description: flow.gateway?.message ?? `${flow.toolName}/${flow.identity}` });
@@ -80,6 +82,8 @@ export function LoginFlowDialog({ flowId, onClose }: { flowId: string; onClose: 
       if (msg.type !== "ais-oauth-callback" || msg.flowId !== flowId) return;
       void qc.invalidateQueries({ queryKey: qk.loginFlow(flowId) });
       void qc.invalidateQueries({ queryKey: qk.auth });
+      void qc.invalidateQueries({ queryKey: qk.authRefresh });
+      void qc.invalidateQueries({ queryKey: qk.identities });
     };
     const onMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;

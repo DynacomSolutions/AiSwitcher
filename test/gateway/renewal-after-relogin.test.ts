@@ -172,5 +172,29 @@ for (const tool of ["claude", "codex"] as const) {
       // With stale lastSuccessAt ignored, Claude's 8h grant renews at 75% (6h from login, 2h before expiry), not immediately.
       expect(row.nextRefreshAt).toBe(new Date((nowS + 6 * 3600) * 1000).toISOString());
     });
+
+    (tool === "claude" ? test : test.skip)("reports non-secret OAuth scopes from the stored grant (including user:voice after re-login) and omits secrets", async () => {
+      const nowS = Math.floor(Date.now() / 1000);
+      const expires = nowS + 8 * 3600;
+      const accessToken = "sk-ant-oat01-SYNTHETIC_FIXTURE_renewal_scopes";
+      const refreshToken = "sk-ant-ort01-SYNTHETIC_FIXTURE_renewal_scopes";
+      await writeFile(
+        join(configDir, ".credentials.json"),
+        JSON.stringify({
+          claudeAiOauth: {
+            accessToken,
+            refreshToken,
+            expiresAt: expires * 1000,
+            scopes: ["user:profile", "user:inference", "user:voice"],
+          },
+        }),
+      );
+      const backend = new MemoryRefreshBackend();
+      const row = await report(backend, new Date(nowS * 1000));
+      expect(row.scopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+      const serialized = JSON.stringify(row);
+      expect(serialized).not.toContain(accessToken);
+      expect(serialized).not.toContain(refreshToken);
+    });
   });
 }

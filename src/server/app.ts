@@ -138,6 +138,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   loginFlows?: LoginFlowManagerLike;
   /** Console-run Google One AI (Antigravity) sign-in; shares the /api/auth/login and /api/auth/flows routes under tool "gemini". Absent in bare-app tests. */
   geminiLogins?: GeminiLoginManagerLike;
+  /** Test seam for GET /api/auth tool configs; defaults to Object.values(TOOL_CONFIGS). */
+  authConfigs?: ToolConfig[];
   /** Test seam for the SubQ rows of GET /api/auth. */
   subqAuthEntries?: () => Promise<AuthEntryDto[]>;
   /** Test seam for the Bedrock rows of GET /api/auth. */
@@ -439,7 +441,7 @@ export function createWidgetService(deps: ConsoleAppDeps, linkBase?: string): Wi
   return new WidgetService({
     limits: () => loadLimitsPayload(deps, {}, 45, (view) => void (limitsDegraded = view === undefined || view.error !== undefined)),
     limitsDegraded: () => limitsDegraded,
-    auth: async () => authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal),
+    auth: async () => authApi.authStatus(deps.authConfigs ?? Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal, gw),
     gatewayAgents: deps.gatewayAgents ?? defaultGatewayAgents,
     gatewayUsage: (days) => (deps.gatewayUsage ?? loadGatewayUsage)(days),
     claudeSwap: async () => {
@@ -1215,7 +1217,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
 
   app.get("/api/auth", async (c) => {
     if (portable) return c.json(await portable.auth());
-    const status = await authApi.authStatus(Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal);
+    const status = await authApi.authStatus(deps.authConfigs ?? Object.values(TOOL_CONFIGS), await freshRefreshStatus(deps.authRefresh), deps.gatewayRenewal, gw);
     const gemini = await deps.geminiLogins?.authEntries(deps.gatewayRegistry) ?? [];
     // SubQ API keys are not a tool config either: one row per identity of the SubQ registry. A read problem leaves them out.
     const subq = await (deps.subqAuthEntries?.() ?? ((await gatewayMode()) ? gatewaySubqAuthEntries(gw) : subqAuthEntries())).catch(() => []);

@@ -1,4 +1,4 @@
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { loadAll, TOOL_CONFIGS } from "../cli/identities/resolve-tool.ts";
@@ -17,6 +17,7 @@ import { readLoginRevoked } from "../identities/gateway-revoked.ts";
 import { CLAUDE_VOICE_SCOPE, missingClaudeScopes } from "../identities/oauth-refresh.ts";
 import { LOGIN_FLOW_SPECS, type LoginFlowSpec } from "./login-specs.ts";
 import { loadGatewayRenewal, type GatewayRenewalLoginDto, type GatewayRenewalView } from "./gateway-renewal.ts";
+import { gatewayModeActive, withGatewayStore, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import type { RefreshStatusDto } from "./auth-refresh.ts";
 import type { Identity, ToolConfig } from "../identities/types.ts";
 import {
@@ -368,16 +369,61 @@ function probeFromGatewayRow(row: GatewayRenewalLoginDto): ProbeResult {
   return { ...base, state: "ok", detail: `via gateway: ${renewed}${next}` };
 }
 
+/**
+ * Reads non-secret Claude OAuth scopes from the PostgreSQL gateway store (`.credentials.json` login rows).
+ * Prefers `/gateway-members/` rows and highest version, matching `console-ha-readers.ts`.
+ * Returns an empty map on store failure so callers never fall back to stale local pod disk in gateway mode.
+ */
+async function loadGatewayClaudeScopes(deps: GatewayRegistryDeps): Promise<Map<string, string[] | undefined>> {
+  const result = new Map<string, string[] | undefined>();
+  try {
+    await withGatewayStore(deps, async (store) => {
+      const files = await store.list(0);
+      const metas = files.filter(
+        (row) => row.kind === "login" && row.account?.startsWith("claude/") && basename(row.path) === ".credentials.json",
+      );
+      if (metas.length === 0) return;
+      const rows = await store.get(metas.map((m) => m.path));
+      const ordered = rows
+        .filter((row) => row.account?.startsWith("claude/"))
+        .map((row) => {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(row.content.toString("utf8"));
+          } catch {
+            parsed = undefined;
+          }
+          return {
+            account: row.account!,
+            scopes: extractClaudeScopes(parsed),
+            member: row.path.includes("/gateway-members/"),
+            version: row.version,
+          };
+        })
+        .sort((a, b) => Number(a.member) - Number(b.member) || a.version - b.version);
+      for (const row of ordered) result.set(row.account, row.scopes);
+    });
+  } catch {
+    // Store read failed: return empty map and never fall back to stale local pod disk.
+  }
+  return result;
+}
+
 export async function authStatus(
   configs: ToolConfig[] = Object.values(TOOL_CONFIGS),
   refreshStatus: RefreshStatusDto[] = [],
   loadRenewal: () => Promise<GatewayRenewalView> = () => loadGatewayRenewal(),
+  gatewayRegistry?: GatewayRegistryDeps,
 ): Promise<AuthDto> {
   const loaded = await loadAll(configs);
   // One read of the gateway's renewal list per call, only when a claude or codex identity is listed. A failure never throws.
   const renewal: GatewayRenewalView | undefined = loaded.some(({ cfg }) => cfg.toolName === "claude" || cfg.toolName === "codex")
     ? await loadRenewal().catch(() => undefined)
     : undefined;
+  let gatewayModePromise: Promise<boolean> | undefined;
+  const isGatewayMode = () => (gatewayModePromise ??= gatewayRegistry ? gatewayModeActive(gatewayRegistry) : Promise.resolve(false));
+  let gatewayClaudeScopesPromise: Promise<Map<string, string[] | undefined>> | undefined;
+  const gatewayClaudeScopes = () => (gatewayClaudeScopesPromise ??= loadGatewayClaudeScopes(gatewayRegistry!));
   const accounts = await collectAccounts(loaded);
   const entries: AuthEntryDto[] = [];
   for (const { cfg, file } of loaded) {
@@ -417,10 +463,30 @@ export async function authStatus(
             if (row) {
               result = probeFromGatewayRow(row);
               if (cfg.toolName === "claude" && result.state !== "missing") {
-                const root = memberStoreRoot();
-                if (hasMemberCopy("claude", identity.name, root)) {
-                  const raw = await readJsonCredential(join(memberDir("claude", identity.name, root), ".credentials.json"));
-                  if (raw !== undefined) result = { ...result, ...claudeScopeFields(extractClaudeScopes(raw)) };
+                if (row.scopes && row.scopes.length > 0) {
+                  result = { ...result, ...claudeScopeFields(row.scopes) };
+                } else if (await isGatewayMode()) {
+                  const scopesByAccount = await gatewayClaudeScopes();
+                  const names = [identity.name, ...(identity.aliases ?? []), row.identity];
+                  let foundScopes: string[] | undefined;
+                  let foundRow = false;
+                  for (const name of names) {
+                    const key = `claude/${name}`;
+                    if (scopesByAccount.has(key)) {
+                      foundScopes = scopesByAccount.get(key);
+                      foundRow = true;
+                      break;
+                    }
+                  }
+                  if (foundRow) {
+                    result = { ...result, ...claudeScopeFields(foundScopes) };
+                  }
+                } else {
+                  const root = memberStoreRoot();
+                  if (hasMemberCopy("claude", identity.name, root)) {
+                    const raw = await readJsonCredential(join(memberDir("claude", identity.name, root), ".credentials.json"));
+                    if (raw !== undefined) result = { ...result, ...claudeScopeFields(extractClaudeScopes(raw)) };
+                  }
                 }
               }
             } else if (renewal?.state !== "ok" && renewal?.state !== "unconfigured" && folderHoldsGatewayEntry(cfg.toolName, identity)) {

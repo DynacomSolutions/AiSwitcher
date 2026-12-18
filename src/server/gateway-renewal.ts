@@ -18,6 +18,8 @@ export interface GatewayRenewalLoginDto {
   expiresAt: string | null;
   nextRefreshAt: string | null;
   revoked: boolean;
+  /** Non-secret OAuth scope names granted to this login, when reported by the gateway. */
+  scopes?: string[];
 }
 
 export interface GatewayRenewalView {
@@ -42,6 +44,9 @@ export function mapGatewayRenewalLogin(raw: unknown): GatewayRenewalLoginDto | u
     e && typeof e === "object" && typeof e.at === "string"
       ? { at: e.at, code: typeof e.code === "string" ? e.code : "other", detail: typeof e.detail === "string" ? e.detail : "" }
       : null;
+  const scopes = Array.isArray(r.scopes)
+    ? r.scopes.filter((s): s is string => typeof s === "string" && s.trim().length > 0).map((s) => s.trim())
+    : undefined;
   return {
     provider: r.provider,
     identity: r.identity,
@@ -51,6 +56,7 @@ export function mapGatewayRenewalLogin(raw: unknown): GatewayRenewalLoginDto | u
     expiresAt: strOrNull(r.expiresAt),
     nextRefreshAt: strOrNull(r.nextRefreshAt),
     revoked: r.revoked === true,
+    ...(scopes && scopes.length > 0 ? { scopes } : {}),
   };
 }
 

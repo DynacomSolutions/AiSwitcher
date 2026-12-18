@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
 import type { RefreshStatusDto } from "../../src/server/auth-refresh.ts";
-import { buildRenewalRows, loadGatewayRefreshAttempts, loadGatewayRenewal, type GatewayRenewalView } from "../../src/server/gateway-renewal.ts";
+import { buildRenewalRows, loadGatewayRefreshAttempts, loadGatewayRenewal, mapGatewayRenewalLogin, type GatewayRenewalView } from "../../src/server/gateway-renewal.ts";
 
 const ADMIN = { url: "http://admin.example.test", token: "admin-token-SYNTHETIC_FIXTURE" };
 
@@ -60,6 +60,30 @@ describe("loadGatewayRenewal", () => {
     const view = await loadGatewayRenewal({ secretsPath: "/nonexistent/secrets", fetch: doFetch });
     if (!process.env.AIS_GATEWAY_ADMIN_URL) expect(view.state).toBe("unconfigured");
     if (view.state === "unconfigured") expect(calls).toHaveLength(0);
+  });
+
+  test("mapGatewayRenewalLogin preserves non-empty trimmed scopes and drops empty or non-string entries", () => {
+    const mapped = mapGatewayRenewalLogin({
+      provider: "claude",
+      identity: "alpha",
+      renewedBy: "gateway",
+      lastRefreshAt: "2026-11-19T04:00:00.000Z",
+      lastRefreshReplica: "gw-0",
+      lastError: null,
+      expiresAt: "2026-11-19T12:00:00.000Z",
+      nextRefreshAt: "2026-11-19T08:00:00.000Z",
+      revoked: false,
+      scopes: [" user:profile ", "", 42, "user:inference", "  user:voice"],
+    });
+    expect(mapped?.scopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+
+    const emptyScopes = mapGatewayRenewalLogin({
+      provider: "claude",
+      identity: "beta",
+      renewedBy: "gateway",
+      scopes: ["", "   "],
+    });
+    expect(emptyScopes?.scopes).toBeUndefined();
   });
 });
 
