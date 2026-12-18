@@ -17,10 +17,25 @@ export async function runMcpCommand(rest: string[], flags: Record<string, string
   for (const error of config.errors) process.stderr.write(`ais mcp gateway: ${error}\n`);
   const pool = new UpstreamPool(config.upstreams);
   const server = createGatewayServer(pool, pkg.version, config.errors);
+  let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => {
+    resolveClosed = resolve;
     server.onclose = () => resolve();
   });
-  await server.connect(new StdioServerTransport());
-  await closed;
-  await pool.close();
+  let shuttingDown = false;
+  const onSignal = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    void server.close().catch(() => undefined).finally(resolveClosed);
+  };
+  process.on("SIGINT", onSignal);
+  process.on("SIGTERM", onSignal);
+  try {
+    await server.connect(new StdioServerTransport());
+    await closed;
+  } finally {
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    await pool.close();
+  }
 }

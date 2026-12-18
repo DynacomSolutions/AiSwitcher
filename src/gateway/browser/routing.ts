@@ -1,6 +1,5 @@
 import { Hono } from "hono";
 import { BROWSER_TOOLS, SESSION_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, UPLOAD_CALL_TIMEOUT_MS, WAIT_CALL_TIMEOUT_MS, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type PeerBrowser } from "../../browser/protocol.ts";
-import { shortSessionId } from "../../browser/session-label.ts";
 import { validateToolArgs } from "../../browser/tool-args.ts";
 import type { BrowserAgent, BrowserBinding } from "../../browser/types.ts";
 import type { GatewayMetrics } from "../metrics.ts";
@@ -57,7 +56,7 @@ async function providerBindingsOf(agent: BrowserAgent, connected: BrowserBinding
 export function forwardedSession(b: BrowserBinding, identity: string, id: string, label: string, chatId?: string, rootChatId?: string): { id: string; identity: string; label: string; chatId?: string; rootChatId?: string } {
   const chat = { ...(chatId ? { chatId } : {}), ...(rootChatId ? { rootChatId } : {}) };
   if (b.target.kind !== "pool") return { id, identity, label, ...chat };
-  return { id, identity: `pool:${b.target.pool}`, label: (label || shortSessionId(id)).slice(0, 80), ...chat };
+  return { id, identity: `pool:${b.target.pool}`, label: label.slice(0, 80), ...chat };
 }
 
 /** A chat call may use one binding and the tabs linked to the chat. Nothing else. */
