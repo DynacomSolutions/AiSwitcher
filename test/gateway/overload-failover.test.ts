@@ -454,7 +454,7 @@ describe("answers the gateway builds itself say so", () => {
 
   const gatewayAnswers = async (): Promise<Response[]> => {
     const gw = createGatewayApp(deps);
-    const app = mk("pool", { kind: "pool" });
+    const app = { ...mk("pool", { kind: "pool" }), reservePercent: 90 };
     await store.putApp(app);
     const t = generateToken();
     await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: T0.toISOString() });

@@ -16,8 +16,8 @@ export interface UsageReadings {
   loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>>;
   /** The store's time at the start of a Gemini quota read. */
   observationTime?(): Promise<number>;
-  /** Orders writes by observation time. Gemini can identify a row that was future-dated when the read began. */
-  save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs?: number, observedAtMs?: number, futureAtReadMs?: number): Promise<void>;
+  /** Orders writes by observation time. Gemini can identify a row that was future-dated when the read began. `force` overwrites even on equal timestamps. */
+  save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs?: number, observedAtMs?: number, futureAtReadMs?: number, force?: boolean): Promise<void>;
   /** Claims the right to poll upstream for `holdMs`. False when another replica holds a live claim. */
   claim(provider: GatewayProvider, identity: string, holdMs: number): Promise<boolean>;
   /** Gives the claim up (the poll ended with no figure to share), so another replica need not wait for the hold to run out. */
@@ -45,12 +45,12 @@ export class MemoryUsageReadings implements UsageReadings {
   async loadAll(): Promise<Array<SharedReading & { provider: GatewayProvider; identity: string }>> {
     return [...this.rows.values()].map((r) => ({ provider: r.provider, identity: r.identity, reading: r.reading, ageMs: this.clock() - r.readAt, observedAtMs: r.readAt }));
   }
-  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number, futureAtReadMs?: number): Promise<void> {
+  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number, futureAtReadMs?: number, force = false): Promise<void> {
     const k = this.key(provider, identity);
     const cur = this.rows.get(k);
     const now = this.clock();
     const readAt = observedAtMs ?? now - ageMs;
-    if (cur && cur.readAt <= now && cur.readAt !== futureAtReadMs) {
+    if (!force && cur && cur.readAt <= now && cur.readAt !== futureAtReadMs) {
       const failure = keepsGeminiHistory(provider, reading, observedAtMs);
       const recovery = readAt === cur.readAt && !failure && keepsGeminiHistory(provider, cur.reading, observedAtMs);
       if (readAt < cur.readAt || (readAt === cur.readAt && !recovery)) return;
@@ -105,10 +105,10 @@ export class PgUsageReadings implements UsageReadings {
       extract(epoch from read_at) * 1000 AS observed_at_ms FROM usage_readings`;
     return rows.map((r) => ({ provider: r.provider as GatewayProvider, identity: r.identity, ...sharedReading(r) }));
   }
-  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number, futureAtReadMs?: number): Promise<void> {
+  async save(provider: GatewayProvider, identity: string, reading: PoolUsage, ageMs = 0, observedAtMs?: number, futureAtReadMs?: number, force = false): Promise<void> {
     // Bind a Bun SQL object. Binding pre-serialised JSON stores a JSON string.
     if (observedAtMs !== undefined) {
-      const keepHistory = keepsGeminiHistory(provider, reading, observedAtMs);
+      const keepHistory = !force && keepsGeminiHistory(provider, reading, observedAtMs);
       const futureAtReadSecs = futureAtReadMs === undefined ? null : futureAtReadMs / 1000;
       const priorReading = this.sql`CASE
         WHEN jsonb_typeof(usage_readings.reading) = 'string' AND (usage_readings.reading #>> '{}') IS JSON OBJECT
@@ -125,7 +125,7 @@ export class PgUsageReadings implements UsageReadings {
               ELSE EXCLUDED.reading END
             FROM (SELECT ${priorReading} AS reading) AS prior
           ) ELSE EXCLUDED.reading END
-        WHERE usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()
+        WHERE ${force}::boolean OR usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()
           OR usage_readings.read_at = to_timestamp(${futureAtReadSecs}::float8)
           OR (usage_readings.provider = 'gemini' AND usage_readings.read_at = EXCLUDED.read_at AND NOT ${keepHistory}::boolean
             AND EXISTS (SELECT 1 FROM (SELECT ${priorReading} AS reading) AS prior
@@ -135,7 +135,7 @@ export class PgUsageReadings implements UsageReadings {
     const secs = Math.max(0, ageMs) / 1000;
     await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at) VALUES (${provider}, ${identity}, ${reading}::jsonb, now() - make_interval(secs => ${secs}::float8))
       ON CONFLICT (provider, identity) DO UPDATE SET reading = EXCLUDED.reading, read_at = EXCLUDED.read_at
-      WHERE usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()`;
+      WHERE ${force}::boolean OR usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()`;
   }
   async claim(provider: GatewayProvider, identity: string, holdMs: number): Promise<boolean> {
     const secs = holdMs / 1000;

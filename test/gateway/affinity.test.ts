@@ -924,7 +924,7 @@ describe("affinity rules in the gateway app", () => {
   });
 
   test("a rejected request (no member has headroom) pins nothing", async () => {
-    const h = harness(claude, { flags: ["claude"], usage: { alice: 100, bob: 100 } });
+    const h = harness(claude, { flags: ["claude"], reserve: 90, usage: { alice: 100, bob: 100 } });
     await h.send(sid(1));
     expect(h.rows.at(-1)).toMatchObject({ status: "rejected", identity: "-" });
     expect(h.affinity.size).toBe(0);

@@ -301,7 +301,7 @@ describe("end-to-end gateway reset boundary behaviour", () => {
     expect(seen).toEqual(["member-a"]);
   });
 
-  test("when member-a just passed reset and upstream briefly returns a 429 with past reset (15:00:00Z), holds ~60s instead of jumping to member-b's 16:00:00Z reset", async () => {
+  test("when member-a just passed reset and upstream briefly returns a 429 with past reset (15:00:00Z), reports ~60s settle reset without holding across requests", async () => {
     const token = await addPoolToken();
     const gw = createGatewayApp(deps);
     let lagging = true;
@@ -318,32 +318,35 @@ describe("end-to-end gateway reset boundary behaviour", () => {
       })
       : new Response('{"id":"msg_ok","type":"message"}', { headers: { "content-type": "application/json" } }));
 
-    // Request 1 at 15:00:25Z: tries member-a, gets lagging 429 with past reset 15:00:00Z.
+    // Request 1 at 15:00:25Z: tries member-a (and fails over across pool), gets lagging 429 with past reset 15:00:00Z.
     // Must report ~60s settle reset (15:01:25Z), NOT member-b's 16:01:00Z!
     const res1 = await post(gw, token);
     expect(res1.status).toBe(429);
-    expect(seen).toEqual(["member-a"]);
+    expect(seen).toEqual(["member-a", "member-b"]);
     const expectedSec = Math.floor(AFTER_RESET / 1000) + RESET_SETTLE_BUFFER_SEC;
     expect(res1.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec));
     expect(res1.headers.get("retry-after")).toBe(String(RESET_SETTLE_BUFFER_SEC));
     expect(await res1.text()).toContain("Resets at 2026-12-07T15:01:25.000Z.");
 
-    // Request 2 at 15:00:35Z while member-a is still in its 60s settle hold:
-    // Must STILL report 15:01:25Z (50s left), NOT jump to member-b's 16:01:00Z!
+    // Request 2 at 15:00:35Z: no cross-request hold; asks upstream again directly.
+    // While still lagging, it reports the new ~60s settle reset (15:01:35Z), NOT member-b's 16:01:00Z.
     clock += 10_000;
+    seen = [];
     const res2 = await post(gw, token);
     expect(res2.status).toBe(429);
-    expect(seen).toEqual(["member-a"]);
-    expect(res2.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec));
-    expect(res2.headers.get("retry-after")).toBe("50");
-    expect(await res2.text()).toContain("Resets at 2026-12-07T15:01:25.000Z.");
+    expect(seen).toEqual(["member-a", "member-b"]);
+    const expectedSec2 = Math.floor((AFTER_RESET + 10_000) / 1000) + RESET_SETTLE_BUFFER_SEC;
+    expect(res2.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec2));
+    expect(res2.headers.get("retry-after")).toBe(String(RESET_SETTLE_BUFFER_SEC));
+    expect(await res2.text()).toContain("Resets at 2026-12-07T15:01:35.000Z.");
 
-    // Request 3 at 15:01:26Z after the 60s settle hold clears: retries member-a and succeeds!
+    // Request 3 at 15:00:40Z as soon as upstream clears: succeeds immediately without waiting for any cross-request hold!
     lagging = false;
-    clock = AFTER_RESET + (RESET_SETTLE_BUFFER_SEC + 1) * 1000;
+    clock += 5_000;
+    seen = [];
     const res3 = await post(gw, token);
     expect(res3.status).toBe(200);
-    expect(seen).toEqual(["member-a", "member-a"]);
+    expect(seen).toEqual(["member-a"]);
   });
 
   test("when member-a returns a 429 with reset within 60s (15:00:40Z), reports 15:01:40Z rather than member-b's 16:01:00Z", async () => {
@@ -372,7 +375,7 @@ describe("end-to-end gateway reset boundary behaviour", () => {
     expect(exhaustedUntil(h, AFTER_RESET)).toBe(AFTER_RESET + RESET_SETTLE_BUFFER_SEC * 1000);
   });
 
-  test("rounds the settle reset up from sub-second clocks so resuming at Resets at + 50ms picks member-a instead of jumping to member-b", async () => {
+  test("rounds the settle reset up from sub-second clocks and resumes immediately once upstream clears", async () => {
     clock = Date.parse("2026-12-07T15:00:25.400Z");
     const token = await addPoolToken();
     const gw = createGatewayApp(deps);
@@ -390,82 +393,67 @@ describe("end-to-end gateway reset boundary behaviour", () => {
       })
       : new Response('{"id":"msg_ok","type":"message"}', { headers: { "content-type": "application/json" } }));
 
-    // Request 1 at 15:00:25.400Z: hold ends at 15:01:25.400Z, so reported reset rounds up to 15:01:26.000Z.
+    // Request 1 at 15:00:25.400Z: settle reset rounds up to 15:01:26.000Z.
     const res1 = await post(gw, token);
     expect(res1.status).toBe(429);
-    expect(seen).toEqual(["member-a"]);
+    expect(seen).toEqual(["member-a", "member-b"]);
     const expectedSec = Date.parse("2026-12-07T15:01:26.000Z") / 1000;
     expect(res1.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec));
     expect(await res1.text()).toContain("Resets at 2026-12-07T15:01:26.000Z.");
 
-    // Request 2 at 15:01:25.050Z (inside the final sub-second tail of the hold):
-    // still reports 15:01:26.000Z instead of dropping member-a and jumping to member-b at 16:01:00.000Z.
-    clock = Date.parse("2026-12-07T15:01:25.050Z");
-    const res2 = await post(gw, token);
-    expect(res2.status).toBe(429);
-    expect(seen).toEqual(["member-a"]);
-    expect(res2.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec));
-    expect(await res2.text()).toContain("Resets at 2026-12-07T15:01:26.000Z.");
-
-    // Request 3 at Resets at + 50ms (15:01:26.050Z): hold expired at 15:01:25.400Z, so member-a serves.
+    // Request 2 once upstream clears: no cross-request hold blocks member-a.
     lagging = false;
     clock = Date.parse("2026-12-07T15:01:26.050Z");
-    const res3 = await post(gw, token);
-    expect(res3.status).toBe(200);
-    expect(seen).toEqual(["member-a", "member-a"]);
+    seen = [];
+    const res2 = await post(gw, token);
+    expect(res2.status).toBe(200);
+    expect(seen).toEqual(["member-a"]);
   });
 
-  test("keeps the 60s settle hold when refreshUsage returns a fresh but lagging 5h=100% reading with past resetsAt", async () => {
+  test("triggers background refreshUsage on lagging 429 without blocking the next request", async () => {
     const token = await addPoolToken();
     let refreshes = 0;
-    let bridgeReadDone!: () => void;
-    const bridgeRead = new Promise<void>((resolve) => { bridgeReadDone = resolve; });
-    const baseUsageFor = deps.usageFor;
-    let refreshCompleted = false;
+    let refreshDone!: () => void;
+    const refreshPromise = new Promise<void>((resolve) => { refreshDone = resolve; });
     deps.refreshUsage = async (_p, id) => {
       refreshes++;
       if (id === "member-a") {
         readings["member-a"] = claudeUsage(100, RESET_1500, 22, new Date(clock).toISOString());
+        refreshDone();
       }
-      refreshCompleted = true;
-    };
-    deps.usageFor = async (p, id) => {
-      const reading = await baseUsageFor(p, id);
-      if (refreshCompleted && id === "member-a") bridgeReadDone();
-      return reading;
     };
 
     const gw = createGatewayApp(deps);
-    upstreamHandler = () => new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "limit" } }), {
-      status: 429,
-      headers: {
-        "content-type": "application/json",
-        "anthropic-ratelimit-unified-status": "rejected",
-        "anthropic-ratelimit-unified-5h-status": "rejected",
-        "anthropic-ratelimit-unified-representative-claim": "five_hour",
-        "anthropic-ratelimit-unified-reset": String(Date.parse(RESET_1500) / 1000),
-      },
-    });
+    let lagging = true;
+    upstreamHandler = () => (lagging
+      ? new Response(JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "limit" } }), {
+        status: 429,
+        headers: {
+          "content-type": "application/json",
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-5h-status": "rejected",
+          "anthropic-ratelimit-unified-representative-claim": "five_hour",
+          "anthropic-ratelimit-unified-reset": String(Date.parse(RESET_1500) / 1000),
+        },
+      })
+      : new Response('{"id":"msg_ok","type":"message"}', { headers: { "content-type": "application/json" } }));
 
     // Request 1 at 15:00:25Z gets a lagging 429 and starts refreshUsage.
     const res1 = await post(gw, token);
     expect(res1.status).toBe(429);
-    expect(seen).toEqual(["member-a"]);
+    expect(seen).toEqual(["member-a", "member-b"]);
     const expectedSec = Math.floor(AFTER_RESET / 1000) + RESET_SETTLE_BUFFER_SEC;
     expect(res1.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec));
 
-    // Wait for bridgeUntilReading to read the fresh lagging usage and settle.
-    await bridgeRead;
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(refreshes).toBe(1);
+    await refreshPromise;
+    expect(refreshes).toBeGreaterThanOrEqual(1);
 
-    // Request 2 at 15:00:35Z: the 60s settle hold must still block member-a instead of hammering upstream.
+    // Request 2 at 15:00:35Z: no cross-request hold; once upstream stops lagging, member-a serves immediately.
+    lagging = false;
     clock += 10_000;
+    seen = [];
     const res2 = await post(gw, token);
-    expect(res2.status).toBe(429);
+    expect(res2.status).toBe(200);
     expect(seen).toEqual(["member-a"]);
-    expect(res2.headers.get("anthropic-ratelimit-unified-reset")).toBe(String(expectedSec));
-    expect(res2.headers.get("retry-after")).toBe("50");
-    expect(await res2.text()).toContain("Resets at 2026-12-07T15:01:25.000Z.");
   });
 });

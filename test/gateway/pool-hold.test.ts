@@ -100,7 +100,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
     });
 
   test("streamed request against a full pool returns native 429 immediately, never a 200 SSE hold stream", async () => {
-    const token = await add(mk("pool", { kind: "pool" }));
+    const token = await add({ ...mk("pool", { kind: "pool" }), reservePercent: 90 });
     const res = await post(createGatewayApp(deps), "pool", token, true);
     expect(res.status).toBe(429);
     expect(res.headers.get("content-type")).toBe("application/json");
@@ -131,7 +131,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
   });
 
   test("non-streamed request against a full pool returns native 429 with uncapped retry-after", async () => {
-    const token = await add(mk("pool", { kind: "pool" }));
+    const token = await add({ ...mk("pool", { kind: "pool" }), reservePercent: 90 });
     const res = await post(createGatewayApp(deps), "pool", token, false);
     expect(res.status).toBe(429);
     expect(res.headers.get("retry-after")).toBe(String(3 * 3600 + RESET_SETTLE_BUFFER_SEC));
@@ -174,15 +174,15 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
       a: { status: "live", maxUtilization: 100, capturedAt: T0.toISOString(), windows: [{ label: "weekly", utilization: 100 }] },
       b: { status: "live", maxUtilization: 100, capturedAt: T0.toISOString(), windows: [{ label: "weekly", utilization: 100 }] },
     };
-    const token = await add(mk("pool", { kind: "pool" }));
+    const token = await add({ ...mk("pool", { kind: "pool" }), reservePercent: 90 });
     const res = await post(createGatewayApp(deps), "pool", token, true);
     expect(res.status).toBe(429);
     expect(await res.text()).toContain("Resets at");
     expect(sleeps).toEqual([]);
   });
 
-  test("a pinned app keeps its answer: 429 with the real reset", async () => {
-    const token = await add(mk("pin", { kind: "pin", identity: "a" }));
+  test("a pinned app at its explicit reserve keeps its answer: 429 with the real reset", async () => {
+    const token = await add({ ...mk("pin", { kind: "pin", identity: "a" }), reservePercent: 90 });
     const res = await post(createGatewayApp(deps), "pin", token, true);
     expect(res.status).toBe(429);
     expect(Number(res.headers.get("retry-after"))).toBe(3 * 3600 + RESET_SETTLE_BUFFER_SEC);

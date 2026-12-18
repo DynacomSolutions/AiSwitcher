@@ -164,7 +164,7 @@ describe("a streamed pool request never lands on a dead login", () => {
     deps.usageFor = async () => full();
     deps.poolMembers = async () => ["a", "b"];
     (deps.creds as { loggedOut: (p: string, i: string) => Promise<boolean> }).loggedOut = async () => false;
-    const t = await addPool();
+    const t = await addPool({ reservePercent: 90 });
     const res = await send(t, bigBody());
     expect(res.status).toBe(429);
     expect(seenAuth).toEqual([]);

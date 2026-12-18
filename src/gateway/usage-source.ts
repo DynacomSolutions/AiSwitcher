@@ -223,7 +223,23 @@ export async function fetchGatewayCodexUsage(
     (limit?.limit_reached === undefined || limit.limit_reached === (maxUtilization >= 100));
   const model = additionalCodexWindows(body?.additional_rate_limits, capturedAt, purpose);
   if (purpose === "automatic" && (!weeklyProof || model.incomplete)) return undefined;
-  if (!windows.length && !model.windows.length) return undefined;
+  if (!windows.length && !model.windows.length) {
+    // An upgraded or unlimited Codex account can return `allowed: true, limit_reached: false` with both windows null.
+    // Report a live zero-utilisation reading with no windows so stale cached windows are cleared immediately.
+    if (purpose === "pool" && limit && limit.allowed === true && limit.limit_reached === false && limit.primary_window == null && limit.secondary_window == null) {
+      const planType = (body as { plan_type?: unknown } | null)?.plan_type;
+      const planLabel = typeof planType === "string" ? codexPlanLabel(planType) : undefined;
+      return {
+        status: "live",
+        maxUtilization: 0,
+        windows: [],
+        capturedAt: new Date(capturedAt).toISOString(),
+        codexRateLimitAllowed: true,
+        ...(planLabel ? { planLabel } : {}),
+      };
+    }
+    return undefined;
+  }
   const incomplete = model.incomplete || raw.some((window, index) => window != null &&
     (!(index === 0 ? snapshot?.primary : snapshot?.secondary) || !hasDuration(window)));
   const extraUsage = snapshot && extraUsageFromCredits(snapshot);
@@ -576,8 +592,10 @@ export function createUsageSource(opts: {
     };
     const newerPublication = () => (entries.get(key)?.publishedAt ?? -Infinity) >= started;
     const outdated = (reading: PoolUsage | undefined) => {
+      if (newerPublication()) return true;
+      if (fresh) return false;
       const current = entries.get(key);
-      return newerPublication() || (current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value));
+      return current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value);
     };
     const run = (async () => {
       // A plain read already in flight may answer from before the quota answer: let it land, then read again.
@@ -680,13 +698,14 @@ export function createUsageSource(opts: {
           value = backoff ? staleOf(u) : u;
           if (opts.shared && !backoff) {
             // A last-good read (claude's one-minute file) is older than now: share it with its real age, up to one ttl.
-            const age = Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
-            await guarded((s) => s.save(provider, identity, u!, age), undefined);
+            // A forced fresh read saves with age 0 and force-overwrites so upgraded accounts replace stale windows at once.
+            const age = fresh ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
+            await guarded((s) => s.save(provider, identity, u!, age, undefined, undefined, fresh), undefined);
           }
         } else if (u?.quotaUnknown === true) {
           // The login changed route (Antigravity to Ultra): the old route's windows stand for nothing now. Keep no last-good figure.
           value = u;
-          if (opts.shared) await guarded((s) => s.save(provider, identity, u, 0), undefined);
+          if (opts.shared) await guarded((s) => s.save(provider, identity, u, 0, undefined, undefined, fresh), undefined);
         } else {
           value = await noFigure(prev);
         }
@@ -720,7 +739,8 @@ export function createUsageSource(opts: {
             useGeminiObservation(identity, latest, true, beforeLoad);
           } else if (hasFigure(latest.reading) && latest.ageMs >= 0) {
             const current = entries.get(key);
-            if (!hasFigure(current?.value) || capturedMs(latest.reading) > capturedMs(current?.value)) {
+            const sharedNewer = latest.observedAtMs !== undefined && current?.freshnessAt !== undefined && latest.observedAtMs > current.freshnessAt;
+            if (!hasFigure(current?.value) || capturedMs(latest.reading) > capturedMs(current?.value) || sharedNewer) {
               const readNow = now();
               const sampleAt = sharedSampleTime(latest, readNow);
               const crossedShared = hasCrossedResetBoundary(latest.reading, readNow, sampleAt);
@@ -807,11 +827,20 @@ export function createUsageSource(opts: {
       return running ? running.then(() => refresh(provider, identity, true)) : refresh(provider, identity, true);
     },
     /**
-     * A manual refresh. Many clicks must not become many upstream reads: a read in flight is joined, and a member whose last
-     * upstream read is younger than `minAgeMs` keeps that reading. Answers true when it started a new read.
+     * A manual / force refresh. By default (`minAgeMs = 0`) it ALWAYS bypasses local and shared caches and reads fresh
+     * from upstream, overwriting any stale reading. Callers that explicitly pass a positive `minAgeMs` may throttle repeats.
      */
-    async refreshManual(provider: GatewayProvider, identity: string, minAgeMs = MANUAL_REFRESH_MIN_AGE_MS): Promise<boolean> {
+    async refreshManual(provider: GatewayProvider, identity: string, minAgeMs = 0): Promise<boolean> {
       const key = keyOf(provider, identity);
+      if (minAgeMs <= 0) {
+        const runningPlain = inflight.get(key);
+        if (runningPlain) await runningPlain;
+        const runningFresh = freshInflight.get(key);
+        if (runningFresh) await runningFresh;
+        lastUpstream.delete(key);
+        await refresh(provider, identity, true);
+        return true;
+      }
       const runningFresh = freshInflight.get(key);
       if (runningFresh) {
         await runningFresh;

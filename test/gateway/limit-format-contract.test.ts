@@ -291,6 +291,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
         provider,
         style: spec.style,
         target: { kind: "pool" },
+        reservePercent: 90,
         state: "active",
         createdAt: NOW_ISO,
       });

@@ -637,8 +637,16 @@ export async function fetchCodexLimitsViaStore(identity: Identity, deps: CodexSt
     }
     if (!res.ok) return { ...base, windows: [], status: "unavailable", error: `usage endpoint answered HTTP ${res.status}` };
     const nowMs = deps.now?.() ?? Date.now();
-    const snapshot = snapshotFromWham(await res.json(), nowMs);
-    if (!snapshot) return { ...base, windows: [], status: "unavailable", error: "usage endpoint returned no rate-limit windows" };
+    const body = await res.json() as { plan_type?: unknown; rate_limit?: { allowed?: unknown; limit_reached?: unknown; primary_window?: unknown; secondary_window?: unknown } | null } | null;
+    const snapshot = snapshotFromWham(body, nowMs);
+    if (!snapshot) {
+      const rl = body?.rate_limit;
+      if (rl && rl.allowed === true && rl.limit_reached === false && rl.primary_window == null && rl.secondary_window == null) {
+        const plan = typeof body?.plan_type === "string" ? codexPlanLabel(body.plan_type) : undefined;
+        return { ...base, windows: [], status: "live", capturedAt: new Date(nowMs).toISOString(), ...(plan ? { plan } : {}) };
+      }
+      return { ...base, windows: [], status: "unavailable", error: "usage endpoint returned no rate-limit windows" };
+    }
     const extraUsage = extraUsageFromCredits(snapshot);
     const plan = codexPlanLabel(snapshot.planType);
     return { ...base, windows: buildWindows(snapshot), status: "live", capturedAt: new Date(nowMs).toISOString(), ...(extraUsage ? { extraUsage } : {}), ...(plan ? { plan } : {}) };

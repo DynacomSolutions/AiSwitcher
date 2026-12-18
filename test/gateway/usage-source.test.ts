@@ -2,7 +2,7 @@ import { codexResetRelieved, poolResetReview, poolUtilisation } from "../../src/
 import { afterEach, describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
-import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, withOpencodeUsage, withUsageAuthRefresh, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
+import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, MANUAL_REFRESH_MIN_AGE_MS, withOpencodeUsage, withUsageAuthRefresh, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
 import { MemoryUsageReadings, type UsageReadings } from "../../src/gateway/usage-readings.ts";
 import { fetchGeminiUsage } from "../../src/gateway/gemini-quota.ts";
 import { MemoryResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
@@ -1396,7 +1396,32 @@ describe("lastFailure", () => {
 });
 
 describe("refreshManual", () => {
-  test("parallel manual refreshes join one upstream read, and a young reading is kept", async () => {
+  test("default refreshManual always forces a fresh upstream read (bypasses quiet period and overwrites shared cache)", async () => {
+    let clock = 1_000_000;
+    let calls = 0;
+    let util = 100;
+    const shared = new MemoryUsageReadings(() => clock);
+    const src = createUsageSource({
+      now: () => clock,
+      shared,
+      fetchUsage: async () => {
+        calls++;
+        return { status: "live", maxUtilization: util, capturedAt: new Date(clock).toISOString(), windows: util > 0 ? [{ label: "5h", utilization: util }] : [] };
+      },
+    });
+    expect(await src.refreshManual("codex", "a")).toBe(true);
+    expect(calls).toBe(1);
+    expect((await src.get("codex", "a"))?.maxUtilization).toBe(100);
+    // Even 1 second later (well inside MANUAL_REFRESH_MIN_AGE_MS), a Force Refresh fetches fresh and clears old windows.
+    clock += 1_000;
+    util = 0;
+    expect(await src.refreshManual("codex", "a")).toBe(true);
+    expect(calls).toBe(2);
+    expect(await src.get("codex", "a")).toMatchObject({ maxUtilization: 0, windows: [] });
+    expect((await shared.load("codex", "a"))?.reading).toMatchObject({ maxUtilization: 0, windows: [] });
+  });
+
+  test("parallel manual refreshes with an explicit minAgeMs join one upstream read and respect the quiet period", async () => {
     let clock = 1_000_000;
     let calls = 0;
     let release!: () => void;
@@ -1409,31 +1434,38 @@ describe("refreshManual", () => {
         return live(10);
       },
     });
-    const first = Promise.all([src.refreshManual("codex", "a"), src.refreshManual("codex", "a"), src.refreshManual("codex", "a")]);
+    const first = Promise.all([
+      src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS),
+      src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS),
+      src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS),
+    ]);
     await Promise.resolve();
     release();
     const ran = await first;
     expect(calls).toBe(1);
     expect(ran.filter(Boolean)).toHaveLength(1);
-    // Under 15 seconds later: no new read.
+    // Under 15 seconds later: explicit minAgeMs keeps the young reading.
     clock += 14_000;
-    expect(await src.refreshManual("codex", "a")).toBe(false);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(false);
     expect(calls).toBe(1);
     // Past 15 seconds: a new read.
     clock += 2_000;
-    expect(await src.refreshManual("codex", "a")).toBe(true);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(true);
     expect(calls).toBe(2);
     // Another identity has its own age.
-    expect(await src.refreshManual("codex", "b")).toBe(true);
+    expect(await src.refreshManual("codex", "b", MANUAL_REFRESH_MIN_AGE_MS)).toBe(true);
     expect(calls).toBe(3);
   });
 
-  test("a failed read also starts the quiet period, so a failing login is not hammered", async () => {
+  test("a failed read starts the quiet period only when an explicit minAgeMs is passed", async () => {
     let calls = 0;
     const src = createUsageSource({ fetchUsage: async () => { calls++; throw new Error("boom"); } });
-    expect(await src.refreshManual("codex", "a")).toBe(true);
-    expect(await src.refreshManual("codex", "a")).toBe(false);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(true);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(false);
     expect(calls).toBe(1);
+    // Default force refresh (minAgeMs = 0) always retries immediately.
+    expect(await src.refreshManual("codex", "a")).toBe(true);
+    expect(calls).toBe(2);
   });
 });
 
@@ -1457,26 +1489,35 @@ describe("refreshManual age and sign-in", () => {
     expect(await src.get("codex", "a")).toMatchObject({ maxUtilization: 20 });
   });
 
-  test("a refresh that joins a plain read with a young reading keeps it", async () => {
+  test("a force refresh after a plain read always starts its own fresh upstream read", async () => {
+    let calls = 0;
+    const src = createUsageSource({ fetchUsage: async () => { calls++; return { status: "live", maxUtilization: calls === 1 ? 100 : 20, capturedAt: new Date().toISOString() }; } });
+    void src.get("codex", "a");
+    expect(await src.refreshManual("codex", "a")).toBe(true);
+    expect(calls).toBe(2);
+    expect(await src.get("codex", "a")).toMatchObject({ maxUtilization: 20 });
+  });
+
+  test("a refresh with an explicit minAgeMs that joins a plain read with a young reading keeps it", async () => {
     let calls = 0;
     const src = createUsageSource({ fetchUsage: async () => { calls++; return { status: "live", maxUtilization: 20, capturedAt: new Date().toISOString() }; } });
     void src.get("codex", "a");
-    expect(await src.refreshManual("codex", "a")).toBe(false);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(false);
     expect(calls).toBe(1);
   });
 
-  test("a new sign-in ends the quiet period after a failed read", async () => {
+  test("a new sign-in ends the quiet period after a failed read when minAgeMs is passed", async () => {
     let calls = 0;
     const src = createUsageSource({ fetchUsage: async () => { calls++; throw new Error("login rejected"); } });
-    expect(await src.refreshManual("codex", "a")).toBe(true);
-    expect(await src.refreshManual("codex", "a")).toBe(false);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(true);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(false);
     src.forgetUpstream("codex", "a");
-    expect(await src.refreshManual("codex", "a")).toBe(true);
+    expect(await src.refreshManual("codex", "a", MANUAL_REFRESH_MIN_AGE_MS)).toBe(true);
     expect(calls).toBe(2);
     // Another identity keeps its own quiet period.
-    expect(await src.refreshManual("codex", "b")).toBe(true);
+    expect(await src.refreshManual("codex", "b", MANUAL_REFRESH_MIN_AGE_MS)).toBe(true);
     src.forgetUpstream("codex", "a");
-    expect(await src.refreshManual("codex", "b")).toBe(false);
+    expect(await src.refreshManual("codex", "b", MANUAL_REFRESH_MIN_AGE_MS)).toBe(false);
   });
 });
 
@@ -1634,5 +1675,63 @@ describe("direct Codex auto-reset usage", () => {
     await pending;
     expect(await source.get("codex", identity)).toEqual(recovered);
     expect((await shared.load("codex", identity))?.reading).toEqual(recovered);
+  });
+
+  test("upgraded Codex account dropping its 5-hour window parses cleanly and clears cached 5h windows on force refresh", async () => {
+    const weeklyReset = (now + 7 * 86_400_000) / 1000;
+    const fiveHourReset = (now + 5 * 3_600_000) / 1000;
+    // 1. primary_window: null, secondary_window: weekly -> only weekly window, no 5h window.
+    const weeklySecondaryOnly = (async () => Response.json({
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: null,
+        secondary_window: { used_percent: 12, limit_window_seconds: 604_800, reset_at: weeklyReset },
+      },
+    })) as unknown as typeof fetch;
+    const r1 = await fetchGatewayCodexUsage(credential, weeklySecondaryOnly, () => now, new AbortController().signal, "pool");
+    expect(r1).toMatchObject({
+      status: "live",
+      maxUtilization: 12,
+      windows: [{ label: "week", utilization: 12, resetsAt: new Date(weeklyReset * 1000).toISOString() }],
+    });
+
+    // 2. primary_window: weekly (604800s), secondary_window: null -> weekly window, not 5h.
+    const weeklyPrimaryOnly = (async () => Response.json({
+      rate_limit: {
+        allowed: true,
+        limit_reached: false,
+        primary_window: { used_percent: 25, limit_window_seconds: 604_800, reset_at: weeklyReset },
+        secondary_window: null,
+      },
+    })) as unknown as typeof fetch;
+    const r2 = await fetchGatewayCodexUsage(credential, weeklyPrimaryOnly, () => now, new AbortController().signal, "pool");
+    expect(r2).toMatchObject({
+      status: "live",
+      maxUtilization: 25,
+      windows: [{ label: "week", utilization: 25, resetsAt: new Date(weeklyReset * 1000).toISOString() }],
+    });
+
+    // 3. Both primary_window and secondary_window null with allowed: true, limit_reached: false -> live 0% with empty windows, overwriting stale 5h=100% cache.
+    let upgraded = false;
+    const shared = new MemoryUsageReadings(() => now);
+    const source = createUsageSource({
+      shared,
+      now: () => now,
+      fetchUsage: async () => {
+        const fetcher = (async () => Response.json(upgraded
+          ? { rate_limit: { allowed: true, limit_reached: false, primary_window: null, secondary_window: null } }
+          : { rate_limit: { allowed: false, limit_reached: true, primary_window: { used_percent: 100, limit_window_seconds: 18_000, reset_at: fiveHourReset } } },
+        )) as unknown as typeof fetch;
+        return fetchGatewayCodexUsage(credential, fetcher, () => now, new AbortController().signal, "pool");
+      },
+    });
+    await source.refreshNow("codex", identity);
+    expect(await source.get("codex", identity)).toMatchObject({ status: "rate-limited", maxUtilization: 100 });
+    upgraded = true;
+    // Force refresh even at the exact same timestamp overwrites both local and shared cache.
+    expect(await source.refreshManual("codex", identity)).toBe(true);
+    expect(await source.get("codex", identity)).toMatchObject({ status: "live", maxUtilization: 0, windows: [] });
+    expect((await shared.load("codex", identity))?.reading).toMatchObject({ status: "live", maxUtilization: 0, windows: [] });
   });
 });

@@ -210,3 +210,70 @@ test("GET /api/limits in gateway-only mode never runs local host limits scan", a
     await rm(home, { recursive: true, force: true });
   }
 }, 45_000);
+
+test("GET /api/limits?refresh=1 invalidates the console limits cache so unfiltered GET /api/limits serves fresh rows immediately", async () => {
+  const home = await mkdtemp(join(tmpdir(), "ais-limits-invalidate-"));
+  try {
+    const child = Bun.spawn([process.execPath, "--eval", `
+      const { createApp } = await import(${JSON.stringify(new URL("../../src/server/app.ts", import.meta.url).pathname)});
+      let upgraded = false;
+      let invalidations = 0;
+      const app = createApp({
+        token: "t",
+        port: 47129,
+        startedAt: Date.now(),
+        peerAddress: "127.0.0.1",
+        peerPort: 50000,
+        peerUid: () => process.getuid?.(),
+        env: { AIS_USAGE_COLLECTOR_MODE: "gateway" },
+        invalidateLimits: () => { invalidations++; },
+        gatewayLimits: async () => ({
+          configured: true,
+          rows: [{
+            toolName: "codex",
+            provider: "openai",
+            identity: { name: "c1", label: "c1", configDir: "" },
+            windows: upgraded
+              ? [{ label: "week", category: "week", usedPercent: 10 }]
+              : [{ label: "5h", category: "session", usedPercent: 100 }, { label: "week", category: "week", usedPercent: 10 }],
+            status: upgraded ? "live" : "rate-limited",
+            capturedAt: "2026-11-19T08:00:00.000Z",
+          }],
+        }),
+      });
+      const headers = { Host: "127.0.0.1:47129" };
+      const get = async (path) => {
+        const res = await app.request(path, { headers });
+        return { status: res.status, body: await res.json() };
+      };
+      // 1. Prime the 45s unfiltered limits cache with 5h=100%.
+      const before = await get("/api/limits");
+      // 2. Account is upgraded (5h window removed).
+      upgraded = true;
+      // 3. Force refresh on the Codex tab must clear the unfiltered cache too.
+      const refreshed = await get("/api/limits?refresh=1&tool=codex");
+      // 4. Subsequent unfiltered GET /api/limits must immediately show the upgraded windows (not the 45s stale cache).
+      const after = await get("/api/limits");
+      console.log(JSON.stringify({ before, refreshed, after, invalidations }));
+    `], {
+      env: { ...process.env, HOME: home },
+      stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    expect({ exitCode, stderr: exitCode ? stderr : "" }).toEqual({ exitCode: 0, stderr: "" });
+    const out = JSON.parse(stdout) as {
+      before: { status: number; body: { results: Array<{ windows: Array<{ label: string; usedPercent: number }> }> } };
+      refreshed: { status: number; body: { results: Array<{ windows: Array<{ label: string; usedPercent: number }> }> } };
+      after: { status: number; body: { results: Array<{ windows: Array<{ label: string; usedPercent: number }> }> } };
+      invalidations: number;
+    };
+    expect(out.before.body.results[0]!.windows.map((w) => w.label)).toEqual(["5h", "week"]);
+    expect(out.refreshed.body.results[0]!.windows.map((w) => w.label)).toEqual(["week"]);
+    expect(out.after.body.results[0]!.windows.map((w) => w.label)).toEqual(["week"]);
+    expect(out.invalidations).toBeGreaterThanOrEqual(1);
+  } finally {
+    await rm(home, { recursive: true, force: true });
+  }
+}, 45_000);
