@@ -1592,7 +1592,7 @@ describe("single refresher: dead logins, seeded metrics and the renewal route", 
     await waitFor(async () => (await metricsText(g)).includes('ais_gateway_login_revoked{provider="claude",identity="ka1"} 0'));
   });
 
-  test("a new sign-in ends the quiet period after a failed usage read, so the next manual refresh reads again", async () => {
+  test("GET /limits?fresh=1 always reads upstream fresh without any quiet period", async () => {
     let refresh = "r-one";
     const grant = () => ({ access_token: "a", refresh_token: refresh, expires_at: 4_000_000_000 });
     let reads = 0;
@@ -1610,12 +1610,13 @@ describe("single refresher: dead logins, seeded metrics and the renewal route", 
     await waitFor(async () => (await metricsText(g)).includes('ais_gateway_login_expiry_timestamp_seconds{provider="codex",identity="ka1"}'));
     expect((await refreshOnce()).status).toBe(200);
     const afterFirst = reads;
-    expect((await refreshOnce()).status).toBe(200);
-    expect(reads).toBe(afterFirst); // the quiet period holds
-    refresh = "r-two"; // the owner signed in again
-    await Bun.sleep(150); // several gauge ticks see the new grant
+    // Force refresh bypasses any quiet period and immediately reads upstream again.
     expect((await refreshOnce()).status).toBe(200);
     expect(reads).toBe(afterFirst + 1);
+    refresh = "r-two"; // the owner signed in again
+    await Bun.sleep(150);
+    expect((await refreshOnce()).status).toBe(200);
+    expect(reads).toBe(afterFirst + 2);
   });
 
   test("the last-success gauge is seeded from the shared journal at start", async () => {
@@ -2401,12 +2402,13 @@ describe("automatic Codex reset integration", () => {
     expect(await state.auto.lastMemberClaim("codex", identity)).toMatchObject({ spendPending: true });
   });
 
-  test("a pool that holds other members does not probe, through the real recovery wrapper", async () => {
+  test("a pool that holds other members still asks upstream directly without running another pool's recovery", async () => {
     const state = await setup("other-pool");
     const answer = await state.call();
     expect(answer.status).toBe(429);
     await answer.arrayBuffer();
-    expect(state.counts()).toMatchObject({ posts: 0, inferences: 0, inventories: 0 });
+    // Never refuses solely from cached usage: asks upstream directly, and triggers no credit spend or inventory read.
+    expect(state.counts()).toMatchObject({ posts: 0, inferences: 1, inventories: 0 });
   });
 
   test("a follower on the same replica waits for the first request to renew, then runs without a second probe or spend", async () => {
@@ -2550,7 +2552,7 @@ describe("automatic Codex reset integration", () => {
     }
   });
 
-  test("reset times one second apart share one backoff key", async () => {
+  test("no cross-request backoff blocks subsequent requests after an expired reset credit check", async () => {
     const state = await setup("expired", undefined, { resetStepMs: 1_000 });
     const firstAnswer = await state.call();
     expect(firstAnswer.status).toBe(429);
@@ -2559,8 +2561,8 @@ describe("automatic Codex reset integration", () => {
     const secondAnswer = await state.call();
     expect(secondAnswer.status).toBe(429);
     await secondAnswer.arrayBuffer();
-    // The cached reset time moved by seconds only: the failed probe still holds, so no second provider call runs.
-    expect(state.counts()).toMatchObject({ posts: 0, inferences: 1, inventories: 2 });
+    // No cross-request quota hold: the second request still checks upstream directly (and spends nothing).
+    expect(state.counts()).toMatchObject({ posts: 0, inferences: 2, inventories: 2 });
   });
 
   // The client leaves during one of the cached usage reads of its request, whichever one is the claim pass. The socket close needs

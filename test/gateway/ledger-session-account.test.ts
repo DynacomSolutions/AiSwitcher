@@ -47,6 +47,8 @@ interface Case {
   by?: (member: string) => Response;
   /** The members' usage readings, instead of the default (bob has the most headroom, alice next). */
   usage?: Record<string, number>;
+  /** Optional explicit reservePercent below 100. */
+  reservePercent?: number;
 }
 
 const OPENAI_ANSWER = '{"model":"m-synthetic","usage":{"prompt_tokens":3,"completion_tokens":2}}';
@@ -80,7 +82,7 @@ async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ 
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const t = generateToken();
-  const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "ns", provider: c.provider, style: c.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "ns", provider: c.provider, style: c.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(c.reservePercent !== undefined ? { reservePercent: c.reservePercent } : {}) };
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
   const logs: Array<Record<string, unknown>> = [];
@@ -169,7 +171,7 @@ describe("ledger: the account of a retried or failed-over request", () => {
   });
 
   test("no member could be tried (no headroom for any): the row keeps the session and has no account", async () => {
-    const { rows } = await rowFor({ ...claude, usage: { alice: 100, bob: 100 } });
+    const { rows } = await rowFor({ ...claude, reservePercent: 90, usage: { alice: 100, bob: 100 } });
     expect(rows).toHaveLength(1);
     expect(rows[0]).toMatchObject({ identity: "-", sessionKey: SID, status: "rejected", httpStatus: 429 });
   });

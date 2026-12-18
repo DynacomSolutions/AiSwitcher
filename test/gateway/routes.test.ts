@@ -320,7 +320,7 @@ describe("model lists never hit the reserve", () => {
   });
 
   test("only GET /codex/models is a list: the rest of /codex/* keeps the reserve", async () => {
-    await addApp("cx", "codex", "openai", { target: { kind: "pin", identity: "a" }, reservePercent: 100 });
+    await addApp("cx", "codex", "openai", { target: { kind: "pin", identity: "a" }, reservePercent: 90 });
     usage.a = full;
     reply = () => jsonRes(codexList);
     for (const [method, path] of [["POST", "/backend-api/codex/models"], ["GET", "/backend-api/codex/models/x"], ["POST", "/backend-api/codex/responses"]] as const) {
@@ -362,7 +362,7 @@ describe("model lists never hit the reserve", () => {
   });
 
   test("a chat request of the same pinned app at its reserve still gets the native limit answer", async () => {
-    await addApp("cx", "codex", "openai", { target: { kind: "pin", identity: "a" }, reservePercent: 100 });
+    await addApp("cx", "codex", "openai", { target: { kind: "pin", identity: "a" }, reservePercent: 90 });
     usage.a = full;
     const res = await call("cx", "/v1/responses", { method: "POST", body: "{}" });
     expect(res.status).toBe(429);

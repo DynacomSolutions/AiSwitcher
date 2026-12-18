@@ -543,7 +543,7 @@ describe("failover and refresh", () => {
     expect(r[0]!.attemptKey).not.toBe(r[1]!.attemptKey);
   });
 
-  test("an exhausted member is skipped until its reset, then tried again", async () => {
+  test("an exhausted member fails over within a request and is not held across requests", async () => {
     let clock = NOW.getTime();
     deps.now = () => new Date(clock);
     const gw = createGatewayApp(deps);
@@ -551,20 +551,20 @@ describe("failover and refresh", () => {
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
     usage.a = live(10);
     usage.b = live(20);
+    let aLimited = true;
     const resetAt = Math.floor((clock + 120_000) / 1000);
     handler = (_req, s) =>
-      s.headers.get("authorization") === "Bearer tok-a"
+      aLimited && s.headers.get("authorization") === "Bearer tok-a"
         ? new Response("{}", { status: 429, headers: { "content-type": "application/json", "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(resetAt) } })
         : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
+    // Within one request, a's 429 fails over to b.
     expect((await call("/pool/v1/messages", t, { method: "POST", body: "{}" })).status).toBe(200);
-    expect(seen.length).toBe(2);
+    expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-a", "Bearer tok-b"]);
+    // Once a is upgraded or reset, the next request tries a immediately (no cross-request quota hold).
+    aLimited = false;
     seen.length = 0;
     expect((await call("/pool/v1/messages", t, { method: "POST", body: "{}" })).status).toBe(200);
-    expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-b"]);
-    seen.length = 0;
-    clock += 121_000;
-    expect((await call("/pool/v1/messages", t, { method: "POST", body: "{}" })).status).toBe(200);
-    expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-a");
+    expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-a"]);
   });
 
   const burstSetup = async (members: "pair" | "single") => {
@@ -599,27 +599,28 @@ describe("failover and refresh", () => {
       expect(await res.text()).toBe("ordinary throttle");
     }
   });
-  test("unified rejected 429 still marks the member exhausted until its reset", async () => {
+  test("unified rejected 429 fails over within the request and leaves no cross-request hold", async () => {
     const { clock, call, who } = await burstSetup("pair");
     const resetAt = Math.floor((clock.ms + 600_000) / 1000);
+    let aLimited = true;
     handler = (_req, s) =>
-      s.headers.get("authorization") === "Bearer tok-a"
+      aLimited && s.headers.get("authorization") === "Bearer tok-a"
         ? new Response("{}", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(resetAt) } })
         : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
-    await call();
+    expect((await call()).status).toBe(200);
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
+    // Still limited: next request still tries a and fails over to b.
     seen.length = 0;
-    clock.ms += 300_000;
-    await call();
-    expect(who()).toEqual(["Bearer tok-b"]);
+    expect((await call()).status).toBe(200);
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
+    // As soon as a recovers (even before resetAt), a serves immediately.
+    aLimited = false;
     seen.length = 0;
-    clock.ms += 301_000;
-    await call();
-    expect(who()[0]).toBe("Bearer tok-a");
+    expect((await call()).status).toBe(200);
+    expect(who()).toEqual(["Bearer tok-a"]);
   });
 
-  // Incident 12 Nov 2026: one Fable request on accounts at 100% of their Fable weekly (account weekly ~70%) held those
-  // accounts out of the whole pool until the Fable reset, for every model; the pool then ran dry and answered 429.
-  test("a model-scoped 429 (a Fable-only weekly limit) holds the member for that model only", async () => {
+  test("a model-scoped 429 (a Fable-only weekly limit) fails over within the request and leaves no cross-request hold", async () => {
     const { clock, who } = await burstSetup("pair");
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool2", target: { kind: "pool" } }));
@@ -629,6 +630,7 @@ describe("failover and refresh", () => {
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     let current = "";
+    let aFableLimited = true;
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
     const fableFull = {
       "anthropic-ratelimit-unified-status": "rejected",
@@ -640,26 +642,24 @@ describe("failover and refresh", () => {
       "anthropic-ratelimit-unified-7d_oi-reset": String(resetAt),
     };
     handler = (_req, s) =>
-      s.headers.get("authorization") === "Bearer tok-a" && current === "claude-fable-test"
+      aFableLimited && s.headers.get("authorization") === "Bearer tok-a" && current === "claude-fable-test"
         ? new Response("{}", { status: 429, headers: fableFull })
         : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
     // Fable on a (lowest usage): Fable-full, fails over to b.
     expect((await callModel("claude-fable-test")).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
-    // Opus still goes to a: the Fable limit does not touch it.
+    // Opus still goes to a.
     seen.length = 0;
-    clock.ms += 60_000;
     expect((await callModel("claude-opus-test")).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
-    // Fable skips a straight away while its Fable hold lasts.
+    // Once a recovers for Fable, a serves Fable immediately with no cross-request hold.
+    aFableLimited = false;
     seen.length = 0;
     expect((await callModel("claude-fable-test")).status).toBe(200);
-    expect(who()).toEqual(["Bearer tok-b"]);
+    expect(who()).toEqual(["Bearer tok-a"]);
   });
 
-  // Incident 12 Nov 2026: big Fable requests (over the replay cap) got a Fable-full member's 429 and never held it, so
-  // every big Fable request landed on the same full member again.
-  test("a streamed (over the replay cap) model-scoped 429 still holds the member for that model", async () => {
+  test("a streamed (over the replay cap) model-scoped 429 does not block the member across requests once recovered", async () => {
     const { clock, who } = await burstSetup("pair");
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool3", target: { kind: "pool" } }));
@@ -670,21 +670,23 @@ describe("failover and refresh", () => {
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
     let current = "";
+    let aFableLimited = true;
     handler = (_req, s) =>
-      s.headers.get("authorization") === "Bearer tok-a" && current === "claude-fable-test"
+      aFableLimited && s.headers.get("authorization") === "Bearer tok-a" && current === "claude-fable-test"
         ? new Response("{}", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-reset": String(resetAt), "anthropic-ratelimit-unified-7d-status": "allowed", "anthropic-ratelimit-unified-7d_oi-status": "rejected" } })
         : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
     current = "claude-fable-test";
     expect((await callBody(big("claude-fable-test"))).status).toBe(429); // no replay for a streamed body
     expect(who()).toEqual(["Bearer tok-a"]);
+    // Once recovered, the next request tries a directly and succeeds.
+    aFableLimited = false;
     seen.length = 0;
-    clock.ms += 120_000; // well past any burst hold
     expect((await callBody(big("claude-fable-test"))).status).toBe(200);
-    expect(who()).toEqual(["Bearer tok-b"]); // held for Fable
+    expect(who()).toEqual(["Bearer tok-a"]);
     seen.length = 0;
     current = "claude-opus-test";
     expect((await callBody(JSON.stringify({ model: "claude-opus-test", max_tokens: 1, messages: [] }))).status).toBe(200);
-    expect(who()).toEqual(["Bearer tok-a"]); // other models still use it
+    expect(who()).toEqual(["Bearer tok-a"]);
   });
 
   /** A reading with a Fable weekly window, as the claude adapter gives it. */
@@ -725,10 +727,10 @@ describe("failover and refresh", () => {
     expect(who()).toEqual(["Bearer tok-a"]); // a full Fable week never blocks Opus
   });
 
-  test("a quota 429 reads the member from the source at once; a fresh reading with headroom for the model ends the hold", async () => {
+  test("a quota 429 refreshes usage immediately and leaves no cross-request hold even if usage refresh stays stale", async () => {
     const { clock, who } = await burstSetup("pair");
     const refreshed: string[] = [];
-    let next: PoolUsage = fableReading(10, 15); // below b (20%) for Fable too
+    let next: PoolUsage = fableReading(10, 15);
     deps.refreshUsage = async (_p, id) => {
       refreshed.push(id);
       usage[id] = next;
@@ -749,28 +751,21 @@ describe("failover and refresh", () => {
     expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
     await settle();
     expect(refreshed).toEqual(["a"]); // one fresh read, straight after the 429
-    // The source says a has Fable headroom (say a reset was spent): the hold is gone, a is picked again.
     full = false;
     seen.length = 0;
     expect((await send("claude-fable-5-2")).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
 
-    // A reading that could not be refreshed (stale) does not end the hold: the provider's own reset does.
+    // Even when the background refresh returns a stale reading, the provider's live answer is ground truth.
     full = true;
-    next = fableReading(10, 15, { stale: true });
+    next = fableReading(10, 100, { stale: true });
     seen.length = 0;
     await send("claude-fable-5-2");
     await settle();
     full = false;
     seen.length = 0;
-    clock.ms += 86_400_000;
-    usage.b = { ...live(20), stale: true }; // neither has a figure the pick ranks on: without the hold, a would go first
-    await send("claude-fable-5-2");
-    expect(who()).toEqual(["Bearer tok-b"]);
-    seen.length = 0;
-    clock.ms = resetAt * 1000 + 1;
-    usage.a = fableReading(10, 15); // a figure again, so only the hold could keep a out
-    await send("claude-fable-5-2");
+    usage.b = { ...live(20), stale: true };
+    expect((await send("claude-fable-5-2")).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
   });
 
@@ -788,10 +783,10 @@ describe("failover and refresh", () => {
     expect(who()).toEqual(["Bearer tok-a"]);
     expect(refreshes).toBe(0);
   });
-  test("a proven-exhaustion hold is probed upstream at a bounded interval; a 200 ends it", async () => {
+  test("an account upgraded or reset out of band serves immediately without waiting for a probe interval", async () => {
     const { clock, who } = await burstSetup("pair");
     deps.refreshUsage = async (_p, id) => {
-      usage[id] = { ...live(100), stale: true }; // the usage API answers 429: the last figure, marked stale
+      usage[id] = { ...live(100), stale: true }; // usage API still reports stale 100%
     };
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "poolp", target: { kind: "pool" } }));
@@ -808,21 +803,17 @@ describe("failover and refresh", () => {
     expect((await send()).status).toBe(429);
     expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
     await settle();
-    // The reset is spent out of band; nothing the gateway reads says so.
+    // Account upgraded/reset out of band: the very next request succeeds immediately without waiting 5 minutes.
     reset = true;
     seen.length = 0;
-    clock.ms += 60_000;
-    expect((await send()).status).toBe(429); // within the probe interval: no upstream call
-    expect(who()).toEqual([]);
-    clock.ms += 5 * 60_000;
-    expect((await send()).status).toBe(200); // one request probes a held member; Anthropic's 200 ends the hold
+    expect((await send()).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
     seen.length = 0;
     expect((await send()).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
   });
 
-  test("a probe that is refused again keeps the hold and waits another interval", async () => {
+  test("when every member refuses quota, subsequent requests ask upstream directly instead of holding for 5 minutes", async () => {
     const { clock, who } = await burstSetup("pair");
     deps.refreshUsage = async (_p, id) => {
       usage[id] = { ...live(100), stale: true };
@@ -835,24 +826,15 @@ describe("failover and refresh", () => {
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
     handler = () => new Response("{}", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-reset": String(resetAt) } });
-    await send();
+    expect((await send()).status).toBe(429);
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
     await settle();
-    clock.ms += 6 * 60_000;
     seen.length = 0;
     expect((await send()).status).toBe(429);
-    expect(who()).toEqual(["Bearer tok-a"]); // one probe, refused: the client gets Anthropic's own 429, no failover to b (held)
-    seen.length = 0;
-    expect((await send()).status).toBe(429);
-    expect(who()).toEqual(["Bearer tok-b"]); // b's probe is due too; a's is not
-    seen.length = 0;
-    for (let i = 0; i < 5; i++) await send();
-    expect(who()).toEqual([]); // both probed: nothing goes upstream until the next interval
-    clock.ms += 5 * 60_000;
-    await send();
-    expect(who().length).toBe(1);
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
   });
 
-  test("a model-scoped hold is probed too, and a 200 for that model ends it", async () => {
+  test("a model-scoped 429 does not hold the member across requests after recovery", async () => {
     const { clock, who } = await burstSetup("single");
     deps.poolMembers = async () => ["a"];
     deps.refreshUsage = async (_p, id) => {
@@ -871,10 +853,6 @@ describe("failover and refresh", () => {
     await settle();
     reset = true;
     seen.length = 0;
-    clock.ms += 60_000;
-    expect((await send("claude-fable-5-2")).status).toBe(429);
-    expect(who()).toEqual([]);
-    clock.ms += 5 * 60_000;
     expect((await send("claude-fable-5-2")).status).toBe(200);
     expect((await send("claude-fable-5-2")).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a", "Bearer tok-a"]);
@@ -897,7 +875,7 @@ describe("failover and refresh", () => {
     expect(isModelScopedRejection(h({ "anthropic-ratelimit-unified-overage-status": "rejected", "anthropic-ratelimit-unified-status": "rejected" }))).toBe(false);
   });
 
-  test("Codex usage_limit_reached 429 without headers counts as exhausted for five minutes", async () => {
+  test("Codex usage_limit_reached 429 fails over within the request and does not hold the member across requests", async () => {
     const clock = { ms: NOW.getTime() };
     deps.now = () => new Date(clock.ms);
     const gw = createGatewayApp(deps);
@@ -905,12 +883,16 @@ describe("failover and refresh", () => {
     const call = async () => { const r = await gw.request("http://gw.test/cx/v1/responses", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } }); return new Response(await r.arrayBuffer(), { status: r.status }); };
     usage.a = live(10);
     usage.b = live(20);
-    handler = (_req, s) => (s.headers.get("authorization") === "Bearer tok-a" ? new Response('{"error":{"type":"usage_limit_reached"}}', { status: 429 }) : new Response("{}", { headers: { "content-type": "application/json" } }));
-    await call();
+    let aLimited = true;
+    handler = (_req, s) => (aLimited && s.headers.get("authorization") === "Bearer tok-a" ? new Response('{"error":{"type":"usage_limit_reached"}}', { status: 429 }) : new Response("{}", { headers: { "content-type": "application/json" } }));
+    // Request 1: a fails with usage_limit_reached, fails over to b within the same request.
+    expect((await call()).status).toBe(200);
+    expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-a", "Bearer tok-b"]);
+    // Account a is upgraded (5h limit removed): Request 2 tries a immediately and succeeds.
+    aLimited = false;
     seen.length = 0;
-    clock.ms += 4 * 60_000;
-    await call();
-    expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-b"]);
+    expect((await call()).status).toBe(200);
+    expect(seen.map((x) => x.headers.get("authorization"))).toEqual(["Bearer tok-a"]);
   });
 
   test("every member burst-held: the gateway waits for the first hold and serves 200, no 429 reaches the client", async () => {
@@ -1794,8 +1776,8 @@ describe("native limit answers", () => {
     expect(seen.length).toBe(0);
   });
 
-  test("codex apps answer with usage_limit_reached and resets_at", async () => {
-    const t = await addApp(baseApp({ name: "cx", provider: "codex", style: "openai", target: { kind: "pool" }, reservePercent: 100 }));
+  test("codex apps answer with usage_limit_reached and resets_at when over an explicit reserve", async () => {
+    const t = await addApp(baseApp({ name: "cx", provider: "codex", style: "openai", target: { kind: "pool" }, reservePercent: 90 }));
     const full = (reset: string): PoolUsage => ({ status: "rate-limited", maxUtilization: 100, capturedAt: NOW.toISOString(), windows: [{ label: "session", utilization: 100, resetsAt: reset }] });
     usage.a = full("2026-11-02T14:00:00.000Z");
     usage.b = full("2026-11-02T12:30:00.000Z");
@@ -1803,6 +1785,48 @@ describe("native limit answers", () => {
     expect(res.status).toBe(429);
     expect(await res.json()).toEqual({ error: { type: "usage_limit_reached", message: "You've hit your 5-hour limit (AIS gateway: all pool members are at their limit; resets 19:31 ICT Mon 2 Nov, 12:31 GMT Mon 2 Nov). Resets at 2026-11-02T12:31:00.000Z.", resets_at: 1793622600 + RESET_SETTLE_BUFFER_SEC, resets_in_seconds: 9000 + RESET_SETTLE_BUFFER_SEC } });
     expect(res.headers.get("x-codex-primary-reset-at")).toBe(String(1793622600 + RESET_SETTLE_BUFFER_SEC));
+  });
+
+  test("upgraded Codex account with cached 100% usage at default reservePercent=100 is never refused from cache", async () => {
+    const t = await addApp(baseApp({ name: "cx-up", provider: "codex", style: "openai", target: { kind: "pin", identity: "id1" }, reservePercent: 100 }));
+    usage.id1 = { status: "rate-limited", maxUtilization: 100, capturedAt: new Date(NOW.getTime() - 30_000).toISOString(), windows: [{ label: "session", utilization: 100, resetsAt: "2026-11-02T12:30:00.000Z" }] };
+    handler = () => new Response('{"id":"resp_ok"}', { status: 200, headers: { "content-type": "application/json" } });
+    const res = await call("/cx-up/v1/responses", t, { method: "POST", body: "{}" });
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
+  });
+
+  test("explicit reservePercent < 100 refreshes live before refusing and never refuses on a stale or failed refresh", async () => {
+    const t = await addApp(baseApp({ name: "cx-res", provider: "codex", style: "openai", target: { kind: "pin", identity: "id1" }, reservePercent: 80 }));
+    let refreshedTo: PoolUsage | "throw" = { status: "live", maxUtilization: 20, capturedAt: NOW.toISOString(), windows: [{ label: "week", utilization: 20 }] };
+    let refreshes = 0;
+    deps.refreshUsage = async (_p, id) => {
+      refreshes++;
+      if (refreshedTo === "throw") throw new Error("usage api down");
+      usage[id] = refreshedTo;
+    };
+    handler = () => new Response('{"id":"resp_ok"}', { status: 200, headers: { "content-type": "application/json" } });
+
+    // Cached 95% (30s old) -> live refresh shows 20% -> allowed!
+    usage.id1 = { status: "live", maxUtilization: 95, capturedAt: new Date(NOW.getTime() - 30_000).toISOString(), windows: [{ label: "week", utilization: 95 }] };
+    expect((await call("/cx-res/v1/responses", t, { method: "POST", body: "{}" })).status).toBe(200);
+    expect(refreshes).toBe(1);
+    expect(seen).toHaveLength(1);
+
+    // Cached 95% (30s old) -> live refresh confirms 95% -> refused against explicit reservePercent=80!
+    seen.length = 0;
+    usage.id1 = { status: "live", maxUtilization: 95, capturedAt: new Date(NOW.getTime() - 30_000).toISOString(), windows: [{ label: "week", utilization: 95, resetsAt: "2026-11-02T12:30:00.000Z" }] };
+    refreshedTo = { status: "live", maxUtilization: 95, capturedAt: NOW.toISOString(), windows: [{ label: "week", utilization: 95, resetsAt: "2026-11-02T12:30:00.000Z" }] };
+    expect((await call("/cx-res/v1/responses", t, { method: "POST", body: "{}" })).status).toBe(429);
+    expect(refreshes).toBe(2);
+    expect(seen).toHaveLength(0);
+
+    // Cached 95% (30s old) -> live refresh throws -> never refuses on stale/failed read, asks upstream!
+    usage.id1 = { status: "live", maxUtilization: 95, capturedAt: new Date(NOW.getTime() - 30_000).toISOString(), windows: [{ label: "week", utilization: 95 }] };
+    refreshedTo = "throw";
+    expect((await call("/cx-res/v1/responses", t, { method: "POST", body: "{}" })).status).toBe(200);
+    expect(refreshes).toBe(3);
+    expect(seen).toHaveLength(1);
   });
 
   test("Codex uses the official per-member resets_at body to choose the earliest pool reset", async () => {
@@ -1902,7 +1926,7 @@ describe("native limit answers", () => {
     expect(message).toContain("You've hit your weekly limit");
     expect(message).toContain("Resets at 2026-11-05T09:01:00.000Z.");
     expect(res.headers.get("retry-after")).toBe(String((Date.parse("2026-11-05T09:00:00.000Z") - NOW.getTime()) / 1000 + RESET_SETTLE_BUFFER_SEC));
-    expect(seen).toHaveLength(1);
+    expect(seen).toHaveLength(2);
   });
   test("a pool with another member free keeps the served member's short hold, not another member's full window", async () => {
     const t = await addApp(baseApp({ name: "k", provider: "kimi", style: "openai", target: { kind: "pool" } }));
@@ -2142,7 +2166,7 @@ describe("automatic Codex pool reset proxy", () => {
     });
   }
 
-  test("off preserves the ordinary full-pool answer and skips the cached probe", async () => {
+  test("off skips automatic recovery and still tries upstream directly instead of refusing from cached 100%", async () => {
     let recoveries = 0;
     const request = await start(async () => { recoveries++; return undefined; }, false);
     usage.a = fullWeek();
@@ -2151,7 +2175,8 @@ describe("automatic Codex pool reset proxy", () => {
     const cached = await request();
     expect(cached.headers.get("x-ais-gateway-upstream")).toBeNull();
     await cached.arrayBuffer();
-    expect(seen).toHaveLength(0);
+    expect(seen).toHaveLength(2);
+    seen.length = 0;
     usage.a = live(10);
     usage.b = live(20);
     const provider = await request();
@@ -2184,7 +2209,7 @@ describe("automatic Codex pool reset proxy", () => {
     expect(new TextDecoder().decode(seen[1].body)).toBe(body);
   });
 
-  test("off keeps the ordinary full-pool answer for a cached reading of any age", async () => {
+  test("off asks upstream directly for a cached reading of any age without triggering recovery", async () => {
     let recoveries = 0;
     const request = await start(async () => { recoveries++; return "b"; }, false);
     usage.a = aged(fullWeek(), 600_000);
@@ -2194,7 +2219,7 @@ describe("automatic Codex pool reset proxy", () => {
     expect(response.status).toBe(429);
     expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
     await response.arrayBuffer();
-    expect(seen).toHaveLength(0);
+    expect(seen).toHaveLength(2);
     expect(recoveries).toBe(0);
   });
 
@@ -2210,7 +2235,7 @@ describe("automatic Codex pool reset proxy", () => {
     expect(seen).toHaveLength(1);
   });
 
-  describe("backoff after a failed cached full-pool recovery", () => {
+  describe("in-flight deduplication and no cross-request backoff after full-pool recovery", () => {
     const setup = async (recover: NonNullable<GatewayDeps["autoReset"]>["recover"]) => {
       const request = await start(recover);
       usage.a = aged(fullWeek(), 600_000);
@@ -2219,7 +2244,7 @@ describe("automatic Codex pool reset proxy", () => {
       return request;
     };
 
-    test("a second request inside the interval makes no provider call and no recovery", async () => {
+    test("a subsequent request after a failed recovery asks upstream directly instead of holding across requests", async () => {
       let recoveries = 0;
       const request = await setup(async () => { recoveries++; return undefined; });
       const probe = await request();
@@ -2227,71 +2252,40 @@ describe("automatic Codex pool reset proxy", () => {
       await probe.arrayBuffer();
       expect(seen).toHaveLength(1);
       expect(recoveries).toBe(1);
-      for (let i = 0; i < 4; i++) {
-        const next = await request();
-        expect(next.status).toBe(429);
-        expect(next.headers.get("x-ais-gateway-upstream")).toBeNull();
-        await next.arrayBuffer();
-      }
-      expect(seen).toHaveLength(1);
+      // Account upgraded/reset out of band: next request immediately succeeds without waiting 5 minutes.
+      handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+      const next = await request();
+      expect(next.status).toBe(200);
+      expect(await next.text()).toBe(accepted);
+      expect(seen).toHaveLength(2);
       expect(recoveries).toBe(1);
     });
 
-    test("one probe is allowed again after the interval", async () => {
-      let recoveries = 0;
-      let clock = NOW.getTime();
-      deps.now = () => new Date(clock);
-      const request = await setup(async () => { recoveries++; return undefined; });
-      await (await request()).arrayBuffer();
-      clock += 4 * 60_000;
-      await (await request()).arrayBuffer();
-      expect(seen).toHaveLength(1);
-      clock += 61_000;
-      await (await request()).arrayBuffer();
-      expect(seen).toHaveLength(2);
-      expect(recoveries).toBe(2);
-      await (await request()).arrayBuffer();
-      expect(seen).toHaveLength(2);
-      expect(recoveries).toBe(2);
-    });
-
-    const resetAt = (reading: PoolUsage, iso: string): PoolUsage => ({ ...reading, windows: [{ label: "week", utilization: 100, resetsAt: iso }] });
-
-    test("a changed reset time allows one probe again before the interval ends", async () => {
+    test("a probe timeout, 5xx, 400, or client abort leaves no cross-request wait behind", async () => {
       let recoveries = 0;
       const request = await setup(async () => { recoveries++; return undefined; });
-      await (await request()).arrayBuffer();
+      handler = () => new Response("{}", { status: 503 });
       await (await request()).arrayBuffer();
       expect(seen).toHaveLength(1);
-      usage.a = resetAt(aged(fullWeek(), 300_000), "2026-11-07T10:00:00.000Z");
-      usage.b = resetAt(aged(fullWeek(), 300_000), "2026-11-07T10:00:00.000Z");
-      await (await request()).arrayBuffer();
+      handler = () => new Response("{}", { status: 400 });
+      const bad = await request();
+      expect(bad.status).toBe(400);
+      await bad.arrayBuffer();
       expect(seen).toHaveLength(2);
-      expect(recoveries).toBe(2);
+      handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+      expect((await request()).status).toBe(200);
+      expect(seen).toHaveLength(3);
+      expect(recoveries).toBe(0);
     });
 
-    test("a younger reading with the same reset time does not probe again", async () => {
-      let recoveries = 0;
-      const request = await setup(async () => { recoveries++; return undefined; });
-      await (await request()).arrayBuffer();
-      for (const age of [300_000, 45_000, 1_000]) {
-        usage.a = aged(fullWeek(), age);
-        usage.b = aged(fullWeek(), age);
-        const next = await request();
-        expect(next.status).toBe(429);
-        await next.arrayBuffer();
-      }
-      expect(seen).toHaveLength(1);
-      expect(recoveries).toBe(1);
-    });
-
-    test("a probe that times out starts the wait", async () => {
+    test("a probe timeout does not leave a flight or wait stuck for subsequent requests", async () => {
       let recoveries = 0;
       const request = await setup(async () => { recoveries++; return undefined; });
       const original = globalThis.setTimeout;
       const timer = spyOn(globalThis, "setTimeout").mockImplementation(((...[fn, delay, ...args]: Parameters<typeof original>) =>
         original(fn, delay === 5_000 ? 20 : delay, ...args)) as typeof setTimeout);
       try {
+        const realFetch = deps.fetch;
         deps.fetch = ((_input: unknown, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
           seen.push({} as Seen);
           init?.signal?.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
@@ -2301,41 +2295,17 @@ describe("automatic Codex pool reset proxy", () => {
         await first.arrayBuffer();
         expect(seen).toHaveLength(1);
         expect(recoveries).toBe(0);
+        deps.fetch = realFetch;
+        handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
         const next = await request();
-        await next.arrayBuffer();
-        expect(seen).toHaveLength(1);
+        expect(next.status).toBe(200);
+        expect(seen).toHaveLength(2);
       } finally {
         timer.mockRestore();
       }
     });
 
-    test("a 5xx probe answer starts the wait", async () => {
-      let recoveries = 0;
-      const request = await setup(async () => { recoveries++; return undefined; });
-      handler = () => new Response("{}", { status: 503 });
-      await (await request()).arrayBuffer();
-      expect(seen).toHaveLength(1);
-      await (await request()).arrayBuffer();
-      await (await request()).arrayBuffer();
-      expect(seen).toHaveLength(1);
-      expect(recoveries).toBe(0);
-    });
-
-    test("a non-quota 400 probe answer starts the wait", async () => {
-      let recoveries = 0;
-      const request = await setup(async () => { recoveries++; return undefined; });
-      handler = () => new Response("{}", { status: 400 });
-      const first = await request();
-      expect(first.status).toBe(400);
-      await first.arrayBuffer();
-      expect(seen).toHaveLength(1);
-      await (await request()).arrayBuffer();
-      await (await request()).arrayBuffer();
-      expect(seen).toHaveLength(1);
-      expect(recoveries).toBe(0);
-    });
-
-    test("a client that leaves during the recovery still starts the wait", async () => {
+    test("a client that leaves during recovery leaves no cross-request wait behind", async () => {
       const started = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       const controller = new AbortController();
@@ -2346,9 +2316,10 @@ describe("automatic Codex pool reset proxy", () => {
       release.resolve();
       await pending;
       await Bun.sleep(20);
+      handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
       const next = await request();
-      await next.arrayBuffer();
-      expect(seen).toHaveLength(1);
+      expect(next.status).toBe(200);
+      expect(seen).toHaveLength(2);
     });
 
     test("a restored pool leaves no wait", async () => {
@@ -2518,54 +2489,48 @@ describe("automatic Codex pool reset proxy", () => {
       expect(recoveries).toBe(2);
     });
 
-    describe("a replay that is a quota refusal holds the member and keeps the wait", () => {
+    describe("a replay that is a quota refusal returns 429 without creating a cross-request hold", () => {
       const refusals: Array<[string, () => Response]> = [
         ["a 429", () => refusal()],
         ["a usage-limit error event", () => new Response('event: error\ndata: {"type":"error","error":{"type":"usage_limit_reached","message":"Weekly limit"}}\n\n', { headers: { "content-type": "text/event-stream" } })],
       ];
 
-      test.each(refusals)("%s: a later request makes no recovery and no provider call", async (_name, replay) => {
+      test.each(refusals)("%s: a later request asks upstream directly once recovered", async (_name, replay) => {
         let recoveries = 0;
         const request = await setup(async () => { recoveries++; return "b"; });
         handler = () => seen.length === 1 ? refusal() : replay();
         const leader = await request();
+        expect(leader.status).toBe(429);
         await leader.arrayBuffer();
         expect(recoveries).toBe(1);
         expect(seen).toHaveLength(2);
-        for (let i = 0; i < 3; i++) {
-          const next = await request();
-          expect(next.status).toBe(429);
-          await next.arrayBuffer();
-        }
-        expect(recoveries).toBe(1);
-        expect(seen).toHaveLength(2);
+        // Once upstream stops refusing, the next request succeeds immediately without waiting.
+        handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
+        const next = await request();
+        expect(next.status).toBe(200);
+        expect(seen).toHaveLength(3);
       });
     });
 
-    // The proven Codex 429 on the replay holds the member until the reset in its body, not for the short retry-after.
-    test("a proven Codex 429 on the replay holds the member until the body reset time", async () => {
+    test("a proven Codex 429 on the replay does not block subsequent requests once the account recovers", async () => {
       let clock = NOW.getTime();
       deps.now = () => new Date(clock);
       let recoveries = 0;
       const request = await setup(async () => { recoveries++; return "b"; });
       const resetsAt = Math.floor(NOW.getTime() / 1000) + 2 * 3600;
       const replay = () => new Response(`{"error":{"type":"usage_limit_reached","message":"Weekly limit","resets_at":${resetsAt}}}`, { status: 429, headers: { "retry-after": "30" } });
-      // The first member holds for 2 h on its own retry-after, so only the restored member's hold is under test.
       handler = () => seen.length === 1 ? refusal(first429, "7200") : replay();
       await (await request()).arrayBuffer();
       expect(recoveries).toBe(1);
       expect(seen).toHaveLength(2);
-      // Past the 30 s retry-after and the 60 s short hold, inside the 5 min wait and the source read interval, before the body reset time.
-      // The new readings show room, so the wait ends. Only the hold keeps the members out.
-      clock += 2 * 60_000;
+      // Account upgraded/reset before the old resets_at: next request succeeds immediately.
       usage.a = live(10);
       usage.b = live(10);
       handler = () => new Response(accepted, { headers: { "content-type": "text/event-stream" } });
       const later = await request();
-      await later.arrayBuffer();
-      // Both members stay held until the real reset: no provider call and no second renewal.
-      expect(later.status).toBe(429);
-      expect(seen).toHaveLength(2);
+      expect(later.status).toBe(200);
+      expect(await later.text()).toBe(accepted);
+      expect(seen).toHaveLength(3);
       expect(recoveries).toBe(1);
     });
 
@@ -2631,7 +2596,7 @@ describe("automatic Codex pool reset proxy", () => {
     });
   });
 
-  test("a pool that is off does not probe while another pool of the provider is on", async () => {
+  test("a pool that is off asks upstream directly without running another pool's recovery", async () => {
     let recoveries = 0;
     const token = await addCodex();
     deps.autoReset = {
@@ -2647,7 +2612,7 @@ describe("automatic Codex pool reset proxy", () => {
     expect(response.status).toBe(429);
     expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
     await response.arrayBuffer();
-    expect(seen).toHaveLength(0);
+    expect(seen).toHaveLength(2);
     expect(recoveries).toBe(0);
   });
 
@@ -3397,7 +3362,7 @@ describe("automatic Claude pool reset proxy", () => {
     expect(seen.length).toBeGreaterThan(2);
   });
 
-  test("a proven quota 429 on the replay holds the member and keeps the wait", async () => {
+  test("a proven quota 429 on the replay does not block subsequent requests once recovered", async () => {
     const token = await addClaudePool();
     let recoveries = 0;
     deps.autoResets = { claude: recovery({ enabled: async () => true, recover: async () => { recoveries++; return "b"; } }) };
@@ -3410,9 +3375,11 @@ describe("automatic Claude pool reset proxy", () => {
     await (await call()).arrayBuffer();
     expect(recoveries).toBe(1);
     expect(seen).toHaveLength(2);
-    for (let i = 0; i < 3; i++) await (await call()).arrayBuffer();
-    expect(recoveries).toBe(1);
-    expect(seen).toHaveLength(2);
+    // Once upstream stops refusing, the next request succeeds immediately.
+    handler = () => new Response(anthropicJson, { headers: { "content-type": "application/json" } });
+    const ok = await call();
+    expect(ok.status).toBe(200);
+    expect(seen).toHaveLength(3);
   });
 });
 

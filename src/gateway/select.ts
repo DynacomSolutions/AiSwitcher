@@ -164,9 +164,11 @@ export async function pickIdentity(
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
   const nowMs = deps.now ? deps.now().getTime() : Date.now();
   if (app.target.kind === "pin") {
-    const pinned = usageForModel(await usageOf(deps, app, app.target.identity), model);
-    const util = reserveUtilisationOf(pinned, nowMs);
-    if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned, nowMs, app.target.identity)) return { reject: "reserve" };
+    if (!allowFull || reserve < 100) {
+      const pinned = usageForModel(await usageOf(deps, app, app.target.identity), model);
+      const util = reserveUtilisationOf(pinned, nowMs);
+      if (util !== undefined && util >= reserve && !creditsCoverFullWindow(app, pinned, nowMs, app.target.identity)) return { reject: "reserve" };
+    }
     return { identity: app.target.identity };
   }
   const configured = await allowedMembers(app, deps);

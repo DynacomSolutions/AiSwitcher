@@ -279,7 +279,7 @@ describe("grok through the gateway", () => {
     expect((await chat()).status).toBe(200);
   });
 
-  test("a 429 on chat/completions holds the member, and the next member serves", async () => {
+  test("a 429 on chat/completions fails over to the next member without holding across requests", async () => {
     await addApp(app("grok"));
     gateway = createGatewayApp(deps);
     reply = (c) => (memberOf(c) === "a" ? json({ error: { type: "insufficient_quota", message: "The quota of this member is used (SYNTHETIC_FIXTURE)." } }, 429) : chatSse());
@@ -295,10 +295,10 @@ describe("grok through the gateway", () => {
     expect(r[0]!.attemptKey).toBeTruthy();
     expect(r[1]!.attemptKey).toBeTruthy();
     expect(r[0]!.attemptKey).not.toBe(r[1]!.attemptKey);
-    // The held member is left out of the next request.
+    // No cross-request quota hold: once member a recovers, the next request uses it immediately.
     calls.length = 0;
     reply = chatSse;
     expect((await chat()).status).toBe(200);
-    expect(calls.map((c) => memberOf(c))).toEqual(["b"]);
+    expect(calls.map((c) => memberOf(c))).toEqual(["a"]);
   });
 });

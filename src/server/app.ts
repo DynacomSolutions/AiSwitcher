@@ -832,7 +832,13 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (!raw && !filters.tool && !filters.identity && !freshCodexIdentity && (portable || maxAge === 45)) {
       return c.json(await events.read("limits", portable ? Math.min(45, Math.max(5, maxAge)) * 1000 : undefined));
     }
-    return c.json(await loadLimitsPayload(deps, filters, maxAge, undefined, freshCodexIdentity, refresh, raw));
+    if (refresh || freshCodexIdentity) (deps.invalidateLimits ?? invalidateLimitsCache)();
+    const payload = await loadLimitsPayload(deps, filters, maxAge, undefined, freshCodexIdentity, refresh, raw);
+    if (refresh || freshCodexIdentity) {
+      (deps.invalidateLimits ?? invalidateLimitsCache)();
+      events.invalidate("limits", "pools-usage");
+    }
+    return c.json(payload);
   });
   app.get("/api/usage", async (c) => {
     const filters = {
