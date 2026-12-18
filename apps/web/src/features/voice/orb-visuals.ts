@@ -120,16 +120,16 @@ export function computeSpeakingVisualiserBars(opts: {
   return bars;
 }
 
-export function orbStateCue(state: VoiceState): string {
+export function orbStateCue(state: VoiceState, elapsedText?: string): string {
   switch (state) {
     case "speaking":
       return "Speaking";
     case "thinking":
       return "Thinking";
     case "connecting":
-      return "Connecting";
+      return elapsedText ? `Connecting · ${elapsedText}` : "Connecting";
     case "reconnecting":
-      return "Reconnecting…";
+      return elapsedText ? `Reconnecting… · ${elapsedText}` : "Reconnecting…";
     case "listening":
       return "Listening";
     case "error":

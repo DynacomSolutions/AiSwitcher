@@ -31,6 +31,12 @@ export interface VoiceAuraAgent {
   isFocused?: boolean;
   /** Optional explicit live audio level in [0, 1] (combined with live output analyser RMS). */
   audioLevel?: number;
+  /** Optional live progress text while connecting/reconnecting (e.g. PersonaPlex 0x03 status). */
+  connectStatus?: string;
+  /** Optional formatted elapsed time while connecting/reconnecting (e.g. "42s", "1m 15s"). */
+  connectElapsedText?: string;
+  /** Optional formatted ETA while connecting/reconnecting (e.g. "~2m remaining"). */
+  connectEtaText?: string | null;
 }
 
 export interface VoiceAuraCanvasProps {
@@ -1002,9 +1008,13 @@ export function VoiceAuraCanvas({
           {activeAgents.map((agent) => {
             const isSpeaking = agent.state === "speaking";
             const isThinking = agent.state === "thinking";
+            const isConnecting = agent.state === "connecting" || agent.state === "reconnecting";
             const isActiveHighlight = isSpeaking || isThinking;
             const isPopoverOpen = openPopoverAgentId === agent.id;
-            const cue = orbStateCue(agent.state);
+            const cue = orbStateCue(agent.state, isConnecting ? agent.connectElapsedText : undefined);
+            const connectDetail = isConnecting
+              ? [agent.connectStatus, agent.connectEtaText].filter(Boolean).join(" · ")
+              : "";
 
             return (
               <div
@@ -1126,6 +1136,14 @@ export function VoiceAuraCanvas({
                       {cue}
                     </span>
                   </div>
+                  {connectDetail ? (
+                    <div
+                      data-slot="voice-orb-connect-status"
+                      className="mt-1 max-w-[min(260px,78vw)] min-w-0 rounded-xl border border-white/12 bg-zinc-950/82 px-2.5 py-1 text-center text-[11px] leading-snug break-words text-zinc-200 shadow-lg backdrop-blur-md"
+                    >
+                      {connectDetail}
+                    </div>
+                  ) : null}
                 </div>
 
                 {/* Compact anchored popover to remove this agent from the call */}

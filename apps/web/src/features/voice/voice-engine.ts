@@ -46,6 +46,7 @@ import {
   buildClaudeAgentHello,
   buildCodexSessionUpdate,
   buildGrokSessionUpdate,
+  buildPersonaPlexTextPrompt,
   buildRoomCheckpointBlock,
   CALM_SERVER_VAD,
   computeReconnectDelayMs,
@@ -70,6 +71,7 @@ import {
   MUTED_SPEECH_RMS_THRESHOLD,
   MUTED_SPEECH_SUSTAIN_MS,
   normalizeVoiceForProvider,
+  parsePersonaPlexStatusFrame,
   ROUND_TABLE_COOLDOWN_MS,
   routeAddressees,
   THINKING_WATCHDOG_MS,
@@ -77,6 +79,7 @@ import {
   USER_TURN_DISPATCH_DELAY_MS,
   VOICE_ROOM_TOOLS,
   type AddresseeRouteResult,
+  type AgentConnectionSnapshot,
   type AgentToolboxId,
   type CanonicalRoomTurn,
   type MicMode,
@@ -286,6 +289,12 @@ interface AgentSession {
   agent: VoiceAgentSlot;
   state: VoiceState;
   error: string | null;
+  connectStartedAt: number | null;
+  connectStatus: string | null;
+  connectPhase: string | null;
+  connectQueuePosition: number | null;
+  connectEtaSeconds: number | null;
+  lastEmittedConnectToolStatus: string | null;
   closed: boolean;
   connectGen: number;
   ws: WebSocket | null;
@@ -982,11 +991,17 @@ export class VoiceRoomEngine {
   getSnapshot(): VoiceRoomSnapshot {
     const agents: VoiceRoomSnapshot["agents"] = {};
     for (const [id, session] of this.sessions) {
-      agents[id] = {
+      const entry: AgentConnectionSnapshot = {
         agentId: id,
         state: session.state,
         error: session.error,
       };
+      if (session.connectStartedAt !== null) entry.connectStartedAt = session.connectStartedAt;
+      if (session.connectStatus !== null) entry.connectStatus = session.connectStatus;
+      if (session.connectPhase !== null) entry.connectPhase = session.connectPhase;
+      if (session.connectQueuePosition !== null) entry.connectQueuePosition = session.connectQueuePosition;
+      if (session.connectEtaSeconds !== null) entry.connectEtaSeconds = session.connectEtaSeconds;
+      agents[id] = entry;
     }
     return {
       agents,
@@ -1110,6 +1125,15 @@ export class VoiceRoomEngine {
 
   private emitSnapshot(): void {
     this.callbacks.onSnapshotChange(this.getSnapshot());
+  }
+
+  private clearConnectingStatus(session: AgentSession): void {
+    session.connectStartedAt = null;
+    session.connectStatus = null;
+    session.connectPhase = null;
+    session.connectQueuePosition = null;
+    session.connectEtaSeconds = null;
+    session.lastEmittedConnectToolStatus = null;
   }
 
   private getJoinedSessions(): AgentSession[] {
@@ -1729,6 +1753,12 @@ export class VoiceRoomEngine {
       agent,
       state: "connecting",
       error: null,
+      connectStartedAt: this.nowFn(),
+      connectStatus: null,
+      connectPhase: null,
+      connectQueuePosition: null,
+      connectEtaSeconds: null,
+      lastEmittedConnectToolStatus: null,
       closed: false,
       connectGen: (this.sessions.get(agent.id)?.connectGen ?? 0) + 1,
       ws: null,
@@ -2791,6 +2821,7 @@ export class VoiceRoomEngine {
     const session = this.sessions.get(agentId);
     if (!session) return;
     this.clearRoundTableTimer();
+    this.clearConnectingStatus(session);
     session.closed = true;
     session.connectGen += 1;
     session.onPcmChunk = null;
@@ -4848,6 +4879,7 @@ export class VoiceRoomEngine {
         }
       };
       session.state = "listening";
+      this.clearConnectingStatus(session);
       this.syncTurnDetectionForAllSessions();
       this.syncTrackEnabled();
       this.emitSnapshot();
@@ -4891,7 +4923,7 @@ export class VoiceRoomEngine {
   private async connectPersonaPlexWebSocket(
     session: AgentSession,
     remoteSession: VoiceSessionInfo,
-    opts: VoiceAgentConnectOptions,
+    _opts: VoiceAgentConnectOptions,
     gen: number,
   ): Promise<void> {
     if (session.closed || gen !== session.connectGen) return;
@@ -4903,7 +4935,7 @@ export class VoiceRoomEngine {
     const voiceName = normalizeVoiceForProvider("personaplex", remoteSession.voice);
     const voicePrompt = voiceName.endsWith(".pt") ? voiceName : `${voiceName}.pt`;
     parsedUrl.searchParams.set("voice_prompt", voicePrompt);
-    const textPrompt = opts.instructions.trim();
+    const textPrompt = buildPersonaPlexTextPrompt(session.agent);
     if (textPrompt) {
       parsedUrl.searchParams.set("text_prompt", textPrompt);
     }
@@ -4942,6 +4974,7 @@ export class VoiceRoomEngine {
           }
         };
         session.state = "listening";
+        this.clearConnectingStatus(session);
         this.syncTrackEnabled();
         this.emitSnapshot();
         return;
@@ -4967,16 +5000,22 @@ export class VoiceRoomEngine {
       }
       if (kind === 0x03) {
         const rawJson = decoder.decode(payload).trim();
-        let statusText = rawJson;
-        try {
-          const parsed = JSON.parse(rawJson) as { status?: unknown; message?: unknown };
-          const msg = typeof parsed.message === "string" && parsed.message.trim() ? parsed.message.trim() : "";
-          const status = typeof parsed.status === "string" && parsed.status.trim() ? parsed.status.trim() : "";
-          statusText = msg || (status ? `PersonaPlex ${status}…` : "PersonaPlex starting…");
-        } catch {
-          statusText = rawJson || "PersonaPlex starting…";
+        const parsed = parsePersonaPlexStatusFrame(rawJson);
+        if (session.connectStartedAt === null) {
+          session.connectStartedAt =
+            parsed.elapsedSeconds !== undefined
+              ? this.nowFn() - Math.round(parsed.elapsedSeconds * 1000)
+              : this.nowFn();
         }
-        this.callbacks.onToolStatus?.(session.agent.id, statusText);
+        session.connectStatus = parsed.statusText;
+        session.connectPhase = parsed.phase ?? null;
+        session.connectQueuePosition = parsed.queuePosition ?? null;
+        session.connectEtaSeconds = parsed.etaSeconds ?? null;
+        this.emitSnapshot();
+        if (parsed.statusText !== session.lastEmittedConnectToolStatus) {
+          session.lastEmittedConnectToolStatus = parsed.statusText;
+          this.callbacks.onToolStatus?.(session.agent.id, parsed.statusText);
+        }
       }
     };
 
@@ -5001,12 +5040,16 @@ export class VoiceRoomEngine {
       }
     };
 
-    ws.onclose = () => {
+    ws.onclose = (event) => {
       if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      const reason = typeof event?.reason === "string" ? event.reason.trim() : "";
+      const code = typeof event?.code === "number" && event.code > 0 ? event.code : null;
       if (session.setupComplete || session.reconnectAttempts > 0) {
-        this.scheduleSessionReconnect(session, gen, "PersonaPlex WebSocket closed");
+        const detail = reason || (code !== null ? `PersonaPlex WebSocket closed (code ${code})` : "PersonaPlex WebSocket closed");
+        this.scheduleSessionReconnect(session, gen, detail);
       } else {
-        this.handleAgentDrop(session);
+        const detail = reason || (code !== null ? `PersonaPlex disconnected before ready (code ${code})` : "PersonaPlex disconnected before ready");
+        this.handleAgentDrop(session, detail);
       }
     };
   }
@@ -5185,6 +5228,8 @@ export class VoiceRoomEngine {
 
     session.state = "reconnecting";
     session.error = null;
+    this.clearConnectingStatus(session);
+    session.connectStartedAt = this.nowFn();
     // Re-sync ear election and mic tracks for surviving peers without dropping the room.
     this.syncTurnDetectionForAllSessions();
     this.syncTrackEnabled();
@@ -5337,6 +5382,7 @@ export class VoiceRoomEngine {
           }
         };
         session.state = "listening";
+        this.clearConnectingStatus(session);
         this.startGeminiKeepalive(session, ws, gen);
         this.syncTurnDetectionForAllSessions();
         this.syncTrackEnabled();
@@ -5669,6 +5715,7 @@ export class VoiceRoomEngine {
       session.reconnectAttempts = 0;
       session.lastSyncedSeq = this.roomTurnSeq;
       session.state = "listening";
+      this.clearConnectingStatus(session);
       this.syncTurnDetectionForAllSessions();
       this.syncTrackEnabled();
       this.emitSnapshot();
@@ -6335,6 +6382,7 @@ export class VoiceRoomEngine {
             session.reconnectAttempts = 0;
             session.lastSyncedSeq = this.roomTurnSeq;
             session.state = "listening";
+            this.clearConnectingStatus(session);
             this.startClaudeKeepalive(session, ws, gen);
             this.syncTurnDetectionForAllSessions();
             this.syncTrackEnabled();

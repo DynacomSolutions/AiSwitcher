@@ -1,7 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
+  buildPersonaPlexTextPrompt,
+  connectStatusIncludesEta,
   defaultPaletteForProvider,
   FALLBACK_PROVIDERS,
+  formatConnectingElapsed,
+  formatConnectingEta,
+  parsePersonaPlexStatusFrame,
+  PERSONAPLEX_TEXT_PROMPT_MAX_CHARS,
   providerFamilyLabel,
   providerLabel,
   type MicMode,
@@ -9,6 +15,7 @@ import {
   type VoiceAgentSlot,
   type VoiceRoomSnapshot,
 } from "../../apps/web/src/features/voice/model.ts";
+import { orbStateCue } from "../../apps/web/src/features/voice/orb-visuals.ts";
 import { sanitizeSavedVoiceAgents } from "../../apps/web/src/features/voice/panel-prefs.ts";
 import type { VoiceSessionInfo } from "../../apps/web/src/types/api.ts";
 
@@ -384,7 +391,7 @@ describe("VoiceRoomEngine personaplex-ws transport", () => {
     audioCtx.processor!.pushMicSamples(new Float32Array([0.5, -0.5, 0.25, -0.25]));
     expect(ws.sent).toHaveLength(0);
 
-    // 0x03 queue/startup status frame surfaces in UI.
+    // 0x03 queue/startup status frame surfaces in snapshot and onToolStatus.
     const statusJson = new TextEncoder().encode(
       JSON.stringify({ status: "starting", message: "Waking hq GPU worker" }),
     );
@@ -393,10 +400,49 @@ describe("VoiceRoomEngine personaplex-ws transport", () => {
     statusFrame.set(statusJson, 1);
     ws.emitBinary(statusFrame);
     expect(statuses).toEqual([{ agentId: "agent-pp", text: "Waking hq GPU worker" }]);
+    const connectingSnap = engine.getSnapshot().agents["agent-pp"];
+    expect(connectingSnap?.state).toBe("connecting");
+    expect(connectingSnap?.connectStatus).toBe("Waking hq GPU worker");
+    expect(connectingSnap?.connectPhase).toBe("starting");
+    expect(typeof connectingSnap?.connectStartedAt).toBe("number");
 
-    // 0x00 ready handshake transitions to listening and enables mic streaming.
+    // Repeated identical 0x03 heartbeat must not spam onToolStatus.
+    ws.emitBinary(statusFrame);
+    expect(statuses).toHaveLength(1);
+
+    // Updated 0x03 frame with queue_position and eta_secs updates snapshot and emits once.
+    const queuedJson = new TextEncoder().encode(
+      JSON.stringify({
+        status: "queued",
+        phase: "queue",
+        message: "Waiting for GPU slot",
+        queue_position: 2,
+        eta_secs: 120,
+      }),
+    );
+    const queuedFrame = new Uint8Array(1 + queuedJson.length);
+    queuedFrame[0] = 0x03;
+    queuedFrame.set(queuedJson, 1);
+    ws.emitBinary(queuedFrame);
+    expect(statuses).toEqual([
+      { agentId: "agent-pp", text: "Waking hq GPU worker" },
+      { agentId: "agent-pp", text: "Waiting for GPU slot (position 2) · ~2m remaining" },
+    ]);
+    const queuedSnap = engine.getSnapshot().agents["agent-pp"];
+    expect(queuedSnap?.connectStatus).toBe("Waiting for GPU slot (position 2) · ~2m remaining");
+    expect(queuedSnap?.connectPhase).toBe("queue");
+    expect(queuedSnap?.connectQueuePosition).toBe(2);
+    expect(queuedSnap?.connectEtaSeconds).toBe(120);
+
+    // 0x00 ready handshake transitions to listening, clears connecting metadata, and enables mic streaming.
     ws.emitBinary(new Uint8Array([0x00]));
-    expect(engine.getSnapshot().agents["agent-pp"]?.state).toBe("listening");
+    const readySnap = engine.getSnapshot().agents["agent-pp"];
+    expect(readySnap?.state).toBe("listening");
+    expect(readySnap?.connectStartedAt).toBeUndefined();
+    expect(readySnap?.connectStatus).toBeUndefined();
+    expect(readySnap?.connectPhase).toBeUndefined();
+    expect(readySnap?.connectQueuePosition).toBeUndefined();
+    expect(readySnap?.connectEtaSeconds).toBeUndefined();
 
     audioCtx.processor!.pushMicSamples(new Float32Array([0.5, -0.5]));
     expect(ws.sent).toHaveLength(1);
@@ -453,7 +499,7 @@ describe("VoiceRoomEngine personaplex-ws transport", () => {
     expect(audioCtx.closed).toBe(true);
   });
 
-  test("omits text_prompt query param when instructions are empty", async () => {
+  test("uses concise default persona instead of huge Voice Room instructions in text_prompt", async () => {
     installBrowserFakes();
     const { VoiceRoomEngine } = (await import(VOICE_ENGINE_MODULE)) as {
       VoiceRoomEngine: new (
@@ -489,9 +535,10 @@ describe("VoiceRoomEngine personaplex-ws transport", () => {
       },
     );
 
+    const massiveRoomPrompt = "Voice Room T3 tool instructions ".repeat(400);
     await engine.joinAgent({
-      agent: { ...agent, voice: "NATM0", customPrompt: "" },
-      instructions: "   ",
+      agent: { ...agent, voice: "NATM0", customPrompt: "", systemPrompt: "" },
+      instructions: massiveRoomPrompt,
       micMode: "open",
       muted: false,
       roomMode: "direct",
@@ -499,9 +546,168 @@ describe("VoiceRoomEngine personaplex-ws transport", () => {
 
     const parsedUrl = new URL(FakeWebSocket.instances[0]!.url);
     expect(parsedUrl.searchParams.get("voice_prompt")).toBe("NATM0.pt");
-    expect(parsedUrl.searchParams.has("text_prompt")).toBe(false);
+    expect(parsedUrl.searchParams.get("text_prompt")).toBe(
+      "You are PersonaPlex NATF2, a helpful, natural conversational voice assistant.",
+    );
     expect(parsedUrl.searchParams.get("format")).toBe("pcm16");
+    expect(FakeWebSocket.instances[0]!.url.length).toBeLessThan(1024);
 
     engine.disconnectAll();
+  });
+
+  test("surfaces an honest error and clears connecting state when WebSocket closes before 0x00 ready", async () => {
+    installBrowserFakes();
+    const { VoiceRoomEngine } = (await import(VOICE_ENGINE_MODULE)) as {
+      VoiceRoomEngine: new (
+        callbacks: Record<string, unknown>,
+        apiClient: Record<string, unknown>,
+      ) => VoiceRoomEngineLike;
+    };
+
+    const errors: Array<{ agentId: string; message: string }> = [];
+    const engine = new VoiceRoomEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: (agentId: string, _name: string, message: string) => errors.push({ agentId, message }),
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async () => ({
+          session: {
+            provider: "personaplex",
+            transport: "personaplex-ws",
+            model: "nvidia/personaplex-7b-v1",
+            voice: "NATF2",
+            app: "agents-basalt",
+            url: "wss://gw.example.com/gateway/agents-basalt/personaplex/api/chat",
+            token: "aisg_SYNTHETIC_FIXTURE_personaplex_tok3",
+          },
+        }),
+        exchangeVoiceCodexOffer: async () => {
+          throw new Error("unexpected");
+        },
+      },
+    );
+
+    await engine.joinAgent({
+      agent,
+      instructions: "Ignored room instructions",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+
+    const ws = FakeWebSocket.instances[0]!;
+    ws.open();
+    const statusJson = new TextEncoder().encode(JSON.stringify({ status: "starting", message: "Booting worker" }));
+    const statusFrame = new Uint8Array(1 + statusJson.length);
+    statusFrame[0] = 0x03;
+    statusFrame.set(statusJson, 1);
+    ws.emitBinary(statusFrame);
+    expect(engine.getSnapshot().agents["agent-pp"]?.connectStatus).toBe("Booting worker");
+
+    // Pre-ready close with code only surfaces code in error and clears connecting metadata.
+    ws.emitClose(1011, "");
+    expect(errors).toEqual([
+      { agentId: "agent-pp", message: "PersonaPlex disconnected before ready (code 1011)" },
+    ]);
+    const droppedSnap = engine.getSnapshot().agents["agent-pp"];
+    expect(droppedSnap?.state).toBe("error");
+    expect(droppedSnap?.error).toBe("PersonaPlex disconnected before ready (code 1011)");
+    expect(droppedSnap?.connectStartedAt).toBeUndefined();
+    expect(droppedSnap?.connectStatus).toBeUndefined();
+
+    // Re-join and close with explicit server reason -> surfaces exact reason.
+    errors.length = 0;
+    await engine.joinAgent({
+      agent,
+      instructions: "Ignored room instructions",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    ws2.emitClose(1008, "Worker GPU busy");
+    expect(errors).toEqual([{ agentId: "agent-pp", message: "Worker GPU busy" }]);
+    expect(engine.getSnapshot().agents["agent-pp"]?.error).toBe("Worker GPU busy");
+
+    engine.disconnectAll();
+  });
+});
+
+describe("PersonaPlex connecting status formatting & prompt budget helpers", () => {
+  test("formatConnectingElapsed and formatConnectingEta format durations cleanly", () => {
+    expect(formatConnectingElapsed(0)).toBe("0s");
+    expect(formatConnectingElapsed(-5)).toBe("0s");
+    expect(formatConnectingElapsed(42.8)).toBe("42s");
+    expect(formatConnectingElapsed(75)).toBe("1m 15s");
+    expect(formatConnectingElapsed(120)).toBe("2m");
+    expect(formatConnectingElapsed(3661)).toBe("1h 1m");
+
+    expect(formatConnectingEta(undefined)).toBeNull();
+    expect(formatConnectingEta(0)).toBeNull();
+    expect(formatConnectingEta(-10)).toBeNull();
+    expect(formatConnectingEta(45)).toBe("~45s remaining");
+    expect(formatConnectingEta(120)).toBe("~2m remaining");
+    expect(formatConnectingEta(90)).toBe("~1m 30s remaining");
+  });
+
+  test("parsePersonaPlexStatusFrame parses structured fields without duplicating position or ETA", () => {
+    expect(parsePersonaPlexStatusFrame(JSON.stringify({ status: "starting" }))).toMatchObject({
+      statusText: "Starting GPU worker…",
+      phase: "starting",
+    });
+
+    expect(
+      parsePersonaPlexStatusFrame(JSON.stringify({ status: "queued", queue_position: 3, eta_secs: 90 })),
+    ).toMatchObject({
+      statusText: "Queued (position 3)… · ~1m 30s remaining",
+      phase: "queued",
+      queuePosition: 3,
+      etaSeconds: 90,
+    });
+
+    // When message already contains position and ETA, do not duplicate them.
+    const preformatted = parsePersonaPlexStatusFrame(
+      JSON.stringify({
+        status: "queued",
+        message: "Queued (position 2), ~2m remaining",
+        queue_position: 2,
+        eta_secs: 120,
+      }),
+    );
+    expect(preformatted.statusText).toBe("Queued (position 2), ~2m remaining");
+    expect(connectStatusIncludesEta(preformatted.statusText)).toBe(true);
+
+    // Invalid JSON falls back to raw text.
+    expect(parsePersonaPlexStatusFrame("Warming GPU")).toEqual({ statusText: "Warming GPU" });
+    expect(parsePersonaPlexStatusFrame("   ")).toEqual({ statusText: "PersonaPlex starting…" });
+  });
+
+  test("buildPersonaPlexTextPrompt respects customPrompt, systemPrompt, default, and char budget", () => {
+    expect(
+      buildPersonaPlexTextPrompt({ name: "Moshi", customPrompt: "Speak like a pirate.", systemPrompt: "Other" }),
+    ).toBe("Speak like a pirate.");
+    expect(
+      buildPersonaPlexTextPrompt({ name: "Moshi", customPrompt: "  ", systemPrompt: "Be concise." }),
+    ).toBe("Be concise.");
+    expect(buildPersonaPlexTextPrompt({ name: "Moshi", customPrompt: "", systemPrompt: "" })).toBe(
+      "You are Moshi, a helpful, natural conversational voice assistant.",
+    );
+
+    const oversized = "A".repeat(PERSONAPLEX_TEXT_PROMPT_MAX_CHARS + 200);
+    const bounded = buildPersonaPlexTextPrompt({ name: "Moshi", customPrompt: oversized, systemPrompt: "" });
+    expect(bounded.length).toBeLessThanOrEqual(PERSONAPLEX_TEXT_PROMPT_MAX_CHARS);
+  });
+
+  test("orbStateCue includes elapsed time only when connecting or reconnecting", () => {
+    expect(orbStateCue("connecting")).toBe("Connecting");
+    expect(orbStateCue("connecting", "42s")).toBe("Connecting · 42s");
+    expect(orbStateCue("reconnecting", "1m 15s")).toBe("Reconnecting… · 1m 15s");
+    expect(orbStateCue("listening", "42s")).toBe("Listening");
   });
 });

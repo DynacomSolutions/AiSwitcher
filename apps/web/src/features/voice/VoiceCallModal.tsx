@@ -30,7 +30,10 @@ import {
 import {
   AGENT_TOOLBOX_OPTIONS,
   AURA_PALETTES,
+  connectStatusIncludesEta,
   filterVoicesForProvider,
+  formatConnectingElapsed,
+  formatConnectingEta,
   normalizeVoiceForProvider,
   paletteById,
   pickNextPalette,
@@ -38,6 +41,7 @@ import {
   providerSupportsVoicePreview,
   shortModelName,
   voiceHintForProvider,
+  type AgentConnectionSnapshot,
   type VoiceAgentSlot,
 } from "./model";
 
@@ -48,6 +52,8 @@ export interface VoiceCallModalProps {
   agents: readonly VoiceAgentSlot[];
   /** IDs of agents already connected in the active call. */
   inCallAgentIds: readonly string[];
+  /** Optional live connection snapshots keyed by agent ID (used to surface connecting progress and elapsed time). */
+  agentSnapshots?: Readonly<Record<string, AgentConnectionSnapshot>>;
   providers: readonly VoiceProviderSpec[];
   codexVoices: readonly string[];
   apps?: readonly VoiceAppSummary[];
@@ -70,6 +76,7 @@ function VoiceCallModalBody({
   onOpenChange,
   agents,
   inCallAgentIds,
+  agentSnapshots,
   providers,
   codexVoices,
   onSaveNewAgent,
@@ -252,6 +259,19 @@ function VoiceCallModalBody({
   const rosterItems = buildVoiceRoomRosterItems(agents, inCallAgentIds, pendingJoinSet);
   const teamSummaries = buildVoiceAgentTeamSummaries(agents, inCallAgentIds, pendingJoinSet);
   const existingTeamNames = collectAgentTeamNames(agents);
+
+  const hasConnectingAgent = agents.some((a) => {
+    const state = agentSnapshots?.[a.id]?.state;
+    return state === "connecting" || state === "reconnecting";
+  });
+  const [connectClockMs, setConnectClockMs] = useState<number>(() => Date.now());
+  useEffect(() => {
+    if (!hasConnectingAgent) return;
+    const id = window.setInterval(() => {
+      setConnectClockMs(Date.now());
+    }, 1_000);
+    return () => window.clearInterval(id);
+  }, [hasConnectingAgent]);
 
   const handleToggleAgent = (agent: VoiceAgentSlot) => {
     if (deletingAgentId === agent.id) return;
@@ -528,6 +548,28 @@ function VoiceCallModalBody({
             {rosterItems.map(({ agent, isInRoom, isPendingJoin, isChecked }) => {
               const pal = paletteById(agent.paletteId);
               const isDeleting = deletingAgentId === agent.id;
+              const snap = agentSnapshots?.[agent.id];
+              const isConnectingState = snap?.state === "connecting" || snap?.state === "reconnecting";
+              const isConnectingRow = isConnectingState || isPendingJoin;
+              const elapsedText =
+                isConnectingState && snap?.connectStartedAt !== undefined
+                  ? formatConnectingElapsed(Math.max(0, (Math.max(connectClockMs, snap.connectStartedAt) - snap.connectStartedAt) / 1000))
+                  : null;
+              const etaText =
+                isConnectingState && !connectStatusIncludesEta(snap?.connectStatus)
+                  ? formatConnectingEta(snap?.connectEtaSeconds)
+                  : null;
+              const connectDetailLine = isConnectingState
+                ? [snap?.connectStatus, etaText].filter(Boolean).join(" · ")
+                : "";
+              const connectBadgeLabel =
+                snap?.state === "reconnecting"
+                  ? elapsedText
+                    ? `Reconnecting · ${elapsedText}`
+                    : "Reconnecting"
+                  : elapsedText
+                    ? `Connecting · ${elapsedText}`
+                    : "Connecting";
 
               return (
                 <div
@@ -538,10 +580,10 @@ function VoiceCallModalBody({
                   data-in-call={isInRoom ? "true" : "false"}
                   className={cn(
                     "flex items-center justify-between gap-2 rounded-xl border px-3 py-2.5 transition",
-                    isInRoom
-                      ? "border-emerald-400/40 bg-emerald-500/12 text-zinc-100 hover:border-emerald-300/60"
-                      : isPendingJoin
-                        ? "border-white/35 bg-white/10 text-white"
+                    isConnectingRow
+                      ? "border-sky-400/35 bg-sky-500/10 text-white"
+                      : isInRoom
+                        ? "border-emerald-400/40 bg-emerald-500/12 text-zinc-100 hover:border-emerald-300/60"
                         : "border-white/10 bg-white/[0.03] text-zinc-200 hover:border-white/25 hover:bg-white/[0.06]",
                   )}
                 >
@@ -609,6 +651,14 @@ function VoiceCallModalBody({
                         {normalizeVoiceForProvider(agent.provider, agent.voice, providers)}
                         {agent.customPrompt?.trim() ? " · Custom prompt" : ""}
                       </span>
+                      {connectDetailLine ? (
+                        <span
+                          data-slot="voice-call-agent-connect-status"
+                          className="mt-0.5 block min-w-0 break-words text-[11px] leading-snug text-sky-200/90"
+                        >
+                          {connectDetailLine}
+                        </span>
+                      ) : null}
                     </span>
                   </label>
 
@@ -626,13 +676,22 @@ function VoiceCallModalBody({
                         <Pencil className="size-3.5" aria-hidden />
                       </button>
                     ) : null}
-                    {isInRoom ? (
+                    {isConnectingRow ? (
+                      <span
+                        data-slot="voice-call-agent-connecting-badge"
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium whitespace-nowrap",
+                          snap?.state === "reconnecting"
+                            ? "bg-amber-500/20 text-amber-200"
+                            : "bg-sky-500/20 text-sky-100",
+                        )}
+                      >
+                        <Loader2 className="size-3 shrink-0 animate-spin" aria-hidden />
+                        <span>{connectBadgeLabel}</span>
+                      </span>
+                    ) : isInRoom ? (
                       <span className="rounded-full bg-emerald-500/20 px-2 py-0.5 text-[11px] font-medium text-emerald-200">
                         In room
-                      </span>
-                    ) : isPendingJoin ? (
-                      <span className="rounded-full bg-white/10 px-2 py-0.5 text-[11px] font-medium text-zinc-200">
-                        Connecting
                       </span>
                     ) : onDeleteAgent ? (
                       <button
@@ -1146,6 +1205,7 @@ export function VoiceCallModal(props: VoiceCallModalProps) {
           onOpenChange={props.onOpenChange}
           agents={props.agents}
           inCallAgentIds={props.inCallAgentIds}
+          agentSnapshots={props.agentSnapshots}
           providers={props.providers}
           codexVoices={props.codexVoices}
           onSaveNewAgent={props.onSaveNewAgent}
