@@ -294,7 +294,6 @@ interface AgentSession {
   connectPhase: string | null;
   connectQueuePosition: number | null;
   connectEtaSeconds: number | null;
-  lastEmittedConnectToolStatus: string | null;
   closed: boolean;
   connectGen: number;
   ws: WebSocket | null;
@@ -1133,7 +1132,6 @@ export class VoiceRoomEngine {
     session.connectPhase = null;
     session.connectQueuePosition = null;
     session.connectEtaSeconds = null;
-    session.lastEmittedConnectToolStatus = null;
   }
 
   private getJoinedSessions(): AgentSession[] {
@@ -1758,7 +1756,6 @@ export class VoiceRoomEngine {
       connectPhase: null,
       connectQueuePosition: null,
       connectEtaSeconds: null,
-      lastEmittedConnectToolStatus: null,
       closed: false,
       connectGen: (this.sessions.get(agent.id)?.connectGen ?? 0) + 1,
       ws: null,
@@ -5011,11 +5008,9 @@ export class VoiceRoomEngine {
         session.connectPhase = parsed.phase ?? null;
         session.connectQueuePosition = parsed.queuePosition ?? null;
         session.connectEtaSeconds = parsed.etaSeconds ?? null;
+        // Transient 0x03 cold-start heartbeats surface via the snapshot (orb, header banner,
+        // and agent row) rather than onToolStatus so they never spam the chat transcript.
         this.emitSnapshot();
-        if (parsed.statusText !== session.lastEmittedConnectToolStatus) {
-          session.lastEmittedConnectToolStatus = parsed.statusText;
-          this.callbacks.onToolStatus?.(session.agent.id, parsed.statusText);
-        }
       }
     };
 

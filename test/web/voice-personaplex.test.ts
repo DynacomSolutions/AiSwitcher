@@ -391,43 +391,55 @@ describe("VoiceRoomEngine personaplex-ws transport", () => {
     audioCtx.processor!.pushMicSamples(new Float32Array([0.5, -0.5, 0.25, -0.25]));
     expect(ws.sent).toHaveLength(0);
 
-    // 0x03 queue/startup status frame surfaces in snapshot and onToolStatus.
-    const statusJson = new TextEncoder().encode(
-      JSON.stringify({ status: "starting", message: "Waking hq GPU worker" }),
-    );
-    const statusFrame = new Uint8Array(1 + statusJson.length);
-    statusFrame[0] = 0x03;
-    statusFrame.set(statusJson, 1);
-    ws.emitBinary(statusFrame);
-    expect(statuses).toEqual([{ agentId: "agent-pp", text: "Waking hq GPU worker" }]);
+    // 0x03 queue/startup status frame surfaces in snapshot without spamming onToolStatus/transcript.
+    const emitProgress = (payload: Record<string, unknown>): void => {
+      const encoded = new TextEncoder().encode(JSON.stringify(payload));
+      const frame = new Uint8Array(1 + encoded.length);
+      frame[0] = 0x03;
+      frame.set(encoded, 1);
+      ws.emitBinary(frame);
+    };
+
+    emitProgress({ status: "starting", message: "Waking hq GPU worker" });
+    expect(statuses).toEqual([]);
     const connectingSnap = engine.getSnapshot().agents["agent-pp"];
     expect(connectingSnap?.state).toBe("connecting");
     expect(connectingSnap?.connectStatus).toBe("Waking hq GPU worker");
     expect(connectingSnap?.connectPhase).toBe("starting");
     expect(typeof connectingSnap?.connectStartedAt).toBe("number");
 
-    // Repeated identical 0x03 heartbeat must not spam onToolStatus.
-    ws.emitBinary(statusFrame);
-    expect(statuses).toHaveLength(1);
+    // Repeated 0x03 heartbeats (identical or with changing elapsed_secs / eta_secs) update
+    // the live snapshot in place and must never emit onToolStatus rows into the transcript.
+    emitProgress({ status: "starting", message: "Waking hq GPU worker" });
+    for (const [elapsed, eta] of [
+      [10, 118],
+      [12, 116],
+      [14, 114],
+      [60, 60],
+    ]) {
+      emitProgress({
+        status: "loading",
+        phase: "loading",
+        message: "Loading PersonaPlex 7B weights onto GPU...",
+        elapsed_secs: elapsed,
+        eta_secs: eta,
+      });
+    }
+    expect(statuses).toEqual([]);
+    const loadingSnap = engine.getSnapshot().agents["agent-pp"];
+    expect(loadingSnap?.connectStatus).toBe("Loading PersonaPlex 7B weights onto GPU... · ~1m remaining");
+    expect(loadingSnap?.connectPhase).toBe("loading");
+    expect(loadingSnap?.connectEtaSeconds).toBe(60);
 
-    // Updated 0x03 frame with queue_position and eta_secs updates snapshot and emits once.
-    const queuedJson = new TextEncoder().encode(
-      JSON.stringify({
-        status: "queued",
-        phase: "queue",
-        message: "Waiting for GPU slot",
-        queue_position: 2,
-        eta_secs: 120,
-      }),
-    );
-    const queuedFrame = new Uint8Array(1 + queuedJson.length);
-    queuedFrame[0] = 0x03;
-    queuedFrame.set(queuedJson, 1);
-    ws.emitBinary(queuedFrame);
-    expect(statuses).toEqual([
-      { agentId: "agent-pp", text: "Waking hq GPU worker" },
-      { agentId: "agent-pp", text: "Waiting for GPU slot (position 2) · ~2m remaining" },
-    ]);
+    // Updated 0x03 frame with queue_position and eta_secs updates snapshot without adding transcript rows.
+    emitProgress({
+      status: "queued",
+      phase: "queue",
+      message: "Waiting for GPU slot",
+      queue_position: 2,
+      eta_secs: 120,
+    });
+    expect(statuses).toEqual([]);
     const queuedSnap = engine.getSnapshot().agents["agent-pp"];
     expect(queuedSnap?.connectStatus).toBe("Waiting for GPU slot (position 2) · ~2m remaining");
     expect(queuedSnap?.connectPhase).toBe("queue");
