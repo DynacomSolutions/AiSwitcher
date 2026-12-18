@@ -441,10 +441,14 @@ export function chatgptCallerRoute(route: Route | undefined, app: string, header
   return { kind: "account", op: "forward", url: `${CODEX_BACKEND}/${n.segs.slice(2).join("/")}` };
 }
 
+/** Safe single-segment Anthropic organization UUID pattern. */
+export const CLAUDE_ORG_UUID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
 /**
  * A websocket upgrade of a basalt, claude, codex or grok app that names a voice/realtime route:
  * - basalt: `/personaplex/api/chat` -> `ws(s)://<personaplexBase>/api/chat` (when `personaplexBase()` is non-empty).
- * - claude: `/api/ws/voice/webrtc` or `/api/ws/speech_to_text/voice_stream` -> `wss://api.anthropic.com/...`.
+ * - claude: `/api/ws/voice/webrtc`, `/api/ws/voice/webrtc/organizations/<orgUuid>`, `/api/ws/voice/webrtc/app/organizations/<orgUuid>`,
+ *   or `/api/ws/speech_to_text/voice_stream` -> `wss://api.anthropic.com/...`.
  * - codex: `realtime` under the ChatGPT backend (`/backend-api/...`) or under the codex base (`/v1/realtime`, `/codex/v1/realtime`).
  * - grok: `/xai/(v1/)?realtime|stt|tts` or bare `/(v1/)?realtime|stt|tts` -> `wss://api.x.ai/v1/{realtime|stt|tts}`.
  * Returns the `ws://`/`wss://` URL, or undefined when the path is no realtime/voice socket route. The query is added by the caller.
@@ -461,8 +465,36 @@ export function realtimeSocketUrl(provider: GatewayProvider, rest: string): stri
     return `${wsBase}/api/chat`;
   }
   if (provider === "claude") {
+    const wsBase = adapterFor("claude").upstreamBase("anthropic").replace(/^https:/, "wss:");
     if (path === "/api/ws/voice/webrtc" || path === "/api/ws/speech_to_text/voice_stream") {
-      return `${adapterFor("claude").upstreamBase("anthropic").replace(/^https:/, "wss:")}${path}`;
+      return `${wsBase}${path}`;
+    }
+    if (
+      n.nsegs.length === 7 &&
+      n.nsegs[1] === "api" &&
+      n.nsegs[2] === "ws" &&
+      n.nsegs[3] === "voice" &&
+      n.nsegs[4] === "webrtc" &&
+      n.nsegs[5] === "organizations"
+    ) {
+      const orgUuid = n.segs[6];
+      if (orgUuid && CLAUDE_ORG_UUID_RE.test(orgUuid)) {
+        return `${wsBase}/api/ws/voice/webrtc/organizations/${orgUuid}`;
+      }
+    }
+    if (
+      n.nsegs.length === 8 &&
+      n.nsegs[1] === "api" &&
+      n.nsegs[2] === "ws" &&
+      n.nsegs[3] === "voice" &&
+      n.nsegs[4] === "webrtc" &&
+      n.nsegs[5] === "app" &&
+      n.nsegs[6] === "organizations"
+    ) {
+      const orgUuid = n.segs[7];
+      if (orgUuid && CLAUDE_ORG_UUID_RE.test(orgUuid)) {
+        return `${wsBase}/api/ws/voice/webrtc/app/organizations/${orgUuid}`;
+      }
     }
     return undefined;
   }

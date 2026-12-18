@@ -129,6 +129,7 @@ export const WEBRTC_SUPPRESS_SILENCE_FALLBACK_MS = 1_500;
 /** Keepalive heartbeat interval for Claude Voice WebSocket signalling. */
 export const CLAUDE_KEEPALIVE_INTERVAL_MS = 15_000;
 const CLAUDE_OFFER_FALLBACK_MS = 250;
+export const CLAUDE_CONFIGURE_FALLBACK_MS = 1_500;
 const MAX_CANCELLED_RESPONSE_IDS = 32;
 
 function stableStringify(value: unknown): string {
@@ -376,6 +377,7 @@ export interface VoiceRoomEngineOptions {
   thinkingTimeoutMs?: number;
   geminiKeepaliveMs?: number;
   claudeKeepaliveMs?: number;
+  claudeConfigureFallbackMs?: number;
   geminiReconnectDelayMs?: number;
   reconnectBaseDelayMs?: number;
   reconnectMaxDelayMs?: number;
@@ -468,6 +470,7 @@ export class VoiceRoomEngine {
   private thinkingTimeoutMs: number;
   private geminiKeepaliveMs: number;
   private claudeKeepaliveMs: number;
+  private claudeConfigureFallbackMs: number;
   private reconnectBaseDelayMs: number;
   private reconnectMaxDelayMs: number;
   private maxReconnectAttempts: number;
@@ -514,6 +517,7 @@ export class VoiceRoomEngine {
     this.thinkingTimeoutMs = options?.thinkingTimeoutMs ?? THINKING_WATCHDOG_MS;
     this.geminiKeepaliveMs = options?.geminiKeepaliveMs ?? GEMINI_KEEPALIVE_INTERVAL_MS;
     this.claudeKeepaliveMs = options?.claudeKeepaliveMs ?? CLAUDE_KEEPALIVE_INTERVAL_MS;
+    this.claudeConfigureFallbackMs = options?.claudeConfigureFallbackMs ?? CLAUDE_CONFIGURE_FALLBACK_MS;
     this.reconnectBaseDelayMs =
       options?.reconnectBaseDelayMs ?? options?.geminiReconnectDelayMs ?? DEFAULT_RECONNECT_BASE_DELAY_MS;
     this.reconnectMaxDelayMs = options?.reconnectMaxDelayMs ?? DEFAULT_RECONNECT_MAX_DELAY_MS;
@@ -5865,7 +5869,14 @@ export class VoiceRoomEngine {
       return;
     }
 
-    if (type === "transcript_empty") {
+    if (type === "transcript_interim") {
+      if (typeof msg.text === "string") {
+        this.handleUserTranscript(msg.text, { isFinal: false, agentId: session.agent.id });
+      }
+      return;
+    }
+
+    if (type === "transcript_empty" || type === "user_input_end") {
       if (this.userSpeaking) {
         this.userSpeaking = false;
         this.touchUserSpeakingSafety();
@@ -6081,20 +6092,55 @@ export class VoiceRoomEngine {
       }
     };
 
+    const wsUrl = new URL(remoteSession.url);
+    const setQueryIfMissing = (key: string, value: string): void => {
+      if (!wsUrl.searchParams.has(key)) {
+        wsUrl.searchParams.set(key, value);
+      }
+    };
+    let timezone = "UTC";
+    try {
+      const resolvedTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (typeof resolvedTz === "string" && resolvedTz.trim().length > 0) {
+        timezone = resolvedTz.trim();
+      }
+    } catch {
+      timezone = "UTC";
+    }
+    const effectiveVoice = normalizeVoiceForProvider("claude", session.agent.voice) || "buttery";
+    setQueryIfMissing("input_encoding", "linear16");
+    setQueryIfMissing("input_sample_rate", "16000");
+    setQueryIfMissing("input_channels", "1");
+    setQueryIfMissing("output_format", "opus_48000_32");
+    setQueryIfMissing("timezone", timezone);
+    setQueryIfMissing("tts_speed", "1.00");
+    setQueryIfMissing("server_interrupt_enabled", "true");
+    setQueryIfMissing("client_aec", "true");
+    setQueryIfMissing("connect_reason", "initial");
+    setQueryIfMissing("voice", effectiveVoice);
+    setQueryIfMissing("capabilities", "session_configuration,history_records,webrtc_media");
+    const requestedModel = session.agent.model?.trim();
+    if (requestedModel && requestedModel !== "claude-voice") {
+      setQueryIfMissing("model", requestedModel);
+    }
+
     const protocols = remoteSession.token ? [`claude-client-secret.${remoteSession.token}`] : undefined;
-    const ws = protocols ? new WebSocket(remoteSession.url, protocols) : new WebSocket(remoteSession.url);
+    const ws = protocols ? new WebSocket(wsUrl.toString(), protocols) : new WebSocket(wsUrl.toString());
     session.ws = ws;
 
     let offerSent = false;
+    const clearOfferFallbackTimer = (): void => {
+      if (session.claudeOfferFallbackTimer !== null) {
+        window.clearTimeout(session.claudeOfferFallbackTimer);
+        session.claudeOfferFallbackTimer = null;
+      }
+    };
     const sendMediaOffer = async (): Promise<void> => {
       if (offerSent || session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) {
         return;
       }
       offerSent = true;
-      if (session.claudeOfferFallbackTimer !== null) {
-        window.clearTimeout(session.claudeOfferFallbackTimer);
-        session.claudeOfferFallbackTimer = null;
-      }
+      clearOfferFallbackTimer();
       try {
         const offer = await pc.createOffer();
         if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
@@ -6103,7 +6149,7 @@ export class VoiceRoomEngine {
         await this.waitForIceGathering(pc, 2_000);
         if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
         const localSdp = pc.localDescription?.sdp ?? offer.sdp ?? "";
-        this.sendWire(session, { type: "media_offer", sdp: localSdp });
+        this.sendWire(session, { type: "media_offer", data: { sdp: localSdp } });
       } catch (err) {
         if (session.closed || gen !== session.connectGen || session.pc !== pc || session.ws !== ws) return;
         const message = err instanceof Error ? err.message : "Failed to create Claude Voice WebRTC offer";
@@ -6139,20 +6185,61 @@ export class VoiceRoomEngine {
       }
       const type = typeof msg.type === "string" ? msg.type : "";
       if (type === "session_server_initialized") {
+        clearOfferFallbackTimer();
+        this.sendWire(session, {
+          type: "session_configure",
+          data: { system: opts.instructions || "", no_tools: true },
+        });
+        if (!offerSent) {
+          session.claudeOfferFallbackTimer = window.setTimeout(() => {
+            session.claudeOfferFallbackTimer = null;
+            if (session.closed || gen !== session.connectGen || session.ws !== ws || offerSent) return;
+            void sendMediaOffer();
+          }, this.claudeConfigureFallbackMs);
+        }
+        return;
+      }
+      if (type === "session_configured") {
+        const dataObj =
+          msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)
+            ? (msg.data as Record<string, unknown>)
+            : undefined;
+        if (dataObj?.applied === false) {
+          clearOfferFallbackTimer();
+          const detail =
+            typeof dataObj.error === "string" && dataObj.error.trim()
+              ? dataObj.error.trim()
+              : typeof dataObj.reason === "string" && dataObj.reason.trim()
+                ? dataObj.reason.trim()
+                : "Claude Voice rejected session configuration";
+          this.handleAgentDrop(session, detail);
+          return;
+        }
+        this.sendWire(session, { type: "history_replace", data: { records: [] } });
+        return;
+      }
+      if (type === "history_replaced") {
+        clearOfferFallbackTimer();
         void sendMediaOffer();
         return;
       }
       if (type === "media_answer") {
+        const dataObj =
+          msg.data && typeof msg.data === "object" && !Array.isArray(msg.data)
+            ? (msg.data as Record<string, unknown>)
+            : undefined;
         const answerObj =
           msg.answer && typeof msg.answer === "object" && !Array.isArray(msg.answer)
             ? (msg.answer as Record<string, unknown>)
             : undefined;
         const sdp =
-          typeof msg.sdp === "string"
-            ? msg.sdp
-            : typeof answerObj?.sdp === "string"
-              ? answerObj.sdp
-              : "";
+          typeof dataObj?.sdp === "string"
+            ? dataObj.sdp
+            : typeof msg.sdp === "string"
+              ? msg.sdp
+              : typeof answerObj?.sdp === "string"
+                ? answerObj.sdp
+                : "";
         if (!sdp) return;
         void (async () => {
           try {

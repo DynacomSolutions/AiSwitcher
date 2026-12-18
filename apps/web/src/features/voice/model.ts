@@ -807,8 +807,8 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
     transport: "ws-webrtc",
     defaultModel: "claude-voice",
     models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
-    defaultVoice: "default",
-    voices: ["default"],
+    defaultVoice: "buttery",
+    voices: ["buttery", "airy", "glassy", "rounded"],
     pathSuffix: "/api/ws/voice/webrtc",
   },
   {
@@ -836,6 +836,9 @@ export const LEGACY_VOICE_ALIASES: Partial<Record<VoiceProviderId, Readonly<Reco
     fenrir: "Arlo",
     aoede: "Cleo",
     kore: "Fola",
+  },
+  claude: {
+    default: "buttery",
   },
 };
 

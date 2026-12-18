@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { clearClaudeOrgUuidCache } from "../../src/gateway/realtime-proxy.ts";
 import { startGateway, type GatewayHooks } from "../../src/gateway/serve.ts";
 import { MemoryRefreshBackend } from "../../src/gateway/refresh-guard.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
@@ -30,6 +31,7 @@ const codexApp: GatewayApp = {
 };
 
 beforeEach(() => {
+  clearClaudeOrgUuidCache();
   upgrades = [];
   gateways = [];
   store = new MemoryGatewayStore();
@@ -1289,6 +1291,170 @@ describe("Claude voice websockets", () => {
         })) as unknown as typeof fetch,
     );
     expect(unauthDetail).toContain("invalid bearer token");
+  });
+
+  test("resolves Claude organization UUID, rewrites bare /api/ws/voice/webrtc path with query preservation, falls back to /app/organizations/<orgUuid> on 403/404, and reuses cache", async () => {
+    const { resolveClaudeOrganizationUuid, clearClaudeOrgUuidCache } = await import("../../src/gateway/realtime-proxy.ts");
+    clearClaudeOrgUuidCache();
+
+    const orgUuid = "org_11112222-3333-4444-5555-666677778888";
+    const profileCalls: Array<{ url: string; auth: string | null; beta: string | null }> = [];
+    const profileFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const h = new Headers(init?.headers);
+      profileCalls.push({ url, auth: h.get("authorization"), beta: h.get("anthropic-beta") });
+      return Response.json({ organization: { uuid: orgUuid } });
+    }) as unknown as typeof fetch;
+
+    // Direct helper check + cache reuse
+    const first = await resolveClaudeOrganizationUuid("id-direct", { identity: "id-direct", accessToken: MEMBER_LOGIN }, {}, profileFetch);
+    const second = await resolveClaudeOrganizationUuid("id-direct", { identity: "id-direct", accessToken: MEMBER_LOGIN }, {}, profileFetch);
+    expect(first).toBe(orgUuid);
+    expect(second).toBe(orgUuid);
+    expect(profileCalls).toHaveLength(1);
+    expect(profileCalls[0]).toEqual({
+      url: "https://api.anthropic.com/api/oauth/profile",
+      auth: `Bearer ${MEMBER_LOGIN}`,
+      beta: "oauth-2025-04-20",
+    });
+
+    // End-to-end: primary /organizations/<orgUuid> succeeds and preserves query params
+    profileCalls.length = 0;
+    clearClaudeOrgUuidCache();
+    const dialedPaths: string[] = [];
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        dialedPaths.push(u.pathname + u.search);
+        upgrades.push({ path: u.pathname + u.search, headers: req.headers });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+
+    const token1 = { value: "" };
+    const g1 = await boot(
+      token1,
+      { name: "cvoice-org", provider: "claude", style: "anthropic" },
+      { fetch: profileFetch },
+    );
+    const ws1 = await open(`ws://127.0.0.1:${g1.port}/cvoice-org/api/ws/voice/webrtc?voice=buttery&tts_speed=1.00`, {
+      authorization: `Bearer ${token1.value}`,
+    });
+    ws1.close();
+    expect(dialedPaths).toEqual([`/api/ws/voice/webrtc/organizations/${orgUuid}?voice=buttery&tts_speed=1.00`]);
+    expect(profileCalls).toHaveLength(1);
+
+    // Second dial for the same identity reuses the cached org UUID (no second profile fetch)
+    dialedPaths.length = 0;
+    const ws1b = await open(`ws://127.0.0.1:${g1.port}/cvoice-org/api/ws/voice/webrtc?voice=airy`, {
+      authorization: `Bearer ${token1.value}`,
+    });
+    ws1b.close();
+    expect(dialedPaths).toEqual([`/api/ws/voice/webrtc/organizations/${orgUuid}?voice=airy`]);
+    expect(profileCalls).toHaveLength(1);
+
+    // Fallback: primary /organizations/<orgUuid> returns 404 -> retries /app/organizations/<orgUuid> on the same member
+    dialedPaths.length = 0;
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        dialedPaths.push(u.pathname + u.search);
+        if (u.pathname === `/api/ws/voice/webrtc/organizations/${orgUuid}`) {
+          return new Response("not found", { status: 404 });
+        }
+        upgrades.push({ path: u.pathname + u.search, headers: req.headers });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+    const ws2 = await open(`ws://127.0.0.1:${g1.port}/cvoice-org/api/ws/voice/webrtc?voice=glassy&connect_reason=initial`, {
+      authorization: `Bearer ${token1.value}`,
+    });
+    ws2.close();
+    expect(dialedPaths).toEqual([
+      `/api/ws/voice/webrtc/organizations/${orgUuid}?voice=glassy&connect_reason=initial`,
+      `/api/ws/voice/webrtc/app/organizations/${orgUuid}?voice=glassy&connect_reason=initial`,
+    ]);
+
+    // Fallback on 403 as well
+    dialedPaths.length = 0;
+    chatgpt.stop(true);
+    chatgpt = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(req, srv) {
+        const u = new URL(req.url);
+        dialedPaths.push(u.pathname + u.search);
+        if (u.pathname === `/api/ws/voice/webrtc/organizations/${orgUuid}`) {
+          return new Response("forbidden", { status: 403 });
+        }
+        upgrades.push({ path: u.pathname + u.search, headers: req.headers });
+        return srv.upgrade(req, { data: undefined } as never) ? undefined : new Response("no", { status: 400 });
+      },
+      websocket: { message() {} },
+    });
+    const ws3 = await open(`ws://127.0.0.1:${g1.port}/cvoice-org/api/ws/voice/webrtc?voice=rounded`, {
+      authorization: `Bearer ${token1.value}`,
+    });
+    ws3.close();
+    expect(dialedPaths).toEqual([
+      `/api/ws/voice/webrtc/organizations/${orgUuid}?voice=rounded`,
+      `/api/ws/voice/webrtc/app/organizations/${orgUuid}?voice=rounded`,
+    ]);
+
+    // When org UUID resolution fails, falls back to bare path and logs orgResolved: false
+    clearClaudeOrgUuidCache();
+    const { prepareRealtime } = await import("../../src/gateway/realtime-proxy.ts");
+    const logs: string[] = [];
+    const fallbackUrls: string[] = [];
+    const appRecord = {
+      ...codexApp,
+      name: "cvoice-org-fail",
+      provider: "claude" as const,
+      style: "anthropic" as const,
+      target: { kind: "pin" as const, identity: "id-org-fail" },
+    };
+    await store.putApp(appRecord);
+    const tokFail = generateToken();
+    await store.addToken({ app: appRecord.name, prefix: tokFail.prefix, hash: tokFail.hash, createdAt: appRecord.createdAt });
+    const reqFallback = new Request("http://127.0.0.1/cvoice-org-fail/api/ws/voice/webrtc?voice=buttery", {
+      headers: { upgrade: "websocket", authorization: `Bearer ${tokFail.token}` },
+    });
+    const prep = await prepareRealtime(
+      reqFallback,
+      {
+        store,
+        ledger: { push() {} } as never,
+        creds: {
+          get: async (_p: string, identity: string) => ({ identity, accessToken: MEMBER_LOGIN }),
+          refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: MEMBER_LOGIN }),
+        } as never,
+        usageFor: async () => undefined,
+        poolMembers: async () => ["id-org-fail"],
+        fetch: (async () => new Response("error", { status: 500 })) as unknown as typeof fetch,
+        now: () => new Date("2026-12-08T00:00:00Z"),
+        metrics: { authFailure() {}, rejection() {}, failOpen() {} } as never,
+      },
+      (line) => logs.push(line),
+      {
+        connect: (url) => {
+          fallbackUrls.push(url);
+          const et = new EventTarget();
+          queueMicrotask(() => et.dispatchEvent(new Event("open")));
+          return Object.assign(et, { binaryType: "arraybuffer", protocol: "", close() {} }) as unknown as WebSocket;
+        },
+      },
+    );
+    expect(prep.kind).toBe("upgrade");
+    expect(fallbackUrls).toEqual(["wss://api.anthropic.com/api/ws/voice/webrtc?voice=buttery"]);
+    expect(logs.some((line) => line.includes('"orgResolved":false'))).toBe(true);
   });
 });
 

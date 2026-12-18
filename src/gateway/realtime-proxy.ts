@@ -18,7 +18,7 @@ import { fallbackCount } from "./side-count.ts";
 import { extractToken } from "./auth.ts";
 import { providerError } from "./errors.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
-import { collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./routes.ts";
+import { CLAUDE_ORG_UUID_RE, collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./routes.ts";
 import { clientFamily, sessionKeyFromHeaders } from "./session-key.ts";
 import { parseToken, verifyToken } from "./tokens.ts";
 import { GatewayCredentialError } from "./credentials.ts";
@@ -117,6 +117,67 @@ const CLAUDE_REALTIME_USER_AGENT = "claude-cli/2.1.351 (external, cli)";
 const CLAUDE_REALTIME_ANTHROPIC_VERSION = "2023-06-01";
 const CLAUDE_REALTIME_X_APP = "cli";
 const CLAUDE_403_PROBE_TIMEOUT_MS = 3_000;
+const CLAUDE_ORG_PROFILE_URL = "https://api.anthropic.com/api/oauth/profile";
+const CLAUDE_ORG_PROFILE_BETA = "oauth-2025-04-20";
+const CLAUDE_ORG_PROFILE_TIMEOUT_MS = 4_000;
+const CLAUDE_ORG_CACHE_TTL_MS = 15 * 60_000;
+
+const claudeOrgUuidCache = new Map<string, { uuid: string; expiresAt: number }>();
+
+/** Clears the in-memory Claude organization UUID cache (for tests). */
+export function clearClaudeOrgUuidCache(): void {
+  claudeOrgUuidCache.clear();
+}
+
+/**
+ * Resolves and caches a Claude identity's Anthropic `organization.uuid` via `GET /api/oauth/profile`.
+ * Cached per identity in memory for 15 minutes. Returns undefined on error or invalid UUID; never logs tokens.
+ */
+export async function resolveClaudeOrganizationUuid(
+  identity: string,
+  cred: ProviderCredential,
+  headers: Record<string, string> = {},
+  fetchFn: typeof fetch = fetch,
+): Promise<string | undefined> {
+  const now = Date.now();
+  const cached = claudeOrgUuidCache.get(identity);
+  if (cached && cached.expiresAt > now) {
+    return cached.uuid;
+  }
+  if (cached) {
+    claudeOrgUuidCache.delete(identity);
+  }
+  if (!cred.accessToken) return undefined;
+
+  const reqHeaders: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (lower === "user-agent" || lower === "anthropic-version" || lower === "x-app") {
+      reqHeaders[lower] = v;
+    }
+  }
+  reqHeaders["Authorization"] = `Bearer ${cred.accessToken}`;
+  reqHeaders["anthropic-beta"] = CLAUDE_ORG_PROFILE_BETA;
+  reqHeaders["accept"] = "application/json";
+
+  try {
+    const res = await fetchFn(CLAUDE_ORG_PROFILE_URL, {
+      method: "GET",
+      headers: reqHeaders,
+      signal: AbortSignal.timeout(CLAUDE_ORG_PROFILE_TIMEOUT_MS),
+      redirect: "error",
+    });
+    if (!res.ok) return undefined;
+    const body: unknown = await res.json();
+    const org = isObj(body) && isObj(body.organization) ? body.organization : undefined;
+    const uuid = org && typeof org.uuid === "string" ? org.uuid.trim() : "";
+    if (!uuid || !CLAUDE_ORG_UUID_RE.test(uuid)) return undefined;
+    claudeOrgUuidCache.set(identity, { uuid, expiresAt: Date.now() + CLAUDE_ORG_CACHE_TTL_MS });
+    return uuid;
+  } catch {
+    return undefined;
+  }
+}
 
 /** Builds clean upstream handshake headers for a realtime WebSocket upgrade. */
 export function realtimeUpstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers, targetUrl?: string): Record<string, string> {
@@ -439,7 +500,7 @@ export async function prepareRealtime(
     return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
   }
   const capped = await dailyRefusal(deps, app);
-  const done = (status: number, identity: string, reason: string, diag?: { upstreamStatus?: number; diagReason?: string; detail?: string }): void => {
+  const done = (status: number, identity: string, reason: string, diag?: { upstreamStatus?: number; diagReason?: string; detail?: string; orgResolved?: boolean }): void => {
     log(JSON.stringify({
       event: "request",
       app: app.name,
@@ -453,6 +514,7 @@ export async function prepareRealtime(
       ...(diag?.upstreamStatus !== undefined ? { upstreamStatus: diag.upstreamStatus } : {}),
       ...(diag?.diagReason ? { diagReason: diag.diagReason } : {}),
       ...(diag?.detail ? { detail: diag.detail } : {}),
+      ...(diag?.orgResolved === false ? { orgResolved: false } : {}),
     }));
   };
   if (capped) {
@@ -482,6 +544,7 @@ export async function prepareRealtime(
   const timeoutMs = opts.timeoutMs ?? REALTIME_CONNECT_TIMEOUT_MS;
   const protocols = offeredProtocols(req);
   const upstreamUrl = target + url.search;
+  const isBareClaudeWebrtc = app.provider === "claude" && target.endsWith("/api/ws/voice/webrtc");
   const prefetchedCreds = new Map<string, ProviderCredential>();
   let orderedMembers = members;
   if (app.provider === "claude" && route === "claude:voice" && members.length > 1) {
@@ -516,6 +579,7 @@ export async function prepareRealtime(
 
   let lastMember = candidates[0]!;
   let lastErr: unknown;
+  let lastOrgResolved: boolean | undefined;
   let allCredErrors = true;
 
   for (let i = 0; i < candidates.length; i++) {
@@ -549,9 +613,51 @@ export async function prepareRealtime(
         }
       }
     }
+    let lastDialedUrl = upstreamUrl;
+    let orgResolved: boolean | undefined;
     const dial = async (c: ProviderCredential): Promise<WebSocket> => {
-      const headers = realtimeUpstreamHeaders(adapter, c, req.headers, upstreamUrl);
-      return connectOnce(connect, upstreamUrl, headers, protocols, timeoutMs);
+      let candidateUrls: string[] = [upstreamUrl];
+      if (isBareClaudeWebrtc) {
+        const baseHeaders = realtimeUpstreamHeaders(adapter, c, req.headers, upstreamUrl);
+        const orgUuid = await resolveClaudeOrganizationUuid(member, c, baseHeaders, deps.fetch);
+        if (orgUuid) {
+          orgResolved = true;
+          lastOrgResolved = true;
+          const wsOrigin = target.slice(0, -"/api/ws/voice/webrtc".length);
+          const encodedOrg = encodeURIComponent(orgUuid);
+          candidateUrls = [
+            `${wsOrigin}/api/ws/voice/webrtc/organizations/${encodedOrg}${url.search}`,
+            `${wsOrigin}/api/ws/voice/webrtc/app/organizations/${encodedOrg}${url.search}`,
+          ];
+        } else {
+          orgResolved = false;
+          lastOrgResolved = false;
+          log(JSON.stringify({
+            event: "realtime_org_unresolved",
+            app: app.name,
+            provider: app.provider,
+            identity: member,
+            orgResolved: false,
+          }));
+        }
+      }
+      let lastCandidateErr: unknown;
+      for (let j = 0; j < candidateUrls.length; j++) {
+        const candidateUrl = candidateUrls[j]!;
+        lastDialedUrl = candidateUrl;
+        const headers = realtimeUpstreamHeaders(adapter, c, req.headers, candidateUrl);
+        try {
+          return await connectOnce(connect, candidateUrl, headers, protocols, timeoutMs);
+        } catch (err) {
+          lastCandidateErr = err;
+          const is403Or404 = err instanceof RealtimeHandshakeError && (err.httpStatus === 403 || err.httpStatus === 404);
+          if (is403Or404 && j + 1 < candidateUrls.length) {
+            continue;
+          }
+          throw err;
+        }
+      }
+      throw lastCandidateErr;
     };
     const claudeScopeField = (c: ProviderCredential | undefined): { hasVoiceScope: boolean | null } | Record<string, never> =>
       app.provider === "claude"
@@ -572,6 +678,7 @@ export async function prepareRealtime(
             provider: app.provider,
             identity: member,
             ...claudeScopeField(activeCred),
+            ...(orgResolved === false ? { orgResolved: false } : {}),
             upstreamStatus: 401,
             reason: err.reason,
             ...(err.detail ? { detail: err.detail } : {}),
@@ -587,6 +694,7 @@ export async function prepareRealtime(
               provider: app.provider,
               identity: member,
               ...claudeScopeField(activeCred),
+              ...(orgResolved === false ? { orgResolved: false } : {}),
               upstreamStatus: 401,
               reason: refreshErr instanceof GatewayCredentialError ? `refresh:${refreshErr.code}` : "refresh_failed",
               action: hasNext ? "failover" : "abort",
@@ -638,8 +746,8 @@ export async function prepareRealtime(
         err.httpStatus === 403
       ) {
         const probeDetail = await probeClaude403Detail(
-          upstreamUrl,
-          realtimeUpstreamHeaders(adapter, activeCred, req.headers, upstreamUrl),
+          lastDialedUrl,
+          realtimeUpstreamHeaders(adapter, activeCred, req.headers, lastDialedUrl),
         );
         if (probeDetail) {
           const combinedDetail = err.detail ? `${err.detail} (${probeDetail})` : probeDetail;
@@ -658,6 +766,7 @@ export async function prepareRealtime(
           provider: app.provider,
           identity: member,
           ...claudeScopeField(activeCred),
+          ...(orgResolved === false ? { orgResolved: false } : {}),
           ...(hs?.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}),
           reason: hs?.reason ?? "upstream_error",
           ...(hs?.detail ? { detail: hs.detail } : {}),
@@ -670,7 +779,7 @@ export async function prepareRealtime(
 
   const code = allCredErrors && lastErr instanceof GatewayCredentialError ? 409 : 502;
   const hs = lastErr instanceof RealtimeHandshakeError ? lastErr : undefined;
-  done(code, lastMember, route, hs ? { ...(hs.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}), diagReason: hs.reason, ...(hs.detail ? { detail: hs.detail } : {}) } : undefined);
+  done(code, lastMember, route, hs ? { ...(hs.httpStatus !== undefined ? { upstreamStatus: hs.httpStatus } : {}), diagReason: hs.reason, ...(hs.detail ? { detail: hs.detail } : {}), ...(lastOrgResolved === false ? { orgResolved: false } : {}) } : (lastOrgResolved === false ? { orgResolved: false } : undefined));
   return {
     kind: "refused",
     res: code === 409

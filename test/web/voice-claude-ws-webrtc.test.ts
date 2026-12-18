@@ -3,6 +3,7 @@ import {
   buildClaudeAgentHello,
   defaultPaletteForProvider,
   FALLBACK_PROVIDERS,
+  normalizeVoiceForProvider,
   providerFamilyLabel,
   providerLabel,
   type MicMode,
@@ -295,9 +296,13 @@ describe("Claude voice model helpers and storage validation", () => {
       label: "Claude Voice",
       transport: "ws-webrtc",
       defaultModel: "claude-voice",
-      defaultVoice: "default",
+      defaultVoice: "buttery",
+      voices: ["buttery", "airy", "glassy", "rounded"],
       pathSuffix: "/api/ws/voice/webrtc",
     });
+    expect(normalizeVoiceForProvider("claude", "default")).toBe("buttery");
+    expect(normalizeVoiceForProvider("claude", "airy")).toBe("airy");
+    expect(normalizeVoiceForProvider("claude", "")).toBe("buttery");
     expect(defaultPaletteForProvider("claude")).toBe("gold");
     expect(providerLabel("claude")).toBe("Claude Voice");
     expect(providerFamilyLabel("claude")).toBe("Anthropic / Claude");
@@ -333,7 +338,7 @@ describe("Claude voice model helpers and storage validation", () => {
       id: "agent-claude-1",
       provider: "claude",
       model: "claude-voice",
-      voice: "default",
+      voice: "buttery",
       paletteId: "gold",
     });
   });
@@ -344,6 +349,7 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
     installBrowserMocks();
 
     const snapshots: VoiceRoomSnapshot[] = [];
+    const userTranscripts: Array<{ text: string; isFinal?: boolean }> = [];
     const transcripts: Array<{ agentId: string; text: string; isFinal: boolean }> = [];
     const interrupted: Array<{ agentId: string; text: string }> = [];
     const toolStatuses: Array<{ agentId: string; text: string }> = [];
@@ -353,7 +359,8 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
       {
         onSnapshotChange: (snap: VoiceRoomSnapshot) => snapshots.push(snap),
         onError: (agentId: string, _name: string, message: string) => errors.push({ agentId, message }),
-        onUserTranscript: () => {},
+        onUserTranscript: (text: string, meta?: { isFinal?: boolean }) =>
+          userTranscripts.push({ text, isFinal: meta?.isFinal }),
         onAssistantTranscript: (agentId: string, text: string, isFinal: boolean) =>
           transcripts.push({ agentId, text, isFinal }),
         onAssistantInterrupted: (agentId: string, truncatedText: string) =>
@@ -368,9 +375,9 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
             provider: "claude",
             transport: "ws-webrtc",
             model: "claude-voice",
-            voice: "default",
+            voice: "buttery",
             app: "agents-claude",
-            url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc",
+            url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc?connect_reason=reconnect",
             token: "SYNTHETIC_FIXTURE_TOKEN",
           } satisfies VoiceSessionInfo,
         }),
@@ -394,7 +401,23 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
     const ws = FakeWebSocket.instances[0]!;
     const pc = FakeRTCPeerConnection.instances[0]!;
 
-    expect(ws.url).toBe("wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc");
+    const parsedWsUrl = new URL(ws.url);
+    expect(parsedWsUrl.origin + parsedWsUrl.pathname).toBe("wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc");
+    expect(parsedWsUrl.searchParams.get("input_encoding")).toBe("linear16");
+    expect(parsedWsUrl.searchParams.get("input_sample_rate")).toBe("16000");
+    expect(parsedWsUrl.searchParams.get("input_channels")).toBe("1");
+    expect(parsedWsUrl.searchParams.get("output_format")).toBe("opus_48000_32");
+    expect(parsedWsUrl.searchParams.get("timezone")).toBeTruthy();
+    expect(parsedWsUrl.searchParams.get("tts_speed")).toBe("1.00");
+    expect(parsedWsUrl.searchParams.get("server_interrupt_enabled")).toBe("true");
+    expect(parsedWsUrl.searchParams.get("client_aec")).toBe("true");
+    // Pre-existing query param is preserved without duplication
+    expect(parsedWsUrl.searchParams.getAll("connect_reason")).toEqual(["reconnect"]);
+    // Legacy "default" voice normalises to "buttery"
+    expect(parsedWsUrl.searchParams.get("voice")).toBe("buttery");
+    expect(parsedWsUrl.searchParams.get("capabilities")).toBe("session_configuration,history_records,webrtc_media");
+    // Default "claude-voice" model is omitted from query params
+    expect(parsedWsUrl.searchParams.has("model")).toBe(false);
     expect(ws.protocols).toEqual(["claude-client-secret.SYNTHETIC_FIXTURE_TOKEN"]);
     expect(pc.addedTracks).toHaveLength(1);
 
@@ -402,14 +425,32 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
     ws.emitJson({ type: "session_server_initialized" });
     await flushMicrotasks();
 
+    expect(ws.sentJson()).toContainEqual({
+      type: "session_configure",
+      data: { system: "Help the user with code.", no_tools: true },
+    });
+    expect(ws.sentJson().some((m) => m.type === "media_offer")).toBe(false);
+
+    ws.emitJson({ type: "session_configured", data: { applied: true } });
+    await flushMicrotasks();
+
+    expect(ws.sentJson()).toContainEqual({
+      type: "history_replace",
+      data: { records: [] },
+    });
+    expect(ws.sentJson().some((m) => m.type === "media_offer")).toBe(false);
+
+    ws.emitJson({ type: "history_replaced" });
+    await flushMicrotasks();
+
     const offerMsg = ws.sentJson().find((m) => m.type === "media_offer");
     expect(offerMsg).toEqual({
       type: "media_offer",
-      sdp: "v=0\r\nfake-claude-offer",
+      data: { sdp: "v=0\r\nfake-claude-offer" },
     });
 
-    // Server sends media_answer using nested answer.sdp shape
-    ws.emitJson({ type: "media_answer", answer: { sdp: "v=0\r\nfake-claude-answer" } });
+    // Server sends media_answer using canonical data.sdp shape
+    ws.emitJson({ type: "media_answer", data: { sdp: "v=0\r\nfake-claude-answer" } });
     await flushMicrotasks();
 
     expect(pc.remoteDescription).toEqual({ type: "answer", sdp: "v=0\r\nfake-claude-answer" });
@@ -418,6 +459,12 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
       .find((m) => m.type === "agent_peer" && (m.data as { type?: string })?.type === "agent.hello");
     expect(helloMsg).toBeDefined();
     expect(engine.getSnapshot().agents[CLAUDE_AGENT.id]?.state).toBe("listening");
+
+    // User interim transcription and user_input_end
+    ws.emitJson({ type: "transcription_start" });
+    ws.emitJson({ type: "transcript_interim", text: "Hello Claude" });
+    expect(userTranscripts).toContainEqual({ text: "Hello Claude", isFinal: false });
+    ws.emitJson({ type: "user_input_end" });
 
     // Wait for keep_alive heartbeat
     await new Promise((resolve) => setTimeout(resolve, 60));
@@ -534,6 +581,84 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
 
     expect(errors).toHaveLength(1);
     expect(errors[0]).toContain("user:voice");
+    engine.disconnectAll();
+  });
+
+  test("includes explicit non-default model in query, treats session_configured applied=false as error, and falls back to media_offer if session_configured never arrives", async () => {
+    installBrowserMocks();
+
+    const errors: string[] = [];
+    const engine = await createEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: (_id: string, _name: string, message: string) => errors.push(message),
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async () => ({
+          session: {
+            provider: "claude",
+            transport: "ws-webrtc",
+            model: "claude-sonnet-5-5",
+            voice: "airy",
+            app: "agents-claude",
+            url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc",
+            token: "SYNTHETIC_FIXTURE_TOKEN",
+          } satisfies VoiceSessionInfo,
+        }),
+        exchangeVoiceCodexOffer: async () => {
+          throw new Error("unused");
+        },
+      },
+      { claudeKeepaliveMs: 0, claudeConfigureFallbackMs: 30 },
+    );
+
+    // Case 1: session_configured with applied: false surfaces error
+    await engine.joinAgent({
+      agent: { ...CLAUDE_AGENT, model: "claude-sonnet-5-5", voice: "airy" },
+      instructions: "Test instructions",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+
+    const ws1 = FakeWebSocket.instances[0]!;
+    const u1 = new URL(ws1.url);
+    expect(u1.searchParams.get("model")).toBe("claude-sonnet-5-5");
+    expect(u1.searchParams.get("voice")).toBe("airy");
+
+    ws1.open();
+    ws1.emitJson({ type: "session_server_initialized" });
+    ws1.emitJson({ type: "session_configured", data: { applied: false, reason: "unsupported config" } });
+    await flushMicrotasks();
+
+    expect(errors).toEqual(["unsupported config"]);
+
+    // Case 2: fallback timer sends media_offer if session_configured is never returned
+    errors.length = 0;
+    await engine.joinAgent({
+      agent: { ...CLAUDE_AGENT, id: "agent-claude-fallback", model: "claude-voice", voice: "glassy" },
+      instructions: "Fallback test",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+
+    const ws2 = FakeWebSocket.instances[1]!;
+    ws2.open();
+    ws2.emitJson({ type: "session_server_initialized" });
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    await flushMicrotasks();
+
+    const fallbackOffer = ws2.sentJson().find((m) => m.type === "media_offer");
+    expect(fallbackOffer).toEqual({
+      type: "media_offer",
+      data: { sdp: "v=0\r\nfake-claude-offer" },
+    });
+    expect(errors).toEqual([]);
     engine.disconnectAll();
   });
 });
