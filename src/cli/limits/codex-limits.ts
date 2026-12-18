@@ -1,7 +1,10 @@
 import type { Identity } from "../../identities/types.ts";
 import { isLimitsProbe } from "../../shared/limits-probe.ts";
 import { hasMemberCopy, memberDir, memberStoreEnabled, memberStoreRoot } from "../../identities/gateway-members.ts";
+import { isGatewayManagedHere } from "../../identities/gateway-managed.ts";
+import { isStickyOwnedSync } from "../../identities/gateway-owned.ts";
 import { classifyLogin } from "../../identities/gateway-routed.ts";
+import { isCodexGatewayPoolDir } from "../../identities/pool/gateway-pool.ts";
 import { codexAccountOf, codexAuthPath, parseCodexAuth, readCodexAuthText } from "../../identities/codex-auth.ts";
 import { readFileSync } from "node:fs";
 import { loadGatewayLimits, type LoadGatewayLimitsDeps } from "../../identities/gateway-limits-reader.ts";
@@ -473,9 +476,9 @@ export function isCodexAuthRejectionError(error: string | undefined): boolean {
 
 export async function fetchCodexLimits(identity: Identity, deps: CodexStoreUsageDeps = {}): Promise<FetchedLimitResult> {
   // Routed through the AIS gateway: the folder holds the gateway entry and the login lives in the gateway member store.
-  const via = memberStoreRead(identity, deps.memberRoot);
+  const via = await memberStoreRead(identity, deps.memberRoot);
   if (via === "store") return fetchCodexLimitsViaStore(identity, deps);
-  // A host never reads its own copy of that login (it goes stale): the gateway reads the account and the host asks the gateway.
+  // A host never reads its own copy of that login (it goes stale) and never spawns codex app-server for a gateway-managed account.
   if (via === "gateway") return fetchCodexLimitsViaGateway(identity, deps);
   // A usage probe must never start another probe (see shared/limits-probe.ts).
   if (isLimitsProbe()) {
@@ -549,16 +552,24 @@ const STORE_USAGE_TIMEOUT_MS = 15_000;
  * - "gateway": any other process (the host CLI and console) with a member copy but no login in the identity's own
  *   folder. The host copy of that login goes stale, so the host asks the gateway admin API instead.
  */
-function memberStoreRead(identity: Identity, root?: string): "store" | "gateway" | undefined {
-  if (!hasMemberCopy("codex", identity.name, root)) return undefined;
-  if (memberStoreEnabled()) return identity.configDir === memberDir("codex", identity.name, root ?? memberStoreRoot()) ? "store" : undefined;
+async function memberStoreRead(identity: Identity, root?: string): Promise<"store" | "gateway" | undefined> {
+  if (memberStoreEnabled()) {
+    return hasMemberCopy("codex", identity.name, root) && identity.configDir === memberDir("codex", identity.name, root ?? memberStoreRoot()) ? "store" : undefined;
+  }
   let text: string | undefined;
   try {
     text = readFileSync(codexAuthPath(identity.configDir), "utf8");
   } catch {
     text = undefined;
   }
-  return classifyLogin("codex", text) !== "login" ? "gateway" : undefined;
+  if (hasMemberCopy("codex", identity.name, root)) {
+    return classifyLogin("codex", text) !== "login" ? "gateway" : undefined;
+  }
+  // Host sync blocks .ais/gateway-members/codex/ on hosts, so hasMemberCopy is false even for gateway-managed accounts.
+  // Never fall through to spawning `codex app-server --stdio` for a gateway-managed or gateway-routed Codex identity.
+  if (classifyLogin("codex", text) === "gateway" || isCodexGatewayPoolDir(identity.configDir)) return "gateway";
+  if (isStickyOwnedSync("codex", identity.name) || (await isGatewayManagedHere("codex", identity.name))) return "gateway";
+  return undefined;
 }
 
 interface WhamCredits {

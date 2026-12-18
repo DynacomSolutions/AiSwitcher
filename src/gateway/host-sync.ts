@@ -122,10 +122,21 @@ async function recordHeld(home: string, rel: string, warn?: (m: string) => void)
  * Only host-refreshed CLIs (grok, kimi, zai, opencode, pi) may still write back.
  */
 const GATEWAY_ONLY_MEMBER_PREFIXES = [".ais/gateway-members/claude/", ".ais/gateway-members/codex/"] as const;
+const PI_AUTH_PATH_RE = /^\.pi\/(?:identities\/[^/]+|agent)\/auth\.json$/;
 
 export const isGatewayOnlyMemberPath = (rel: string): boolean => {
   const normalized = posix.normalize(rel.replaceAll("\\", "/")).replace(/^\/+/, "");
   return GATEWAY_ONLY_MEMBER_PREFIXES.some((prefix) => normalized.startsWith(prefix));
+};
+
+/**
+ * Raw `pi` `auth.json` files (e.g. `.pi/identities/<name>/auth.json`, `.pi/agent/auth.json`) must never receive
+ * gateway-synced credentials on host disks: single-use OAuth refresh tokens (Codex/Claude) written there would be
+ * spent by a host `pi` session and trigger provider family revocation.
+ */
+export const isPiAuthPath = (rel: string): boolean => {
+  const normalized = posix.normalize(rel.replaceAll("\\", "/")).replace(/^\/+/, "");
+  return PI_AUTH_PATH_RE.test(normalized);
 };
 
 /** True when the refresh journal shows one of the fingerprints rotated out for `account` (`tool/identity`): an older token of that account. */
@@ -159,10 +170,11 @@ function mirrorFor(store: HomeStoreClient, home: string, lock: RefreshGuardBacke
     fileStore: true,
     ...(warn ? { warn } : {}),
     journalShowsRotatedOut: (account, fps) => journalShowsRotatedOut(lock, account, fps),
-    // Live gateway Claude/Codex member tokens and owned native folders never land on host disks.
+    // Live gateway Claude/Codex member tokens, raw pi auth.json credentials, and owned native folders never land on host disks.
     keepHostLogin: async (rel) => {
-      if (isGatewayOnlyMemberPath(rel)) return true;
+      if (isGatewayOnlyMemberPath(rel) || isPiAuthPath(rel)) return true;
       const guard = await loadGatewayGuard(home);
+      if (guard.pi.has(rel)) return true;
       const login = guard.native.get(rel);
       return login !== undefined && memberHere(guard, login);
     },

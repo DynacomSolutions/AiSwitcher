@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { gatewayEntryText } from "../../src/identities/claude-gateway-entry.ts";
 import { hasMemberCopy, memberDir } from "../../src/identities/gateway-members.ts";
 import { HomeMirror } from "../../src/gateway/home-mirror.ts";
-import { pushRefreshed, refreshPushPaths } from "../../src/gateway/serve.ts";
+import { normalizeWrittenPushPath, pushRefreshed, refreshPushPaths } from "../../src/gateway/serve.ts";
 import { writeGrantThroughStores } from "../../src/identities/oauth-refresh.ts";
 import type { Identity } from "../../src/identities/types.ts";
 
@@ -73,6 +73,59 @@ describe("gateway self-heal", () => {
     const report = await writeGrantThroughStores("claude", { name: "hostowned", label: "h", configDir } as Identity, grant, { poolDirs: [] });
     expect(report.written.some((w) => w.startsWith("member:"))).toBe(false);
     expect(hasMemberCopy("claude", "hostowned")).toBe(false);
+  });
+
+  test("gateway-mode writeGrantThroughStores never writes rotated codex or claude grants into pi auth.json", async () => {
+    const piDir = join(root, "pi-identities", "alpha");
+    await mkdir(piDir, { recursive: true });
+    const piAuthPath = join(piDir, "auth.json");
+    const stalePi = JSON.stringify({
+      "openai-codex": { type: "oauth", access: "SYNTHETIC_FIXTURE-old-a", refresh: "SYNTHETIC_FIXTURE-old-r", expires: 1_000 },
+      anthropic: { type: "oauth", access: "SYNTHETIC_FIXTURE-old-a", refresh: "SYNTHETIC_FIXTURE-old-r", expires: 1_000 },
+    });
+    await writeFile(piAuthPath, stalePi);
+
+    const claudeId = await routedFolder();
+    const claudeReport = await writeGrantThroughStores("claude", claudeId, grant, { piDir, poolDirs: [] });
+    expect(claudeReport.written.some((w) => w.startsWith("pi:"))).toBe(false);
+
+    const codexDir = join(root, "codex-identities", "beta");
+    await mkdir(codexDir, { recursive: true });
+    await writeFile(join(codexDir, "auth.json"), JSON.stringify({ tokens: { access_token: "SYNTHETIC_FIXTURE-a", refresh_token: "SYNTHETIC_FIXTURE-r" } }));
+    const codexId = { name: "beta", label: "beta", configDir: codexDir } as Identity;
+    const codexReport = await writeGrantThroughStores("codex", codexId, grant, { piDir, poolDirs: [] });
+    expect(codexReport.written.some((w) => w.startsWith("pi:"))).toBe(false);
+
+    // pi auth.json remains untouched.
+    expect(await readFile(piAuthPath, "utf8")).toBe(stalePi);
+  });
+});
+
+describe("normalizeWrittenPushPath and refreshPushPaths", () => {
+  test("strips native:, pool:, member:, and pi: prefixes into clean file paths and drops summary labels", async () => {
+    const nativeDir = join(root, "codex", "alpha");
+    const poolDir = join(root, "codex", "pool-a");
+    const memDir = join(root, "members", "codex", "alpha");
+    const piFile = join(root, "pi", "alpha", "auth.json");
+
+    expect(normalizeWrittenPushPath("codex", `native:${nativeDir}`)).toBe(join(nativeDir, "auth.json"));
+    expect(normalizeWrittenPushPath("codex", `pool:${poolDir}`)).toBe(join(poolDir, "auth.json"));
+    expect(normalizeWrittenPushPath("codex", `member:${memDir}`)).toBe(join(memDir, "auth.json"));
+    expect(normalizeWrittenPushPath("codex", `pi:${piFile}`)).toBe(piFile);
+    expect(normalizeWrittenPushPath("kimi", "(kimi native + pi stores)")).toBeUndefined();
+
+    const identity = { name: "alpha", label: "alpha", configDir: nativeDir } as Identity;
+    const paths = await refreshPushPaths(
+      "codex",
+      identity,
+      [`native:${nativeDir}`, `member:${memDir}`, `pi:${piFile}`, "(kimi native + pi stores)"],
+      async () => [],
+    );
+    expect(paths).toContain(join(nativeDir, "auth.json"));
+    expect(paths).toContain(join(memDir, "auth.json"));
+    expect(paths).toContain(piFile);
+    expect(paths.some((p) => p.includes(":"))).toBe(false);
+    expect(paths.some((p) => p.startsWith("("))).toBe(false);
   });
 });
 

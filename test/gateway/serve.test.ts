@@ -1111,6 +1111,7 @@ describe("keep-alive across every refreshable tool", () => {
       accounts: async (tool) => byTool[tool] ?? [],
       tools: ["claude", "codex", "grok", "kimi"],
       metrics: { keepAlive: (p: string, o: string) => void counted.push(`${p}:${o}`) },
+      sleep: async () => {},
     });
     expect(calls).toEqual(["claude/c1", "codex/x1", "codex/x2", "grok/g1", "kimi/k1"]);
     expect(counted).toEqual(["claude:refreshed", "codex:refreshed", "codex:refreshed", "grok:failed", "kimi:refreshed"]);
