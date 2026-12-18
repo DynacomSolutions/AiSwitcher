@@ -395,6 +395,8 @@ export interface LoginFlowManagerDeps {
   adoptLogin?: (toolName: ToolConfig["toolName"], identityName: string, configDir: string, gatewayKey?: string) => Promise<AdoptResult | undefined>;
   /** Called after a sign-in finished and the gateway took the login (the gateway apps trigger). Must not throw; the flow does not wait for it. */
   onSignedIn?: (provider: string, identity: string) => void;
+  /** Ensures the identity configDir exists before spawning a login CLI (injectable). */
+  ensureDir?: (dir: string) => Promise<void>;
   spawn?: SpawnFn;
   /** util-linux script binary for PTY mode; discovery is injectable so
    * tests never depend on the host. */
@@ -497,6 +499,7 @@ export function defaultSpawn(cmd: string[], opts: { env: Record<string, string> 
 
 export class LoginFlowManager {
   private readonly flows = new Map<string, FlowRecord>();
+  private readonly ensureDir: (dir: string) => Promise<void>;
   private readonly spawn: SpawnFn;
   private readonly scriptBin?: string;
   private readonly now: () => number;
@@ -514,6 +517,9 @@ export class LoginFlowManager {
   private readonly maxEndedFlows: number;
 
   constructor(deps: LoginFlowManagerDeps = {}) {
+    this.ensureDir = deps.ensureDir ?? (async (dir) => {
+      await mkdir(dir, { recursive: true, mode: 0o700 });
+    });
     this.spawn = deps.spawn ?? defaultSpawn;
     this.onSignedIn = deps.onSignedIn;
     this.scriptBin = deps.scriptBin ?? Bun.which("script") ?? undefined;
@@ -691,6 +697,7 @@ export class LoginFlowManager {
     this.flows.set(dto.flowId, record);
 
     try {
+      await this.ensureDir(configDir);
       record.child = this.spawn(commandLine, { env: childEnv });
     } catch (err) {
       this.finish(record, "failed", err instanceof Error ? err.message : "failed to spawn login process");

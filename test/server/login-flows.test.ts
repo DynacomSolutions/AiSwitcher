@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
-import { mkdtemp } from "node:fs/promises";
+import { existsSync } from "node:fs";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   LoginFlowManager,
@@ -174,6 +175,64 @@ describe("LoginFlowManager", () => {
     expect(h.commands[0]).toEqual(["/usr/bin/env-test-binary", "login", "--device-auth"]);
     expect(flow.flowId.length).toBeGreaterThan(0);
     h.children[0].resolveExit(0);
+  });
+
+  test("start creates a missing configDir before spawning codex login", async () => {
+    const root = await mkdtemp(join(tmpdir(), "ais-login-mkdir-"));
+    const missingDir = join(root, ".codex", "identities", "new-gateway-id");
+    try {
+      let existedAtSpawn = false;
+      let dirModeAtSpawn = 0;
+      const children: FakeChild[] = [];
+      const manager = new LoginFlowManager({
+        pollIntervalMs: 5,
+        flowTimeoutMs: 60_000,
+        resolveBin: () => "/usr/bin/env-test-binary",
+        resolveIdentity: async () => ({
+          cfg: {
+            toolName: "codex",
+            realBinaryName: "codex",
+            envVarName: "CODEX_HOME",
+            globalMemoryProjection: "codex-developer-instructions",
+            identitiesJsonPath: join(root, ".codex", "identities.json"),
+            identitiesRootDir: join(root, ".codex", "identities"),
+          },
+          configDir: missingDir,
+          identityName: "new-gateway-id",
+        }),
+        fingerprint: async () => undefined,
+        spawn: (_cmd, opts) => {
+          expect(opts.env.CODEX_HOME).toBe(missingDir);
+          existedAtSpawn = existsSync(missingDir);
+          const child = new FakeChild();
+          children.push(child);
+          return child as unknown as SpawnedChild;
+        },
+      });
+      const origStart = await manager.start("codex", "new-gateway-id");
+      const info = await stat(missingDir);
+      dirModeAtSpawn = info.mode & 0o777;
+      expect(origStart.status).toBe("starting");
+      expect(existedAtSpawn).toBe(true);
+      expect(info.isDirectory()).toBe(true);
+      expect(dirModeAtSpawn).toBe(0o700);
+      expect(children).toHaveLength(1);
+      children[0]!.resolveExit(0);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
+  test("start fails the flow without spawning when ensureDir fails", async () => {
+    const h = harness({
+      ensureDir: async () => {
+        throw new Error("EACCES: permission denied");
+      },
+    });
+    const flow = await h.manager.start("codex", "work");
+    expect(flow.status).toBe("failed");
+    expect(flow.error).toContain("permission denied");
+    expect(h.commands).toEqual([]);
   });
 
   test("start builds a direct PKCE OAuth authorize URL for claude with user:voice and no PTY", async () => {

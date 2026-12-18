@@ -28,7 +28,7 @@ test("GET /api/limits serves the gateway rows over the host scan and falls back 
         },
       }));
       const { createApp } = await import(${JSON.stringify(new URL("../../src/server/app.ts", import.meta.url).pathname)});
-      const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
+      const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), env: {} };
       const headers = { Host: "127.0.0.1:47129" };
       const gatewayRow = { toolName: "claude", provider: "anthropic", identity: { name: "m1", label: "m1", configDir: "" }, windows: [{ label: "week (all)", category: "week", usedPercent: 100, resetsAtMs: Date.parse("2026-11-20T15:00:00.000Z") }], status: "live", capturedAt: "2026-11-19T08:00:00.000Z" };
       const get = async (extra, path) => {
@@ -104,7 +104,7 @@ test("GET /api/limits?refresh=1 skips the scan cache and asks the gateway for fr
         },
       }));
       const { createApp } = await import(${JSON.stringify(new URL("../../src/server/app.ts", import.meta.url).pathname)});
-      const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
+      const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), env: {} };
       const app = createApp(base);
       const get = async (path) => {
         const res = await app.request(path, { headers: { Host: "127.0.0.1:47129" } });
@@ -140,6 +140,73 @@ test("GET /api/limits?refresh=1 skips the scan cache and asks the gateway for fr
     expect(asked).toEqual(["/limits?provider=codex&identity=c1&fresh=1", "/limits?provider=codex&fresh=1", "/limits", "/limits", "/limits"]);
   } finally {
     gateway.stop(true);
+    await rm(home, { recursive: true, force: true });
+  }
+}, 45_000);
+
+test("GET /api/limits in gateway-only mode never runs local host limits scan", async () => {
+  const home = await mkdtemp(join(tmpdir(), "ais-limits-gw-only-"));
+  try {
+    const child = Bun.spawn([process.execPath, "--eval", `
+      import { mock } from "bun:test";
+      const workersPath = ${JSON.stringify(new URL("../../src/server/workers.ts", import.meta.url).pathname)};
+      const workers = await import(workersPath);
+      const scans = [];
+      mock.module(workersPath, () => ({
+        ...workers,
+        runScanIsolated: async (kind, params) => {
+          scans.push({ kind, ...params });
+          throw new Error("local host scan must not run in gateway-only mode");
+        },
+      }));
+      const { createApp } = await import(${JSON.stringify(new URL("../../src/server/app.ts", import.meta.url).pathname)});
+      const base = { token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.() };
+      const headers = { Host: "127.0.0.1:47129" };
+      const gatewayRow = { toolName: "codex", provider: "openai", identity: { name: "c1", label: "c1", configDir: "" }, windows: [{ label: "week", category: "week", usedPercent: 20 }], status: "live", capturedAt: "2026-11-19T08:00:00.000Z" };
+      const get = async (extra, path) => {
+        const app = createApp({ ...base, ...extra });
+        const res = await app.request(path, { headers });
+        return { status: res.status, body: await res.json() };
+      };
+      const out = {};
+      out.kubeOk = await get({ env: { KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" }, gatewayLimits: async () => ({ configured: true, rows: [gatewayRow] }) }, "/api/limits");
+      out.modeOk = await get({ env: { AIS_USAGE_COLLECTOR_MODE: "gateway" }, gatewayLimits: async () => ({ configured: true, rows: [gatewayRow] }) }, "/api/limits?tool=codex");
+      out.filteredEmpty = await get({ env: { AIS_USAGE_COLLECTOR_MODE: "gateway" }, gatewayLimits: async () => ({ configured: true, rows: [gatewayRow] }) }, "/api/limits?tool=claude");
+      out.unconfigured = await get({ env: { KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" }, gatewayLimits: async () => ({ configured: false, rows: [] }) }, "/api/limits");
+      out.errored = await get({ env: { KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" }, gatewayLimits: async () => ({ configured: true, rows: [], error: "admin unreachable" }) }, "/api/limits");
+      out.throwing = await get({ env: { KUBERNETES_SERVICE_HOST: "SYNTHETIC_FIXTURE_host" }, gatewayLimits: async () => { throw new Error("boom"); } }, "/api/limits");
+      out.scans = scans;
+      console.log(JSON.stringify(out));
+    `], {
+      env: { ...process.env, HOME: home },
+      stdout: "pipe", stderr: "pipe", timeout: 30_000,
+    });
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited,
+    ]);
+    expect({ exitCode, stderr: exitCode ? stderr : "" }).toEqual({ exitCode: 0, stderr: "" });
+    const out = JSON.parse(stdout) as {
+      kubeOk: { status: number; body: { results: Array<{ toolName: string; identity: { name: string }; status: string }> } };
+      modeOk: { status: number; body: { results: Array<{ toolName: string; identity: { name: string }; status: string }> } };
+      filteredEmpty: { status: number; body: { results: unknown[] } };
+      unconfigured: { status: number; body: { error?: string } };
+      errored: { status: number; body: { error?: string } };
+      throwing: { status: number; body: { error?: string } };
+      scans: unknown[];
+    };
+
+    expect(out.scans).toEqual([]);
+    expect(out.kubeOk.status).toBe(200);
+    expect(out.kubeOk.body.results.map((r) => `${r.toolName}/${r.identity.name}`)).toEqual(["codex/c1"]);
+    expect(out.modeOk.status).toBe(200);
+    expect(out.modeOk.body.results.map((r) => `${r.toolName}/${r.identity.name}`)).toEqual(["codex/c1"]);
+    expect(out.filteredEmpty.status).toBe(200);
+    expect(out.filteredEmpty.body.results).toEqual([]);
+    expect(out.unconfigured.status).toBe(503);
+    expect(out.errored.status).toBe(503);
+    expect(out.errored.body.error).toContain("admin unreachable");
+    expect(out.throwing.status).toBe(503);
+  } finally {
     await rm(home, { recursive: true, force: true });
   }
 }, 45_000);
