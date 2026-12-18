@@ -111,6 +111,7 @@ test("manual reset results and rule writes immediately invalidate their shared J
   }, { preconnect: fetch.preconnect });
   const app = createApp({
     ...credentials,
+    env: {},
     consoleEventSignal: stop.signal,
     gatewayLimits: async () => ({ configured: false, rows: [] }),
     gatewayModelUsage: async () => ({ configured: true, rows: [] }),

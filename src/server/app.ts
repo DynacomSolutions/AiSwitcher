@@ -288,10 +288,7 @@ async function registryPoolKeys(): Promise<Set<string>> {
 async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string; identity?: string }, maxAgeS: number, onGateway?: (view: GatewayLimitsView | undefined) => void, freshCodexIdentity?: string, refresh = false, raw = false): Promise<unknown> {
   const portable = portableReaders(deps);
   if (portable) return portable.limits(filters, freshCodexIdentity, refresh, raw);
-  // The cluster gateway is the source of truth for the limits of the identities it manages; the host scan covers the rest.
-  // Both reads run together; a gateway failure keeps the host scan unchanged (never blank the page).
-  const [result, gateway] = await Promise.all([
-    runScanIsolated("limits", { ...filters, maxAgeS, ...(refresh ? { noCache: true } : {}) }, 45_000),
+  const loadGateway = (): Promise<GatewayLimitsView | undefined> =>
     (deps.gatewayLimits
       ? deps.gatewayLimits(raw ? { raw: true } : undefined)
       : refresh && filters.tool
@@ -299,7 +296,23 @@ async function loadLimitsPayload(deps: ConsoleAppDeps, filters: { tool?: string;
         ? loadGatewayLimits({ provider: filters.tool, ...(filters.identity ? { identity: filters.identity } : {}), fresh: true, timeoutMs: 40_000, ...(raw ? { raw: true } : {}) })
         : freshCodexIdentity
           ? loadGatewayLimits({ provider: "codex", identity: freshCodexIdentity, fresh: true, ...(raw ? { raw: true } : {}) })
-          : loadGatewayLimits(raw ? { raw: true, provider: "claude", ...(filters.identity ? { identity: filters.identity } : {}) } : {})).catch(() => undefined),
+          : loadGatewayLimits(raw ? { raw: true, provider: "claude", ...(filters.identity ? { identity: filters.identity } : {}) } : {})).catch(() => undefined);
+
+  if (isGatewayOnlyConsole(deps.env ?? process.env)) {
+    const gateway = await loadGateway();
+    onGateway?.(gateway);
+    if (!gateway || !gateway.configured || gateway.error) {
+      throw new HttpError(503, gateway?.error ? `gateway limits unavailable: ${gateway.error}` : "gateway limits unavailable");
+    }
+    const base = { results: [], cached: false, fetchedAt: new Date().toISOString() };
+    const payload = await mergeGatewayLimits(base, gateway, filters);
+    return withRowAccounts(payload);
+  }
+  // The cluster gateway is the source of truth for the limits of the identities it manages; the host scan covers the rest.
+  // Both reads run together; a gateway failure keeps the host scan unchanged (never blank the page).
+  const [result, gateway] = await Promise.all([
+    runScanIsolated("limits", { ...filters, maxAgeS, ...(refresh ? { noCache: true } : {}) }, 45_000),
+    loadGateway(),
   ]);
   onGateway?.(gateway);
   if (!result.ok) throw new HttpError(result.status ?? 500, result.error ?? "limits scan failed");
