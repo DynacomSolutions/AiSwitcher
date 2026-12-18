@@ -464,8 +464,10 @@ export const api = {
       `/api/voice/t3/threads/${encodeURIComponent(id)}/send`,
       { method: "POST", body },
     ),
-  createVoiceSession: (body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string }) =>
-    request<VoiceSessionResponse>("/api/voice/session", { method: "POST", body }),
+  createVoiceSession: (
+    body: { provider: VoiceProviderId; model?: string; voice?: string; app?: string },
+    signal?: AbortSignal,
+  ) => request<VoiceSessionResponse>("/api/voice/session", { method: "POST", body, signal }),
   exchangeVoiceCodexOffer: (
     body: { sdp: string; model?: string; voice?: string; app?: string },
     signal?: AbortSignal,

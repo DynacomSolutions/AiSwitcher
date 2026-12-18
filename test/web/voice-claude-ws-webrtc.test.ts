@@ -3,14 +3,27 @@ import {
   buildClaudeAgentHello,
   defaultPaletteForProvider,
   FALLBACK_PROVIDERS,
+  formatClaudeVoiceError,
   normalizeVoiceForProvider,
   providerFamilyLabel,
   providerLabel,
+  providerSupportsVoicePreview,
   type MicMode,
   type RoomMode,
   type VoiceAgentSlot,
   type VoiceRoomSnapshot,
 } from "../../apps/web/src/features/voice/model.ts";
+import {
+  claudePreviewSampleText,
+  startClaudeWebRtcPreview,
+  type PreviewWebSocket,
+} from "../../apps/web/src/features/voice/claude-webrtc-preview.ts";
+import type {
+  PreviewAudioElement,
+  PreviewDataChannel,
+  PreviewPeerConnection,
+  PreviewTrack,
+} from "../../apps/web/src/features/voice/codex-webrtc-preview.ts";
 import { sanitizeSavedVoiceAgents } from "../../apps/web/src/features/voice/panel-prefs.ts";
 import type { VoiceSessionInfo } from "../../apps/web/src/types/api.ts";
 
@@ -307,6 +320,7 @@ describe("Claude voice model helpers and storage validation", () => {
     expect(defaultPaletteForProvider("claude")).toBe("gold");
     expect(providerLabel("claude")).toBe("Claude Voice");
     expect(providerFamilyLabel("claude")).toBe("Anthropic / Claude");
+    expect(providerSupportsVoicePreview("claude")).toBe(true);
 
     const hello = buildClaudeAgentHello("  Be concise.  ", [
       { speakerName: "User", text: "Hello Claude" },
@@ -679,5 +693,400 @@ describe("VoiceRoomEngine Claude ws-webrtc transport", () => {
     });
     expect(errors).toEqual([]);
     engine.disconnectAll();
+  });
+
+  test("surfaces nested msg.data errors for conversation_unavailable, media_unsupported, bad_credential, and allow_voice_call", async () => {
+    expect(
+      formatClaudeVoiceError({
+        type: "error",
+        data: {
+          type: "error_fatal",
+          error_code: "conversation_unavailable",
+          display_message: "This chat is no longer available.",
+          retryable: false,
+          chat_refused_before_any_turn: true,
+        },
+      }),
+    ).toBe("Claude Voice error (conversation_unavailable): This chat is no longer available.");
+
+    expect(
+      formatClaudeVoiceError({
+        type: "error",
+        data: {
+          error_code: "media_unsupported",
+          display_message: "Audio codec not supported by this session.",
+        },
+      }),
+    ).toBe("Claude Voice error (media_unsupported): Audio codec not supported by this session.");
+
+    expect(
+      formatClaudeVoiceError({
+        type: "error",
+        data: {
+          error_code: "bad_credential",
+          display_message: "Missing user:voice scope.",
+        },
+      }),
+    ).toBe(
+      "Claude Voice authentication failed (Missing user:voice scope.). Ensure your Claude account has the user:voice OAuth scope.",
+    );
+
+    expect(
+      formatClaudeVoiceError({
+        type: "error",
+        data: {
+          error_code: "allow_voice_call",
+          display_message: "Voice calls disabled for org.",
+        },
+      }),
+    ).toBe("Claude Voice is disabled by organization policy (Voice calls disabled for org.).");
+
+    installBrowserMocks();
+
+    const errors: string[] = [];
+    const engine = await createEngine(
+      {
+        onSnapshotChange: () => {},
+        onError: (_id: string, _name: string, message: string) => errors.push(message),
+        onUserTranscript: () => {},
+        onAssistantTranscript: () => {},
+        onToolSendToThread: async () => ({ ok: true }),
+        onAnalysersReady: () => {},
+      },
+      {
+        createVoiceSession: async () => ({
+          session: {
+            provider: "claude",
+            transport: "ws-webrtc",
+            model: "claude-voice",
+            voice: "buttery",
+            app: "agents-claude",
+            url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc",
+            token: "SYNTHETIC_FIXTURE_TOKEN",
+          } satisfies VoiceSessionInfo,
+        }),
+        exchangeVoiceCodexOffer: async () => {
+          throw new Error("unused");
+        },
+      },
+      { claudeKeepaliveMs: 0 },
+    );
+
+    await engine.joinAgent({
+      agent: CLAUDE_AGENT,
+      instructions: "",
+      micMode: "open",
+      muted: false,
+      roomMode: "direct",
+    });
+
+    const ws = FakeWebSocket.instances[0]!;
+    ws.open();
+    ws.emitJson({
+      type: "error",
+      data: {
+        type: "error_fatal",
+        error_code: "conversation_unavailable",
+        display_message: "This chat is no longer available.",
+        retryable: false,
+        chat_refused_before_any_turn: true,
+      },
+    });
+    await flushMicrotasks();
+
+    expect(errors).toEqual(["Claude Voice error (conversation_unavailable): This chat is no longer available."]);
+    engine.disconnectAll();
+  });
+});
+
+class FakePreviewSocket implements PreviewWebSocket {
+  readonly url: string;
+  readonly protocols: string | string[] | undefined;
+  readyState = 0;
+  onopen: ((ev: unknown) => void) | null = null;
+  onmessage: ((ev: { data: unknown }) => void) | null = null;
+  onerror: ((ev: unknown) => void) | null = null;
+  onclose: ((ev: { code: number; reason?: string }) => void) | null = null;
+  readonly sent: Array<Record<string, unknown>> = [];
+  closed = false;
+
+  constructor(url: string, protocols?: string | string[]) {
+    this.url = url;
+    this.protocols = protocols;
+  }
+
+  open(): void {
+    this.readyState = 1;
+    this.onopen?.({});
+  }
+
+  emitJson(payload: Record<string, unknown>): void {
+    this.onmessage?.({ data: JSON.stringify(payload) });
+  }
+
+  send(data: string): void {
+    this.sent.push(JSON.parse(data) as Record<string, unknown>);
+  }
+
+  close(): void {
+    this.closed = true;
+    this.readyState = 3;
+  }
+}
+
+class FakePreviewTrack implements PreviewTrack {
+  onunmute: (() => void) | null = null;
+  stopped = false;
+  stop(): void {
+    this.stopped = true;
+  }
+}
+
+class FakePreviewAudioElement implements PreviewAudioElement {
+  autoplay = false;
+  srcObject: unknown = null;
+  played = false;
+  paused = false;
+  onplaying: (() => void) | null = null;
+  onended: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+
+  play(): Promise<void> {
+    this.played = true;
+    return Promise.resolve();
+  }
+
+  pause(): void {
+    this.paused = true;
+  }
+}
+
+class FakePreviewPeerConnection extends EventTarget implements PreviewPeerConnection {
+  iceGatheringState = "complete";
+  connectionState = "new";
+  localDescription: { type?: string; sdp?: string } | null = null;
+  remoteDescription: { type: "answer"; sdp: string } | null = null;
+  ontrack: ((ev: { streams?: readonly unknown[]; track?: PreviewTrack }) => void) | null = null;
+  onconnectionstatechange: (() => void) | null = null;
+  readonly transceivers: Array<{ kind: string; init?: { direction?: string } }> = [];
+  closed = false;
+
+  addTransceiver(kind: string, init?: { direction?: string }): Record<string, unknown> {
+    this.transceivers.push({ kind, init });
+    return {};
+  }
+
+  createDataChannel(_label: string): PreviewDataChannel {
+    throw new Error("Claude preview does not use a WebRTC data channel");
+  }
+
+  async createOffer(): Promise<{ type: string; sdp: string }> {
+    return { type: "offer", sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n" };
+  }
+
+  async setLocalDescription(desc: { type?: string; sdp?: string }): Promise<void> {
+    this.localDescription = desc;
+  }
+
+  async setRemoteDescription(desc: { type: "answer"; sdp: string }): Promise<void> {
+    this.remoteDescription = desc;
+  }
+
+  close(): void {
+    this.closed = true;
+    this.connectionState = "closed";
+  }
+}
+
+describe("Claude WebSocket + WebRTC voice preview", () => {
+  test("creates receive-only transceiver, authenticates with claude-client-secret, completes handshake, plays track, and cleans up on playback_end", async () => {
+    const fakePc = new FakePreviewPeerConnection();
+    const fakeAudio = new FakePreviewAudioElement();
+    const fakeTrack = new FakePreviewTrack();
+    const fakeStream = { id: "claude-preview-stream" };
+    let fakeWs: FakePreviewSocket | null = null;
+    const sessionRequests: Array<{ provider: string; model?: string; voice?: string; app?: string }> = [];
+    let playingCount = 0;
+
+    const handle = startClaudeWebRtcPreview({
+      voice: "airy",
+      model: "claude-voice",
+      app: "agents-claude",
+      createPeerConnection: () => fakePc,
+      createAudioElement: () => fakeAudio,
+      createWebSocket: (url, protocols) => {
+        fakeWs = new FakePreviewSocket(url, protocols);
+        return fakeWs;
+      },
+      onPlaying: () => {
+        playingCount += 1;
+      },
+      createSession: async (body) => {
+        sessionRequests.push(body);
+        return {
+          session: {
+            provider: "claude",
+            transport: "ws-webrtc",
+            model: "claude-voice",
+            voice: "airy",
+            app: "agents-claude",
+            url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc",
+            token: "SYNTHETIC_FIXTURE_PREVIEW_TOKEN",
+          },
+        };
+      },
+    });
+
+    await flushMicrotasks();
+
+    expect(sessionRequests).toEqual([
+      {
+        provider: "claude",
+        model: "claude-voice",
+        voice: "airy",
+        app: "agents-claude",
+      },
+    ]);
+    expect(fakePc.transceivers).toEqual([{ kind: "audio", init: { direction: "recvonly" } }]);
+    expect(fakeWs).not.toBeNull();
+    const ws = fakeWs!;
+    expect(ws.protocols).toEqual(["claude-client-secret.SYNTHETIC_FIXTURE_PREVIEW_TOKEN"]);
+    const wsUrl = new URL(ws.url);
+    expect(wsUrl.searchParams.get("voice")).toBe("airy");
+    expect(wsUrl.searchParams.get("capabilities")).toBe("session_configuration,history_records,webrtc_media");
+
+    ws.open();
+    ws.emitJson({ type: "session_server_initialized" });
+    await flushMicrotasks();
+
+    const configureMsg = ws.sent.find((m) => m.type === "session_configure");
+    expect(configureMsg).toBeDefined();
+    expect((configureMsg?.data as { no_tools?: boolean; system?: string })?.no_tools).toBe(true);
+    expect((configureMsg?.data as { system?: string })?.system).toContain(claudePreviewSampleText("airy"));
+
+    ws.emitJson({ type: "session_configured", data: { applied: true } });
+    await flushMicrotasks();
+    expect(ws.sent).toContainEqual({ type: "history_replace", data: { records: [] } });
+
+    ws.emitJson({ type: "history_replaced" });
+    await flushMicrotasks();
+    expect(ws.sent).toContainEqual({
+      type: "media_offer",
+      data: { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=recvonly\r\n" },
+    });
+
+    ws.emitJson({
+      type: "media_answer",
+      data: { sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n" },
+    });
+    await flushMicrotasks();
+
+    expect(fakePc.remoteDescription).toEqual({
+      type: "answer",
+      sdp: "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=sendonly\r\n",
+    });
+    expect(
+      ws.sent.some(
+        (m) =>
+          m.type === "agent_peer" &&
+          (m.data as { type?: string; text?: string })?.type === "agent.written" &&
+          (m.data as { text?: string })?.text?.includes(claudePreviewSampleText("airy")),
+      ),
+    ).toBe(true);
+
+    fakePc.ontrack?.({ streams: [fakeStream], track: fakeTrack });
+    ws.emitJson({ type: "playback_start" });
+    expect(playingCount).toBe(1);
+    expect(fakeAudio.played).toBe(true);
+
+    ws.emitJson({ type: "playback_end" });
+    await handle.done;
+
+    expect(ws.sent).toContainEqual({ type: "playback_complete" });
+    expect(ws.sent).toContainEqual({ type: "close_stream" });
+    expect(ws.closed).toBe(true);
+    expect(fakePc.closed).toBe(true);
+    expect(fakeTrack.stopped).toBe(true);
+    expect(fakeAudio.paused).toBe(true);
+  });
+
+  test("rejects with formatted nested msg.data error on server fatal error", async () => {
+    const fakePc = new FakePreviewPeerConnection();
+    const fakeAudio = new FakePreviewAudioElement();
+    let fakeWs: FakePreviewSocket | null = null;
+
+    const handle = startClaudeWebRtcPreview({
+      voice: "buttery",
+      createPeerConnection: () => fakePc,
+      createAudioElement: () => fakeAudio,
+      createWebSocket: (url, protocols) => {
+        fakeWs = new FakePreviewSocket(url, protocols);
+        return fakeWs;
+      },
+      createSession: async () => ({
+        session: {
+          provider: "claude",
+          transport: "ws-webrtc",
+          model: "claude-voice",
+          voice: "buttery",
+          app: "agents-claude",
+          url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc",
+          token: "SYNTHETIC_FIXTURE_PREVIEW_TOKEN",
+        },
+      }),
+    });
+
+    await flushMicrotasks();
+    const ws = fakeWs!;
+    ws.open();
+    ws.emitJson({
+      type: "error",
+      data: {
+        type: "error_fatal",
+        error_code: "conversation_unavailable",
+        display_message: "This chat is no longer available.",
+        retryable: false,
+      },
+    });
+
+    await expect(handle.done).rejects.toThrow(
+      "Claude Voice error (conversation_unavailable): This chat is no longer available.",
+    );
+    expect(ws.closed).toBe(true);
+    expect(fakePc.closed).toBe(true);
+  });
+
+  test("stop() resolves cleanly and closes WebSocket and peer connection", async () => {
+    const fakePc = new FakePreviewPeerConnection();
+    let fakeWs: FakePreviewSocket | null = null;
+
+    const handle = startClaudeWebRtcPreview({
+      voice: "mellow",
+      createPeerConnection: () => fakePc,
+      createWebSocket: (url, protocols) => {
+        fakeWs = new FakePreviewSocket(url, protocols);
+        return fakeWs;
+      },
+      createSession: async () => ({
+        session: {
+          provider: "claude",
+          transport: "ws-webrtc",
+          model: "claude-voice",
+          voice: "mellow",
+          app: "agents-claude",
+          url: "wss://gw.example.com/gateway/agents-claude/api/ws/voice/webrtc",
+          token: "SYNTHETIC_FIXTURE_PREVIEW_TOKEN",
+        },
+      }),
+    });
+
+    await flushMicrotasks();
+    fakeWs!.open();
+    handle.stop();
+    await handle.done;
+
+    expect(fakeWs!.sent).toContainEqual({ type: "close_stream" });
+    expect(fakeWs!.closed).toBe(true);
+    expect(fakePc.closed).toBe(true);
   });
 });

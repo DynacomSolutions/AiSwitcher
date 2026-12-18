@@ -214,13 +214,14 @@ describe("voice call-app flow and Direct/Group removal contract", () => {
     expect(modalSource).toContain("onLeaveAgent");
   });
 
-  test("VoiceCallModal hides voice preview controls for providers without server-side preview synthesis", () => {
-    expect(providerSupportsVoicePreview("claude")).toBe(false);
+  test("VoiceCallModal supports voice preview controls across all voice providers including Claude", () => {
+    expect(providerSupportsVoicePreview("claude")).toBe(true);
     expect(providerSupportsVoicePreview("personaplex")).toBe(true);
     expect(providerSupportsVoicePreview("grok")).toBe(true);
     expect(providerSupportsVoicePreview("gemini")).toBe(true);
     expect(providerSupportsVoicePreview("codex")).toBe(true);
     expect(modalSource).toContain("providerSupportsVoicePreview(provider)");
+    expect(modalSource).toContain("startClaudeWebRtcPreview");
     expect(modalSource).toContain("{supportsPreview ? (() => {");
     expect(modalSource).toContain("{supportsPreview ? (\n                        <button");
   });

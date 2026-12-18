@@ -56,6 +56,7 @@ import {
   extractHeardPrefix,
   findMentionedAgents,
   formatCanonicalTurnLine,
+  formatClaudeVoiceError,
   GEMINI_KEEPALIVE_INTERVAL_MS,
   hasBotDiscussionCue,
   hasDeferredFollowUpCue,
@@ -5874,55 +5875,7 @@ export class VoiceRoomEngine {
   }
 
   private formatClaudeVoiceError(msg: Record<string, unknown>): string {
-    const nested =
-      msg.error && typeof msg.error === "object" && !Array.isArray(msg.error)
-        ? (msg.error as Record<string, unknown>)
-        : undefined;
-    const rawCode =
-      typeof msg.code === "string"
-        ? msg.code
-        : typeof msg.error_code === "string"
-          ? msg.error_code
-          : typeof nested?.code === "string"
-            ? nested.code
-            : typeof msg.reason === "string"
-              ? msg.reason
-              : "";
-    const code = rawCode.trim().toLowerCase();
-    const rawMessage =
-      typeof msg.message === "string"
-        ? msg.message
-        : typeof nested?.message === "string"
-          ? nested.message
-          : typeof msg.error === "string"
-            ? msg.error
-            : "";
-    const detail = rawMessage.trim();
-
-    if (code === "bad_credential" || detail.toLowerCase().includes("user:voice")) {
-      return detail
-        ? `Claude Voice authentication failed (${detail}). Ensure your Claude account has the user:voice OAuth scope.`
-        : "Claude Voice authentication failed. Ensure your Claude account has the user:voice OAuth scope (run /login in Claude Code if needed).";
-    }
-    if (code === "allow_voice_call" || detail.toLowerCase().includes("allow_voice_call")) {
-      return detail
-        ? `Claude Voice is disabled by organization policy (${detail}).`
-        : "Claude Voice calls are disabled by your organization policy (allow_voice_call).";
-    }
-    if (code === "voice_unavailable") {
-      return detail
-        ? `Claude Voice is unavailable: ${detail}`
-        : "Claude Voice is currently unavailable for this account or organization policy.";
-    }
-    if (code === "offer_refused") {
-      return detail
-        ? `Claude Voice refused the WebRTC media offer: ${detail}`
-        : "Claude Voice refused the WebRTC media offer. Check network connectivity and retry.";
-    }
-    if (detail && code) return `Claude Voice error (${code}): ${detail}`;
-    if (detail) return `Claude Voice error: ${detail}`;
-    if (code) return `Claude Voice error: ${code}`;
-    return "Claude Voice session error";
+    return formatClaudeVoiceError(msg);
   }
 
   private handleClaudeJsonEvent(session: AgentSession, msg: Record<string, unknown>, gen: number): void {
