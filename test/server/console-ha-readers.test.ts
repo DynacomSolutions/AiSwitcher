@@ -679,6 +679,58 @@ test("HA Console /api/auth reports expired grokbuild keys as expired, never ok",
   expect(expired?.detail).toContain("expired");
 });
 
+test("HA Console /api/auth reports Claude grantedScopes and missingScopes without leaking tokens", async () => {
+  const fake = fixture();
+  fake.files.push(
+    wireRow(registryStorePath("claude"), "derived", null, {
+      version: 1,
+      identities: [
+        { name: "old-scope", label: "Old Scope", configDir: "/synthetic/claude-old" },
+        { name: "voice-ready", label: "Voice Ready", configDir: "/synthetic/claude-voice" },
+      ],
+    }),
+    wireRow(".ais/gateway-members/claude/old-scope/.credentials.json", "login", "claude/old-scope", {
+      claudeAiOauth: {
+        accessToken: "sk-ant-oat01-SYNTHETIC_FIXTURE_ha_old",
+        refreshToken: "sk-ant-ort01-SYNTHETIC_FIXTURE_ha_old",
+        expiresAt: Date.now() + 3_600_000,
+        scopes: ["user:profile", "user:inference"],
+      },
+    }),
+    wireRow(".ais/gateway-members/claude/voice-ready/.credentials.json", "login", "claude/voice-ready", {
+      claudeAiOauth: {
+        accessToken: "sk-ant-oat01-SYNTHETIC_FIXTURE_ha_voice",
+        refreshToken: "sk-ant-ort01-SYNTHETIC_FIXTURE_ha_voice",
+        expiresAt: Date.now() + 3_600_000,
+        scopes: ["user:profile", "user:inference", "user:voice"],
+      },
+    }),
+  );
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const res = await server.request("/api/auth", { headers });
+  expect(res.status).toBe(200);
+  const raw = await res.text();
+  expect(raw).not.toContain("SYNTHETIC_FIXTURE_ha_old");
+  expect(raw).not.toContain("SYNTHETIC_FIXTURE_ha_voice");
+  const body = JSON.parse(raw) as {
+    entries: Array<{
+      toolName: string;
+      identity: string;
+      grantedScopes?: string[];
+      missingScopes?: string[];
+      needsReauthReason?: string;
+    }>;
+  };
+  const oldEntry = body.entries.find((e) => e.toolName === "claude" && e.identity === "old-scope");
+  const voiceEntry = body.entries.find((e) => e.toolName === "claude" && e.identity === "voice-ready");
+  expect(oldEntry?.grantedScopes).toEqual(["user:profile", "user:inference"]);
+  expect(oldEntry?.missingScopes).toEqual(["user:voice"]);
+  expect(oldEntry?.needsReauthReason).toContain("user:voice");
+  expect(voiceEntry?.grantedScopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+  expect(voiceEntry?.missingScopes).toBeUndefined();
+  expect(voiceEntry?.needsReauthReason).toBeUndefined();
+});
+
 test("HA Console admits voice read and write routes", async () => {
   for (const path of [
     "/api/voice/config",

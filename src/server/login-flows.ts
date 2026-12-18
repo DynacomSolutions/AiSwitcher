@@ -1,5 +1,13 @@
-import { randomUUID, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { chmod, mkdir, rmdir, rm, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  ANTHROPIC_AUTHORIZE_URL,
+  ANTHROPIC_CLIENT_ID,
+  ANTHROPIC_REDIRECT_URI,
+  ANTHROPIC_TOKEN_URL,
+  CLAUDE_OAUTH_SCOPES,
+} from "../identities/oauth-refresh.ts";
 import { credentialPathsForTool } from "./auth.ts";
 import { requireTool } from "./registries.ts";
 import { CODEX_BROWSER_SPEC, LOGIN_FLOW_SPECS, type LoginFlowSpec } from "./login-specs.ts";
@@ -97,6 +105,59 @@ export function extractPasteValue(raw: string): string {
   } catch {
     return trimmed;
   }
+}
+
+/** Builds Anthropic's PKCE OAuth authorize URL for Claude sign-in, requesting
+ * `user:voice` alongside the standard Claude Code scopes. */
+export function buildClaudeAuthorizeUrl(params: {
+  codeChallenge: string;
+  state: string;
+  scopes?: readonly string[];
+}): string {
+  const url = new URL(ANTHROPIC_AUTHORIZE_URL);
+  url.searchParams.set("code", "true");
+  url.searchParams.set("client_id", ANTHROPIC_CLIENT_ID);
+  url.searchParams.set("response_type", "code");
+  url.searchParams.set("redirect_uri", ANTHROPIC_REDIRECT_URI);
+  url.searchParams.set("scope", (params.scopes ?? CLAUDE_OAUTH_SCOPES).join(" "));
+  url.searchParams.set("code_challenge", params.codeChallenge);
+  url.searchParams.set("code_challenge_method", "S256");
+  url.searchParams.set("state", params.state);
+  return url.toString();
+}
+
+/** Extracts `code` and validates optional `state` from a pasted Claude OAuth
+ * response (`code#state`, plain `code`, or full callback URL). Error messages
+ * never echo the pasted value. */
+export function parseClaudeOAuthPaste(raw: string, expectedState: string): { code: string; state: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) throw new HttpError(400, "pasted value must not be empty");
+  if (/^https?:\/\//i.test(trimmed)) {
+    let url: URL;
+    try {
+      url = new URL(trimmed);
+    } catch {
+      throw new HttpError(400, "the pasted value is not a valid callback URL");
+    }
+    const code = url.searchParams.get("code")?.trim();
+    const state = url.searchParams.get("state")?.trim();
+    if (!code) throw new HttpError(400, "the pasted callback URL is missing its authorisation code");
+    if (state && !safeEqual(state, expectedState)) {
+      throw new HttpError(400, "the pasted callback URL belongs to a different sign-in attempt; start again from this flow's URL");
+    }
+    return { code, state: state || expectedState };
+  }
+  const hashIdx = trimmed.indexOf("#");
+  if (hashIdx >= 0) {
+    const code = trimmed.slice(0, hashIdx).trim();
+    const state = trimmed.slice(hashIdx + 1).trim();
+    if (!code) throw new HttpError(400, "the pasted value is missing its authorisation code");
+    if (state && !safeEqual(state, expectedState)) {
+      throw new HttpError(400, "the pasted code belongs to a different sign-in attempt; start again from this flow's URL");
+    }
+    return { code, state: state || expectedState };
+  }
+  return { code: trimmed, state: expectedState };
 }
 
 export interface CodexCallbackTarget {
@@ -359,6 +420,8 @@ export interface LoginFlowManagerDeps {
     headers?: { get(name: string): string | null };
     body?: { cancel?: () => Promise<unknown> | unknown } | null;
   }>;
+  /** HTTP client for direct OAuth token exchange (claude PKCE flow, injectable). */
+  oauthFetch?: typeof fetch;
   flowTimeoutMs?: number;
   pollIntervalMs?: number;
   keepEndedMs?: number;
@@ -395,6 +458,10 @@ interface FlowRecord {
   credentialPaths: string[];
   /** True for a codex browser sign-in (holds the host's one callback port). */
   localCallback?: boolean;
+  /** PKCE state for a direct OAuth sign-in (claude). Kept in memory only; never in DTOs or logs. */
+  claudeOAuth?: { codeVerifier: string; state: string };
+  /** True while a direct OAuth code exchange is in flight. */
+  submitting?: boolean;
   /** True once GET /auth/callback has claimed this flow. */
   callbackClaimed?: boolean;
   initialFingerprint?: string;
@@ -440,6 +507,7 @@ export class LoginFlowManager {
   private readonly adoptLogin: NonNullable<LoginFlowManagerDeps["adoptLogin"]>;
   private readonly onSignedIn: LoginFlowManagerDeps["onSignedIn"];
   private readonly httpFetch: NonNullable<LoginFlowManagerDeps["fetch"]>;
+  private readonly oauthFetch: typeof fetch;
   private readonly flowTimeoutMs: number;
   private readonly pollIntervalMs: number;
   private readonly keepEndedMs: number;
@@ -487,6 +555,7 @@ export class LoginFlowManager {
       deps.adoptLogin ??
       (async (tool, name, dir, key) => ((await gatewayModeActive(gw)) ? gatewayAdoptLogin(tool, name, dir, gw) : adoptLoginIntoGateway(tool, name, dir, {}, key)));
     this.httpFetch = deps.fetch ?? ((url, init) => fetch(url, init));
+    this.oauthFetch = deps.oauthFetch ?? fetch;
     this.flowTimeoutMs = deps.flowTimeoutMs ?? DEFAULT_FLOW_TIMEOUT_MS;
     this.pollIntervalMs = deps.pollIntervalMs ?? 1_500;
     this.keepEndedMs = deps.keepEndedMs ?? 30 * 60_000;
@@ -534,6 +603,44 @@ export class LoginFlowManager {
           );
         }
       }
+    }
+
+    if (spec.mode === "oauth" && toolName === "claude") {
+      const gatewayKey = await readFolderGatewayKey(toolName, configDir);
+      const codeVerifier = randomBytes(32).toString("base64url");
+      const codeChallenge = createHash("sha256").update(codeVerifier).digest("base64url");
+      const state = randomBytes(32).toString("base64url");
+      const authUrl = buildClaudeAuthorizeUrl({ codeChallenge, state });
+      const nowIso = new Date(this.now()).toISOString();
+      const dto: LoginFlowDto = {
+        flowId: randomUUID(),
+        toolName,
+        identity: canonicalName,
+        status: "waiting",
+        mode: "oauth",
+        authUrl,
+        acceptsPaste: true,
+        ...(spec.instruction ? { instruction: spec.instruction } : {}),
+        startedAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const record: FlowRecord = {
+        dto,
+        configDir,
+        credentialPaths: this.credentialPaths(toolName, configDir),
+        ...(gatewayKey ? { gatewayKey } : {}),
+        claudeOAuth: { codeVerifier, state },
+        outputTail: "",
+        done: false,
+      };
+      this.flows.set(dto.flowId, record);
+      record.timeout = setTimeout(() => {
+        if (record.done || record.adopting) return;
+        this.finish(record, "failed", `login flow timed out after ${Math.round(this.flowTimeoutMs / 60_000)} minutes`);
+      }, this.flowTimeoutMs);
+      record.timeout.unref?.();
+      this.prune();
+      return { ...record.dto };
     }
 
     const realBin = this.resolveBin(cfg.realBinaryName);
@@ -624,6 +731,7 @@ export class LoginFlowManager {
       throw new HttpError(400, `${record.dto.toolName}'s login flow does not accept a pasted code`);
     }
     if (record.localCallback) return this.replayCodexCallback(record, code);
+    if (record.claudeOAuth) return this.completeClaudeOAuth(record, code);
     const child = record.child;
     if (!child) throw new HttpError(409, "login process is gone");
     const value = extractPasteValue(code);
@@ -635,6 +743,163 @@ export class LoginFlowManager {
     }
     this.touch(record);
     return { ...record.dto };
+  }
+
+  /** Exchanges a pasted Claude OAuth authorisation code via PKCE, writes
+   * `.credentials.json` (preserving any non-OAuth keys) with granted scopes,
+   * and hands the login to `adoptLogin` so the gateway store receives it. */
+  private async completeClaudeOAuth(record: FlowRecord, rawInput: string): Promise<LoginFlowDto> {
+    const oauth = record.claudeOAuth!;
+    const { code, state } = parseClaudeOAuthPaste(rawInput, oauth.state);
+    if (record.submitting) {
+      throw new HttpError(409, "token exchange is already in progress");
+    }
+    record.submitting = true;
+    try {
+      let response: Response;
+      try {
+        response = await this.oauthFetch(ANTHROPIC_TOKEN_URL, {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: JSON.stringify({
+            grant_type: "authorization_code",
+            code,
+            state,
+            client_id: ANTHROPIC_CLIENT_ID,
+            redirect_uri: ANTHROPIC_REDIRECT_URI,
+            code_verifier: oauth.codeVerifier,
+          }),
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+        });
+      } catch (err) {
+        this.finish(record, "failed", `Claude token exchange failed: ${err instanceof Error ? err.message : String(err)}`);
+        return { ...record.dto };
+      }
+
+      let parsed: Record<string, unknown> = {};
+      try {
+        const raw = (await response.json()) as unknown;
+        if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+          parsed = raw as Record<string, unknown>;
+        }
+      } catch {
+        // Non-JSON body handled below.
+      }
+
+      if (!response.ok) {
+        const errField = parsed.error;
+        const errorCode =
+          typeof errField === "string"
+            ? errField
+            : errField && typeof errField === "object" && typeof (errField as { type?: unknown; code?: unknown }).code === "string"
+              ? ((errField as { code: string }).code)
+              : errField && typeof errField === "object" && typeof (errField as { type?: unknown }).type === "string"
+                ? ((errField as { type: string }).type)
+                : undefined;
+        const errorDescription =
+          typeof parsed.error_description === "string"
+            ? parsed.error_description
+            : errField && typeof errField === "object" && typeof (errField as { message?: unknown }).message === "string"
+              ? ((errField as { message: string }).message)
+              : undefined;
+        if (errorCode) record.dto.errorCode = errorCode;
+        const detail = [errorCode, errorDescription].filter(Boolean).join(": ");
+        this.finish(
+          record,
+          "failed",
+          detail ? `Claude token exchange rejected (HTTP ${response.status}): ${detail}` : `Claude token exchange rejected (HTTP ${response.status})`,
+        );
+        return { ...record.dto };
+      }
+
+      const accessToken = typeof parsed.access_token === "string" && parsed.access_token.trim() ? parsed.access_token.trim() : undefined;
+      if (!accessToken) {
+        this.finish(record, "failed", "Claude token exchange returned no access_token");
+        return { ...record.dto };
+      }
+      const refreshToken = typeof parsed.refresh_token === "string" && parsed.refresh_token.trim() ? parsed.refresh_token.trim() : undefined;
+      const expiresIn = typeof parsed.expires_in === "number" && Number.isFinite(parsed.expires_in) ? parsed.expires_in : undefined;
+      const expiresAt = expiresIn !== undefined ? this.now() + expiresIn * 1000 : undefined;
+      const parsedScopes =
+        typeof parsed.scope === "string"
+          ? parsed.scope.split(/\s+/).map((s) => s.trim()).filter(Boolean)
+          : [];
+      // RFC 6749 Section 5.1: an omitted scope means the granted scope matches the requested scope.
+      const scopes = parsedScopes.length > 0 ? parsedScopes : [...CLAUDE_OAUTH_SCOPES];
+
+      try {
+        await mkdir(record.configDir, { recursive: true, mode: 0o700 });
+        const credPath = join(record.configDir, ".credentials.json");
+        let existing: Record<string, unknown> = {};
+        try {
+          const text = await Bun.file(credPath).text();
+          const obj = JSON.parse(text) as unknown;
+          if (obj && typeof obj === "object" && !Array.isArray(obj)) existing = obj as Record<string, unknown>;
+        } catch {
+          // Absent or unreadable existing file: start fresh.
+        }
+        const existingOauth =
+          existing.claudeAiOauth && typeof existing.claudeAiOauth === "object" && !Array.isArray(existing.claudeAiOauth)
+            ? (existing.claudeAiOauth as Record<string, unknown>)
+            : {};
+        const nextCreds: Record<string, unknown> = {
+          ...existing,
+          claudeAiOauth: {
+            ...existingOauth,
+            accessToken,
+            ...(refreshToken ? { refreshToken } : {}),
+            ...(expiresAt !== undefined ? { expiresAt } : {}),
+            scopes,
+          },
+        };
+        await writeFile(credPath, `${JSON.stringify(nextCreds, null, 2)}\n`, { mode: 0o600 });
+        await chmod(credPath, 0o600);
+
+        // Preserve account/organization metadata in .claude.json when returned by the token endpoint.
+        const acct = parsed.account && typeof parsed.account === "object" && !Array.isArray(parsed.account)
+          ? (parsed.account as Record<string, unknown>)
+          : undefined;
+        const org = parsed.organization && typeof parsed.organization === "object" && !Array.isArray(parsed.organization)
+          ? (parsed.organization as Record<string, unknown>)
+          : undefined;
+        if (acct || org) {
+          const claudeJsonPath = join(record.configDir, ".claude.json");
+          let existingClaude: Record<string, unknown> = {};
+          try {
+            const text = await Bun.file(claudeJsonPath).text();
+            const obj = JSON.parse(text) as unknown;
+            if (obj && typeof obj === "object" && !Array.isArray(obj)) existingClaude = obj as Record<string, unknown>;
+          } catch {
+            // Absent or unreadable .claude.json: start fresh.
+          }
+          const existingAccount =
+            existingClaude.oauthAccount && typeof existingClaude.oauthAccount === "object" && !Array.isArray(existingClaude.oauthAccount)
+              ? (existingClaude.oauthAccount as Record<string, unknown>)
+              : {};
+          const oauthAccount: Record<string, unknown> = {
+            ...existingAccount,
+            ...(typeof acct?.uuid === "string" ? { accountUuid: acct.uuid } : {}),
+            ...(typeof acct?.email_address === "string" ? { emailAddress: acct.email_address } : {}),
+            ...(typeof org?.uuid === "string" ? { organizationUuid: org.uuid } : {}),
+            ...(typeof org?.name === "string" ? { organizationName: org.name } : {}),
+          };
+          if (Object.keys(oauthAccount).length > 0) {
+            await writeFile(claudeJsonPath, `${JSON.stringify({ ...existingClaude, oauthAccount }, null, 2)}\n`, { mode: 0o600 });
+            await chmod(claudeJsonPath, 0o600);
+          }
+        }
+      } catch (err) {
+        this.finish(record, "failed", `failed to write Claude credentials: ${err instanceof Error ? err.message : String(err)}`);
+        return { ...record.dto };
+      }
+
+      this.bumpStatus(record, "callback");
+      await this.complete(record);
+      return { ...record.dto };
+    } finally {
+      record.submitting = false;
+    }
   }
 
   /** Validates the pasted localhost callback URL and replays it against

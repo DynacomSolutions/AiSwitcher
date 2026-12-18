@@ -107,7 +107,15 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
         ),
       });
     } else {
-      actions.push({ key: "login", node: <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate(undefined)}>Log in</Button> });
+      const needsReauth = (entry.missingScopes?.length ?? 0) > 0 || Boolean(entry.needsReauthReason);
+      actions.push({
+        key: "login",
+        node: (
+          <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate(undefined)}>
+            {needsReauth ? "Reauthenticate" : "Log in"}
+          </Button>
+        ),
+      });
     }
   }
   // A key-based identity: Z.ai writes it into its crush.json, SubQ and Grok Build store it as an encrypted row of the gateway store.

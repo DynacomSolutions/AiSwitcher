@@ -435,18 +435,26 @@ describe("GET /auth/callback", () => {
   });
 
   test("completes an active Claude flow matched by state via /auth/callback", async () => {
-    const child = new FakeChild();
+    const receivedCodes: string[] = [];
     const loginFlows = new LoginFlowManager({
-      scriptBin: "/usr/bin/script",
       pollIntervalMs: 5,
-      spawn: () => child as unknown as SpawnedChild,
-      resolveBin: () => "/usr/bin/fake-claude",
       resolveIdentity: async () => ({
         cfg: makeToolConfig("claude"),
         configDir: root,
         identityName: "work",
       }),
       fingerprint: async () => undefined,
+      oauthFetch: (async (_url: string, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body ?? "{}")) as { code?: string };
+        if (body.code) receivedCodes.push(body.code);
+        return Response.json({
+          access_token: "at-SYNTHETIC_FIXTURE-cb",
+          refresh_token: "rt-SYNTHETIC_FIXTURE-cb",
+          expires_in: 3600,
+          scope: "user:profile user:inference user:voice",
+        });
+      }) as unknown as typeof fetch,
+      adoptLogin: async () => undefined,
     });
     const app = createApp({
       token: "t",
@@ -459,16 +467,15 @@ describe("GET /auth/callback", () => {
     });
 
     const started = await loginFlows.start("claude", "work");
-    const state = "claude-state-SYNTHETIC_FIXTURE";
-    child.push(`Visit https://claude.com/cai/oauth/authorize?code=true&state=${state}\n`);
-    await waitFor(() => Boolean(loginFlows.get(started.flowId).authUrl));
+    const state = new URL(started.authUrl!).searchParams.get("state")!;
 
     const cbRes = await app.request(
       `/auth/callback?state=${encodeURIComponent(state)}&code=claude-code-SYNTHETIC_FIXTURE`,
       { headers: { Host: `127.0.0.1:${PORT}` } },
     );
     expect(cbRes.status).toBe(200);
-    expect(child.writes).toEqual(["claude-code-SYNTHETIC_FIXTURE\n"]);
+    expect(receivedCodes).toEqual(["claude-code-SYNTHETIC_FIXTURE"]);
+    expect(loginFlows.get(started.flowId).status).toBe("completed");
 
     loginFlows.stop();
   });

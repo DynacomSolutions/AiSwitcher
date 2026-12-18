@@ -1031,6 +1031,12 @@ export interface AuthEntry {
   /** Last daemon-side refresh error, if any. */
   refreshError?: string;
   account?: AccountInfo;
+  /** Non-secret OAuth scopes granted on the stored credential. */
+  grantedScopes?: string[];
+  /** Required OAuth scopes missing from the stored credential. */
+  missingScopes?: string[];
+  /** Plain-language reason why reauthentication is recommended. */
+  needsReauthReason?: string;
 }
 
 export interface AuthResponse {

@@ -113,9 +113,38 @@ export const OPENAI_CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token";
  * constant; the token endpoint moved from console.anthropic.com to
  * platform.claude.com — the installed binary uses the platform host). */
 export const ANTHROPIC_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e"; // gitleaks:allow
+export const ANTHROPIC_AUTHORIZE_URL = "https://claude.com/cai/oauth/authorize";
+export const ANTHROPIC_REDIRECT_URI = "https://platform.claude.com/oauth/code/callback";
 export const ANTHROPIC_TOKEN_URL = "https://platform.claude.com/v1/oauth/token";
 /** Scope required for Claude two-way voice calls (`/api/ws/voice/webrtc`). */
 export const CLAUDE_VOICE_SCOPE = "user:voice";
+/** Full OAuth scope list requested during Claude sign-in (standard Claude Code scopes plus `user:voice`). */
+export const CLAUDE_OAUTH_SCOPES: readonly string[] = [
+  "org:create_api_key",
+  "user:profile",
+  "user:inference",
+  "user:sessions:claude_code",
+  "user:mcp_servers",
+  "user:file_upload",
+  "user:plugins",
+  "user:private_plugins",
+  CLAUDE_VOICE_SCOPE,
+];
+/** Scopes required for full Claude functionality (core inference/profile plus voice). */
+export const CLAUDE_REQUIRED_SCOPES: readonly string[] = [
+  "user:profile",
+  "user:inference",
+  CLAUDE_VOICE_SCOPE,
+];
+
+/** Returns required Claude OAuth scopes that are missing from `granted`.
+ * When `granted` is undefined or empty on an authenticated Claude account,
+ * `user:voice` is reported as missing so the UI prompts reauthentication honestly. */
+export function missingClaudeScopes(granted: readonly string[] | undefined): string[] {
+  if (!granted || granted.length === 0) return [CLAUDE_VOICE_SCOPE];
+  const have = new Set(granted.map((s) => s.trim()).filter(Boolean));
+  return CLAUDE_REQUIRED_SCOPES.filter((scope) => !have.has(scope));
+}
 
 export const REFRESH_TIMEOUT_MS = 15_000;
 
@@ -298,10 +327,11 @@ export function grantFromTokenResponse(
 ): OAuthGrant {
   // A success answer without an access token may still carry a rotated refresh token that is lost: unknown outcome.
   if (!response.access_token) throw new OAuthRefreshError("token refresh returned no access_token", false, undefined, undefined, true, undefined, "bad-answer");
-  const scopes =
+  const parsedScopes =
     typeof response.scope === "string"
       ? response.scope.split(/\s+/).map((s) => s.trim()).filter(Boolean)
-      : undefined;
+      : [];
+  const scopes = parsedScopes.length > 0 ? parsedScopes : previous.scopes;
   return {
     access_token: response.access_token,
     refresh_token: response.refresh_token ?? previous.refresh_token,
@@ -311,7 +341,7 @@ export function grantFromTokenResponse(
         ? { expires_at: jwtExpSeconds(response.access_token) }
         : {}),
     minted_at: nowSeconds,
-    ...(scopes && scopes.length > 0 ? { scopes } : {}),
+    ...(scopes && scopes.length > 0 ? { scopes: [...scopes] } : {}),
   };
 }
 

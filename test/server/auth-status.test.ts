@@ -61,6 +61,9 @@ function singleEntry(dto: {
     expiresAt?: string;
     lastRefreshAt?: string;
     refreshError?: string;
+    grantedScopes?: string[];
+    missingScopes?: string[];
+    needsReauthReason?: string;
   }>;
 }) {
   expect(dto.entries.length).toBe(1);
@@ -119,7 +122,48 @@ describe("claude probe", () => {
       const refreshed = singleEntry(dto);
       expect(refreshed.state).toBe(expected);
       expect(refreshed.expiresAt).toBeDefined();
+      expect(refreshed.missingScopes).toEqual(["user:voice"]);
+      expect(refreshed.needsReauthReason).toContain("user:voice");
     }
+  });
+
+  test("reports grantedScopes and missingScopes for claude credentials", async () => {
+    const { configDir } = await statusFor("claude");
+    const root = join(configDir, "..");
+
+    // Missing user:voice
+    await Bun.write(
+      join(configDir, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "a",
+          refreshToken: "b",
+          expiresAt: hoursFromNow(8),
+          scopes: ["user:profile", "user:inference"],
+        },
+      }),
+    );
+    const missingVoice = singleEntry(await authStatus([configFor("claude", root)]));
+    expect(missingVoice.grantedScopes).toEqual(["user:profile", "user:inference"]);
+    expect(missingVoice.missingScopes).toEqual(["user:voice"]);
+    expect(missingVoice.needsReauthReason).toContain("user:voice");
+
+    // All required scopes granted
+    await Bun.write(
+      join(configDir, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "a",
+          refreshToken: "b",
+          expiresAt: hoursFromNow(8),
+          scopes: ["user:profile", "user:inference", "user:voice"],
+        },
+      }),
+    );
+    const complete = singleEntry(await authStatus([configFor("claude", root)]));
+    expect(complete.grantedScopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+    expect(complete.missingScopes).toBeUndefined();
+    expect(complete.needsReauthReason).toBeUndefined();
   });
 });
 

@@ -45,6 +45,25 @@ describe("combineAuthRows", () => {
   test("a retired identity is excluded even when a renewal row exists for it", () => {
     expect(rows.find((r) => r.key === "codex/e-old")).toBeUndefined();
   });
+  test("a healthy login missing required scopes needs attention and surfaces the reason", () => {
+    const list = combineAuthRows(
+      [
+        entry("claude", "voice-old", {
+          grantedScopes: ["user:profile", "user:inference"],
+          missingScopes: ["user:voice"],
+          needsReauthReason: "Reauthenticate to grant voice access (user:voice)",
+        }),
+      ],
+      [gw("claude", "voice-old")],
+      NOW,
+    );
+    expect(list[0]).toMatchObject({
+      attention: true,
+      grantedScopes: ["user:profile", "user:inference"],
+      missingScopes: ["user:voice"],
+      needsReauthReason: "Reauthenticate to grant voice access (user:voice)",
+    });
+  });
 });
 
 describe("renewal information on each row", () => {

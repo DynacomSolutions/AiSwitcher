@@ -252,6 +252,12 @@ export interface AuthEntryDto {
   refreshError?: string;
   /** The account this identity's login belongs to (email or label, never a secret). */
   account?: AccountWithShared;
+  /** Non-secret OAuth scopes granted on the stored credential, when exposed (claude). */
+  grantedScopes?: string[];
+  /** Required OAuth scopes missing from the stored credential (e.g. `user:voice`). */
+  missingScopes?: string[];
+  /** Plain-language reason why reauthentication is recommended (e.g. missing permissions). */
+  needsReauthReason?: string;
 }
 
 export interface AuthDto {
