@@ -5,11 +5,14 @@ import { mkdtemp, rm, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import {
   LoginFlowManager,
+  buildCodexAuthPayload,
+  buildCodexAuthorizeUrl,
   extractFlowSignals,
   extractPasteValue,
   firstAuthUrl,
   firstDeviceCode,
   localCodexRedirect,
+  parseCodexOAuthCallback,
   type SpawnedChild,
 } from "../../src/server/login-flows.ts";
 import { createApp } from "../../src/server/app.ts";
@@ -166,9 +169,9 @@ describe("output parsing", () => {
 });
 
 describe("LoginFlowManager", () => {
-  test("start builds a piped device-auth command for codex with identity env", async () => {
+  test("start builds a piped device-auth command for grok with identity env", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     expect(flow.status).toBe("starting");
     expect(flow.mode).toBe("pipes");
     expect(flow.acceptsPaste).toBe(false);
@@ -177,9 +180,9 @@ describe("LoginFlowManager", () => {
     h.children[0].resolveExit(0);
   });
 
-  test("start creates a missing configDir before spawning codex login", async () => {
+  test("start creates a missing configDir before spawning grok login", async () => {
     const root = await mkdtemp(join(tmpdir(), "ais-login-mkdir-"));
-    const missingDir = join(root, ".codex", "identities", "new-gateway-id");
+    const missingDir = join(root, ".grok", "identities", "new-gateway-id");
     try {
       let existedAtSpawn = false;
       let dirModeAtSpawn = 0;
@@ -190,26 +193,26 @@ describe("LoginFlowManager", () => {
         resolveBin: () => "/usr/bin/env-test-binary",
         resolveIdentity: async () => ({
           cfg: {
-            toolName: "codex",
-            realBinaryName: "codex",
-            envVarName: "CODEX_HOME",
-            globalMemoryProjection: "codex-developer-instructions",
-            identitiesJsonPath: join(root, ".codex", "identities.json"),
-            identitiesRootDir: join(root, ".codex", "identities"),
+            toolName: "grok",
+            realBinaryName: "grok",
+            envVarName: "GROK_HOME",
+            globalMemoryProjection: "grok-rules",
+            identitiesJsonPath: join(root, ".grok", "identities.json"),
+            identitiesRootDir: join(root, ".grok", "identities"),
           },
           configDir: missingDir,
           identityName: "new-gateway-id",
         }),
         fingerprint: async () => undefined,
         spawn: (_cmd, opts) => {
-          expect(opts.env.CODEX_HOME).toBe(missingDir);
+          expect(opts.env.GROK_HOME).toBe(missingDir);
           existedAtSpawn = existsSync(missingDir);
           const child = new FakeChild();
           children.push(child);
           return child as unknown as SpawnedChild;
         },
       });
-      const origStart = await manager.start("codex", "new-gateway-id");
+      const origStart = await manager.start("grok", "new-gateway-id");
       const info = await stat(missingDir);
       dirModeAtSpawn = info.mode & 0o777;
       expect(origStart.status).toBe("starting");
@@ -229,7 +232,7 @@ describe("LoginFlowManager", () => {
         throw new Error("EACCES: permission denied");
       },
     });
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     expect(flow.status).toBe("failed");
     expect(flow.error).toContain("permission denied");
     expect(h.commands).toEqual([]);
@@ -336,27 +339,27 @@ describe("LoginFlowManager", () => {
     expect(done.error).toContain("HTTP 400");
   });
 
-  test("codex flow surfaces the device URL and one-time code", async () => {
+  test("grok piped flow surfaces the device URL and one-time code", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
-    h.children[0].push("1. Open this link in your browser\n   https://auth.openai.com/codex/device\n2. Enter this one-time code 4L6A-6ISQH\n");
-    await waitFor(() => h.manager.get(flow.flowId).deviceCode === "4L6A-6ISQH");
+    const flow = await h.manager.start("grok", "work");
+    h.children[0].push("1. Open this link in your browser\n   https://accounts.x.ai/oauth2/device\n2. Enter this one-time code VJ4X-PRA4\n");
+    await waitFor(() => h.manager.get(flow.flowId).deviceCode === "VJ4X-PRA4");
     const dto = h.manager.get(flow.flowId);
-    expect(dto.authUrl).toBe("https://auth.openai.com/codex/device");
+    expect(dto.authUrl).toBe("https://accounts.x.ai/oauth2/device");
     expect(dto.status).toBe("waiting");
     h.children[0].resolveExit(0);
   });
 
   test("submit rejects flows that do not accept paste", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
-    expect(() => h.manager.submit(flow.flowId, "4L6A-6ISQH")).toThrow(HttpError);
+    const flow = await h.manager.start("grok", "work");
+    expect(() => h.manager.submit(flow.flowId, "VJ4X-PRA4")).toThrow(HttpError);
     h.children[0].resolveExit(0);
   });
 
   test("clean exit completes the flow", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     h.children[0].resolveExit(0);
     await waitFor(() => h.manager.get(flow.flowId).status === "completed");
     expect(h.manager.get(flow.flowId).endedAt).toBeDefined();
@@ -364,8 +367,8 @@ describe("LoginFlowManager", () => {
 
   test("a credential fingerprint change moves waiting to callback", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
-    h.children[0].push("https://auth.openai.com/codex/device 4L6A-6ISQH");
+    const flow = await h.manager.start("grok", "work");
+    h.children[0].push("https://accounts.x.ai/oauth2/device VJ4X-PRA4");
     await waitFor(() => h.manager.get(flow.flowId).status === "waiting");
     h.fingerprint.value = "/tmp/identity-config/auth.json:123:456";
     await waitFor(() => h.manager.get(flow.flowId).status === "callback");
@@ -375,7 +378,7 @@ describe("LoginFlowManager", () => {
 
   test("non-zero exit fails the flow with a redacted message", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     h.children[0].push("error: token AAAAAA11111AAAAA22222AAAAA3333 rejected\n");
     await new Promise((resolve) => setTimeout(resolve, 20));
     h.children[0].resolveExit(1);
@@ -388,7 +391,7 @@ describe("LoginFlowManager", () => {
 
   test("a non-zero exit after observed credentials still completes", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     h.fingerprint.value = "/tmp/identity-config/auth.json:123:456";
     await waitFor(() => h.manager.get(flow.flowId).status === "callback");
     h.children[0].resolveExit(2);
@@ -397,7 +400,7 @@ describe("LoginFlowManager", () => {
 
   test("cancel kills the child and marks the flow cancelled", async () => {
     const h = harness();
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     const dto = h.manager.cancel(flow.flowId);
     expect(dto.status).toBe("cancelled");
     expect(h.children[0].kills.length).toBeGreaterThan(0);
@@ -406,9 +409,9 @@ describe("LoginFlowManager", () => {
 
   test("starting a second flow for the same tool/identity conflicts", async () => {
     const h = harness();
-    const first = await h.manager.start("codex", "work");
+    const first = await h.manager.start("grok", "work");
     try {
-      await h.manager.start("codex", "work");
+      await h.manager.start("grok", "work");
       throw new Error("expected 409");
     } catch (err) {
       expect((err as HttpError).status).toBe(409);
@@ -429,7 +432,7 @@ describe("LoginFlowManager", () => {
       loginFlows: h.manager,
     });
     const headers = { Host: "127.0.0.1:47129", "X-AIS-Console": "1", "content-type": "application/json" };
-    const post = () => app.request("/api/auth/login", { method: "POST", headers, body: JSON.stringify({ tool: "codex", identity: "work" }) });
+    const post = () => app.request("/api/auth/login", { method: "POST", headers, body: JSON.stringify({ tool: "grok", identity: "work" }) });
     const first = await post();
     expect(first.status).toBe(200);
     const { flow } = (await first.json()) as { flow: { flowId: string } };
@@ -466,7 +469,7 @@ describe("LoginFlowManager", () => {
 
   test("flows time out and are killed", async () => {
     const h = harness({ flowTimeoutMs: 30 });
-    const flow = await h.manager.start("codex", "work");
+    const flow = await h.manager.start("grok", "work");
     await waitFor(() => h.manager.get(flow.flowId).status === "failed");
     expect(h.manager.get(flow.flowId).error).toContain("timed out");
     expect(h.children[0].kills.length).toBeGreaterThan(0);
@@ -474,7 +477,7 @@ describe("LoginFlowManager", () => {
 
   test("stop() cancels every active flow", async () => {
     const h = harness();
-    const a = await h.manager.start("codex", "work");
+    const a = await h.manager.start("grok", "work");
     const b = await h.manager.start("kimi", "work");
     h.manager.stop();
     expect(h.manager.get(a.flowId).status).toBe("cancelled");
@@ -483,7 +486,7 @@ describe("LoginFlowManager", () => {
 
   test("ended flows are pruned down to the retention cap", async () => {
     const h = harness({ maxEndedFlows: 1, keepEndedMs: 0 });
-    const a = await h.manager.start("codex", "work");
+    const a = await h.manager.start("grok", "work");
     h.children[0].resolveExit(0);
     await waitFor(() => h.manager.get(a.flowId).status === "completed");
     const b = await h.manager.start("kimi", "work");
@@ -509,172 +512,301 @@ describe("default fingerprint probe", () => {
   });
 });
 
-describe("codex browser sign-in", () => {
-  const STATE = "SYNTHETIC_FIXTURE_state";
-  const authUrl = (port: number) =>
-    `https://auth.example.com/oauth/authorize?response_type=code&redirect_uri=${encodeURIComponent(
-      `http://localhost:${port}/auth/callback`,
-    )}&state=${STATE}`;
+describe("codex pure HTTP OAuth sign-in", () => {
+  const makeJwt = (claims: Record<string, unknown>) =>
+    `${Buffer.from(JSON.stringify({ alg: "none" })).toString("base64url")}.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.sig`;
 
-  function browserHarness(extra: Record<string, unknown> = {}, method: "browser" | "device" = "browser") {
-    const children: FakeChild[] = [];
+  function codexHarness(
+    extra: Record<string, unknown> = {},
+    method: "browser" | "device" = "device",
+    configDir = "/tmp/identity-config",
+  ) {
     const commands: string[][] = [];
-    const envs: Record<string, string>[] = [];
     const manager = new LoginFlowManager({
       pollIntervalMs: 5,
+      devicePollIntervalMs: 5,
       flowTimeoutMs: 60_000,
-      spawn: (cmd, opts) => {
+      resolveBin: () => undefined,
+      scriptBin: undefined,
+      spawn: (cmd) => {
         commands.push(cmd);
-        envs.push(opts.env);
-        const child = new FakeChild();
-        children.push(child);
-        return child as unknown as SpawnedChild;
+        return new FakeChild() as unknown as SpawnedChild;
       },
-      resolveBin: () => "/usr/bin/env-test-binary",
-      resolveIdentity: async (toolName: ToolConfig["toolName"], name: string) => {
-        return {
-          cfg: {
-            toolName,
-            realBinaryName: "codex",
-            envVarName: "CODEX_HOME",
-            globalMemoryProjection: "codex-developer-instructions",
-            identitiesJsonPath: "/tmp/does-not-matter.json",
-            identitiesRootDir: "/tmp/does-not-matter",
-          } as ToolConfig,
-          configDir: "/tmp/identity-config",
-          identityName: name,
-          codexLoginMethod: method,
-        };
-      },
+      resolveIdentity: async (toolName: ToolConfig["toolName"], name: string) => ({
+        cfg: {
+          toolName,
+          realBinaryName: "codex",
+          envVarName: "CODEX_HOME",
+          globalMemoryProjection: "codex-developer-instructions",
+          identitiesJsonPath: "/tmp/does-not-matter.json",
+          identitiesRootDir: "/tmp/does-not-matter",
+        } as ToolConfig,
+        configDir,
+        identityName: name,
+        codexLoginMethod: method,
+      }),
       fingerprint: async () => undefined,
       ...extra,
     });
-    return { manager, children, commands, envs };
+    return { manager, commands };
   }
 
-  test("runs plain codex login with no browser and surfaces the URL without a device code", async () => {
-    const h = browserHarness();
-    const flow = await h.manager.start("codex", "work");
-    expect(h.commands[0]).toEqual(["/usr/bin/env-test-binary", "login"]);
-    expect(h.envs[0]?.BROWSER).toBe("true");
-    expect(flow.acceptsPaste).toBe(true);
-    h.children[0]?.push(`Starting local login server on http://localhost:1455.\nOpen:\n${authUrl(1455)}\n`);
-    await Bun.sleep(10);
-    const got = h.manager.get(flow.flowId);
-    expect(got.authUrl).toBe(authUrl(1455));
-    expect(got.deviceCode).toBeUndefined();
-    expect(got.status).toBe("waiting");
+  test("buildCodexAuthPayload extracts account_id from access_token JWT, falling back to id_token", () => {
+    const at = makeJwt({ exp: 1_900_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-from-at" } });
+    const idt = makeJwt({ exp: 1_900_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-from-id" } });
+    const plain = makeJwt({ exp: 1_900_000_000 });
+
+    const fromAt = JSON.parse(
+      buildCodexAuthPayload({ id_token: idt, access_token: at, refresh_token: "rt-SYNTHETIC_FIXTURE" }, Date.parse("2030-01-01T00:00:00.000Z")),
+    ) as { auth_mode: string; OPENAI_API_KEY: null; tokens: Record<string, string>; last_refresh: string };
+    expect(fromAt.auth_mode).toBe("chatgpt");
+    expect(fromAt.OPENAI_API_KEY).toBeNull();
+    expect(fromAt.tokens.account_id).toBe("acct-from-at");
+    expect(fromAt.last_refresh).toBe("2030-01-01T00:00:00.000Z");
+
+    const fromId = JSON.parse(
+      buildCodexAuthPayload({ id_token: idt, access_token: plain, refresh_token: "rt-SYNTHETIC_FIXTURE" }, Date.parse("2030-01-01T00:00:00.000Z")),
+    ) as { tokens: Record<string, string> };
+    expect(fromId.tokens.account_id).toBe("acct-from-id");
+
+    const none = JSON.parse(
+      buildCodexAuthPayload({ id_token: plain, access_token: plain, refresh_token: "rt-SYNTHETIC_FIXTURE" }, Date.parse("2030-01-01T00:00:00.000Z")),
+    ) as { tokens: Record<string, string> };
+    expect(none.tokens.account_id).toBeUndefined();
   });
 
-  test("rejects wrong host, path, state, port and missing code; never echoes the paste", async () => {
-    const h = browserHarness({ fetch: async () => ({ status: 200 }) });
-    const flow = await h.manager.start("codex", "work");
-    h.children[0]?.push(`${authUrl(1455)}\n`);
-    await Bun.sleep(10);
-    const bad = [
-      `http://evil.example.com:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-      `http://localhost:1455/other?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-      `http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=wrong`,
-      `http://localhost:1456/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-      `http://localhost:1455/auth/callback?state=${STATE}`,
-      "not a url",
-    ];
-    for (const value of bad) {
-      let err: unknown;
-      try {
-        await h.manager.submit(flow.flowId, value);
-      } catch (e) {
-        err = e;
-      }
-      expect(err).toBeInstanceOf(HttpError);
-      expect((err as HttpError).status).toBe(400);
-      expect((err as HttpError).message).not.toContain("SYNTHETIC_FIXTURE_c");
-    }
-    expect(h.children[0]?.writes).toEqual([]);
-  });
-
-  test("replays a valid callback to the fake listener on 127.0.0.1", async () => {
-    const hits: string[] = [];
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch(req) {
-        hits.push(new URL(req.url).pathname + new URL(req.url).search);
-        return new Response("ok");
-      },
-    });
+  test("device-code flow requests usercode, polls past 403/404, exchanges tokens, writes 0600 auth.json, and calls adoptLogin without spawning codex", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-codex-device-"));
     try {
-      const port = server.port as number;
-      const h = browserHarness();
-      const flow = await h.manager.start("codex", "work");
-      h.children[0]?.push(`${authUrl(port)}\n`);
-      await Bun.sleep(10);
-      await h.manager.submit(
-        flow.flowId,
-        `http://localhost:${port}/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-      );
-      expect(hits).toEqual([`/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`]);
-    } finally {
-      server.stop(true);
-    }
-  });
+      const requests: Array<{ url: string; body: string }> = [];
+      let pollCount = 0;
+      const adopted: Array<{ tool: string; identity: string; configDir: string }> = [];
+      const at = makeJwt({ exp: 1_900_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-dev-1" } });
 
-  test("follows codex's local /success redirect so a single paste completes without stalling on callback", async () => {
-    const hits: string[] = [];
-    let credentialsWritten = false;
-    let adopted = false;
-    let onSuccessHit: (() => void) | undefined;
-    const server = Bun.serve({
-      port: 0,
-      hostname: "127.0.0.1",
-      fetch(req) {
-        const u = new URL(req.url);
-        hits.push(u.pathname + u.search);
-        if (u.pathname === "/auth/callback") {
-          // Codex writes auth.json and redirects to localhost:<port>/success,
-          // staying alive until /success is requested.
-          credentialsWritten = true;
-          return new Response(null, {
-            status: 302,
-            headers: { Location: `http://localhost:${u.port}/success?codex_streamlined_login=true` },
-          });
-        }
-        if (u.pathname === "/success") {
-          onSuccessHit?.();
-          return new Response("<html>ok</html>", { status: 200 });
-        }
-        return new Response("not found", { status: 404 });
-      },
-    });
-    try {
-      const port = server.port as number;
-      const h = browserHarness({
-        fingerprint: async () => (credentialsWritten ? "auth.json:2:100" : undefined),
-        adoptLogin: async () => {
-          adopted = true;
-          return { outcome: "adopted", message: "adopted into gateway" };
+      const h = codexHarness(
+        {
+          now: () => Date.parse("2030-02-01T00:00:00.000Z"),
+          oauthFetch: (async (url: string, init?: RequestInit) => {
+            requests.push({ url, body: String(init?.body ?? "") });
+            if (url === "https://auth.openai.com/api/accounts/deviceauth/usercode") {
+              return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "4L6A-6ISQH", interval: 5 });
+            }
+            if (url === "https://auth.openai.com/api/accounts/deviceauth/token") {
+              pollCount += 1;
+              if (pollCount === 1) return new Response(null, { status: 403 });
+              if (pollCount === 2) return new Response(null, { status: 404 });
+              return Response.json({
+                authorization_code: "ac-SYNTHETIC_FIXTURE",
+                code_challenge: "cc-SYNTHETIC_FIXTURE",
+                code_verifier: "cv-SYNTHETIC_FIXTURE",
+              });
+            }
+            if (url === "https://auth.openai.com/oauth/token") {
+              return Response.json({
+                id_token: "id-SYNTHETIC_FIXTURE",
+                access_token: at,
+                refresh_token: "rt-SYNTHETIC_FIXTURE-device",
+              });
+            }
+            throw new Error(`unexpected url ${url}`);
+          }) as unknown as typeof fetch,
+          adoptLogin: async (tool: string, identity: string, configDir: string) => {
+            adopted.push({ tool, identity, configDir });
+            return { outcome: "adopted", message: "adopted" };
+          },
         },
-      });
-      const flow = await h.manager.start("codex", "work");
-      onSuccessHit = () => h.children[0]?.resolveExit(0);
-      h.children[0]?.push(`${authUrl(port)}\n`);
-      await Bun.sleep(10);
-
-      await h.manager.submit(
-        flow.flowId,
-        `http://localhost:${port}/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
+        "device",
+        dir,
       );
-      await waitFor(() => h.manager.get(flow.flowId).status === "completed");
 
-      expect(hits).toEqual([
-        `/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-        "/success?codex_streamlined_login=true",
-      ]);
-      expect(adopted).toBe(true);
-      expect(h.manager.get(flow.flowId).gateway?.outcome).toBe("adopted");
+      const flow = await h.manager.start("codex", "work");
+      expect(h.commands).toEqual([]);
+      expect(flow.mode).toBe("oauth");
+      expect(flow.status).toBe("waiting");
+      expect(flow.authUrl).toBe("https://auth.openai.com/codex/device");
+      expect(flow.deviceCode).toBe("4L6A-6ISQH");
+      expect(flow.acceptsPaste).toBe(false);
+      expect(() => h.manager.submit(flow.flowId, "4L6A-6ISQH")).toThrow(HttpError);
+
+      await waitFor(() => h.manager.get(flow.flowId).status === "completed");
+      expect(pollCount).toBe(3);
+
+      const tokenReq = requests.find((r) => r.url === "https://auth.openai.com/oauth/token")!;
+      const tokenParams = new URLSearchParams(tokenReq.body);
+      expect(tokenParams.get("grant_type")).toBe("authorization_code");
+      expect(tokenParams.get("code")).toBe("ac-SYNTHETIC_FIXTURE");
+      expect(tokenParams.get("redirect_uri")).toBe("https://auth.openai.com/deviceauth/callback");
+      expect(tokenParams.get("code_verifier")).toBe("cv-SYNTHETIC_FIXTURE");
+
+      const authPath = join(dir, "auth.json");
+      const info = await stat(authPath);
+      expect(info.mode & 0o777).toBe(0o600);
+      const written = JSON.parse(await Bun.file(authPath).text()) as { auth_mode: string; tokens: Record<string, string>; last_refresh: string };
+      expect(written.auth_mode).toBe("chatgpt");
+      expect(written.tokens.account_id).toBe("acct-dev-1");
+      expect(written.tokens.refresh_token).toBe("rt-SYNTHETIC_FIXTURE-device");
+      expect(written.last_refresh).toBe("2030-02-01T00:00:00.000Z");
+      expect(adopted).toEqual([{ tool: "codex", identity: "work", configDir: dir }]);
     } finally {
-      server.stop(true);
+      await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  test("device-code flow handles usercode rejection, polling expiry error, timeout, and cancellation", async () => {
+    const hReject = codexHarness({
+      oauthFetch: (async () =>
+        Response.json({ error: "device_auth_disabled", error_description: "disabled for workspace" }, { status: 403 })) as unknown as typeof fetch,
+    });
+    const failedStart = await hReject.manager.start("codex", "work");
+    expect(failedStart.status).toBe("failed");
+    expect(failedStart.errorCode).toBe("device_auth_disabled");
+    expect(failedStart.error).toContain("HTTP 403");
+
+    const hExpired = codexHarness({
+      oauthFetch: (async (url: string) => {
+        if (url.endsWith("/deviceauth/usercode")) {
+          return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", usercode: "EXPI-CODE", interval: 1 });
+        }
+        return Response.json({ error: "expired_token", error_description: "device code expired" }, { status: 400 });
+      }) as unknown as typeof fetch,
+    });
+    const expFlow = await hExpired.manager.start("codex", "work");
+    expect(expFlow.deviceCode).toBe("EXPI-CODE");
+    await waitFor(() => hExpired.manager.get(expFlow.flowId).status === "failed");
+    expect(hExpired.manager.get(expFlow.flowId).errorCode).toBe("expired_token");
+    expect(hExpired.manager.get(expFlow.flowId).error).toContain("expired_token");
+
+    let pollsAfterCancel = 0;
+    const hCancel = codexHarness({
+      oauthFetch: (async (url: string) => {
+        if (url.endsWith("/deviceauth/usercode")) {
+          return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "CANC-CODE", interval: 1 });
+        }
+        pollsAfterCancel += 1;
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+    const cancelFlow = await hCancel.manager.start("codex", "work");
+    const cancelled = hCancel.manager.cancel(cancelFlow.flowId);
+    expect(cancelled.status).toBe("cancelled");
+    const snap = pollsAfterCancel;
+    await Bun.sleep(30);
+    expect(pollsAfterCancel).toBe(snap);
+
+    const hTimeout = codexHarness({
+      flowTimeoutMs: 25,
+      oauthFetch: (async (url: string) => {
+        if (url.endsWith("/deviceauth/usercode")) {
+          return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "TIME-CODE", interval: 1 });
+        }
+        return new Response(null, { status: 404 });
+      }) as unknown as typeof fetch,
+    });
+    const timedFlow = await hTimeout.manager.start("codex", "work");
+    await waitFor(() => hTimeout.manager.get(timedFlow.flowId).status === "failed");
+    expect(hTimeout.manager.get(timedFlow.flowId).error).toContain("timed out");
+  });
+
+  test("browser PKCE flow builds OpenAI authorize URL, validates pasted callback, exchanges tokens, and writes 0600 auth.json without spawning codex", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ais-codex-browser-"));
+    try {
+      const exchanges: Array<{ url: string; body: string }> = [];
+      const at = makeJwt({ exp: 1_900_000_000, "https://api.openai.com/auth": { chatgpt_account_id: "acct-browser-1" } });
+      const h = codexHarness(
+        {
+          now: () => Date.parse("2030-03-01T00:00:00.000Z"),
+          oauthFetch: (async (url: string, init?: RequestInit) => {
+            exchanges.push({ url, body: String(init?.body ?? "") });
+            return Response.json({
+              id_token: "id-SYNTHETIC_FIXTURE",
+              access_token: at,
+              refresh_token: "rt-SYNTHETIC_FIXTURE-browser",
+            });
+          }) as unknown as typeof fetch,
+          adoptLogin: async () => ({ outcome: "adopted", message: "adopted" }),
+        },
+        "browser",
+        dir,
+      );
+
+      const flow = await h.manager.start("codex", "work");
+      expect(h.commands).toEqual([]);
+      expect(flow.mode).toBe("oauth");
+      expect(flow.status).toBe("waiting");
+      expect(flow.acceptsPaste).toBe(true);
+      expect(flow.deviceCode).toBeUndefined();
+      const url = new URL(flow.authUrl!);
+      expect(`${url.origin}${url.pathname}`).toBe("https://auth.openai.com/oauth/authorize");
+      expect(url.searchParams.get("response_type")).toBe("code");
+      expect(url.searchParams.get("redirect_uri")).toBe("http://localhost:1455/auth/callback");
+      expect(url.searchParams.get("scope")).toBe("openid profile email offline_access");
+      expect(url.searchParams.get("code_challenge_method")).toBe("S256");
+      expect(url.searchParams.get("code_challenge")).toBeTruthy();
+      expect(url.searchParams.get("id_token_add_organizations")).toBe("true");
+      expect(url.searchParams.get("codex_cli_simplified_flow")).toBe("true");
+      expect(url.searchParams.get("originator")).toBe("codex_cli_rs");
+      const state = url.searchParams.get("state")!;
+      expect(state).toBeTruthy();
+
+      const bad = [
+        `http://evil.example.com:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${state}`,
+        `http://localhost:1455/other?code=SYNTHETIC_FIXTURE_c&state=${state}`,
+        `http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=wrong`,
+        `http://localhost:1456/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${state}`,
+        `http://localhost:1455/auth/callback?state=${state}`,
+        "not a url",
+      ];
+      for (const value of bad) {
+        let err: unknown;
+        try {
+          await h.manager.submit(flow.flowId, value);
+        } catch (e) {
+          err = e;
+        }
+        expect(err).toBeInstanceOf(HttpError);
+        expect((err as HttpError).status).toBe(400);
+        expect((err as HttpError).message).not.toContain("SYNTHETIC_FIXTURE_c");
+      }
+      expect(exchanges).toEqual([]);
+
+      const done = await h.manager.submit(
+        flow.flowId,
+        `http://localhost:1455/auth/callback?code=cb-SYNTHETIC_FIXTURE&state=${encodeURIComponent(state)}`,
+      );
+      expect(done.status).toBe("completed");
+      expect(done.gateway?.outcome).toBe("adopted");
+      expect(exchanges).toHaveLength(1);
+      expect(exchanges[0]!.url).toBe("https://auth.openai.com/oauth/token");
+      const params = new URLSearchParams(exchanges[0]!.body);
+      expect(params.get("grant_type")).toBe("authorization_code");
+      expect(params.get("code")).toBe("cb-SYNTHETIC_FIXTURE");
+      expect(params.get("redirect_uri")).toBe("http://localhost:1455/auth/callback");
+      expect(params.get("code_verifier")).toBeTruthy();
+
+      const written = JSON.parse(await Bun.file(join(dir, "auth.json")).text()) as { tokens: Record<string, string> };
+      expect(written.tokens.account_id).toBe("acct-browser-1");
+      expect(written.tokens.refresh_token).toBe("rt-SYNTHETIC_FIXTURE-browser");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("browser PKCE allows concurrent sign-ins for different identities (no local port lock)", async () => {
+    const h = codexHarness({}, "browser");
+    const first = await h.manager.start("codex", "first");
+    const second = await h.manager.start("codex", "second");
+    expect(first.flowId).not.toBe(second.flowId);
+    expect(first.status).toBe("waiting");
+    expect(second.status).toBe("waiting");
+    h.manager.stop();
+  });
+
+  test("parseCodexOAuthCallback and buildCodexAuthorizeUrl round-trip", () => {
+    const url = buildCodexAuthorizeUrl({ codeChallenge: "chall-SYNTHETIC_FIXTURE", state: "st-SYNTHETIC_FIXTURE" });
+    expect(new URL(url).searchParams.get("state")).toBe("st-SYNTHETIC_FIXTURE");
+    expect(
+      parseCodexOAuthCallback("http://127.0.0.1:1455/auth/callback?code=c-1&state=st-SYNTHETIC_FIXTURE", "st-SYNTHETIC_FIXTURE"),
+    ).toEqual({ code: "c-1", state: "st-SYNTHETIC_FIXTURE" });
   });
 
   test("localCodexRedirect only allows same-port http loopback non-callback paths", () => {
@@ -685,75 +817,5 @@ describe("codex browser sign-in", () => {
     expect(localCodexRedirect("https://localhost:1455/success", 1455)).toBeUndefined();
     expect(localCodexRedirect("http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c", 1455)).toBeUndefined();
     expect(localCodexRedirect(null, 1455)).toBeUndefined();
-  });
-
-  test("does not follow an external hosted redirect and tolerates a listener that exits before /success", async () => {
-    const requested: string[] = [];
-    const hExternal = browserHarness({
-      fetch: async (url: string) => {
-        requested.push(url);
-        return { status: 302, headers: new Headers({ Location: "https://auth.example.com/success" }) };
-      },
-    });
-    const f1 = await hExternal.manager.start("codex", "work");
-    hExternal.children[0]?.push(`${authUrl(1455)}\n`);
-    await Bun.sleep(10);
-    await hExternal.manager.submit(
-      f1.flowId,
-      `http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-    );
-    expect(requested).toEqual([`http://127.0.0.1:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`]);
-
-    const hClosed: string[] = [];
-    const hEarlyExit = browserHarness({
-      fetch: async (url: string) => {
-        hClosed.push(url);
-        if (hClosed.length === 1) {
-          return { status: 302, headers: new Headers({ Location: "http://localhost:1455/success" }) };
-        }
-        throw new Error("ECONNREFUSED");
-      },
-    });
-    const f2 = await hEarlyExit.manager.start("codex", "work");
-    hEarlyExit.children[0]?.push(`${authUrl(1455)}\n`);
-    await Bun.sleep(10);
-    await hEarlyExit.manager.submit(
-      f2.flowId,
-      `http://localhost:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-    );
-    expect(hClosed).toEqual([
-      `http://127.0.0.1:1455/auth/callback?code=SYNTHETIC_FIXTURE_c&state=${STATE}`,
-      "http://127.0.0.1:1455/success",
-    ]);
-  });
-
-  test("a second concurrent browser login names the identity already signing in", async () => {
-    const h = browserHarness();
-    await h.manager.start("codex", "first");
-    let err: unknown;
-    try {
-      await h.manager.start("codex", "second");
-    } catch (e) {
-      err = e;
-    }
-    expect((err as HttpError).status).toBe(409);
-    expect((err as HttpError).message).toContain('"first"');
-  });
-
-  test("cancel frees the port and kills the process", async () => {
-    const h = browserHarness();
-    const flow = await h.manager.start("codex", "first");
-    h.manager.cancel(flow.flowId);
-    expect(h.children[0]?.kills[0]).toBe("SIGTERM");
-    await h.manager.start("codex", "second");
-    expect(h.commands.length).toBe(2);
-  });
-
-  test("device identities stay on device-auth and reject paste", async () => {
-    const h = browserHarness({}, "device");
-    const flow = await h.manager.start("codex", "work");
-    expect(h.commands[0]).toEqual(["/usr/bin/env-test-binary", "login", "--device-auth"]);
-    expect(flow.acceptsPaste).toBe(false);
-    expect(h.envs[0]?.BROWSER).toBeUndefined();
   });
 });

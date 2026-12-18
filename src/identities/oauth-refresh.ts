@@ -107,7 +107,15 @@ export class OAuthRefreshError extends Error {
 /** The codex CLI's public OAuth client id (embedded in the distributed
  * binary — a public client identifier, not a secret). */
 export const OPENAI_CODEX_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann"; // gitleaks:allow
+export const OPENAI_CODEX_AUTHORIZE_URL = "https://auth.openai.com/oauth/authorize";
+export const OPENAI_CODEX_REDIRECT_URI = "http://localhost:1455/auth/callback";
 export const OPENAI_CODEX_TOKEN_URL = "https://auth.openai.com/oauth/token";
+export const OPENAI_CODEX_DEVICE_USERCODE_URL = "https://auth.openai.com/api/accounts/deviceauth/usercode";
+export const OPENAI_CODEX_DEVICE_TOKEN_URL = "https://auth.openai.com/api/accounts/deviceauth/token";
+export const OPENAI_CODEX_DEVICE_VERIFICATION_URL = "https://auth.openai.com/codex/device";
+export const OPENAI_CODEX_DEVICE_CALLBACK_URI = "https://auth.openai.com/deviceauth/callback";
+export const OPENAI_CODEX_OAUTH_SCOPES = "openid profile email offline_access";
+export const OPENAI_CODEX_ORIGINATOR = "codex_cli_rs";
 
 /** Claude Code's public OAuth client id (same class of well-known public
  * constant; the token endpoint moved from console.anthropic.com to

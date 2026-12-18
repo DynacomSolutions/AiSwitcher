@@ -33,21 +33,116 @@ export async function gatewayResolveLoginIdentity(toolName: ToolConfig["toolName
 }
 
 const fail = (why: string): AdoptResult => ({ outcome: "error", message: `signed in, but the gateway store did not take the new login: ${why}. The console's scratch folder was cleared, so nothing is kept on this pod: sign in again` });
+const failDirect = (why: string): AdoptResult => ({ outcome: "error", message: `signed in, but the gateway store did not take the new login: ${why}. Sign in again` });
+
+function rowPathOf(abs: string): string {
+  const home = homedir();
+  const rel = relative(home, abs);
+  if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) {
+    throw new HttpError(500, "the identity folder is outside this console's home, so its store row path cannot be formed");
+  }
+  return rel.split(sep).join("/");
+}
 
 /** The credential files of a finished sign-in: `[absolute path in the folder, store row path]`. */
 function loginFiles(toolName: ToolConfig["toolName"], identityName: string, configDir: string): Array<{ abs: string; row: string }> {
-  const home = homedir();
-  const rowOf = (abs: string): string => {
-    const rel = relative(home, abs);
-    if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) throw new HttpError(500, "the identity folder is outside this console's home, so its store row path cannot be formed");
-    return rel.split(sep).join("/");
-  };
   if (isMemberStoreTool(toolName)) {
     const dir = memberDir(toolName, identityName);
     const files = [...(toolName === "claude" ? [".claude.json"] : []), memberLoginFile(toolName)];
-    return files.map((f) => ({ abs: join(configDir, f), row: rowOf(join(dir, f)) }));
+    return files.map((f) => ({ abs: join(configDir, f), row: rowPathOf(join(dir, f)) }));
   }
-  return credentialPathsForTool(toolName, configDir).map((abs) => ({ abs, row: rowOf(abs) }));
+  return credentialPathsForTool(toolName, configDir).map((abs) => ({ abs, row: rowPathOf(abs) }));
+}
+
+interface StorePushEntry {
+  row: string;
+  content: string;
+  isLogin: boolean;
+}
+
+/**
+ * Shared push routine: writes any non-login metadata files first, records the
+ * replaced-login marker before overwriting a rotated refresh token, and writes
+ * the login file last so a row for it means the account is complete.
+ */
+async function pushLoginEntries(
+  toolName: ToolConfig["toolName"],
+  identityName: string,
+  entries: StorePushEntry[],
+  deps: GatewayRegistryDeps,
+): Promise<void> {
+  const login = isMemberStoreTool(toolName) ? entries.find((e) => e.isLogin) : undefined;
+  const ordered = login ? [...entries.filter((e) => e !== login), login] : entries;
+  if (login) {
+    // The marker goes first, so the guard is in the store before the new login lands.
+    const old = await readGatewayRow(login.row, deps);
+    if (old !== undefined) {
+      const oldFp = refreshFingerprints(old);
+      const nextFp = new Set(refreshFingerprints(login.content));
+      if (oldFp.length > 0 && !oldFp.some((fp) => nextFp.has(fp))) {
+        const markerRow = `${login.row.slice(0, login.row.lastIndexOf("/"))}/${REPLACED_MARKER_FILE}`;
+        await putGatewayCredential(toolName, identityName, markerRow, deps, (current) => {
+          let earlier: string[] = [];
+          try {
+            const m = current ? (JSON.parse(current) as { fingerprints?: unknown }) : undefined;
+            if (Array.isArray(m?.fingerprints)) earlier = m.fingerprints.filter((f): f is string => typeof f === "string");
+          } catch {
+            // An unreadable marker is replaced.
+          }
+          return `${JSON.stringify({ at: new Date().toISOString(), fingerprints: [...new Set([...earlier, ...oldFp])] })}\n`;
+        }, "marker");
+      }
+    }
+  }
+  for (const e of ordered) {
+    await putGatewayCredential(toolName, identityName, e.row, deps, () => e.content);
+  }
+}
+
+/**
+ * Direct-to-store adoption for pure HTTP OAuth flows (claude, codex): writes
+ * credential contents straight into PostgreSQL without creating or touching any
+ * scratch directory or file on pod disk. Preserves the replaced-login marker
+ * check for rotated refresh tokens.
+ */
+export async function gatewayAdoptLoginContent(
+  toolName: ToolConfig["toolName"],
+  identityName: string,
+  files: Record<string, string>,
+  deps: GatewayRegistryDeps = {},
+): Promise<AdoptResult> {
+  if (!isMemberStoreTool(toolName)) {
+    return failDirect(`direct store adoption is not supported for tool "${toolName}"`);
+  }
+  const loginFile = memberLoginFile(toolName);
+  const allowed = new Set([...(toolName === "claude" ? [".claude.json"] : []), loginFile]);
+  let entries: StorePushEntry[];
+  try {
+    const dir = memberDir(toolName, identityName);
+    entries = [];
+    for (const [name, content] of Object.entries(files)) {
+      if (!allowed.has(name) || content.length === 0) continue;
+      entries.push({
+        row: rowPathOf(join(dir, name)),
+        content,
+        isLogin: name === loginFile,
+      });
+    }
+  } catch (e) {
+    return failDirect(e instanceof HttpError ? e.message : "the store row path could not be formed");
+  }
+  if (entries.length === 0 || !entries.some((e) => e.isLogin)) {
+    return failDirect("the sign-in produced no login payload");
+  }
+  try {
+    await pushLoginEntries(toolName, identityName, entries, deps);
+  } catch (e) {
+    return failDirect(e instanceof HttpError ? e.message : storeFailure(e).message);
+  }
+  return {
+    outcome: "adopted",
+    message: `${identityName} signed in; the gateway store holds the login`,
+  };
 }
 
 /**
@@ -82,40 +177,21 @@ async function adoptFromScratch(
   sweep: () => Promise<void>,
   stuck: Set<string>,
 ): Promise<AdoptResult> {
-  const contents = new Map<string, string>();
+  const entries: StorePushEntry[] = [];
+  const loginFile = isMemberStoreTool(toolName) ? memberLoginFile(toolName) : undefined;
   for (const f of files) {
     const text = await Bun.file(f.abs).text().catch(() => undefined);
-    if (text !== undefined && text.length > 0) contents.set(f.abs, text);
-  }
-  const present = files.filter((f) => contents.has(f.abs));
-  if (present.length === 0) return fail("the sign-in left no login file in its folder");
-  // The login file goes last.
-  const login = isMemberStoreTool(toolName) ? present.find((f) => f.abs.endsWith(memberLoginFile(toolName))) : undefined;
-  const ordered = login ? [...present.filter((f) => f !== login), login] : present;
-  try {
-    if (login) {
-      // The marker goes first, so the guard is in the store before the new login lands.
-      const old = await readGatewayRow(login.row, deps);
-      const next = contents.get(login.abs)!;
-      if (old !== undefined) {
-        const oldFp = refreshFingerprints(old);
-        const nextFp = new Set(refreshFingerprints(next));
-        if (oldFp.length > 0 && !oldFp.some((fp) => nextFp.has(fp))) {
-          const markerRow = `${login.row.slice(0, login.row.lastIndexOf("/"))}/${REPLACED_MARKER_FILE}`;
-          await putGatewayCredential(toolName, identityName, markerRow, deps, (current) => {
-            let earlier: string[] = [];
-            try {
-              const m = current ? (JSON.parse(current) as { fingerprints?: unknown }) : undefined;
-              if (Array.isArray(m?.fingerprints)) earlier = m.fingerprints.filter((f): f is string => typeof f === "string");
-            } catch {
-              // An unreadable marker is replaced.
-            }
-            return `${JSON.stringify({ at: new Date().toISOString(), fingerprints: [...new Set([...earlier, ...oldFp])] })}\n`;
-          }, "marker");
-        }
-      }
+    if (text !== undefined && text.length > 0) {
+      entries.push({
+        row: f.row,
+        content: text,
+        isLogin: loginFile !== undefined && f.abs.endsWith(loginFile),
+      });
     }
-    for (const f of ordered) await putGatewayCredential(toolName, identityName, f.row, deps, () => contents.get(f.abs)!);
+  }
+  if (entries.length === 0) return fail("the sign-in left no login file in its folder");
+  try {
+    await pushLoginEntries(toolName, identityName, entries, deps);
   } catch (e) {
     return fail(e instanceof HttpError ? e.message : storeFailure(e).message);
   }

@@ -30,16 +30,15 @@ export interface LoginFlowSpec {
 }
 
 /** Codex sign-in for identities whose accounts have device codes disabled
- * (`codexLoginMethod: "browser"`). Plain `codex login` prints an auth URL
- * whose redirect_uri is http://localhost:<port>/auth/callback and listens on
- * that port; the manager replays the pasted callback URL against it. */
+ * (`codexLoginMethod: "browser"`). Runs pure HTTP PKCE OAuth with OpenAI's
+ * authorize and token endpoints; the user pastes back the localhost callback
+ * URL their browser landed on (no local HTTP listener or codex binary needed). */
 export const CODEX_BROWSER_SPEC: LoginFlowSpec = {
   args: ["login"],
-  mode: "pipes",
+  mode: "oauth",
   acceptsPaste: true,
-  localCallback: true,
   instruction:
-    "Open the URL and sign in. Your browser will then land on a page that cannot load (an address starting with http://localhost). Copy that full address from the browser's address bar and paste it below.",
+    "Open the URL and sign in. Your browser will then land on a page that cannot load (an address starting with http://localhost:1455/auth/callback). Copy that full address from the browser's address bar and paste it below.",
 };
 
 export const LOGIN_FLOW_SPECS: Partial<Record<ToolConfig["toolName"], LoginFlowSpec>> = {
@@ -52,10 +51,10 @@ export const LOGIN_FLOW_SPECS: Partial<Record<ToolConfig["toolName"], LoginFlowS
   },
   codex: {
     args: ["login", "--device-auth"],
-    mode: "pipes",
+    mode: "oauth",
     acceptsPaste: false,
     instruction:
-      "Open the URL on any device and enter the one-time code; codex detects completion itself.",
+      "Open the URL on any device and enter the one-time code; sign-in completes automatically.",
   },
   grok: {
     args: ["login", "--device-auth"],

@@ -1,14 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RouteAllOptions } from "../../src/cli/identities/route-all.ts";
+import type { HomeFileMeta, HomeStoreClient } from "../../src/gateway/home-store.ts";
 import { writeHeartbeat } from "../../src/identities/gateway-heartbeat.ts";
 import { classifyLogin, refreshFingerprint, refreshOf } from "../../src/identities/gateway-routed.ts";
 import { memberDir } from "../../src/identities/gateway-members.ts";
 import { readLoginRevoked, recordLoginRevoked } from "../../src/identities/gateway-revoked.ts";
-import { adoptLoginIntoGateway, LoginFlowManager, type SpawnedChild } from "../../src/server/login-flows.ts";
+import { adoptLoginIntoGateway, LoginFlowManager } from "../../src/server/login-flows.ts";
+import { gatewayAdoptLoginContent } from "../../src/server/gateway-login.ts";
 import { authStatus } from "../../src/server/auth.ts";
 import { HttpError } from "../../src/server/types.ts";
 import type { ToolConfig } from "../../src/identities/types.ts";
@@ -17,9 +19,10 @@ import type { ToolConfig } from "../../src/identities/types.ts";
 
 const CODEX_KEY = "aisg_SYNTHETIC_FIXTURE_codex_key";
 const CLAUDE_KEY = "aisg_SYNTHETIC_FIXTURE_claude_key";
-const jwt = (exp: number) => `${btoa(JSON.stringify({ alg: "none" }))}.${btoa(JSON.stringify({ exp }))}.sig`;
+const jwt = (exp: number, accountId?: string) =>
+  `${btoa(JSON.stringify({ alg: "none" }))}.${btoa(JSON.stringify({ exp, ...(accountId ? { "https://api.openai.com/auth": { chatgpt_account_id: accountId } } : {}) }))}.sig`;
 const codexLogin = (n: string, lastRefresh: string, account = "acct-1") =>
-  JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: { id_token: "x", access_token: jwt(Math.floor(Date.now() / 1000) + 864_000), refresh_token: `rt-SYNTHETIC_FIXTURE-${n}`, account_id: account }, last_refresh: lastRefresh });
+  JSON.stringify({ auth_mode: "chatgpt", OPENAI_API_KEY: null, tokens: { id_token: "x", access_token: jwt(Math.floor(Date.now() / 1000) + 864_000, account), refresh_token: `rt-SYNTHETIC_FIXTURE-${n}`, account_id: account }, last_refresh: lastRefresh });
 const claudeLogin = (n: string, expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: `sk-ant-SYNTHETIC_FIXTURE-${n}`, refreshToken: `rt-SYNTHETIC_FIXTURE-${n}`, expiresAt, scopes: ["user:inference"] } });
 const claudeJson = (uuid: string) => JSON.stringify({ oauthAccount: { accountUuid: uuid } });
 const OLD = "2030-01-01T00:00:00.000Z";
@@ -87,21 +90,41 @@ afterEach(async () => {
   await rm(home, { recursive: true, force: true });
 });
 
-/** Runs a fake `codex login` that writes `written` over the folder's auth.json (what the real tool does) and exits 0. */
+/** Runs the pure HTTP Codex device-code flow returning the tokens from `written`. */
 function manager(written: string, over: { adopt?: boolean; exitAfter?: Promise<unknown>; flowTimeoutMs?: number } = {}) {
+  const parsed = JSON.parse(written) as {
+    tokens: { id_token: string; access_token: string; refresh_token: string };
+    last_refresh: string;
+  };
+  const nowMs = Date.parse(parsed.last_refresh);
   return new LoginFlowManager({
-    scriptBin: "/usr/bin/script",
     pollIntervalMs: 5,
+    devicePollIntervalMs: 5,
+    now: () => (Number.isFinite(nowMs) ? nowMs : Date.now()),
     ...(over.flowTimeoutMs ? { flowTimeoutMs: over.flowTimeoutMs } : {}),
-    resolveBin: () => "/usr/bin/fake-codex",
     resolveIdentity: async () => ({ cfg: codexCfg(), configDir: folder, identityName: "work" }),
-    fingerprint: async () => undefined,
-    spawn: () => {
-      // The fake tool exits only after it wrote the login, as the real tool does. An unawaited write raced the flow's read of the folder.
-      const wrote = writeFile(join(folder, "auth.json"), written);
-      return { stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: Promise.all([wrote, over.exitAfter ?? Promise.resolve()]).then(() => 0), kill: () => {}, pid: 1 } as unknown as SpawnedChild;
-    },
-    ...(over.adopt === false ? {} : { adoptLogin: (t, n, d) => adoptLoginIntoGateway(t, n, d, routeOpts) }),
+    oauthFetch: (async (url: string) => {
+      if (url.endsWith("/deviceauth/usercode")) {
+        return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "ABCD-EFGH", interval: 1 });
+      }
+      if (url.endsWith("/deviceauth/token")) {
+        if (over.exitAfter) await over.exitAfter;
+        return Response.json({
+          authorization_code: "ac-SYNTHETIC_FIXTURE",
+          code_challenge: "cc-SYNTHETIC_FIXTURE",
+          code_verifier: "cv-SYNTHETIC_FIXTURE",
+        });
+      }
+      if (url.endsWith("/oauth/token")) {
+        return Response.json({
+          id_token: parsed.tokens.id_token,
+          access_token: parsed.tokens.access_token,
+          refresh_token: parsed.tokens.refresh_token,
+        });
+      }
+      throw new Error(`unexpected url: ${url}`);
+    }) as unknown as typeof fetch,
+    adoptLogin: over.adopt === false ? async () => undefined : (t, n, d) => adoptLoginIntoGateway(t, n, d, routeOpts),
   });
 }
 
@@ -169,7 +192,7 @@ describe("portal sign-in on a gateway-routed codex identity", () => {
     const flow = await portalLogin(plain);
     expect(flow.status).toBe("completed");
     expect(flow.note).toBeUndefined();
-    expect(await folderText()).toBe(plain);
+    expect(JSON.parse(await folderText())).toEqual(JSON.parse(plain));
   });
 
   for (const [label, hb, expected] of [
@@ -225,13 +248,23 @@ describe("the flow while the hand-over runs", () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => (release = r));
     const m = new LoginFlowManager({
-      scriptBin: "/usr/bin/script",
       pollIntervalMs: 5,
+      devicePollIntervalMs: 5,
       flowTimeoutMs: 40,
-      resolveBin: () => "/usr/bin/fake-codex",
       resolveIdentity: async () => ({ cfg: codexCfg(), configDir: folder, identityName: "work" }),
-      fingerprint: async () => undefined,
-      spawn: () => ({ stdin: { write: () => 0, end: () => {} }, stdout: (async function* () {})(), stderr: (async function* () {})(), exited: Promise.resolve(0), kill: () => {}, pid: 1 }) as unknown as SpawnedChild,
+      oauthFetch: (async (url: string) => {
+        if (url.endsWith("/deviceauth/usercode")) {
+          return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "ABCD-EFGH", interval: 1 });
+        }
+        if (url.endsWith("/deviceauth/token")) {
+          return Response.json({ authorization_code: "ac-SYNTHETIC_FIXTURE", code_verifier: "cv-SYNTHETIC_FIXTURE" });
+        }
+        return Response.json({
+          id_token: "id-SYNTHETIC_FIXTURE",
+          access_token: jwt(Math.floor(Date.now() / 1000) + 3600, "acct-1"),
+          refresh_token: "rt-SYNTHETIC_FIXTURE-new",
+        });
+      }) as unknown as typeof fetch,
       adoptLogin: async () => {
         await gate;
         return undefined;
@@ -331,5 +364,264 @@ describe("portal sign-in on a gateway-routed claude identity", () => {
     const noKey = await adoptLoginIntoGateway("claude", "work", cfolder, routeOpts);
     expect(noKey?.outcome).toBe("error");
     expect(await folderKind()).toBe("login");
+  });
+});
+
+describe("gateway mode direct-to-store persistence (zero pod disk writes)", () => {
+  interface MemRow {
+    content: Buffer;
+    account: string | null;
+    kind: HomeFileMeta["kind"];
+    version: number;
+  }
+
+  function makeMemStore(initial: Record<string, { content: string; account?: string | null; kind?: HomeFileMeta["kind"] }> = {}) {
+    const rows = new Map<string, MemRow>();
+    const puts: Array<{ path: string; account: string | null; kind: HomeFileMeta["kind"]; expectedVersion: number | null | undefined }> = [];
+    let counter = 0;
+    let failPuts: (() => Error) | undefined;
+    for (const [path, v] of Object.entries(initial)) {
+      rows.set(path, {
+        content: Buffer.from(v.content, "utf8"),
+        account: v.account ?? null,
+        kind: v.kind ?? "registry",
+        version: ++counter,
+      });
+    }
+    const meta = (path: string, r: MemRow): HomeFileMeta => ({
+      path,
+      account: r.account,
+      kind: r.kind,
+      version: r.version,
+      sha256: "0",
+    });
+    const store: Pick<HomeStoreClient, "list" | "get" | "put" | "close"> = {
+      list: async () => [...rows.entries()].map(([path, r]) => meta(path, r)),
+      get: async (paths) =>
+        paths.flatMap((path) => {
+          const r = rows.get(path);
+          return r ? [{ ...meta(path, r), content: r.content }] : [];
+        }),
+      put: async (path, content, opts) => {
+        if (failPuts) throw failPuts();
+        const cur = rows.get(path);
+        const exp = opts.expectedVersion;
+        const ok = exp === undefined || (exp === null ? cur === undefined : cur?.version === exp);
+        if (!ok) {
+          return { ok: false as const, ...(cur ? { current: meta(path, cur) } : {}) };
+        }
+        const nextVer = ++counter;
+        rows.set(path, { content: Buffer.from(content), account: opts.account, kind: opts.kind, version: nextVer });
+        puts.push({ path, account: opts.account, kind: opts.kind, expectedVersion: exp });
+        return { ok: true as const, version: nextVer };
+      },
+      close: async () => {},
+    };
+    return {
+      store,
+      rows,
+      puts,
+      text: (path: string) => rows.get(path)?.content.toString("utf8"),
+      failNextPuts: (fn: () => Error) => {
+        failPuts = fn;
+      },
+    };
+  }
+
+  test("codex device-code flow in gateway mode writes directly to PostgreSQL store with zero disk writes", async () => {
+    const previousMembers = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+    try {
+      const ghostDir = join(homedir(), ".codex", "identities", "gw-zero-disk-device");
+      const m = makeMemStore({
+        ".codex/identities.json": {
+          content: JSON.stringify({ version: 1, identities: [{ name: "gw-zero-disk-device", label: "GW", configDir: ghostDir }] }),
+          kind: "registry",
+        },
+      });
+      const ensureDirCalls: string[] = [];
+      const mgr = new LoginFlowManager({
+        gatewayStore: { store: m.store },
+        devicePollIntervalMs: 5,
+        now: () => Date.parse("2030-06-01T12:00:00.000Z"),
+        resolveBin: () => undefined,
+        ensureDir: async (d) => {
+          ensureDirCalls.push(d);
+          throw new Error("should not create directory in gateway mode");
+        },
+        oauthFetch: (async (url: string) => {
+          if (url.endsWith("/deviceauth/usercode")) {
+            return Response.json({ device_auth_id: "da-SYNTHETIC_FIXTURE", user_code: "DEV1-CODE", interval: 1 });
+          }
+          if (url.endsWith("/deviceauth/token")) {
+            return Response.json({ authorization_code: "ac-SYNTHETIC_FIXTURE", code_verifier: "cv-SYNTHETIC_FIXTURE" });
+          }
+          return Response.json({
+            id_token: jwt(Math.floor(Date.now() / 1000) + 3600, "acct-gw-device"),
+            access_token: jwt(Math.floor(Date.now() / 1000) + 3600, "acct-gw-device"),
+            refresh_token: "rt-SYNTHETIC_FIXTURE-gw-device",
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const flow = await mgr.start("codex", "gw-zero-disk-device");
+      expect(flow.status).toBe("waiting");
+      expect(flow.authUrl).toBe("https://auth.openai.com/codex/device");
+      expect(flow.deviceCode).toBe("DEV1-CODE");
+
+      for (let i = 0; i < 200 && mgr.get(flow.flowId).status !== "completed" && mgr.get(flow.flowId).status !== "failed"; i++) {
+        await Bun.sleep(5);
+      }
+      const done = mgr.get(flow.flowId);
+      expect(done.status).toBe("completed");
+      expect(done.gateway?.outcome).toBe("adopted");
+      expect(ensureDirCalls).toEqual([]);
+      expect(existsSync(ghostDir)).toBe(false);
+
+      const stored = m.text(".ais/gateway-members/codex/gw-zero-disk-device/auth.json");
+      expect(stored).toBeDefined();
+      const parsed = JSON.parse(stored!) as { auth_mode: string; OPENAI_API_KEY: null; tokens: Record<string, string>; last_refresh: string };
+      expect(parsed.auth_mode).toBe("chatgpt");
+      expect(parsed.OPENAI_API_KEY).toBeNull();
+      expect(parsed.tokens.account_id).toBe("acct-gw-device");
+      expect(parsed.tokens.refresh_token).toBe("rt-SYNTHETIC_FIXTURE-gw-device");
+      expect(parsed.last_refresh).toBe("2030-06-01T12:00:00.000Z");
+    } finally {
+      if (previousMembers !== undefined) process.env.AIS_GATEWAY_MEMBERS_DIR = previousMembers;
+    }
+  });
+
+  test("codex browser PKCE flow in gateway mode writes replaced-login marker before rotating refresh token and touches zero disk", async () => {
+    const previousMembers = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+    try {
+      const ghostDir = join(homedir(), ".codex", "identities", "gw-zero-disk-browser");
+      const memberRow = ".ais/gateway-members/codex/gw-zero-disk-browser/auth.json";
+      const m = makeMemStore({
+        ".codex/identities.json": {
+          content: JSON.stringify({
+            version: 1,
+            identities: [{ name: "gw-zero-disk-browser", label: "GW", configDir: ghostDir, codexLoginMethod: "browser" }],
+          }),
+          kind: "registry",
+        },
+        [memberRow]: {
+          content: codexLogin("old-browser", OLD, "acct-old"),
+          account: "codex/gw-zero-disk-browser",
+          kind: "login",
+        },
+      });
+      const mgr = new LoginFlowManager({
+        gatewayStore: { store: m.store },
+        resolveBin: () => undefined,
+        ensureDir: async () => {
+          throw new Error("should not create directory in gateway mode");
+        },
+        oauthFetch: (async () =>
+          Response.json({
+            id_token: jwt(Math.floor(Date.now() / 1000) + 3600, "acct-new"),
+            access_token: jwt(Math.floor(Date.now() / 1000) + 3600, "acct-new"),
+            refresh_token: "rt-SYNTHETIC_FIXTURE-new-browser",
+          })) as unknown as typeof fetch,
+      });
+
+      const flow = await mgr.start("codex", "gw-zero-disk-browser");
+      expect(flow.status).toBe("waiting");
+      expect(flow.acceptsPaste).toBe(true);
+      const state = new URL(flow.authUrl!).searchParams.get("state")!;
+      const done = await mgr.submit(
+        flow.flowId,
+        `http://localhost:1455/auth/callback?code=cb-SYNTHETIC_FIXTURE&state=${encodeURIComponent(state)}`,
+      );
+      expect(done.status).toBe("completed");
+      expect(done.gateway?.outcome).toBe("adopted");
+      expect(existsSync(ghostDir)).toBe(false);
+
+      expect(m.puts.map((p) => [p.path.split("/").at(-1), p.kind])).toEqual([
+        ["login-replaced.json", "marker"],
+        ["auth.json", "login"],
+      ]);
+      const markerText = m.text(".ais/gateway-members/codex/gw-zero-disk-browser/login-replaced.json")!;
+      expect(JSON.parse(markerText).fingerprints).toHaveLength(1);
+      expect(markerText).not.toContain("rt-SYNTHETIC_FIXTURE-old-browser");
+      expect(refreshOf("codex", m.text(memberRow))).toBe("rt-SYNTHETIC_FIXTURE-new-browser");
+    } finally {
+      if (previousMembers !== undefined) process.env.AIS_GATEWAY_MEMBERS_DIR = previousMembers;
+    }
+  });
+
+  test("claude PKCE flow in gateway mode writes .claude.json and .credentials.json directly to store with replaced-login marker and zero disk writes", async () => {
+    const previousMembers = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+    try {
+      const ghostDir = join(homedir(), ".claude", "identities", "gw-zero-disk-claude");
+      const credRow = ".ais/gateway-members/claude/gw-zero-disk-claude/.credentials.json";
+      const m = makeMemStore({
+        ".claude/identities.json": {
+          content: JSON.stringify({
+            version: 1,
+            identities: [{ name: "gw-zero-disk-claude", label: "GW Claude", configDir: ghostDir }],
+          }),
+          kind: "registry",
+        },
+        [credRow]: {
+          content: claudeLogin("old-claude", 1),
+          account: "claude/gw-zero-disk-claude",
+          kind: "login",
+        },
+      });
+      const mgr = new LoginFlowManager({
+        gatewayStore: { store: m.store },
+        now: () => 1_700_000_000_000,
+        resolveBin: () => undefined,
+        ensureDir: async () => {
+          throw new Error("should not create directory in gateway mode");
+        },
+        oauthFetch: (async () =>
+          Response.json({
+            access_token: "sk-ant-oat01-SYNTHETIC_FIXTURE_GW",
+            refresh_token: "sk-ant-ort01-SYNTHETIC_FIXTURE_GW_NEW",
+            expires_in: 28800,
+            scope: "user:profile user:inference user:voice",
+            account: { uuid: "acct-SYNTHETIC_FIXTURE_GW", email_address: "gw@example.com" },
+          })) as unknown as typeof fetch,
+      });
+
+      const flow = await mgr.start("claude", "gw-zero-disk-claude");
+      const state = new URL(flow.authUrl!).searchParams.get("state")!;
+      const done = await mgr.submit(flow.flowId, `code-SYNTHETIC_FIXTURE#${state}`);
+      expect(done.status).toBe("completed");
+      expect(done.gateway?.outcome).toBe("adopted");
+      expect(existsSync(ghostDir)).toBe(false);
+
+      expect(m.puts.map((p) => [p.path.split("/").at(-1), p.kind])).toEqual([
+        ["login-replaced.json", "marker"],
+        [".claude.json", "login"],
+        [".credentials.json", "login"],
+      ]);
+      const creds = JSON.parse(m.text(credRow)!) as { claudeAiOauth: { accessToken: string; refreshToken: string; scopes: string[] } };
+      expect(creds.claudeAiOauth.accessToken).toBe("sk-ant-oat01-SYNTHETIC_FIXTURE_GW");
+      expect(creds.claudeAiOauth.refreshToken).toBe("sk-ant-ort01-SYNTHETIC_FIXTURE_GW_NEW");
+      expect(creds.claudeAiOauth.scopes).toEqual(["user:profile", "user:inference", "user:voice"]);
+      const acctJson = JSON.parse(m.text(".ais/gateway-members/claude/gw-zero-disk-claude/.claude.json")!) as { oauthAccount: { emailAddress: string } };
+      expect(acctJson.oauthAccount.emailAddress).toBe("gw@example.com");
+    } finally {
+      if (previousMembers !== undefined) process.env.AIS_GATEWAY_MEMBERS_DIR = previousMembers;
+    }
+  });
+
+  test("gatewayAdoptLoginContent reports store failure honestly without touching disk", async () => {
+    const previousMembers = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+    try {
+      const m = makeMemStore();
+      m.failNextPuts(() => new Error("gateway store API unreachable"));
+      const out = await gatewayAdoptLoginContent("codex", "c1", { "auth.json": codexLogin("x", NEW) }, { store: m.store });
+      expect(out.outcome).toBe("error");
+      expect(out.message).toContain("gateway store did not take the new login");
+      expect(out.message).not.toContain("rt-SYNTHETIC_FIXTURE-x");
+    } finally {
+      if (previousMembers !== undefined) process.env.AIS_GATEWAY_MEMBERS_DIR = previousMembers;
+    }
   });
 });
