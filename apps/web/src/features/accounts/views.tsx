@@ -43,9 +43,10 @@ export interface ViewProps {
 export function ViewSkeleton({ cards = 6 }: { cards?: number }) {
   return (
     <div role="status" aria-label="Loading identities" className="space-y-3">
-      <div className="flex h-7 items-center gap-2">
+      <div className="flex min-h-8 items-center gap-2 border-b border-border/60 py-2">
         <Skeleton className="h-5 w-28" />
         <Skeleton className="h-5 w-8" />
+        <Skeleton className="ml-auto h-8 w-24" />
       </div>
       <div className={CARD_GRID}>
         {Array.from({ length: cards }, (_, i) => (
@@ -100,10 +101,13 @@ export function ProviderView({ model, filters, sections, poolState, search, auto
         const members = [...section.pools.flatMap((p) => p.members), ...section.direct, ...section.retired];
         return (
           <section key={section.provider} data-slot="provider-section" aria-label={section.provider} className="space-y-3">
-            <div className="flex min-h-8 items-center gap-2">
-              <ProviderLabel provider={section.provider} size={16} className="text-section font-semibold" />
-              <Badge variant="muted">{section.count}</Badge>
-              <div className="ml-auto">
+            <div
+              data-slot="provider-section-header"
+              className="sticky top-14 z-30 flex min-h-8 min-w-0 items-center gap-2 border-b border-border/60 bg-background/85 py-2 backdrop-blur"
+            >
+              <ProviderLabel provider={section.provider} size={16} className="min-w-0 text-section font-semibold" />
+              <Badge variant="muted" className="shrink-0">{section.count}</Badge>
+              <div className="ml-auto shrink-0">
                 <RefreshButton
                   label={`Refresh all ${section.provider} limits`}
                   text="Refresh all"
