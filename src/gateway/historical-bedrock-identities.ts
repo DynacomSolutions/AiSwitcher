@@ -1,6 +1,4 @@
-import { basename, dirname } from "node:path";
 import { parseIdentitiesFile } from "../identities/store.ts";
-import { CODEX_CONFIG } from "../identities/tool-configs.ts";
 import type { Identity } from "../identities/types.ts";
 import { aisBedrockRegistryPath } from "../shared/ais-home.ts";
 import type { BedrockIdentityNames } from "./historical-ingest.ts";
@@ -8,7 +6,7 @@ import type { HomeFileKind, HomeFileRow, HomeStoreClient } from "./home-store.ts
 
 const REGISTRIES = [
   { tool: "Bedrock", kind: "derived", path: aisBedrockRegistryPath("") },
-  { tool: "Codex", kind: "registry", path: `${basename(dirname(CODEX_CONFIG.identitiesJsonPath))}/identities.json` },
+  { tool: "Codex", kind: "registry", path: ".codex/identities.json" },
 ] as const satisfies readonly { tool: string; kind: HomeFileKind; path: string }[];
 
 type RegistryTool = (typeof REGISTRIES)[number]["tool"];
