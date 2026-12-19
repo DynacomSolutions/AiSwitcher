@@ -169,12 +169,29 @@ describe("gateway: transient Gemini 404 NOT_FOUND retry and logging", () => {
     expect(allLogs).not.toContain("accounts.google.com");
   });
 
-  test("second consecutive 404 stops after at most 1 retry and returns 404 with logged upstream.message", async () => {
+  test("3-member pool: members a and b answer 404 and c answers 200, so the client gets 200", async () => {
+    const state = seededState("gem", [LIVE_MODEL]);
+    const r = await rig(
+      (_c, who) => (who === "c" ? ok("from c") : notFound(NOT_FOUND_OBJECT)),
+      { members: ["a", "b", "c"], extraDeps: { geminiState: state } },
+    );
+
+    const res = await r.call(LIVE_MODEL);
+    expect(res.status).toBe(200);
+    expect(await answerBody(res)).toBe("from c");
+    expect(r.who()).toEqual(["a", "b", "c"]);
+    const hops = r.logs.filter((l) => l.event === "gemini_transient_404_retry");
+    expect(hops.map((l) => [l.from, l.to, l.model])).toEqual([["a", "b", LIVE_MODEL], ["b", "c", LIVE_MODEL]]);
+    expect(r.logs.some((l) => l.event === "gemini_404_all_members")).toBe(false);
+  });
+
+  test("pool where every member answers 404: each member is tried once and the last 404 returns unchanged", async () => {
     const state = seededState("gem", [LIVE_MODEL]);
     const r = await rig(
       () => notFound(NOT_FOUND_OBJECT),
       {
         members: ["a", "b", "c"],
+        sleep: async () => undefined,
         extraDeps: { geminiState: state },
       },
     );
@@ -182,8 +199,14 @@ describe("gateway: transient Gemini 404 NOT_FOUND retry and logging", () => {
     const res = await r.call(LIVE_MODEL);
     expect(res.status).toBe(404);
     expect(await res.text()).toBe(NOT_FOUND_OBJECT);
-    expect(r.who()).toEqual(["a", "b"]);
-    expect(r.logs.filter((l) => l.event === "gemini_transient_404_retry")).toHaveLength(1);
+    expect(r.who()).toEqual(["a", "b", "c"]);
+    expect(r.logs.filter((l) => l.event === "gemini_transient_404_retry")).toHaveLength(2);
+    expect(r.logs.find((l) => l.event === "gemini_404_all_members")).toMatchObject({
+      event: "gemini_404_all_members",
+      app: "gem",
+      model: LIVE_MODEL,
+      tried: ["a", "b", "c"],
+    });
     const reqLog = r.logs.find((l) => l.event === "request")!;
     expect(reqLog).toMatchObject({
       http: 404,
