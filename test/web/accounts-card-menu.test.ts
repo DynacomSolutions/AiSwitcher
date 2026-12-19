@@ -151,3 +151,43 @@ describe("Compact AccountCard reset credits and alerts", () => {
     expect(creditsSource).toContain("canSpendCodexReset(c.result)");
   });
 });
+
+describe("ProviderView sticky provider section headers", () => {
+  const viewsSource = readWeb("features/accounts/views.tsx");
+  const appShellSource = readWeb("components/layout/app-shell.tsx");
+  const providerStart = viewsSource.indexOf("export function ProviderView");
+  const providerEnd = viewsSource.indexOf("export function IdentityView");
+  const providerSource = providerStart >= 0 && providerEnd > providerStart ? viewsSource.slice(providerStart, providerEnd) : "";
+
+  test("renders each provider section header sticky underneath the h-14 top bar with label, count badge, and Refresh all button", () => {
+    expect(providerStart).toBeGreaterThan(-1);
+    const headerMatch = providerSource.match(/<div[\s\S]*?data-slot="provider-section-header"[\s\S]*?>/);
+    expect(headerMatch).not.toBeNull();
+    const headerTag = headerMatch![0];
+    expect(headerTag).toContain("sticky");
+    expect(headerTag).toContain("top-14");
+    expect(headerTag).toContain("z-30");
+    expect(headerTag).toContain("min-w-0");
+
+    expect(providerSource).toContain("<ProviderLabel provider={section.provider}");
+    expect(providerSource).toContain('<Badge variant="muted" className="shrink-0">{section.count}</Badge>');
+    expect(providerSource).toContain('text="Refresh all"');
+    expect(providerSource).toContain("label={`Refresh all ${section.provider} limits`}");
+  });
+
+  test("keeps TopBar at h-14 sticky top-0 z-40 and avoids overflow-hidden on non-fullBleed AppShell ancestors", () => {
+    expect(appShellSource).toContain("sticky top-0 z-40 flex h-14");
+    expect(appShellSource).toContain('fullBleed ? "h-dvh overflow-hidden" : "min-h-full"');
+    expect(appShellSource).toContain('fullBleed && "overflow-hidden"');
+    expect(appShellSource).toContain('fullBleed ? "flex min-h-0 flex-col overflow-hidden p-0" : "p-4 md:p-6"');
+  });
+
+  test("matches ViewSkeleton header height and border to ProviderView", () => {
+    const skeletonStart = viewsSource.indexOf("export function ViewSkeleton");
+    const skeletonEnd = viewsSource.indexOf("function AccountGrid");
+    const skeletonSource = skeletonStart >= 0 && skeletonEnd > skeletonStart ? viewsSource.slice(skeletonStart, skeletonEnd) : "";
+    expect(skeletonSource).toContain("min-h-8");
+    expect(skeletonSource).toContain("border-b border-border/60");
+    expect(skeletonSource).toContain("py-2");
+  });
+});
