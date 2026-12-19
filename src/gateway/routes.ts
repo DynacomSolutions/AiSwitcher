@@ -449,7 +449,7 @@ export const CLAUDE_ORG_UUID_RE = /^[A-Za-z0-9_-]{1,128}$/;
  * - basalt: `/personaplex/api/chat` -> `ws(s)://<personaplexBase>/api/chat` (when `personaplexBase()` is non-empty).
  * - claude: `/api/ws/voice/webrtc`, `/api/ws/voice/webrtc/organizations/<orgUuid>`,
  *   `/api/ws/voice/webrtc/app/organizations/<orgUuid>`, `/api/ws/voice/webrtc/app/organizations/<orgUuid>/agent_chat`,
- *   or `/api/ws/speech_to_text/voice_stream` -> `wss://api.anthropic.com/...`.
+ *   `/api/ws/speech_to_text/voice_stream`, or `/api/ws/text_to_speech/text_stream` -> `wss://api.anthropic.com/...`.
  * - codex: `realtime` under the ChatGPT backend (`/backend-api/...`) or under the codex base (`/v1/realtime`, `/codex/v1/realtime`).
  * - grok: `/xai/(v1/)?realtime|stt|tts` or bare `/(v1/)?realtime|stt|tts` -> `wss://api.x.ai/v1/{realtime|stt|tts}`.
  * Returns the `ws://`/`wss://` URL, or undefined when the path is no realtime/voice socket route. The query is added by the caller.
@@ -467,7 +467,11 @@ export function realtimeSocketUrl(provider: GatewayProvider, rest: string): stri
   }
   if (provider === "claude") {
     const wsBase = adapterFor("claude").upstreamBase("anthropic").replace(/^https:/, "wss:");
-    if (path === "/api/ws/voice/webrtc" || path === "/api/ws/speech_to_text/voice_stream") {
+    if (
+      path === "/api/ws/voice/webrtc" ||
+      path === "/api/ws/speech_to_text/voice_stream" ||
+      path === "/api/ws/text_to_speech/text_stream"
+    ) {
       return `${wsBase}${path}`;
     }
     if (
