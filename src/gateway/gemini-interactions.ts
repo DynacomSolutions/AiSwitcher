@@ -24,7 +24,7 @@ import type { RequestRefusal } from "./providers/shared.ts";
  */
 
 export const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
-export const GEMINI_ULTRA_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
+export const MODELS_DEV_CATALOG_URL = "https://models.dev/api.json";
 export const GEMINI_INTERACTIONS_USER_AGENT = "opencode/2.5.1";
 
 const LEVEL_SUFFIX = /^(.+)-(minimal|low|medium|high)$/i;
@@ -49,6 +49,36 @@ export function resolveUltraModel(rawModel: string): { model: string; thinkingLe
     return { model: match[1] as string, thinkingLevel: (match[2] as string).toLowerCase() };
   }
   return { model: bare };
+}
+
+/**
+ * Maps the public `models.dev/api.json` catalog's `google.models` entries into Gemini `v1beta/models` shape.
+ * Filters dynamically by capability (no hardcoded model IDs): `gemini-*` models with `tool_call: true` and text output.
+ */
+export function mapModelsDevGoogleCatalog(body: unknown): { models: Json[] } | undefined {
+  if (!isObj(body) || !isObj(body.google) || !isObj(body.google.models)) return undefined;
+  const rawModels = body.google.models;
+  const models: Json[] = [];
+  for (const id of Object.keys(rawModels).sort()) {
+    if (!id.startsWith("gemini-")) continue;
+    const entry = rawModels[id];
+    if (!isObj(entry)) continue;
+    if (entry.tool_call !== true) continue;
+    const modalities = isObj(entry.modalities) ? entry.modalities : undefined;
+    if (Array.isArray(modalities?.output) && !modalities.output.includes("text")) continue;
+    const limit = isObj(entry.limit) ? entry.limit : undefined;
+    const ctx = limit?.context;
+    const out = limit?.output;
+    models.push({
+      name: `models/${id}`,
+      version: "ais-google-ai-plan",
+      displayName: typeof entry.name === "string" && entry.name ? entry.name : id,
+      ...(typeof ctx === "number" ? { inputTokenLimit: ctx } : {}),
+      ...(typeof out === "number" ? { outputTokenLimit: out } : {}),
+      supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+    });
+  }
+  return models.length > 0 ? { models } : undefined;
 }
 
 /** Schema keys that Code Assist encodes as proto int64 strings ("5"); the Interactions API rejects them unless they are numbers. */
