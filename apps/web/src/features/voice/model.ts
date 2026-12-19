@@ -1149,6 +1149,52 @@ export function providerSupportsVoicePreview(_provider: VoiceProviderId): boolea
   return true;
 }
 
+export interface VoicePreviewAudioElement {
+  onended: ((...args: never[]) => unknown) | null;
+  onerror: ((...args: never[]) => unknown) | null;
+  play(): Promise<void>;
+}
+
+export interface VoicePreviewAudioParams<TAudio extends VoicePreviewAudioElement = VoicePreviewAudioElement> {
+  provider: VoiceProviderId;
+  voice: string;
+  signal: AbortSignal;
+  getVoicePreview: (params: { provider: VoiceProviderId; voice: string }, signal?: AbortSignal) => Promise<Blob>;
+  createObjectURL?: (blob: Blob) => string;
+  createAudio: (url: string) => TAudio;
+  isCurrent: () => boolean;
+  onAudioReady: (objectUrl: string, audio: TAudio) => void;
+  onEnded: () => void;
+  onError: () => void;
+  onPlaying: () => void;
+}
+
+export async function fetchAndPlayVoicePreviewAudio<TAudio extends VoicePreviewAudioElement>(
+  params: VoicePreviewAudioParams<TAudio>,
+): Promise<void> {
+  const blob = await params.getVoicePreview(
+    {
+      provider: params.provider,
+      voice: params.voice,
+    },
+    params.signal,
+  );
+  if (!params.isCurrent()) return;
+  const objectUrl = (params.createObjectURL ?? URL.createObjectURL)(blob);
+  const audio = params.createAudio(objectUrl);
+  params.onAudioReady(objectUrl, audio);
+  audio.onended = () => {
+    if (!params.isCurrent()) return;
+    params.onEnded();
+  };
+  audio.onerror = () => {
+    if (!params.isCurrent()) return;
+    params.onError();
+  };
+  params.onPlaying();
+  await audio.play();
+}
+
 /**
  * Returns true when a realtime voice provider error reports that a response is
  * already active on the server.
