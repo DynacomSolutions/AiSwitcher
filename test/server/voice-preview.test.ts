@@ -1487,3 +1487,223 @@ describe("PersonaPlex voice preview synthesis", () => {
     expect(Buffer.from(diskBytes).equals(Buffer.from(first.wav))).toBe(true);
   });
 });
+
+describe("Claude TTS voice preview synthesis", () => {
+  test("streams text_chunk + close_stream, collects PCM16 binary frames, builds 16 kHz WAV on SpeechComplete, and caches on disk", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const claudeSpec = VOICE_PROVIDERS.find((p) => p.id === "claude")!;
+    const sockets: FakeWebSocket[] = [];
+
+    const chunk1 = new Uint8Array([0x01, 0x02, 0x03, 0x04, 0x05, 0x06]);
+    const chunk2 = new Uint8Array([0x10, 0x20, 0x30, 0x40]);
+
+    let gatewayResolves = 0;
+    const service = createVoicePreviewService({
+      cacheDir,
+      timeoutMs: 5_000,
+      resolveGateway: async (provider) => {
+        expect(provider).toBe("claude");
+        gatewayResolves += 1;
+        return {
+          proxyUrl: "https://gw.example.com/gateway",
+          app: { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+          token: INSTANCE_TOKEN,
+        };
+      },
+      connectWebSocket: (url, headers, protocols) => {
+        const ws = new FakeWebSocket(url, headers, protocols ?? []);
+        sockets.push(ws);
+        queueMicrotask(() => {
+          ws.open();
+          ws.emitBinary(chunk1);
+          ws.emitBinary(chunk2);
+          ws.emitJson({ type: "SpeechComplete" });
+        });
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    const first = await service.getPreview({ provider: "claude", voice: "buttery", spec: claudeSpec });
+    expect(first.cached).toBe(false);
+    expect(isValidWavBuffer(first.wav)).toBe(true);
+    expect(gatewayResolves).toBe(1);
+    expect(sockets).toHaveLength(1);
+
+    const parsedUrl = new URL(sockets[0]!.url);
+    expect(parsedUrl.origin).toBe("wss://gw.example.com");
+    expect(parsedUrl.pathname).toBe("/gateway/ais-voice-claude/api/ws/text_to_speech/text_stream");
+    expect(parsedUrl.searchParams.get("output_format")).toBe("pcm_16000");
+    expect(parsedUrl.searchParams.get("voice")).toBe("buttery");
+    expect(sockets[0]!.headers).toEqual({ authorization: `Bearer ${INSTANCE_TOKEN}` });
+
+    expect(sockets[0]!.sent).toEqual([
+      { type: "text_chunk", text: voicePreviewSampleText("buttery") },
+      { type: "close_stream" },
+    ]);
+    expect(sockets[0]!.closedWith?.code).toBe(1000);
+
+    // Verify WAV header: 16 kHz, mono, 16-bit PCM, exact payload bytes.
+    const wavView = new DataView(first.wav.buffer, first.wav.byteOffset, first.wav.byteLength);
+    expect(wavView.getUint16(22, true)).toBe(1);
+    expect(wavView.getUint32(24, true)).toBe(16_000);
+    expect(wavView.getUint16(34, true)).toBe(16);
+    expect(wavView.getUint32(40, true)).toBe(chunk1.byteLength + chunk2.byteLength);
+    expect(Array.from(first.wav.subarray(VOICE_PREVIEW_HEADER_BYTES))).toEqual([
+      ...chunk1,
+      ...chunk2,
+    ]);
+
+    // Repeat preview hits disk cache without opening another WebSocket.
+    const second = await service.getPreview({ provider: "claude", voice: "buttery", spec: claudeSpec });
+    expect(second.cached).toBe(true);
+    expect(second.wav).toEqual(first.wav);
+    expect(gatewayResolves).toBe(1);
+    expect(sockets).toHaveLength(1);
+
+    const diskBytes = new Uint8Array(await readFile(service.cacheFilePath("claude", "buttery")));
+    expect(Buffer.from(diskBytes).equals(Buffer.from(first.wav))).toBe(true);
+  });
+
+  test("fails cleanly with 502 on SpeechError and does not cache", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const claudeSpec = VOICE_PROVIDERS.find((p) => p.id === "claude")!;
+    const sockets: FakeWebSocket[] = [];
+
+    const service = createVoicePreviewService({
+      cacheDir,
+      timeoutMs: 5_000,
+      resolveGateway: async () => ({
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      }),
+      connectWebSocket: (url, headers, protocols) => {
+        const ws = new FakeWebSocket(url, headers, protocols ?? []);
+        sockets.push(ws);
+        queueMicrotask(() => {
+          ws.open();
+          ws.emitJson({ type: "SpeechError", error_code: "voice_not_found", message: "Unsupported voice" });
+        });
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    await expect(service.getPreview({ provider: "claude", voice: "airy", spec: claudeSpec })).rejects.toMatchObject({
+      status: 502,
+      message: "voice_not_found: Unsupported voice",
+    });
+    expect(sockets).toHaveLength(1);
+    expect(sockets[0]!.closedWith?.code).toBe(1000);
+    expect(await service.readCachedPreview("claude", "airy")).toBeUndefined();
+  });
+
+  test("fails with 502 when SpeechComplete arrives with no audio", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const claudeSpec = VOICE_PROVIDERS.find((p) => p.id === "claude")!;
+
+    const service = createVoicePreviewService({
+      cacheDir,
+      timeoutMs: 5_000,
+      resolveGateway: async () => ({
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      }),
+      connectWebSocket: (url, headers, protocols) => {
+        const ws = new FakeWebSocket(url, headers, protocols ?? []);
+        queueMicrotask(() => {
+          ws.open();
+          ws.emitJson({ type: "SpeechComplete" });
+        });
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    await expect(service.getPreview({ provider: "claude", voice: "mellow", spec: claudeSpec })).rejects.toMatchObject({
+      status: 502,
+      message: "claude voice preview returned no audio",
+    });
+  });
+
+  test("resolves WAV on clean close when PCM16 audio was already received", async () => {
+    const cacheDir = await makeTempCacheDir();
+    const claudeSpec = VOICE_PROVIDERS.find((p) => p.id === "claude")!;
+    const pcm = new Uint8Array([0x22, 0x33, 0x44, 0x55]);
+
+    const service = createVoicePreviewService({
+      cacheDir,
+      timeoutMs: 5_000,
+      resolveGateway: async () => ({
+        proxyUrl: "https://gw.example.com/gateway",
+        app: { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+        token: INSTANCE_TOKEN,
+      }),
+      connectWebSocket: (url, headers, protocols) => {
+        const ws = new FakeWebSocket(url, headers, protocols ?? []);
+        queueMicrotask(() => {
+          ws.open();
+          ws.emitBinary(pcm);
+          ws.close(1000, "stream ended");
+        });
+        return ws as unknown as WebSocket;
+      },
+    });
+
+    const result = await service.getPreview({ provider: "claude", voice: "glassy", spec: claudeSpec });
+    expect(result.cached).toBe(false);
+    expect(isValidWavBuffer(result.wav)).toBe(true);
+    expect(Array.from(result.wav.subarray(VOICE_PREVIEW_HEADER_BYTES))).toEqual([...pcm]);
+  });
+
+  test("GET /api/voice/preview serves audio/wav for Claude with cache miss then hit", async () => {
+    const cacheDir = await makeTempCacheDir();
+    let wsConnects = 0;
+    const pcm = new Uint8Array([0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [{ name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" }],
+        });
+      }
+      if (url === "https://admin.example.com/apps/ais-voice-claude/instance-token" && init?.method === "POST") {
+        return Response.json({ token: INSTANCE_TOKEN, expiresAt: "2026-12-17T12:00:00.000Z" });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      fetch: mockFetch,
+      preview: {
+        cacheDir,
+        connectWebSocket: (url, headers, protocols) => {
+          wsConnects += 1;
+          const ws = new FakeWebSocket(url, headers, protocols ?? []);
+          queueMicrotask(() => {
+            ws.open();
+            ws.emitBinary(pcm);
+            ws.emitJson({ type: "SpeechComplete" });
+          });
+          return ws as unknown as WebSocket;
+        },
+      },
+    });
+
+    const res1 = await app.request("/api/voice/preview?provider=claude&voice=rounded", { headers: authedHeaders() });
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("content-type")).toBe("audio/wav");
+    expect(res1.headers.get("x-voice-preview-cache")).toBe("miss");
+    const wav1 = new Uint8Array(await res1.arrayBuffer());
+    expect(isValidWavBuffer(wav1)).toBe(true);
+    expect(wsConnects).toBe(1);
+
+    const res2 = await app.request("/api/voice/preview?provider=claude&voice=rounded", { headers: authedHeaders() });
+    expect(res2.status).toBe(200);
+    expect(res2.headers.get("content-type")).toBe("audio/wav");
+    expect(res2.headers.get("x-voice-preview-cache")).toBe("hit");
+    expect(wsConnects).toBe(1);
+  });
+});

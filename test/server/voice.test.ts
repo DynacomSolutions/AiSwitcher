@@ -2126,7 +2126,7 @@ describe("voice console API", () => {
     }
   });
 
-  test("Claude voice provider supports session minting, preview fallback/cache, and agent creation", async () => {
+  test("Claude voice provider supports session minting, server-side WAV preview/cache, and agent creation", async () => {
     const dir = await mkdtemp(join(tmpdir(), "ais-voice-claude-"));
     try {
       const mintedFor: string[] = [];
@@ -2152,13 +2152,27 @@ describe("voice console API", () => {
         return new Response("not found", { status: 404 });
       }) as typeof fetch;
 
+      const previewCalls: Array<{ provider: string; voice: string }> = [];
       const app = makeApp({
         adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
         proxyUrl: async () => "https://gw.example.com/gateway",
         t3Config: async () => undefined,
         fetch: mockFetch,
         agentsFilePath: join(dir, "agents.json"),
-        preview: { cacheDir: join(dir, "previews") },
+        preview: {
+          cacheDir: join(dir, "previews"),
+          synthesize: async (req) => {
+            previewCalls.push({ provider: req.provider, voice: req.voice });
+            return new Uint8Array([
+              0x52, 0x49, 0x46, 0x46, 0x28, 0x00, 0x00, 0x00,
+              0x57, 0x41, 0x56, 0x45, 0x66, 0x6d, 0x74, 0x20,
+              0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00,
+              0x80, 0x3e, 0x00, 0x00, 0x00, 0x7d, 0x00, 0x00,
+              0x02, 0x00, 0x10, 0x00, 0x64, 0x61, 0x74, 0x61,
+              0x04, 0x00, 0x00, 0x00, 0x01, 0x02, 0x03, 0x04,
+            ]);
+          },
+        },
       });
 
       // Session minting for Claude (pool default)
@@ -2200,15 +2214,22 @@ describe("voice console API", () => {
       expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
       expect(mintedFor).toEqual(["ais-voice-claude", "ais-voice-claude"]);
 
-      // Preview returns structured ws-webrtc response when uncached (legacy "default" normalises to "buttery")
+      // Preview returns audio/wav with disk caching (legacy "default" normalises to "buttery")
       const previewRes = await app.request("/api/voice/preview?provider=claude&voice=default", {
         headers: authedHeaders(),
       });
       expect(previewRes.status).toBe(200);
-      const previewBody = (await previewRes.json()) as { mode: string; provider: string; voice: string };
-      expect(previewBody.mode).toBe("ws-webrtc");
-      expect(previewBody.provider).toBe("claude");
-      expect(previewBody.voice).toBe("buttery");
+      expect(previewRes.headers.get("content-type")).toBe("audio/wav");
+      expect(previewRes.headers.get("x-voice-preview-cache")).toBe("miss");
+      expect(previewCalls).toEqual([{ provider: "claude", voice: "buttery" }]);
+
+      const cachedPreviewRes = await app.request("/api/voice/preview?provider=claude&voice=buttery", {
+        headers: authedHeaders(),
+      });
+      expect(cachedPreviewRes.status).toBe(200);
+      expect(cachedPreviewRes.headers.get("content-type")).toBe("audio/wav");
+      expect(cachedPreviewRes.headers.get("x-voice-preview-cache")).toBe("hit");
+      expect(previewCalls).toHaveLength(1);
 
       // Agent CRUD accepts provider: "claude"
       const createRes = await app.request("/api/voice/agents", {

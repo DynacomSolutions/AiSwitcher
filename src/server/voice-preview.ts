@@ -8,6 +8,7 @@ import { HttpError } from "./types.ts";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "./voice.ts";
 
 export const VOICE_PREVIEW_SAMPLE_RATE = 24_000;
+export const CLAUDE_TTS_PREVIEW_SAMPLE_RATE = 16_000;
 export const VOICE_PREVIEW_CHANNELS = 1;
 export const VOICE_PREVIEW_BITS_PER_SAMPLE = 16;
 export const VOICE_PREVIEW_HEADER_BYTES = 44;
@@ -602,6 +603,14 @@ function buildPreviewAttempts(
   if (req.provider === "grok") {
     return [{ url: `${wsBase}/${appSegment}/xai/v1/realtime`, headers: authHeader }];
   }
+  if (req.provider === "claude") {
+    return [
+      {
+        url: `${wsBase}/${appSegment}/api/ws/text_to_speech/text_stream?output_format=pcm_16000&voice=${encodeURIComponent(req.voice)}`,
+        headers: authHeader,
+      },
+    ];
+  }
   return [{ url: `${wsBase}/${appSegment}/v1beta/live`, headers: authHeader }];
 }
 
@@ -1159,9 +1168,176 @@ function runPersonaplexPreviewAttempt(
   });
 }
 
+function extractClaudeTtsErrorDetail(payload: Record<string, unknown>, fallback: string): string {
+  const parts: string[] = [];
+  if (typeof payload.error_code === "string" && payload.error_code.trim()) {
+    parts.push(payload.error_code.trim());
+  }
+  if (typeof payload.message === "string" && payload.message.trim()) {
+    parts.push(payload.message.trim());
+  }
+  if (typeof payload.detail === "string" && payload.detail.trim()) {
+    parts.push(payload.detail.trim());
+  }
+  if (parts.length > 0) return parts.join(": ").slice(0, 240);
+  return extractErrorMessage(payload, fallback);
+}
+
+function runClaudeTtsPreviewAttempt(
+  req: VoicePreviewSynthesizeRequest,
+  attempt: VoicePreviewAttempt,
+  sampleText: string,
+  connectWs: ConnectPreviewWebSocket,
+  timeoutMs: number,
+): Promise<SingleAttemptOutcome> {
+  return new Promise<SingleAttemptOutcome>((resolve) => {
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    let settled = false;
+    let opened = false;
+    let errorReceived = false;
+    let stage: PreviewStage = "connecting";
+    let ws: WebSocket;
+
+    const cleanup = (closeReason?: string) => {
+      clearTimeout(timer);
+      if (ws) {
+        ws.removeEventListener("open", onOpen);
+        ws.removeEventListener("message", onMessage);
+        ws.removeEventListener("error", onError);
+        ws.removeEventListener("close", onClose);
+        try {
+          if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+            ws.close(1000, closeReason ?? "done");
+          }
+        } catch {
+          // Ignore close errors during teardown.
+        }
+      }
+    };
+
+    const fail = (err: Error, retryableHandshake = false) => {
+      if (settled) return;
+      settled = true;
+      cleanup("error");
+      resolve({ error: err, retryableHandshake });
+    };
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      cleanup("done");
+      if (chunks.length === 0 || totalBytes === 0) {
+        resolve({ error: new HttpError(502, "claude voice preview returned no audio") });
+        return;
+      }
+      resolve({ wav: encodePcm16Wav(concatUint8Arrays(chunks), CLAUDE_TTS_PREVIEW_SAMPLE_RATE, VOICE_PREVIEW_CHANNELS) });
+    };
+
+    const timer = setTimeout(() => {
+      if (totalBytes > 0 && !errorReceived) {
+        finish();
+        return;
+      }
+      fail(new HttpError(504, `voice preview timed out after ${Math.round(timeoutMs / 1000)}s (${req.provider}, stage=${stage})`));
+    }, timeoutMs);
+
+    const onOpen = () => {
+      if (settled) return;
+      opened = true;
+      stage = "awaiting-audio";
+      try {
+        ws.send(JSON.stringify({ type: "text_chunk", text: sampleText }));
+        ws.send(JSON.stringify({ type: "close_stream" }));
+      } catch (err) {
+        fail(new HttpError(502, err instanceof Error ? err.message : "failed to send claude voice preview frame"));
+      }
+    };
+
+    const appendBinaryBytes = (bytes: Uint8Array) => {
+      if (settled || bytes.byteLength === 0) return;
+      stage = "streaming-audio";
+      const remaining = MAX_PREVIEW_PCM_BYTES - totalBytes;
+      if (remaining <= 0) return;
+      const slice = bytes.byteLength > remaining ? bytes.subarray(0, remaining) : bytes;
+      chunks.push(slice.slice());
+      totalBytes += slice.byteLength;
+    };
+
+    const onMessage = (event: MessageEvent) => {
+      if (settled) return;
+      const data = event.data;
+      if (typeof data === "string") {
+        let msg: Record<string, unknown>;
+        try {
+          msg = JSON.parse(data) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        const type = typeof msg.type === "string" ? msg.type : "";
+        if (type === "SpeechComplete") {
+          finish();
+          return;
+        }
+        if (type === "SpeechError" || type === "error") {
+          errorReceived = true;
+          fail(new HttpError(502, extractClaudeTtsErrorDetail(msg, "claude voice preview failed")));
+          return;
+        }
+        return;
+      }
+
+      if (data instanceof ArrayBuffer) {
+        appendBinaryBytes(new Uint8Array(data));
+        return;
+      }
+      if (ArrayBuffer.isView(data)) {
+        appendBinaryBytes(new Uint8Array(data.buffer, data.byteOffset, data.byteLength));
+        return;
+      }
+      void decodeWsMessageBytes(data).then((bytes) => {
+        if (bytes) appendBinaryBytes(bytes);
+      });
+    };
+
+    const onError = (event: Event) => {
+      if (settled) return;
+      const detail = extractWsErrorDetail(event);
+      const suffix = detail ? `: ${detail}` : "";
+      fail(new HttpError(502, `${req.provider} voice preview connection error (stage=${stage})${suffix}`), !opened);
+    };
+
+    const onClose = (event: CloseEvent) => {
+      if (settled) return;
+      if (totalBytes > 0 && !errorReceived) {
+        finish();
+      } else {
+        const reason = typeof event.reason === "string" && event.reason.trim() ? `: ${event.reason.trim()}` : "";
+        fail(
+          new HttpError(502, `${req.provider} voice preview closed without audio (stage=${stage}, code=${event.code})${reason}`),
+          !opened,
+        );
+      }
+    };
+
+    try {
+      ws = connectWs(attempt.url, attempt.headers, attempt.protocols);
+      ws.binaryType = "arraybuffer";
+    } catch (err) {
+      fail(new HttpError(502, err instanceof Error ? err.message : "failed to open voice preview socket"), true);
+      return;
+    }
+
+    ws.addEventListener("open", onOpen);
+    ws.addEventListener("message", onMessage);
+    ws.addEventListener("error", onError);
+    ws.addEventListener("close", onClose);
+  });
+}
+
 /**
  * Synthesises a preview clip through the real gateway WebSocket realtime/live endpoint
- * for Codex, Grok, Gemini (Antigravity native StreamVoice gRPC bridge), or PersonaPlex.
+ * for Codex, Grok, Gemini (Antigravity native StreamVoice gRPC bridge), Claude TTS, or PersonaPlex.
  */
 export async function synthesizeVoicePreviewViaGateway(
   req: VoicePreviewSynthesizeRequest,
@@ -1196,15 +1372,17 @@ export async function synthesizeVoicePreviewViaGateway(
             targetSpeechBytes: opts.personaplexTargetSpeechBytes,
             inputIntervalMs: opts.personaplexInputIntervalMs,
           })
-        : await runPreviewAttempt(
-            req,
-            attempts[i]!,
-            sampleText,
-            connectWs,
-            remainingMs,
-            geminiSilenceIntervalMs,
-            opts.geminiTriggerChunksBase64,
-          );
+        : req.provider === "claude"
+          ? await runClaudeTtsPreviewAttempt(req, attempts[i]!, sampleText, connectWs, remainingMs)
+          : await runPreviewAttempt(
+              req,
+              attempts[i]!,
+              sampleText,
+              connectWs,
+              remainingMs,
+              geminiSilenceIntervalMs,
+              opts.geminiTriggerChunksBase64,
+            );
     if (outcome.wav) return outcome.wav;
     lastError = outcome.error ?? new HttpError(502, `${req.provider} voice preview failed`);
     const hasNext = i + 1 < attempts.length;

@@ -16,7 +16,6 @@ import { Label } from "@/components/ui/label";
 import { api } from "@/lib/api";
 import { cn } from "@/lib/utils";
 import type { VoiceAppSummary, VoiceProviderId, VoiceProviderSpec } from "@/types/api";
-import { startClaudeWebRtcPreview } from "./claude-webrtc-preview";
 import { startCodexWebRtcPreview } from "./codex-webrtc-preview";
 import {
   applyRosterToggle,
@@ -32,6 +31,7 @@ import {
   AGENT_TOOLBOX_OPTIONS,
   AURA_PALETTES,
   connectStatusIncludesEta,
+  fetchAndPlayVoicePreviewAudio,
   filterVoicesForProvider,
   formatConnectingElapsed,
   formatConnectingEta,
@@ -188,33 +188,6 @@ function VoiceCallModalBody({
       const seq = previewSeqRef.current;
       const targetSpec = providers.find((p) => p.id === targetProvider);
 
-      if (targetProvider === "claude" || targetSpec?.transport === "ws-webrtc") {
-        const handle = startClaudeWebRtcPreview({
-          voice: targetVoice,
-          model: targetProvider === provider ? effectiveModel : targetSpec?.defaultModel,
-          createSession: api.createVoiceSession,
-          onPlaying: () => {
-            if (previewSeqRef.current !== seq) return;
-            setPreviewStatus("playing");
-          },
-        });
-        stopWebRtcPreviewRef.current = handle.stop;
-        try {
-          await handle.done;
-          if (previewSeqRef.current !== seq) return;
-          stopPreview();
-        } catch (err) {
-          if (previewSeqRef.current !== seq) return;
-          stopPreview();
-          const detail =
-            err instanceof Error && err.message.trim().length > 0
-              ? err.message.trim()
-              : `Voice preview failed for ${targetVoice}.`;
-          setPreviewError(detail);
-        }
-        return;
-      }
-
       if (targetProvider === "codex" || targetSpec?.transport === "webrtc") {
         const handle = startCodexWebRtcPreview({
           voice: targetVoice,
@@ -246,29 +219,28 @@ function VoiceCallModalBody({
       abortRef.current = controller;
 
       try {
-        const blob = await api.getVoicePreview(
-          {
-            provider: targetProvider,
-            voice: targetVoice,
+        await fetchAndPlayVoicePreviewAudio({
+          provider: targetProvider,
+          voice: targetVoice,
+          signal: controller.signal,
+          getVoicePreview: api.getVoicePreview,
+          createAudio: (url) => new Audio(url),
+          isCurrent: () => previewSeqRef.current === seq,
+          onAudioReady: (objectUrl, audio) => {
+            objectUrlRef.current = objectUrl;
+            audioRef.current = audio;
           },
-          controller.signal,
-        );
-        if (previewSeqRef.current !== seq) return;
-        const objectUrl = URL.createObjectURL(blob);
-        objectUrlRef.current = objectUrl;
-        const audio = new Audio(objectUrl);
-        audioRef.current = audio;
-        audio.onended = () => {
-          if (previewSeqRef.current !== seq) return;
-          stopPreview();
-        };
-        audio.onerror = () => {
-          if (previewSeqRef.current !== seq) return;
-          stopPreview();
-          setPreviewError(`Could not play audio preview for ${targetVoice}.`);
-        };
-        setPreviewStatus("playing");
-        await audio.play();
+          onEnded: () => {
+            stopPreview();
+          },
+          onError: () => {
+            stopPreview();
+            setPreviewError(`Could not play audio preview for ${targetVoice}.`);
+          },
+          onPlaying: () => {
+            setPreviewStatus("playing");
+          },
+        });
       } catch (err) {
         if (previewSeqRef.current !== seq) return;
         if (err instanceof DOMException && err.name === "AbortError") return;

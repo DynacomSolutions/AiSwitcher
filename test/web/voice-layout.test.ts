@@ -214,16 +214,66 @@ describe("voice call-app flow and Direct/Group removal contract", () => {
     expect(modalSource).toContain("onLeaveAgent");
   });
 
-  test("VoiceCallModal supports voice preview controls across all voice providers including Claude", () => {
+  test("VoiceCallModal supports voice preview controls across all voice providers including Claude via GET /api/voice/preview", async () => {
     expect(providerSupportsVoicePreview("claude")).toBe(true);
     expect(providerSupportsVoicePreview("personaplex")).toBe(true);
     expect(providerSupportsVoicePreview("grok")).toBe(true);
     expect(providerSupportsVoicePreview("gemini")).toBe(true);
     expect(providerSupportsVoicePreview("codex")).toBe(true);
     expect(modalSource).toContain("providerSupportsVoicePreview(provider)");
-    expect(modalSource).toContain("startClaudeWebRtcPreview");
+    expect(modalSource).not.toContain("startClaudeWebRtcPreview");
+    expect(modalSource).not.toContain("claude-webrtc-preview");
+    expect(modalSource).toContain("getVoicePreview: api.getVoicePreview");
+    expect(modalSource).toContain("fetchAndPlayVoicePreviewAudio(");
     expect(modalSource).toContain("{supportsPreview ? (() => {");
     expect(modalSource).toContain("{supportsPreview ? (\n                        <button");
+
+    const { FALLBACK_PROVIDERS } = await import("../../apps/web/src/features/voice/model");
+    const claudeSpec = FALLBACK_PROVIDERS.find((p) => p.id === "claude");
+    expect(claudeSpec?.voices).toEqual(["buttery", "airy", "mellow", "glassy", "rounded"]);
+
+    // Verify the modal's preview helper calls getVoicePreview({ provider: "claude", voice }) and plays the WAV blob.
+    const previewCalls: Array<{ provider: string; voice: string }> = [];
+    const playedUrls: string[] = [];
+    let playingFired = false;
+    let endedFired = false;
+    const fakeAudio = {
+      onended: null as (() => void) | null,
+      onerror: null as (() => void) | null,
+      play: async () => undefined,
+    };
+
+    const { fetchAndPlayVoicePreviewAudio } = await import("../../apps/web/src/features/voice/model");
+    const ac = new AbortController();
+    await fetchAndPlayVoicePreviewAudio({
+      provider: "claude",
+      voice: "buttery",
+      signal: ac.signal,
+      getVoicePreview: async (params) => {
+        previewCalls.push({ provider: params.provider, voice: params.voice });
+        return new Blob([new Uint8Array([0x52, 0x49, 0x46, 0x46])], { type: "audio/wav" });
+      },
+      createObjectURL: () => "blob:claude-buttery-preview",
+      createAudio: (url) => {
+        playedUrls.push(url);
+        return fakeAudio;
+      },
+      isCurrent: () => true,
+      onAudioReady: () => undefined,
+      onEnded: () => {
+        endedFired = true;
+      },
+      onError: () => undefined,
+      onPlaying: () => {
+        playingFired = true;
+      },
+    });
+
+    expect(previewCalls).toEqual([{ provider: "claude", voice: "buttery" }]);
+    expect(playedUrls).toEqual(["blob:claude-buttery-preview"]);
+    expect(playingFired).toBe(true);
+    fakeAudio.onended?.();
+    expect(endedFired).toBe(true);
   });
 
   test("live captions include prominent provider icon and speaker badge with high-contrast text", () => {
