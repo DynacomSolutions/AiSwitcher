@@ -2537,7 +2537,7 @@ describe("voice console API", () => {
       if (url === "https://admin.example.com/apps/ais-voice-claude/instance-token" && init?.method === "POST") {
         return Response.json({ token: `${INSTANCE_TOKEN}-ais-voice-claude`, expiresAt: "2026-12-31T00:00:00Z" });
       }
-      if (url === "https://gw.example.com/gateway/ais-voice-claude/v1/messages" && init?.method === "POST") {
+      if (url === "https://gw.example.com/gateway/ais-voice-claude/v1/messages?beta=true" && init?.method === "POST") {
         const headers: Record<string, string> = {};
         if (init.headers) {
           for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
@@ -2610,13 +2610,20 @@ describe("voice console API", () => {
     expect(sseText).not.toContain("input_json_delta");
 
     expect(upstreamRequests).toHaveLength(1);
+    expect(upstreamRequests[0]?.url.endsWith("/v1/messages?beta=true")).toBe(true);
     expect(upstreamRequests[0]?.headers.authorization).toBe(`Bearer ${INSTANCE_TOKEN}-ais-voice-claude`);
     expect(upstreamRequests[0]?.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(upstreamRequests[0]?.headers["anthropic-beta"]).toBe("claude-code-20250219,oauth-2025-04-20");
+    expect(upstreamRequests[0]?.headers["user-agent"]).toBe("claude-cli/2.1.100 (external, cli)");
+    expect(upstreamRequests[0]?.headers["x-app"]).toBe("cli");
     expect(upstreamRequests[0]?.body).toEqual({
       model: "claude-sonnet-5-5",
       max_tokens: 1024,
       stream: true,
-      system: "Be concise.",
+      system: [
+        { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
+        { type: "text", text: "Be concise." },
+      ],
       messages: [{ role: "user", content: "Say hello" }],
     });
 
@@ -2631,8 +2638,11 @@ describe("voice console API", () => {
     });
     expect(explicitRes.status).toBe(200);
     await explicitRes.text();
+    expect(upstreamRequests[1]?.url.endsWith("/v1/messages?beta=true")).toBe(true);
     expect(upstreamRequests[1]?.body.model).toBe("claude-opus-5-5");
-    expect("system" in (upstreamRequests[1]?.body ?? {})).toBe(false);
+    expect(upstreamRequests[1]?.body.system).toEqual([
+      { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
+    ]);
 
     // 3. Rejects invalid payloads with 400
     const emptyMsgsRes = await app.request("/api/voice/claude/turn", {
