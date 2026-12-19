@@ -61,6 +61,14 @@ export type GeminiPublicMethod = "streamGenerateContent" | "generateContent" | "
 /** Exactly `/v1beta/models/<model>:<method>` or `/v1/models/<model>:<method>`: no other version prefix and no sub-path. */
 const PUBLIC_MODEL_CALL = /^\/v1(?:beta)?\/models\/([^/:]+):(streamGenerateContent|generateContent|countTokens)$/;
 
+/**
+ * Exactly `/v1beta/interactions` or `/v1/interactions`: the Google Interactions API create call that OpenCode sends natively for the
+ * Gemini 4 models. No id, no sub-path (`store: false` means the client reads nothing back later).
+ */
+export function parseInteractionsPath(rest: string): boolean {
+  return /^\/v1(?:beta)?\/interactions\/?$/.test(rest);
+}
+
 function decodeSegment(s: string): string | undefined {
   try {
     return decodeURIComponent(s);

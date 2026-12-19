@@ -813,6 +813,20 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     enumerates models dynamically from `GET <app>/v1beta/models` (`src/t3/instances/gemini-opencode.ts`) with no hardcoded model list.
   - `GET /apps` lists `route` on gemini apps: the route of a pool app, or the route of a pin's login. A pin whose route the
     gateway cannot read is listed as `unknown`. The plan then makes nothing for it and keeps its entry as it is (`heldInstanceIds`).
+  - Native Interactions API (`POST /<app>/v1beta/interactions`, also `/v1/interactions`). OpenCode 2.6.0 sends the Gemini 4 models
+    (and its title requests) to this path with Google's own body (`model`, `input`, `stream`, `store`, `system_instruction`, `tools`).
+    The gateway does not translate this body. `prepare` in `src/gateway/providers/gemini.ts` checks that it is one JSON object and sends
+    the same bytes to `GEMINI_INTERACTIONS_URL` (`interactions:createPerUserQuota`) with the member OAuth token. `passInteractionsResponse`
+    in `src/gateway/gemini-interactions.ts` streams the SSE (or JSON) answer back unchanged and without buffering.
+    - The call takes the same model path as every other call: pool member pick, session affinity, short 429 failover, quota holds, the
+      native quota refusal when all members are exhausted, the in-flight and project labels, and the ledger. A route-less pool keeps only
+      `google-ai-plan` members for this path. A member of the Antigravity route answers 501 `unsupported_interactions_route`.
+    - Metering reads a copy of the answer. The last `usage` object (`interaction.status_update` or `interaction.completed`) gives the
+      input, output and thought tokens, and each `function_call` step gives a tool call. The model is the `model` of the body. No model
+      list is in the code: Google decides which model it serves.
+    - A body over the replay cap is refused with 413. No other `/interactions` sub-path is open (default deny, 404).
+    - Proof: the real `opencode run -m google/gemini-4-neon|gemini-4-carbon|gemini-4-hydrogen` against a local gateway and a fake
+      upstream (text turn, tool turn, title request). `test/gateway/gemini-ultra-native-interactions.test.ts` holds the unit proof.
   - A route pool keeps its members for every request. On the Ultra pool, a request that route cannot serve gets the member's 501.
   - With no live Antigravity login, the ensurer still sets the route on an existing route-less `agents-gemini`, but creates no app.
   - The plan gives an Ultra app the kind `opencode-gemini`, id `t3-gemini-<x>-opencode`, display name `<X> (Gemini OpenCode)`.
@@ -1287,6 +1301,7 @@ stubs it), so no PASS entry exists. On `/v1internal` an `embedContent` call pass
 | PASS | generate | POST | `/{v1\|v1beta}/models/{model}:generateContent` | `generateContent` | app token, member pick, live model bound, quota and failover, usage; body wrapped in the Cloud Code envelope with the member project; labels dropped |
 | PASS | stream | POST | `/{v1\|v1beta}/models/{model}:streamGenerateContent` | `streamGenerateContent?alt=sse` | app token, member pick, live model bound, quota and failover, usage; upstream is always SSE, the client gets SSE (alt=sse) or a JSON array |
 | PASS | count | POST | `/{v1\|v1beta}/models/{model}:countTokens` | `countTokens` | app token, member pick, live model bound; no usage tokens counted; no project in the envelope (contract table) |
+| PASS | interactions | POST | `/{v1\|v1beta}/interactions` | `interactions:createPerUserQuota` | app token, member pick, live model bound, quota and failover, usage; google-ai-plan members only (others get 501); body forwarded unchanged, SSE or JSON streamed back unchanged; no sub-path |
 | PASS | models | GET | `/{v1\|v1beta}/models and /models (query pageSize, pageToken ignored)` | `fetchAvailableModels` | app token; the live pool list, never a static list |
 | PASS | model | GET | `/{v1\|v1beta}/models/{model} and /models/{model}` | `fetchAvailableModels` | app token; cut from the live pool list |
 | PASS | live | GET | `/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent` | `BidiGenerateContent` | app token, daily cap, app.models allowlist on setup.model, member pick and pre-setupComplete failover; WebSocket-to-gRPC bridge to aicode.googleapis.com |
