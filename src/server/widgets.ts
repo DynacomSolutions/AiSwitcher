@@ -3,7 +3,7 @@ import { providerForTool, usageProviderLabel } from "../cli/usage/providers.ts";
 import { PollCache } from "./expensive.ts";
 import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS } from "./gateway-agents.ts";
 import type { PoolRef } from "./pools-usage.ts";
-import type { GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto } from "./types.ts";
+import type { GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentState, GatewayAgentsDto } from "./types.ts";
 
 /** Widget panels: small, read-only summaries of console data for dashboards
  * (the Headlamp widget panel API). Each panel maps the output of an existing
@@ -61,6 +61,10 @@ export interface Row {
   route?: "pool" | "pin" | "unknown";
   /** The time since the latest request of the agent, as text. */
   lastRequest?: string;
+  /** Agent rows only: live activity state (`working` when a model request is in flight, `waiting` between turns, `idle` for pods with no recent request). */
+  state?: GatewayAgentState;
+  /** Agent rows only: count of live in-flight model requests for this agent. */
+  inFlight?: number;
   /** Limit rows (`resetsAt`) and pool rows (`pool`, `provider`, `tool`, `identity`, `active`, `allowed`). */
   meta?: RowMeta;
 }
@@ -399,7 +403,7 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
   const wanted = gateway.total - rows.length;
   if (wanted > MAX_PADDING_ROWS) notes.push(`rows capped: ${MAX_PADDING_ROWS} of ${gateway.total} agents listed`);
   for (let n = 0; n < Math.min(wanted, MAX_PADDING_ROWS); n += 1) {
-    rows.push({ label: "agent", detail: "not listed by the gateway", value: "-", status: "ok", tool: "agent", pool: null, identity: null, identitySource: "gateway-truncated", activeIdentity: null, identities: [], app: "", provider: "", lastRequest: "-" });
+    rows.push({ label: "agent", detail: "not listed by the gateway", value: "-", status: "ok", tool: "agent", pool: null, identity: null, identitySource: "gateway-truncated", activeIdentity: null, identities: [], app: "", provider: "", lastRequest: "-", state: "waiting", inFlight: 0 });
   }
   const noun = gateway.total === 1 ? "1 agent running" : `${gateway.total} agents running`;
   return {
@@ -417,12 +421,14 @@ async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody
           { key: "pool", label: "Pool", align: "left" },
           { key: "identity", label: "Identity", align: "left" },
           { key: "tool", label: "Tool", align: "left" },
+          { key: "state", label: "State", align: "left" },
+          { key: "inFlight", label: "In flight", align: "right" },
           { key: "identitySource", label: "Source", align: "left" },
           { key: "accounts", label: "Accounts", align: "left" },
           { key: "age", label: "Age", align: "right" },
           { key: "lastSeen", label: "Last request", align: "right" },
         ],
-        rows: rows.map((r) => ({ app: r.app ?? "", provider: r.provider ?? "", pool: r.pool ?? "", identity: r.identity ?? "", tool: r.tool ?? r.label, identitySource: r.identitySource ?? "", accounts: accountsText(r.identities ?? []), age: r.value, lastSeen: r.lastRequest ?? "-" })),
+        rows: rows.map((r) => ({ app: r.app ?? "", provider: r.provider ?? "", pool: r.pool ?? "", identity: r.identity ?? "", tool: r.tool ?? r.label, state: r.state ?? "waiting", inFlight: r.inFlight ?? 0, identitySource: r.identitySource ?? "", accounts: accountsText(r.identities ?? []), age: r.value, lastSeen: r.lastRequest ?? "-" })),
       },
     ],
   };
@@ -456,6 +462,8 @@ function idleRow(a: GatewayAgentIdleDto, now: Date): Row {
     provider: a.provider,
     route: a.route,
     lastRequest: "-",
+    state: a.state ?? "idle",
+    inFlight: a.inFlight ?? 0,
   };
 }
 
@@ -483,6 +491,8 @@ function agentRow(s: GatewayAgentSessionDto, now: Date): Row {
     provider: s.provider,
     route: s.route,
     lastRequest: ageText(s.lastRequestAt, now),
+    state: s.state ?? ((s.inFlight ?? 0) > 0 ? "working" : "waiting"),
+    inFlight: s.inFlight ?? 0,
   };
 }
 

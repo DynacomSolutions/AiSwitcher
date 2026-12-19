@@ -1114,6 +1114,21 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json({ since: win.since.toISOString(), ...(win.until ? { until: win.until.toISOString() } : {}), sessions: truncated ? all.slice(0, cap) : all, truncated, totals: sessionUsageTotals(all), failedOnly, ...(prefix ? { prefix } : {}) });
   });
 
+  // Live in-flight model requests tracked across all gateway replicas.
+  // Stale rows older than `INFLIGHT_STALE_MS` (90 s, 3x the 30 s heartbeat) are opportunistically deleted on read.
+  hono.get("/usage/inflight", async (c) => {
+    const now = deps.now();
+    const provider = c.req.query("provider");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    const app = c.req.query("app");
+    const staleMs = 90_000;
+    const staleBefore = new Date(now.getTime() - staleMs);
+    const rows = (await store.listInflight(staleBefore)).filter(
+      (r) => (provider === undefined || r.provider === provider) && (app === undefined || r.app === app),
+    );
+    return c.json({ asOf: now.toISOString(), inflight: rows });
+  });
+
   // Per-day split of the same ledger (apps summed), bucketed in the IANA zone `tz` (default UTC), so the console can chart days.
   // Same window rules as /usage/models; one GROUP BY over the ts range.
   hono.get("/usage/models/daily", async (c) => {

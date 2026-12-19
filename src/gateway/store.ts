@@ -2,7 +2,7 @@ import { projectReportDates } from "./project-report-dates.ts";
 import type { CostBackfillSummary } from "./cost-backfill-pg.ts";
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
-import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
 import { addDays, attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
@@ -163,12 +163,21 @@ export interface GatewayStore {
   deleteExpiredDevicePairings(now: Date): Promise<string[]>;
   /** How many pairings the table holds, expired ones included (call deleteExpiredDevicePairings first). */
   countDevicePairings(): Promise<number>;
+  /** Registers or updates a live in-flight model request (upsert). */
+  recordInflightStart(row: InflightRequestRow): Promise<void>;
+  /** Refreshes `heartbeatAt` for active in-flight requests so long streams stay live past the stale TTL. */
+  touchInflight(requestIds: readonly string[], now: Date): Promise<void>;
+  /** Removes an in-flight request when its response or stream finishes or aborts. */
+  recordInflightEnd(requestId: string): Promise<void>;
+  /** Lists live in-flight requests (`heartbeatAt >= staleBefore`) and opportunistically deletes stale rows older than `staleBefore`. */
+  listInflight(staleBefore: Date): Promise<InflightRequestRow[]>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
   private apps = new Map<string, GatewayApp>();
   private tokens: TokenRecord[] = [];
   private usage: UsageRow[] = [];
+  private inflight = new Map<string, InflightRequestRow>();
   private bindings = new Map<string, BrowserBinding>();
   private browserTokens: TokenRecord[] = [];
   private pairings = new Map<string, BrowserPairing>();
@@ -988,5 +997,36 @@ export class MemoryGatewayStore implements GatewayStore {
 
   async countDevicePairings(): Promise<number> {
     return this.devicePairings.size;
+  }
+
+  async recordInflightStart(row: InflightRequestRow): Promise<void> {
+    this.inflight.set(row.requestId, { ...row });
+  }
+
+  async touchInflight(requestIds: readonly string[], now: Date): Promise<void> {
+    if (requestIds.length === 0) return;
+    const at = now.toISOString();
+    for (const id of requestIds) {
+      const existing = this.inflight.get(id);
+      if (existing) existing.heartbeatAt = at;
+    }
+  }
+
+  async recordInflightEnd(requestId: string): Promise<void> {
+    this.inflight.delete(requestId);
+  }
+
+  async listInflight(staleBefore: Date): Promise<InflightRequestRow[]> {
+    const cutoff = staleBefore.getTime();
+    const live: InflightRequestRow[] = [];
+    for (const [id, row] of this.inflight) {
+      const hb = Date.parse(row.heartbeatAt);
+      if (!Number.isFinite(hb) || hb < cutoff) {
+        this.inflight.delete(id);
+        continue;
+      }
+      live.push({ ...row });
+    }
+    return live.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || a.requestId.localeCompare(b.requestId));
   }
 }

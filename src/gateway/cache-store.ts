@@ -4,7 +4,7 @@ import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
-import type { GatewayApp, IdentityUsageRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 
 /**
  * The proxy's view of the store. Apps and tokens are held in memory so a
@@ -538,5 +538,21 @@ export class CachedGatewayStore implements GatewayStore {
 
   countDevicePairings(): Promise<number> {
     return this.inner.countDevicePairings();
+  }
+
+  recordInflightStart(row: InflightRequestRow): Promise<void> {
+    return this.inner.recordInflightStart(row);
+  }
+
+  touchInflight(requestIds: readonly string[], now: Date): Promise<void> {
+    return this.inner.touchInflight(requestIds, now);
+  }
+
+  recordInflightEnd(requestId: string): Promise<void> {
+    return this.inner.recordInflightEnd(requestId);
+  }
+
+  listInflight(staleBefore: Date): Promise<InflightRequestRow[]> {
+    return this.inner.listInflight(staleBefore);
   }
 }

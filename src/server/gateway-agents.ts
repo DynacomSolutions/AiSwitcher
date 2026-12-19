@@ -1,5 +1,5 @@
-import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView, type PoolMembership } from "../gateway/usage-view.ts";
-import type { ModelUsageRow } from "../gateway/types.ts";
+import { loadGatewayAppRoutes, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, type GatewayAppRoutesView, type GatewayInflightView, type GatewayRecentUsageView, type GatewaySessionsView, type PoolMembership } from "../gateway/usage-view.ts";
+import type { InflightRequestRow, ModelUsageRow } from "../gateway/types.ts";
 import type { GatewayAgentGroupDto, GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
 import type { AgentPodsView } from "./agent-pods.ts";
 
@@ -97,13 +97,14 @@ export function agentRoute(app: string, apps: GatewayAppRoutesView | undefined, 
 const groupKey = (app: string, provider: string, identity: string): string => `${app}\u0000${provider}\u0000${identity}`;
 
 /**
- * Counts the running agents of one gateway read (sessions plus requests). A session counts when its newest request is inside
- * the window (checked again here, so an admin that returns older sessions cannot inflate the count). A group of requests
- * (app, provider, account) that the listed sessions do not explain counts once, as an agent with no session id. Groups are
- * per app and provider, each with the split over the account that served the latest request. A view that failed gives
- * `total: null` and an `error`, never 0.
+ * Counts the running agents of one gateway read (sessions, requests and live in-flight requests). A session counts when its newest
+ * request is inside the window (checked again here, so an admin that returns older sessions cannot inflate the count) or when it has
+ * a live in-flight model request right now. Concurrent in-flight requests without a session id each count individually as a working
+ * agent rather than collapsing to a floor of 1. Remaining unexplained ledger requests of a group (app, provider, account) count once
+ * as a waiting agent with no session id. Groups are per app and provider, each with the split over the account that served the latest
+ * request. A view that failed gives `total: null` and an `error`, never 0.
  */
-export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView, apps?: GatewayAppRoutesView): GatewayAgentsDto {
+export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView, apps?: GatewayAppRoutesView, inflight?: GatewayInflightView): GatewayAgentsDto {
   const base = { source: "gateway-sessions" as const, rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, asOf: now.toISOString() };
   const reason = failureReason(view) ?? requestFailureReason(requests);
   if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], notes: [], error: reason };
@@ -123,16 +124,54 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     g.identities.set(identity, (g.identities.get(identity) ?? 0) + 1);
   };
 
+  // Partition live in-flight model requests by whether they carry a sessionKey.
+  const inflightBySession = new Map<string, InflightRequestRow[]>();
+  const inflightNoSession: InflightRequestRow[] = [];
+  const inflightNoSessionGroups = new Set<string>();
+  for (const r of inflight?.inflight ?? []) {
+    if (r.app === "" || r.provider === "" || r.identity === "" || r.identity === "-") continue;
+    if (r.sessionKey !== null && r.sessionKey !== "") {
+      const sk = `${r.provider}\u0000${r.sessionKey}`;
+      const list = inflightBySession.get(sk);
+      if (list) list.push(r);
+      else inflightBySession.set(sk, [r]);
+    } else {
+      inflightNoSession.push(r);
+      inflightNoSessionGroups.add(groupKey(r.app, r.provider, r.identity));
+    }
+  }
+
   let counted = 0;
   const sessions: GatewayAgentSessionDto[] = [];
+  const matchedInflightSessions = new Set<string>();
   // Requests the listed sessions explain, per (app, provider, account): the served turns plus the failed requests of each account entry.
   const explained = new Map<string, number>();
   for (const s of view.sessions) {
+    const sk = `${s.provider}\u0000${s.sessionKey}`;
+    const live = inflightBySession.get(sk);
     const at = Date.parse(s.lastTs);
-    if (!Number.isFinite(at) || at < since) continue;
+    if ((!Number.isFinite(at) || at < since) && (!live || live.length === 0)) continue;
+    if (live && live.length > 0) matchedInflightSessions.add(sk);
+    const liveCount = live?.length ?? 0;
+    const latestLive = live && live.length > 0 ? live.reduce((best, cur) => (Date.parse(cur.startedAt) > Date.parse(best.startedAt) ? cur : best)) : undefined;
+    const effectiveIdentity = latestLive ? latestLive.identity : s.activeIdentity;
+    const effectiveLastAt = Math.max(Number.isFinite(at) ? at : 0, latestLive ? Date.parse(latestLive.startedAt) : 0);
+    const effectiveLastTs = latestLive && Date.parse(latestLive.startedAt) > (Number.isFinite(at) ? at : 0) ? latestLive.startedAt : s.lastTs;
     counted += 1;
-    sessions.push({ sessionId: s.sessionKey, app: s.app, provider: s.provider, identity: s.activeIdentity, startedAt: s.firstTs, lastRequestAt: s.lastTs, requests: s.turns, ...agentRoute(s.app, apps, s.activeIdentity), accounts: s.identities.map((i) => ({ identity: i.identity, turns: i.turns, inputTokens: i.inputTokens, outputTokens: i.outputTokens, cacheReadTokens: i.cacheReadTokens, cacheWriteTokens: i.cacheWriteTokens, firstSeen: i.firstTs, lastSeen: i.lastTs })) });
-    add(s.app, s.provider, s.activeIdentity, at, false);
+    sessions.push({
+      sessionId: s.sessionKey,
+      app: s.app,
+      provider: s.provider,
+      identity: effectiveIdentity,
+      startedAt: s.firstTs,
+      lastRequestAt: effectiveLastTs,
+      requests: s.turns + liveCount,
+      state: liveCount > 0 ? "working" : "waiting",
+      inFlight: liveCount,
+      ...agentRoute(s.app, apps, effectiveIdentity),
+      accounts: s.identities.map((i) => ({ identity: i.identity, turns: i.turns, inputTokens: i.inputTokens, outputTokens: i.outputTokens, cacheReadTokens: i.cacheReadTokens, cacheWriteTokens: i.cacheWriteTokens, firstSeen: i.firstTs, lastSeen: i.lastTs })),
+    });
+    add(s.app, s.provider, effectiveIdentity, effectiveLastAt, false);
     for (const i of s.identities) {
       const k = groupKey(s.app, s.provider, i.identity);
       explained.set(k, (explained.get(k) ?? 0) + i.turns + i.failedRequests);
@@ -190,28 +229,110 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       f.app = g.app;
     }
   }
-  for (const f of failedSessions.values()) {
+  for (const [sk, f] of failedSessions) {
+    const live = inflightBySession.get(sk);
+    const liveCount = live?.length ?? 0;
+    if (liveCount > 0) matchedInflightSessions.add(sk);
+    const latestLive = live && live.length > 0 ? live.reduce((best, cur) => (Date.parse(cur.startedAt) > Date.parse(best.startedAt) ? cur : best)) : undefined;
+    const effectiveIdentity = latestLive ? latestLive.identity : f.identity;
+    const effectiveLastAt = Math.max(f.lastAt, latestLive ? Date.parse(latestLive.startedAt) : 0);
+    const effectiveLastTs = latestLive && Date.parse(latestLive.startedAt) > f.lastAt ? latestLive.startedAt : f.lastTs;
     counted += 1;
-    sessions.push({ sessionId: f.sessionKey, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: f.requests, ...agentRoute(f.app, apps, f.identity), accounts: [{ identity: f.identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: f.firstTs, lastSeen: f.lastTs }] });
-    add(f.app, f.provider, f.identity, f.lastAt, false);
+    sessions.push({
+      sessionId: f.sessionKey,
+      app: f.app,
+      provider: f.provider,
+      identity: effectiveIdentity,
+      startedAt: f.firstTs,
+      lastRequestAt: effectiveLastTs,
+      requests: f.requests + liveCount,
+      state: liveCount > 0 ? "working" : "waiting",
+      inFlight: liveCount,
+      ...agentRoute(f.app, apps, effectiveIdentity),
+      accounts: [{ identity: f.identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: f.firstTs, lastSeen: f.lastTs }],
+    });
+    add(f.app, f.provider, effectiveIdentity, effectiveLastAt, false);
+  }
+
+  // Brand-new live in-flight sessions that have not completed a turn in the ledger yet.
+  let newInflightSessionCount = 0;
+  for (const [sk, live] of inflightBySession) {
+    if (matchedInflightSessions.has(sk)) continue;
+    const earliest = live.reduce((best, cur) => (Date.parse(cur.startedAt) < Date.parse(best.startedAt) ? cur : best));
+    const latest = live.reduce((best, cur) => (Date.parse(cur.startedAt) > Date.parse(best.startedAt) ? cur : best));
+    const at = Date.parse(latest.startedAt);
+    counted += 1;
+    newInflightSessionCount += 1;
+    sessions.push({
+      sessionId: latest.sessionKey!,
+      app: latest.app,
+      provider: latest.provider,
+      identity: latest.identity,
+      startedAt: earliest.startedAt,
+      lastRequestAt: latest.startedAt,
+      requests: live.length,
+      state: "working",
+      inFlight: live.length,
+      ...agentRoute(latest.app, apps, latest.identity),
+      accounts: [],
+    });
+    add(latest.app, latest.provider, latest.identity, Number.isFinite(at) ? at : now.getTime(), false);
+  }
+
+  // Concurrent live in-flight requests WITHOUT a session key: each counts individually as a working agent.
+  let noSessionId = 0;
+  for (const r of inflightNoSession) {
+    const at = Date.parse(r.startedAt);
+    noSessionId += 1;
+    counted += 1;
+    sessions.push({
+      sessionId: null,
+      noSessionId: true,
+      app: r.app,
+      provider: r.provider,
+      identity: r.identity,
+      startedAt: r.startedAt,
+      lastRequestAt: r.startedAt,
+      requests: 1,
+      state: "working",
+      inFlight: 1,
+      ...agentRoute(r.app, apps, r.identity),
+      accounts: [],
+    });
+    add(r.app, r.provider, r.identity, Number.isFinite(at) ? at : now.getTime(), true);
   }
 
   // An admin that cut its session list explains less than the request ledger holds. Then a group that no listed session names is
   // not guessed to be a client with no id: it may be a session that the cut removed. It is reported apart (`unlisted`) and stays out of the total.
   const truncated = view.truncated === true;
   const named = new Set<string>(explained.keys());
-  let noSessionId = 0;
   const unlisted: GatewayAgentUnlistedDto[] = [];
   for (const [k, f] of folded) {
     if (truncated && !named.has(k)) {
+      if (inflightNoSessionGroups.has(k)) continue;
       unlisted.push({ app: f.app, provider: f.provider, identity: f.identity, requests: f.requests, lastRequestAt: f.lastTs });
       continue;
     }
     const left = truncated ? 0 : f.requests - (explained.get(k) ?? 0);
     if (left <= 0) continue;
+    // Live no-session-id in-flight requests already explain this (app, provider, identity) group's active traffic.
+    if (inflightNoSessionGroups.has(k)) continue;
     noSessionId += 1;
     counted += 1;
-    sessions.push({ sessionId: null, noSessionId: true, app: f.app, provider: f.provider, identity: f.identity, startedAt: f.firstTs, lastRequestAt: f.lastTs, requests: left, ...agentRoute(f.app, apps, f.identity), accounts: [] });
+    sessions.push({
+      sessionId: null,
+      noSessionId: true,
+      app: f.app,
+      provider: f.provider,
+      identity: f.identity,
+      startedAt: f.firstTs,
+      lastRequestAt: f.lastTs,
+      requests: left,
+      state: "waiting",
+      inFlight: 0,
+      ...agentRoute(f.app, apps, f.identity),
+      accounts: [],
+    });
     add(f.app, f.provider, f.identity, f.lastAt, true);
   }
   unlisted.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider) || a.identity.localeCompare(b.identity));
@@ -228,12 +349,18 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     .sort((a, b) => b.sessions - a.sessions || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider));
 
   // The admin cuts a very long list. Then the groups cover the newest sessions only, and the total comes from the admin totals.
-  const total = truncated && view.totalSessions !== undefined ? Math.max(view.totalSessions + failedSessions.size + noSessionId, counted) : counted;
+  const total = truncated && view.totalSessions !== undefined ? Math.max(view.totalSessions + failedSessions.size + newInflightSessionCount + noSessionId, counted) : counted;
   sessions.sort((a, b) => Date.parse(b.lastRequestAt) - Date.parse(a.lastRequestAt) || (a.sessionId ?? "").localeCompare(b.sessionId ?? "") || a.app.localeCompare(b.app) || a.identity.localeCompare(b.identity));
   // A failed app list leaves every pool unknown. The count stays right, but a reader must be told why no row names a pool.
-  const notes = apps !== undefined && (!apps.configured || apps.error !== undefined) ? [APPS_UNREADABLE_NOTE] : [];
+  const notes: string[] = [];
+  if (apps !== undefined && (!apps.configured || apps.error !== undefined)) notes.push(APPS_UNREADABLE_NOTE);
+  if (inflight?.unsupported) notes.push(INFLIGHT_UNSUPPORTED_NOTE);
+  else if (inflight?.error !== undefined) notes.push(`in-flight requests unreadable: ${inflight.error}`);
   return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, idle: [], notes, error: null };
 }
+
+/** The note for an older gateway admin that does not expose `GET /usage/inflight` yet. */
+export const INFLIGHT_UNSUPPORTED_NOTE = "in-flight tracking unavailable (older gateway)";
 
 /** The note for an app list that could not be read: the route of each agent is then "unknown". */
 export const APPS_UNREADABLE_NOTE = "gateway app list unreadable, pools unknown";
@@ -301,19 +428,29 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
   if (dto.truncated) return { ...dto, notes: [...notes, "agent pods not matched: the gateway cut its session list"] };
   if (pods.cut) notes.push("agent pod list cut: some pods are not counted");
 
+  const active = new Map<string, number>();
+  for (const s of dto.sessions) {
+    // When live in-flight tracking is active, count currently working sessions against pods first so finished-minutes-ago
+    // sessions don't hide currently waiting pods. When no session in an app is currently working, fall back to matching
+    // recent ledger sessions so pods with recent traffic are not double-counted.
+    if (s.state === "working" || (s.inFlight ?? 0) > 0) {
+      active.set(s.app, (active.get(s.app) ?? 0) + 1);
+    }
+  }
   const ledger = new Map<string, number>();
   for (const s of dto.sessions) ledger.set(s.app, (ledger.get(s.app) ?? 0) + 1);
-  // Per app, the first `ledger` pods are taken as the ledger agents; the rest are idle.
+  // Per app, match running pods against active working sessions when any exist for that app, else recent ledger sessions.
+  const matchedCap = (app: string): number => active.get(app) ?? ledger.get(app) ?? 0;
   const seen = new Map<string, number>();
   const idle: GatewayAgentIdleDto[] = [];
   for (const pod of pods.pods) {
     if (pod.app !== "") {
       const n = (seen.get(pod.app) ?? 0) + 1;
       seen.set(pod.app, n);
-      if (n <= (ledger.get(pod.app) ?? 0)) continue;
+      if (n <= matchedCap(pod.app)) continue;
     }
     const provider = apps?.providers?.get(pod.app) ?? pod.provider;
-    idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt });
+    idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt, state: "idle", inFlight: 0 });
   }
   if (idle.length === 0) return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, notes };
 
@@ -336,6 +473,8 @@ export interface GatewayAgentsSourceDeps {
   sessions?: (since: Date, until: Date) => Promise<GatewaySessionsView>;
   /** The gateway request read (every request, with or without a session id) for the same window. Default: the admin API through `loadGatewayRecentUsage`. */
   requests?: (since: Date, until: Date) => Promise<GatewayRecentUsageView>;
+  /** Live in-flight model requests across gateway replicas. Default: the admin API through `loadGatewayInflight`. A 404 or error degrades gracefully with a note. */
+  inflight?: () => Promise<GatewayInflightView>;
   /** How each gateway app routes (pool or pin), for the pool of each agent. Default: the admin API through `loadGatewayAppRoutes`. A failed read gives unknown routes, never a failed count. */
   apps?: () => Promise<GatewayAppRoutesView>;
   /**
@@ -356,6 +495,7 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
   const now = deps.now ?? (() => new Date());
   const readSessions = deps.sessions ?? ((since: Date, until: Date) => loadGatewaySessions(since, [], { until }));
   const readRequests = deps.requests ?? ((since: Date, until: Date) => loadGatewayRecentUsage(since, { until, byRouteKind: true }));
+  const readInflight = deps.inflight ?? (deps.sessions || deps.requests ? undefined : () => loadGatewayInflight());
   const readApps = deps.apps ?? (() => loadGatewayAppRoutes());
   const readPods = deps.pods;
   const readPoolNames = deps.poolNames;
@@ -372,11 +512,12 @@ export function createGatewayAgentsSource(deps: GatewayAgentsSourceDeps = {}): (
         readApps().catch((): GatewayAppRoutesView => ({ configured: true, routes: new Map(), error: "admin unreachable" })),
         readPods ? readPods().catch((): AgentPodsView => ({ configured: true, pods: [], cut: false, error: "unreachable" })) : Promise.resolve(undefined),
         readPoolNames ? readPoolNames().catch(() => null) : Promise.resolve(undefined),
-      ]).then(([sessions, requests, apps, pods, poolNames]) => {
+        readInflight ? readInflight().catch((): GatewayInflightView => ({ configured: true, inflight: [], error: "admin unreachable" })) : Promise.resolve(undefined),
+      ]).then(([sessions, requests, apps, pods, poolNames, inflight]) => {
         if (deps.strict && (!sessions.configured || sessions.error || !requests.configured || requests.error ||
           !apps.configured || apps.error || poolNames === null)) throw new Error("gateway agent sources unavailable");
         const named = poolNames ? withAppPoolNames(apps, poolNames) : apps;
-        const dto = summariseGatewayAgents(sessions, new Date(t), requests, named);
+        const dto = summariseGatewayAgents(sessions, new Date(t), requests, named, inflight);
         const merged = pods ? mergeAgentPods(dto, pods, named) : dto;
         if (poolNames === null) return { ...merged, notes: [...merged.notes, POOL_NAMES_UNREADABLE_NOTE] };
         // An app list that failed has no route, so no pool app: no note then.

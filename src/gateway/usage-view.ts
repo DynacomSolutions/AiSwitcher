@@ -1,5 +1,5 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
-import { consumerOf, type IdentityUsageRow, type ModelDailyUsageRow, type ModelUsageRow, type RouteKind, type SessionUsage, type UsageHistoryRow } from "./types.ts";
+import { consumerOf, type IdentityUsageRow, type InflightRequestRow, type ModelDailyUsageRow, type ModelUsageRow, type RouteKind, type SessionUsage, type UsageHistoryRow } from "./types.ts";
 
 /** One row of the admin `GET /usage` answer: an app's tokens over a window. */
 export interface GatewayAppUsage {
@@ -423,6 +423,66 @@ export async function loadGatewaySessions(since: Date, sessionKeys: string[] = [
     return { configured: true, sessions, ...(truncated !== undefined ? { truncated } : {}), ...(totalSessions !== undefined ? { totalSessions } : {}), ...(failedOnly.length > 0 ? { failedOnly } : {}) };
   } catch {
     return { configured: true, sessions: [], error: "admin unreachable" };
+  }
+}
+
+export interface GatewayInflightView {
+  configured: boolean;
+  inflight: InflightRequestRow[];
+  /** True when the gateway admin answered 404 (older version without `/usage/inflight`). */
+  unsupported?: boolean;
+  error?: string;
+}
+
+/** Maps the admin `GET /usage/inflight` body to rows, dropping malformed entries. */
+export function mapGatewayInflight(json: unknown): InflightRequestRow[] {
+  const list = (json as { inflight?: unknown } | null | undefined)?.inflight;
+  if (!Array.isArray(list)) return [];
+  const rows: InflightRequestRow[] = [];
+  for (const raw of list) {
+    const r = raw as Record<string, unknown> | null;
+    if (
+      !r ||
+      typeof r.requestId !== "string" || r.requestId === "" ||
+      typeof r.app !== "string" || r.app === "" ||
+      typeof r.provider !== "string" || r.provider === "" ||
+      typeof r.identity !== "string" || r.identity === "" ||
+      typeof r.startedAt !== "string" || !Number.isFinite(Date.parse(r.startedAt))
+    ) {
+      continue;
+    }
+    const heartbeatAt = typeof r.heartbeatAt === "string" && Number.isFinite(Date.parse(r.heartbeatAt)) ? r.heartbeatAt : r.startedAt;
+    rows.push({
+      requestId: r.requestId,
+      replicaId: typeof r.replicaId === "string" ? r.replicaId : "",
+      app: r.app,
+      provider: r.provider,
+      identity: r.identity,
+      sessionKey: typeof r.sessionKey === "string" && r.sessionKey !== "" ? r.sessionKey : null,
+      model: typeof r.model === "string" && r.model !== "" ? r.model : null,
+      startedAt: r.startedAt,
+      heartbeatAt,
+    });
+  }
+  return rows;
+}
+
+/** Live in-flight model requests across gateway replicas (admin `GET /usage/inflight`). Never throws. */
+export async function loadGatewayInflight(deps: LoadGatewayUsageDeps = {}): Promise<GatewayInflightView> {
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  if (!url || !token) return { configured: false, inflight: [] };
+  const doFetch = deps.fetch ?? fetch;
+  try {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/inflight`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
+    });
+    if (res.status === 404) return { configured: true, inflight: [], unsupported: true };
+    if (!res.ok) return { configured: true, inflight: [], error: `admin answered ${res.status}` };
+    return { configured: true, inflight: mapGatewayInflight(await res.json()) };
+  } catch {
+    return { configured: true, inflight: [], error: "admin unreachable" };
   }
 }
 

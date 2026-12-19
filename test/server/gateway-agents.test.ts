@@ -3,10 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createApp } from "../../src/server/app.ts";
-import { loadGatewayAppRoutes, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppProviders, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppProviders, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayInflightView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
 import { TOOL_CONFIGS, type LoadedFile } from "../../src/cli/identities/resolve-tool.ts";
-import type { ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
-import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
+import type { InflightRequestRow, ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
+import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, INFLIGHT_UNSUPPORTED_NOTE, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
 import { loadPoolsByProvider, poolRefsWithRetired, poolsByProvider, type PoolRefWithRetired } from "../../src/server/pools-usage.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
 import type { GatewayAgentsDto } from "../../src/server/types.ts";
@@ -695,5 +695,164 @@ describe("console API and widget give one number", () => {
     expect(panel.summary).toBe("Agent count unavailable: admin answered 503");
     expect(panel.summary).not.toMatch(/\b0\b/);
     expect(panel.rows[0]).toMatchObject({ value: "error", status: "crit" });
+  });
+});
+
+describe("live in-flight request tracking (mo-frnft9)", () => {
+  const inflightRow = (over: Partial<InflightRequestRow> & Pick<InflightRequestRow, "requestId" | "app" | "provider" | "identity">): InflightRequestRow => ({
+    replicaId: "gw-replica-1-synthetic",
+    sessionKey: null,
+    model: "claude-sonnet-4-5",
+    startedAt: ago(0.2),
+    heartbeatAt: ago(0.1),
+    ...over,
+  });
+
+  const APPS: GatewayAppRoutesView = withAppPoolNames(
+    {
+      configured: true,
+      routes: new Map<string, "pool" | "pin">([["agents-claude", "pool"], ["agents-subq", "pool"], ["t3-claude-solo", "pin"]]),
+      providers: new Map([["agents-claude", "claude"], ["agents-subq", "subq"], ["t3-claude-solo", "claude"]]),
+    },
+    new Map([
+      ["claude", [{ name: "agent-pool", members: ["alice", "bob"] }]],
+      ["subq", [{ name: "subq-pool", members: ["subq-a"] }]],
+    ]),
+  );
+
+  test("brand-new in-flight request is counted immediately as working before any ledger row exists", () => {
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [inflightRow({ requestId: "req-new-1-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-brand-new-synthetic" })],
+    };
+    const dto = summariseGatewayAgents(view([]), NOW, NO_REQUESTS, APPS, inflight);
+    expect(dto.total).toBe(1);
+    expect(dto.noSessionId).toBe(0);
+    expect(dto.sessions).toHaveLength(1);
+    expect(dto.sessions[0]).toMatchObject({
+      sessionId: "sess-brand-new-synthetic",
+      app: "agents-claude",
+      provider: "claude",
+      identity: "alice",
+      route: "pool",
+      pool: "agent-pool",
+      state: "working",
+      inFlight: 1,
+      requests: 1,
+    });
+  });
+
+  test("completed ledger sessions without in-flight report waiting; a session with in-flight reports working without double-counting", () => {
+    const ledger = view([
+      session("sess-working-synthetic", "agents-claude", "claude", "alice", 2),
+      session("sess-waiting-synthetic", "agents-claude", "claude", "bob", 5),
+    ]);
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [inflightRow({ requestId: "req-live-1-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-working-synthetic" })],
+    };
+    const dto = summariseGatewayAgents(ledger, NOW, NO_REQUESTS, APPS, inflight);
+    expect(dto.total).toBe(2);
+    const working = dto.sessions.find((s) => s.sessionId === "sess-working-synthetic");
+    const waiting = dto.sessions.find((s) => s.sessionId === "sess-waiting-synthetic");
+    expect(working).toMatchObject({ state: "working", inFlight: 1, requests: 2 });
+    expect(waiting).toMatchObject({ state: "waiting", inFlight: 0, requests: 1 });
+  });
+
+  test("multiple concurrent in-flight requests without sessionKey on the same (app, provider, identity) each count individually", () => {
+    const requests = {
+      configured: true,
+      rows: [
+        { provider: "subq", identity: "subq-a", app: "agents-subq", model: "subq-model", requests: 4, inputTokens: 100, outputTokens: 50, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, firstTs: ago(4), lastTs: ago(1), routeKind: "model" as const },
+      ],
+    };
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [
+        inflightRow({ requestId: "req-no-sess-1-synthetic", app: "agents-subq", provider: "subq", identity: "subq-a", sessionKey: null, startedAt: ago(0.5) }),
+        inflightRow({ requestId: "req-no-sess-2-synthetic", app: "agents-subq", provider: "subq", identity: "subq-a", sessionKey: null, startedAt: ago(0.3) }),
+        inflightRow({ requestId: "req-no-sess-3-synthetic", app: "agents-subq", provider: "subq", identity: "subq-a", sessionKey: null, startedAt: ago(0.1) }),
+      ],
+    };
+    const dto = summariseGatewayAgents(view([]), NOW, requests, APPS, inflight);
+    // 3 concurrent no-session-id requests = 3 working agents, not collapsed to 1, and no duplicate waiting floor row.
+    expect(dto.total).toBe(3);
+    expect(dto.noSessionId).toBe(3);
+    expect(dto.sessions).toHaveLength(3);
+    expect(dto.sessions.every((s) => s.noSessionId === true && s.state === "working" && s.inFlight === 1 && s.pool === "subq-pool")).toBe(true);
+    expect(dto.groups).toEqual([
+      { app: "agents-subq", provider: "subq", sessions: 3, noSessionId: 3, identities: [{ identity: "subq-a", sessions: 3 }], lastSeen: ago(0.1) },
+    ]);
+  });
+
+  test("mergeAgentPods matches running pods against active working sessions so older waiting sessions do not mask waiting pods", () => {
+    const ledger = view([
+      session("sess-working-synthetic", "agents-claude", "claude", "alice", 1),
+      session("sess-old-1-synthetic", "agents-claude", "claude", "bob", 8),
+      session("sess-old-2-synthetic", "agents-claude", "claude", "bob", 9),
+    ]);
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [inflightRow({ requestId: "req-w-1-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-working-synthetic" })],
+    };
+    const summarised = summariseGatewayAgents(ledger, NOW, NO_REQUESTS, APPS, inflight);
+    expect(summarised.total).toBe(3);
+    const pods = {
+      configured: true as const,
+      cut: false,
+      pods: [
+        { provider: "claude", app: "agents-claude", identity: "alice", startedAt: ago(20) },
+        { provider: "claude", app: "agents-claude", identity: "bob", startedAt: ago(15) },
+        { provider: "claude", app: "agents-claude", identity: "bob", startedAt: ago(10) },
+      ],
+    };
+    const merged = mergeAgentPods(summarised, pods, APPS);
+    // 1 working session matches 1 pod; the other 2 running pods remain honestly listed instead of hidden by 8-9m old sessions.
+    expect(merged.idle).toHaveLength(2);
+    expect(merged.idle.every((p) => p.state === "idle" && p.inFlight === 0 && p.pool === "agent-pool")).toBe(true);
+    expect(merged.total).toBe(5);
+  });
+
+  test("older gateway returning 404 on /usage/inflight degrades gracefully without failing /api/processes or /api/widgets/agents", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ais-inflight-404-"));
+    try {
+      const secrets = join(dir, "secrets");
+      writeFileSync(secrets, "AIS_GATEWAY_ADMIN_URL=http://admin.test\nAIS_GATEWAY_ADMIN_TOKEN=tok-SYNTHETIC_FIXTURE\n");
+      const fetch404 = (async () => new Response("Not Found", { status: 404 })) as unknown as typeof fetch;
+      const loaded = await loadGatewayInflight({ fetch: fetch404, secretsPath: secrets });
+      expect(loaded).toEqual({ configured: true, inflight: [], unsupported: true });
+
+      const gatewayAgents = createGatewayAgentsSource({
+        now: () => NOW,
+        sessions: async () => view([session("sess-1-synthetic", "agents-claude", "claude", "alice", 2)]),
+        requests: async () => NO_REQUESTS,
+        inflight: async () => loaded,
+        apps: async () => APPS,
+      });
+      const widgets = new WidgetService({
+        limits: async () => ({ results: [] }),
+        auth: async () => ({ entries: [] }),
+        gatewayAgents,
+        gatewayUsage: async () => ({ configured: false, rows: [] }),
+      }, () => NOW);
+      const app = createApp({ token: "t", port: 47129, startedAt: Date.now(), peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), widgets, gatewayAgents });
+      const res = await app.request("/api/processes", { headers: { Host: "127.0.0.1:47129" } });
+      expect(res.status).toBe(200);
+      const api = (await res.json()) as { gateway: GatewayAgentsDto };
+      expect(api.gateway.total).toBe(1);
+      expect(api.gateway.error).toBeNull();
+      expect(api.gateway.notes).toContain(INFLIGHT_UNSUPPORTED_NOTE);
+      expect(api.gateway.sessions[0]).toMatchObject({ state: "waiting", inFlight: 0 });
+
+      const widgetRes = await widgets.get("agents");
+      expect(widgetRes.status).toBe(200);
+      const panel = widgetRes.body as PanelModel;
+      expect(panel.status).toBe("ok");
+      expect(panel.rows).toHaveLength(1);
+      expect(panel.rows[0]).toMatchObject({ state: "waiting", inFlight: 0, identitySource: "gateway-session" });
+      expect(panel.tables![0]!.rows[0]).toMatchObject({ state: "waiting", inFlight: 0 });
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

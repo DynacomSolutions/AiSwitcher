@@ -75,11 +75,14 @@ export interface GatewayAgentAccountDto {
   lastSeen: string;
 }
 
+/** Activity state of a running gateway agent: actively streaming/processing a model request (`working`), recent session or waiting pod between turns (`waiting`), or running pod with no recent request (`idle`). */
+export type GatewayAgentState = "working" | "waiting" | "idle";
+
 /** One running agent session. */
 export interface GatewayAgentSessionDto {
   /** The client session id, or null for an agent with no session id (then `noSessionId` is true). */
   sessionId: string | null;
-  /** Set only for an agent with no session id: one entry per app and account. It is a floor, not an exact count. */
+  /** Set only for an agent with no session id: one entry per app and account (or per live in-flight request without a session id). */
   noSessionId?: true;
   app: string;
   provider: string;
@@ -87,6 +90,10 @@ export interface GatewayAgentSessionDto {
   startedAt: string;
   lastRequestAt: string;
   requests: number;
+  /** Whether this agent currently has a model request in flight (`working`) or is between turns (`waiting`). */
+  state?: GatewayAgentState;
+  /** Number of live in-flight model requests for this agent (0 when waiting, >= 1 when working). */
+  inFlight?: number;
   /**
    * How the gateway routed this agent. "pool": the app serves an AIS pool, so `pool` is the name of that pool (not the app name:
    * apps of two providers that serve one pool name give one `pool` value). "pin": the app is pinned to one login, so `pool` is null
@@ -123,6 +130,10 @@ export interface GatewayAgentIdleDto {
   pool: string | null;
   /** The creation time of the pod, ISO 8601 UTC. */
   startedAt: string;
+  /** Explicit state for the running pod (`idle` or `waiting`). */
+  state?: GatewayAgentState;
+  /** Always 0 for a pod with no active in-flight request. */
+  inFlight?: number;
 }
 
 /**
