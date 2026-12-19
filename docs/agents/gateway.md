@@ -1270,6 +1270,15 @@ the behaviour of main, because agy uses tab, command, image and other models the
 `countTokens` body has no top-level model. Quota, holds, the member pick, the 401 refresh, the failover, suspension and the usage tap are the
 ones of a Code Assist call for both forms.
 
+**Transient 404 NOT_FOUND (mo-krxa6o).** Google sometimes answers 404 NOT_FOUND for a model that the live list names. The gateway
+retries only a replayable model call, only when the list holds the model, and never a gateway refusal. In a pool, it asks every other
+eligible member once, in the normal pick order, until one answers something other than this 404. It never asks one member twice in a
+request. The number of members sets the bound. Each hop logs one `gemini_transient_404_retry` event (`from`, `to`, `model`). When all
+members answer 404, the gateway logs `gemini_404_all_members` with the `tried` members and returns the last Google 404 unchanged. A pin,
+or a pool with no other eligible member, retries the same member once after a short abortable sleep. The retry holds no member: Gemini
+keeps no cross-request hold, and the 404 is intermittent (a bare model name failed on two members and later answered, 19 Dec 2026).
+A model-scoped hold was not added for this 404. Reason: it would hide members that answer the next request.
+
 **Code Assist (`/v1internal:<method>`).** Every method that main passes still passes, unchanged and never answered locally (thin proxy, no made-up
 answer): `writeTrajectoryAcls`, `recordCodeAssistMetrics` and `embedContent` included. Only two account writes are refused, `onboardUser` and
 `setCodeAssistGlobalUserSetting`. The agy path inventory of the fixture owner confirms this list; a method that agy needs and the table refuses is

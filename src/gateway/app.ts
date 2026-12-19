@@ -2327,9 +2327,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
   let transient404Retried = false;
   /**
-   * Transient Google 404 NOT_FOUND on a confirmed live Gemini model: retries at most once per request without holding
-   * or blocking the member. Prefers another eligible pool member when available; otherwise retries the same member
-   * after a short abortable sleep.
+   * Transient Google 404 NOT_FOUND on a confirmed live Gemini model: runs once per request and never holds or blocks a
+   * member. A pool asks each other eligible member once, in pick order, until one answers something else; the last 404
+   * returns unchanged when none does. A single identity retries the same member once after a short abortable sleep.
    */
   const retryGeminiTransient404 = async (
     res: Response,
@@ -2338,7 +2338,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     extraExcluded?: ReadonlySet<string>,
     signal?: AbortSignal,
     onTarget?: (targetName: string) => void,
-  ): Promise<{ res: Response; memberName: string; memberIdentity: string; retried: boolean }> => {
+  ): Promise<{ res: Response; memberName: string; memberIdentity: string; retried: boolean; tried?: string[] }> => {
     if (
       transient404Retried ||
       app.provider !== "gemini" ||
@@ -2374,45 +2374,102 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return { res: p.res, memberName, memberIdentity, retried: false };
     }
     transient404Retried = true;
-    let targetName = memberName;
-    let targetIdentity = memberIdentity;
-    let delayMs = 0;
-    if (app.target.kind === "pool") {
-      const excluded = new Set([...(await exhaustedNames()), ...(extraExcluded ?? []), memberName]);
-      const alt = await pickIdentity(app, deps, excluded, model);
-      if ("identity" in alt) {
-        targetName = alt.identity;
-        targetIdentity = await canon(alt.identity);
-      } else {
-        delayMs = GEMINI_TRANSIENT_404_SLEEP_MS;
+    const hopLog = (from: string, to: string, delayMs: number): void => {
+      try {
+        log(JSON.stringify({
+          event: "gemini_transient_404_retry",
+          app: app.name,
+          from,
+          to,
+          ...geminiLogFields(),
+          http: 404,
+          ...(delayMs > 0 ? { delayMs } : {}),
+        }));
+      } catch {
+        // Observation must never affect the response.
       }
-    } else {
-      delayMs = GEMINI_TRANSIENT_404_SLEEP_MS;
+    };
+    /** Pool: every other eligible member gets the request once, in pick order, until one answers something other than this 404. */
+    if (app.target.kind === "pool") {
+      const triedHere: string[] = [];
+      let curRes = p.res;
+      let curName = memberName;
+      let curIdentity = memberIdentity;
+      let hops = 0;
+      for (;;) {
+        const excluded = new Set([...(await exhaustedNames()), ...(extraExcluded ?? []), ...triedHere, memberName, curName]);
+        const alt = await pickIdentity(app, deps, excluded, model);
+        if (!("identity" in alt)) break;
+        const targetName = alt.identity;
+        const targetIdentity = await canon(targetName);
+        onTarget?.(targetName);
+        hopLog(curIdentity, targetIdentity, 0);
+        const prevProject = geminiCall.project;
+        const prevAttempt = lastAttemptMeta;
+        triedHere.push(targetName);
+        let next: Response;
+        try {
+          next = await attempt(targetIdentity, signal ?? ctrl.signal, targetName);
+        } catch (err) {
+          geminiCall.project = prevProject;
+          if (ctrl.signal.aborted || req.signal.aborted || signal?.aborted || err === shortWaitDrained) {
+            void discard(curRes);
+            throw err;
+          }
+          if (isCredentialFailure(err)) {
+            await holdCredentialFailure(targetName, err);
+            activeAttempt = prevAttempt;
+            lastAttemptMeta = prevAttempt;
+            continue;
+          }
+          void discard(curRes);
+          throw err;
+        }
+        recordRetryAttempt(prevAttempt, 404, curIdentity);
+        await discard(curRes);
+        hops++;
+        curRes = next;
+        curName = targetName;
+        curIdentity = targetIdentity;
+        if (next.status !== 404 || refusals.has(next) || next.headers.has(GATEWAY_ERROR_HEADER)) break;
+        const np = await peek(next, ERROR_PEEK_BYTES, signal);
+        if (ctrl.signal.aborted) {
+          void discard(np.res);
+          ctrl.signal.throwIfAborted();
+        }
+        curRes = np.res;
+        if (!np.whole || !isGeminiNotFoundError(np.bytes)) break;
+      }
+      if (curRes.status === 404 && hops > 0) {
+        try {
+          log(JSON.stringify({
+            event: "gemini_404_all_members",
+            app: app.name,
+            ...geminiLogFields(),
+            tried: [memberName, ...triedHere],
+          }));
+        } catch {
+          // Observation must never affect the response.
+        }
+      }
+      if (hops > 0 || triedHere.length > 0) {
+        return { res: curRes, memberName: curName, memberIdentity: curIdentity, retried: true, tried: [memberName, ...triedHere] };
+      }
     }
+    // Single identity (pin, or a pool with no other eligible member): same member again after a short abortable sleep.
+    const targetName = memberName;
+    const targetIdentity = memberIdentity;
+    const delayMs = GEMINI_TRANSIENT_404_SLEEP_MS;
     onTarget?.(targetName);
-    try {
-      log(JSON.stringify({
-        event: "gemini_transient_404_retry",
-        app: app.name,
-        from: memberIdentity,
-        to: targetIdentity,
-        ...geminiLogFields(),
-        http: 404,
-        ...(delayMs > 0 ? { delayMs } : {}),
-      }));
-    } catch {
-      // Observation must never affect the response.
-    }
+    hopLog(memberIdentity, targetIdentity, delayMs);
     const prevProject = geminiCall.project;
     const prevAttempt = lastAttemptMeta;
     try {
-      if (delayMs > 0) {
-        await waitForModelCapacity(delayMs);
-      }
+      await waitForModelCapacity(delayMs);
       const retryRes = await attempt(targetIdentity, signal ?? ctrl.signal, targetName);
       recordRetryAttempt(prevAttempt, 404, memberIdentity);
       await discard(p.res);
-      return { res: retryRes, memberName: targetName, memberIdentity: targetIdentity, retried: true };
+      return { res: retryRes, memberName: targetName, memberIdentity: targetIdentity, retried: true, tried: [memberName] };
     } catch (err) {
       geminiCall.project = prevProject;
       if (ctrl.signal.aborted || req.signal.aborted || signal?.aborted || err === shortWaitDrained) {
@@ -2423,7 +2480,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         await holdCredentialFailure(targetName, err);
         activeAttempt = prevAttempt;
         lastAttemptMeta = prevAttempt;
-        return { res: p.res, memberName, memberIdentity, retried: true };
+        return { res: p.res, memberName, memberIdentity, retried: true, tried: [memberName] };
       }
       void discard(p.res);
       throw err;
@@ -2800,6 +2857,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const prevServedBy = servedBy;
           const r404 = await retryGeminiTransient404(cur, servedBy, identity);
           if (r404.memberName !== prevServedBy) tried.add(prevServedBy);
+          for (const t of r404.tried ?? []) tried.add(t);
           cur = r404.res;
           curAttempt = lastAttemptMeta;
           servedBy = r404.memberName;
@@ -2934,6 +2992,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 (target) => { attemptedTarget = target; },
               ));
               if (r404.memberName !== prevName) tried.add(prevName);
+              for (const t of r404.tried ?? []) tried.add(t);
               second = r404.res;
               secondAttempt = lastAttemptMeta;
               name = r404.memberName;
