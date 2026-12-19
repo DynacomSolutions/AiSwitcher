@@ -144,7 +144,7 @@ async function syncLiveLocked(cliDeps: GatewayCliDeps, opts: LiveSyncOptions): P
   const adminToken = scoped ? undefined : await setting(deps, "AIS_GATEWAY_ADMIN_TOKEN");
   const quotaKey = scoped ?? (adminToken ? instancesToken(adminToken) : undefined);
   if (adminBase && quotaKey) out.quotaSource = { adminUrl: adminBase.replace(/\/+$/, ""), key: quotaKey };
-  const items = await syncLockedT3Instances({ fetch: deps.fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
+  const items = await syncLockedT3Instances({ fetch: deps.fetch ?? fetch, ...out, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   const auditApps = onAudit ? apps : apps.filter((app) => app.provider === "gemini");
   const rows = !onAudit && auditApps.length === 0 ? [] : await auditT3Instances({ ...syncOpts, ...(out.tokenFor && (opts.check || !opts.tokenDir) ? { tokenFor: out.tokenFor } : {}), apps: auditApps, gatewayRoot: root, ...(secretsPath ? { secretsPath } : {}) });
   onAudit?.(rows);

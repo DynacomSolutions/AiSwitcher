@@ -5,10 +5,10 @@
 // public Gemini calls to the Interactions API (src/gateway/gemini-interactions.ts). The same entry runs on a host and in a pod.
 // It holds only the gateway app token (a `{file:token}` reference), never a Google token or a direct upstream URL.
 
-import { GEMINI_ULTRA_MODELS } from "../../gateway/gemini-interactions.ts";
-
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
+
+const FETCH_TIMEOUT_MS = 10_000;
 
 /** The OpenCode provider of the instance: the built-in `google` provider, so the bundled Gemini SDK serves it. */
 export const GEMINI_OPENCODE_PROVIDER_ID = "google";
@@ -19,10 +19,44 @@ export const GEMINI_OPENCODE_TOKEN_FILE = "token";
 /** Context and output limits OpenCode shows and plans with. Google states 1M input tokens and 64K output for the Gemini models. */
 export const GEMINI_OPENCODE_LIMITS = { context: 1_048_576, output: 65_536 } as const;
 
-/** The models of the instance: the app's own list when it has one, else the fixed Google AI Ultra list. */
+/** Normalises a list of Gemini model IDs (stripping whitespace and optional `models/` prefixes, deduplicating). */
 export function geminiOpencodeModels(appModels: readonly string[] | undefined): string[] {
   const own = (appModels ?? []).map((m) => m.trim().replace(/^models\//, "")).filter((m) => m !== "");
-  return own.length > 0 ? [...new Set(own)] : [...GEMINI_ULTRA_MODELS];
+  return [...new Set(own)];
+}
+
+/**
+ * Enumerates Gemini models dynamically from the gateway's `GET <gatewayUrl>/v1beta/models`.
+ * Returns normalised model IDs on success, or `undefined` when the gateway is unreachable or returns no models.
+ */
+export async function fetchGeminiOpencodeModels(
+  gatewayUrl: string,
+  token: string,
+  fetchFn: typeof fetch = fetch,
+  timeoutMs: number = FETCH_TIMEOUT_MS,
+): Promise<string[] | undefined> {
+  const endpoint = `${gatewayUrl.replace(/\/+$/, "")}/v1beta/models`;
+  try {
+    const res = await fetchFn(endpoint, {
+      method: "GET",
+      headers: { "x-goog-api-key": token },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) return undefined;
+    const body = obj(await res.json());
+    if (!body || !Array.isArray(body.models)) return undefined;
+    const raw: string[] = [];
+    for (const entry of body.models) {
+      const e = obj(entry);
+      if (!e) continue;
+      const name = typeof e.name === "string" ? e.name : typeof e.id === "string" ? e.id : undefined;
+      if (name) raw.push(name);
+    }
+    const ids = geminiOpencodeModels(raw);
+    return ids.length > 0 ? ids : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /**

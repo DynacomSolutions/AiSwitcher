@@ -95,9 +95,19 @@ export function reserveUtilisationOf(usage: PoolUsage | undefined, nowMs = Date.
  * The members an app may use: the pin, or every live pool member of the provider.
  * A pool app follows the live pool. A member list on an old stored row is ignored.
  */
-export async function allowedMembers(app: GatewayApp, deps: Pick<GatewayDeps, "poolMembers">): Promise<string[]> {
+export async function allowedMembers(
+  app: GatewayApp,
+  deps: Pick<GatewayDeps, "poolMembers"> & Partial<Pick<GatewayDeps, "creds">>,
+): Promise<string[]> {
   if (app.target.kind === "pin") return [app.target.identity];
-  return deps.poolMembers(app.provider);
+  const all = await deps.poolMembers(app.provider);
+  const poolRoute = app.provider === "gemini" ? app.target.route : undefined;
+  const routeOf = deps.creds?.geminiRouteOf;
+  if (poolRoute === undefined || !routeOf || all.length === 0) return all;
+  const checked = await Promise.all(
+    all.map(async (name) => ((await routeOf.call(deps.creds, name).catch(() => undefined)) === poolRoute ? name : undefined)),
+  );
+  return checked.filter((name): name is string => name !== undefined);
 }
 
 async function filterLoggedOut(

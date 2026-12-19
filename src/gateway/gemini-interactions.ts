@@ -24,19 +24,10 @@ import type { RequestRefusal } from "./providers/shared.ts";
  */
 
 export const GEMINI_INTERACTIONS_URL = "https://generativelanguage.googleapis.com/v1beta/interactions:createPerUserQuota";
+export const GEMINI_ULTRA_MODELS_URL = "https://generativelanguage.googleapis.com/v1beta/models";
 export const GEMINI_INTERACTIONS_USER_AGENT = "opencode/2.5.1";
 
-/** Fixed model list supported by Google AI Ultra per-user quota Interactions API. */
-export const GEMINI_ULTRA_MODELS: readonly string[] = [
-  "gemini-4-hydrogen",
-  "gemini-4-neon",
-  "gemini-4-carbon",
-  "gemini-3.5-flash-lite",
-  "gemini-flash-lite-latest",
-];
-
-const ULTRA_MODEL_SET: ReadonlySet<string> = new Set(GEMINI_ULTRA_MODELS);
-const LEVEL_SUFFIX = /^(.*)-(minimal|low|medium|high)$/i;
+const LEVEL_SUFFIX = /^(.+)-(minimal|low|medium|high)$/i;
 const SKIP_THOUGHT_SIG = "skip_thought_signature_validator";
 const MAX_CONTINUATION_HOPS = 3;
 
@@ -46,33 +37,18 @@ type Json = Record<string, unknown>;
 const isObj = (v: unknown): v is Json => typeof v === "object" && v !== null && !Array.isArray(v);
 
 /**
- * Resolves a requested model ID (bare, `models/<id>`, or level-suffixed `<id>-high`) to a supported
- * Google AI Ultra base model and optional `thinking_level`. Returns `undefined` for unsupported models.
+ * Resolves a requested model ID (bare, `models/<id>`, or level-suffixed `<id>-high`) to a base model
+ * and optional `thinking_level`. Accepts any non-empty model ID and lets Google's Interactions API
+ * decide which models it supports.
  */
 export function resolveUltraModel(rawModel: string): { model: string; thinkingLevel?: string } | undefined {
   const bare = rawModel.trim().replace(/^models\//, "");
   if (!bare) return undefined;
-  if (ULTRA_MODEL_SET.has(bare)) return { model: bare };
   const match = LEVEL_SUFFIX.exec(bare);
   if (match) {
-    const base = match[1] as string;
-    const level = (match[2] as string).toLowerCase();
-    if (ULTRA_MODEL_SET.has(base)) return { model: base, thinkingLevel: level };
+    return { model: match[1] as string, thinkingLevel: (match[2] as string).toLowerCase() };
   }
-  return undefined;
-}
-
-/** Static model list payload for `GET /v1beta/models` on `google-ai-plan` credentials. */
-export function ultraModelListEntries(): { models: Json[] } {
-  return {
-    models: GEMINI_ULTRA_MODELS.map((id) => ({
-      name: `models/${id}`,
-      version: "ais-google-ai-ultra",
-      displayName: id,
-      description: `${id} through Google AI Ultra`,
-      supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
-    })),
-  };
+  return { model: bare };
 }
 
 /** Schema keys that Code Assist encodes as proto int64 strings ("5"); the Interactions API rejects them unless they are numbers. */

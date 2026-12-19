@@ -29,7 +29,7 @@ export interface GatewayAppDto {
   namespace: string;
   provider: string;
   style: string;
-  target: { kind: "pin"; identity: string } | { kind: "pool" };
+  target: { kind: "pin"; identity: string } | { kind: "pool"; route?: string };
   models?: string[];
   dailyTokens?: number;
   /** As stored; absent means the gateway default applies. */
@@ -164,9 +164,10 @@ export function mapGatewayApp(raw: unknown, usage1d: Map<string, number> | undef
   const r = raw as Record<string, unknown> | null;
   if (!r || typeof r.name !== "string" || r.name === "") return undefined;
   const t = r.target as Record<string, unknown> | null | undefined;
+  const route = strOf(t?.route);
   const target: GatewayAppDto["target"] | undefined =
     t?.kind === "pin" && typeof t.identity === "string" ? { kind: "pin", identity: t.identity }
-    : t?.kind === "pool" ? { kind: "pool" }
+    : t?.kind === "pool" ? { kind: "pool", ...(route ? { route } : {}) }
     : undefined;
   if (!target) return undefined;
   const tokens: GatewayAppTokenDto[] = (Array.isArray(r.tokens) ? r.tokens : []).flatMap((x: unknown) => {

@@ -3,8 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { geminiOpencodeModels, geminiOpencodeText } from "../../src/t3/instances/gemini-opencode.ts";
-import { GEMINI_ULTRA_MODELS } from "../../src/gateway/gemini-interactions.ts";
+import { fetchGeminiOpencodeModels, geminiOpencodeModels, geminiOpencodeText } from "../../src/t3/instances/gemini-opencode.ts";
 import { heldInstanceIds, instanceIdsForApp, isManagedInstanceId, isNativeGeminiId, isPoolInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
@@ -63,25 +62,42 @@ describe("plan: Gemini by login route", () => {
 });
 
 describe("opencode.json of a Gemini OpenCode instance", () => {
-  test("the built-in google provider on <app>/v1beta, a file token reference, the Ultra models", () => {
-    const cfg = JSON.parse(geminiOpencodeText(undefined, `${ROOT}/agents-gemini-opencode/`, geminiOpencodeModels(undefined)));
+  test("the built-in google provider on <app>/v1beta, a file token reference, and enumerated models", () => {
+    const enumerated = ["gemini-4-hydrogen", "gemini-5-future"];
+    const cfg = JSON.parse(geminiOpencodeText(undefined, `${ROOT}/agents-gemini-opencode/`, enumerated));
     expect(cfg.enabled_providers).toEqual(["google"]);
     expect(cfg.provider.google.options).toEqual({ baseURL: `${ROOT}/agents-gemini-opencode/v1beta`, apiKey: "{file:token}" });
-    expect(Object.keys(cfg.provider.google.models)).toEqual([...GEMINI_ULTRA_MODELS]);
-    expect(cfg.model).toBe(`google/${GEMINI_ULTRA_MODELS[0]}`);
+    expect(Object.keys(cfg.provider.google.models)).toEqual(enumerated);
+    expect(cfg.model).toBe("google/gemini-4-hydrogen");
   });
 
-  test("keeps the user's keys and model choice, and refuses a file that is not a JSON object", () => {
-    const own = JSON.stringify({ theme: "dark", model: "google/gemini-4-neon", provider: { other: { name: "Other" } } });
+  test("keeps the user's keys and model choice, preserves existing models when empty, and refuses a file that is not a JSON object", () => {
+    const own = JSON.stringify({ theme: "dark", model: "google/gemini-4-neon", provider: { other: { name: "Other" }, google: { models: { "gemini-4-neon": { name: "gemini-4-neon" } } } } });
     const cfg = JSON.parse(geminiOpencodeText(own, ROOT, ["gemini-4-neon"]));
     expect(cfg.theme).toBe("dark");
     expect(cfg.model).toBe("google/gemini-4-neon");
     expect(cfg.provider.other).toEqual({ name: "Other" });
+    const offline = JSON.parse(geminiOpencodeText(own, ROOT, []));
+    expect(Object.keys(offline.provider.google.models)).toEqual(["gemini-4-neon"]);
+    expect(offline.model).toBe("google/gemini-4-neon");
     expect(() => geminiOpencodeText("[]", ROOT, ["gemini-4-neon"])).toThrow(/not a JSON object/);
   });
 
-  test("an app model list wins over the fixed list", () => {
+  test("geminiOpencodeModels normalises model IDs with no hardcoded fallback", () => {
     expect(geminiOpencodeModels(["models/gemini-4-neon", " gemini-4-neon ", ""])).toEqual(["gemini-4-neon"]);
+    expect(geminiOpencodeModels(undefined)).toEqual([]);
+    expect(geminiOpencodeModels([])).toEqual([]);
+  });
+
+  test("fetchGeminiOpencodeModels enumerates models from GET <url>/v1beta/models", async () => {
+    const seen: Array<{ url: string; key: string | null }> = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      seen.push({ url: String(input), key: new Headers(init?.headers).get("x-goog-api-key") });
+      return Response.json({ models: [{ name: "models/gemini-4-hydrogen" }, { name: "models/gemini-5-next" }] });
+    }) as unknown as typeof fetch;
+    const ids = await fetchGeminiOpencodeModels(`${ROOT}/agents-gemini-opencode/`, TOKEN, mockFetch);
+    expect(ids).toEqual(["gemini-4-hydrogen", "gemini-5-next"]);
+    expect(seen).toEqual([{ url: `${ROOT}/agents-gemini-opencode/v1beta/models`, key: TOKEN }]);
   });
 });
 
@@ -91,7 +107,8 @@ describe("sync and audit: Gemini OpenCode", () => {
   const settingsPath = () => join(home, ".t3", "userdata", "settings.json");
   const settings = async () => JSON.parse(await readFile(settingsPath(), "utf8"));
   const APPS = [ULTRA_POOL, ULTRA_PIN];
-  const run = (apps: GatewayApp[] = APPS) => syncT3Instances({ apps, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, now: () => 1_700_000_000_000 });
+  const run = (apps: GatewayApp[] = APPS, customFetch?: typeof fetch) =>
+    syncT3Instances({ apps, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, ...(customFetch ? { fetch: customFetch } : {}), now: () => 1_700_000_000_000 });
   const folder = (id: string) => join(home, ".t3", "gateway", id);
 
   beforeEach(async () => {
@@ -162,5 +179,25 @@ describe("sync and audit: Gemini OpenCode", () => {
     await writeFile(path, JSON.stringify(cfg));
     const bad = await auditT3Instances({ apps: APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT });
     expect(bad.find((r) => r.id === "t3-gemini-pool-opencode")?.verdict).toBe("fail");
+  });
+
+  test("dynamically enumerates models from gateway GET <url>/v1beta/models and preserves existing models on failure", async () => {
+    const requested: string[] = [];
+    const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      requested.push(`${String(input)}|${new Headers(init?.headers).get("x-goog-api-key")}`);
+      return Response.json({ models: [{ name: "models/gemini-4-neon" }, { name: "models/gemini-5-live" }] });
+    }) as unknown as typeof fetch;
+    await run([ULTRA_POOL], okFetch);
+    expect(requested).toEqual([`${ROOT}/agents-gemini-opencode/v1beta/models|${TOKEN}`]);
+    const cfg1 = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
+    expect(Object.keys(cfg1.provider.google.models)).toEqual(["gemini-4-neon", "gemini-5-live"]);
+    expect(cfg1.model).toBe("google/gemini-4-neon");
+
+    // When the gateway list fails on a later sync, existing models are preserved without injecting a hardcoded fallback.
+    const failFetch = (async () => new Response("error", { status: 502 })) as unknown as typeof fetch;
+    await run([ULTRA_POOL], failFetch);
+    const cfg2 = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
+    expect(Object.keys(cfg2.provider.google.models)).toEqual(["gemini-4-neon", "gemini-5-live"]);
+    expect(cfg2.model).toBe("google/gemini-4-neon");
   });
 });

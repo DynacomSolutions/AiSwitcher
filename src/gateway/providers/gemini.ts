@@ -32,9 +32,9 @@ import { rewriteGeminiBody, type StreamFault } from "../gemini-stream.ts";
 import {
   GEMINI_INTERACTIONS_URL,
   GEMINI_INTERACTIONS_USER_AGENT,
+  GEMINI_ULTRA_MODELS_URL,
   translateInteractionsResponse,
   translateToInteractionsRequest,
-  ultraModelListEntries,
 } from "../gemini-interactions.ts";
 import { geminiUserAgent } from "../gemini-ua.ts";
 import { refusedFamilies } from "../gemini-surface.ts";
@@ -414,12 +414,17 @@ export const geminiAdapter: ProviderAdapter = {
     if (!res.body || !ctx?.onCredits) return res;
     return new Response(observeCredits(res.body, ctx.onCredits), { status: res.status, statusText: res.statusText, headers: res.headers });
   },
-  staticList: (cred) => (cred.geminiRoute === "google-ai-plan" ? ultraModelListEntries() : undefined),
   listRequest: (cred, url) => {
-    if (cred.geminiRoute === "google-ai-plan" || !url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
+    if (cred.geminiRoute === "google-ai-plan") {
+      return { url: GEMINI_ULTRA_MODELS_URL, init: { method: "GET", headers: { "user-agent": GEMINI_INTERACTIONS_USER_AGENT } } };
+    }
+    if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
     // Built here, never from the caller's URL: a client query string (a key, a page size) cannot reach the upstream. A gateway read
     // (the console model check), never a client call.
     return { url: `${GEMINI_DAILY_BASE}/v1internal:${GEMINI_LIST_METHOD}`, init: { method: "POST", body: availableModelsRequest(cred.projectId).body, headers: { "user-agent": geminiUserAgent("list") } } };
   },
-  mapList: (body) => mapAvailableModels(body),
+  mapList: (body, cred) =>
+    cred?.geminiRoute === "google-ai-plan"
+      ? (typeof body === "object" && body !== null && Array.isArray((body as { models?: unknown }).models) ? body : undefined)
+      : mapAvailableModels(body),
 };
