@@ -153,10 +153,36 @@ const INVALID_ARG_TEXT = "Request contains an invalid argument.";
 const INVALID_ARG_FULL_TEXT = "INVALID_ARGUMENT (code 400): Request contains an invalid argument.";
 const INVALID_ARG_WARNING_LINE = /^\s*⚠\uFE0F?\s*(?:INVALID_ARGUMENT\s*\(code\s*400\)\s*:\s*)?Request contains an invalid argument\.?\s*$/iu;
 const INVALID_ARG_FULL_LINE = /^\s*(?:⚠\uFE0F?\s*)?INVALID_ARGUMENT\s*\(code\s*400\)\s*:\s*Request contains an invalid argument\.?\s*$/iu;
+const NETWORK_ISSUE_TEXT = "There was a network issue connecting to the server, please try again.";
+const NETWORK_ISSUE_WARNING_LINE = /^\s*⚠\uFE0F?\s*There was a network issue connecting to the server, please try again\.?\s*$/iu;
+const NETWORK_ISSUE_MSG = /\bthere was a network issue connecting to the server, please try again\b(?!\s*:)/i;
+
+function matchesWarningTarget(norm: string, target: string): boolean {
+  const lower = norm.toLowerCase();
+  const t = target.toLowerCase();
+  if (t.startsWith(lower)) return true;
+  const trimmedEnd = lower.trimEnd();
+  const tNoDot = t.endsWith(".") ? t.slice(0, -1) : t;
+  return trimmedEnd === t || trimmedEnd === tNoDot;
+}
 
 /** Whether `text` is a standalone generic invalid-argument warning line emitted by `agy`. */
 export function isInvalidArgWarningLine(text: string): boolean {
   return INVALID_ARG_WARNING_LINE.test(text) || INVALID_ARG_FULL_LINE.test(text);
+}
+
+/** Whether `text` is a standalone transient network-issue warning line emitted by `agy`. */
+export function isNetworkIssueWarningLine(text: string): boolean {
+  return NETWORK_ISSUE_WARNING_LINE.test(text);
+}
+
+/** Whether `text` is a transient network-issue error emitted by `agy` (as a warning line or JSON-RPC error). */
+export function isTransientNetworkIssueError(text: string): boolean {
+  return isNetworkIssueWarningLine(text) || NETWORK_ISSUE_MSG.test(text);
+}
+
+function isMidstreamWarningLine(text: string): boolean {
+  return isInvalidArgWarningLine(text) || isNetworkIssueWarningLine(text);
 }
 
 /**
@@ -183,17 +209,29 @@ export function mayBeInvalidArgMessage(text: string, requireSignal = false): boo
     return text.length <= 64;
   }
   if (requireSignal && !hasWarn && !norm.startsWith("INVALID_ARGUMENT")) return false;
-  const lower = norm.toLowerCase();
-  const matchesTarget = (target: string): boolean => {
-    const t = target.toLowerCase();
-    if (t.startsWith(lower)) return true;
-    const trimmedEnd = lower.trimEnd();
-    const tNoDot = t.endsWith(".") ? t.slice(0, -1) : t;
-    return trimmedEnd === t || trimmedEnd === tNoDot;
-  };
-  if (hasWarn && matchesTarget(INVALID_ARG_TEXT)) return true;
-  if (matchesTarget(INVALID_ARG_FULL_TEXT)) return true;
+  if (hasWarn && matchesWarningTarget(norm, INVALID_ARG_TEXT)) return true;
+  if (matchesWarningTarget(norm, INVALID_ARG_FULL_TEXT)) return true;
   return false;
+}
+
+/**
+ * Whether `text` (from one or more `agent_message_chunk` updates) may still be `agy`'s standalone
+ * `⚠ There was a network issue connecting to the server, please try again.` warning.
+ */
+export function mayBeNetworkIssueMessage(text: string, requireSignal = false): boolean {
+  if (text.length > HOLD_MAX) return false;
+  const hasWarn = /^\s*⚠/u.test(text);
+  const norm = text.replace(/^\s*(?:⚠\uFE0F?\s*)?/u, "");
+  if (norm === "") {
+    if (requireSignal && !hasWarn) return false;
+    return text.length <= 64;
+  }
+  if (!hasWarn) return false;
+  return matchesWarningTarget(norm, NETWORK_ISSUE_TEXT);
+}
+
+function mayBeMidstreamWarningMessage(text: string, requireSignal = false): boolean {
+  return mayBeInvalidArgMessage(text, requireSignal) || mayBeNetworkIssueMessage(text, requireSignal);
 }
 const MESSAGE_MAX = 500;
 const MESSAGE_TAIL_MAX = 2000;
@@ -874,7 +912,7 @@ export class AcpRelay {
       if (sessionId !== undefined && kind === "agent_message_chunk" && lines.length > 0 && this.promptOpen(sessionId)) {
         const chunkText = obj(update?.content)?.text;
         const releasedText = typeof chunkText === "string" ? `${prevHeldText ?? ""}${chunkText}` : undefined;
-        if (releasedText === undefined || !isInvalidArgWarningLine(releasedText)) this.markRealOutput(sessionId);
+        if (releasedText === undefined || !isMidstreamWarningLine(releasedText)) this.markRealOutput(sessionId);
       }
       return notice !== undefined ? [...lines, notice] : lines;
     }
@@ -912,7 +950,7 @@ export class AcpRelay {
     this.inMessage.delete(prompt.sessionId);
 
     if (this.maybeRecoverMidstream400(clientMsg, prompt, promptKey, held?.text)) {
-      const dropHeld = held !== undefined && (isInvalidArgWarningLine(held.text) || mayBeInvalidArgMessage(held.text, true));
+      const dropHeld = held !== undefined && (isMidstreamWarningLine(held.text) || mayBeMidstreamWarningMessage(held.text, true));
       return held && !dropHeld ? held.lines : [];
     }
 
@@ -938,27 +976,31 @@ export class AcpRelay {
   }
 
   /**
-   * Recovers in-place from Google's transient mid-stream generic `INVALID_ARGUMENT (code 400)` after the turn already
-   * produced model output or tool calls, by re-prompting `"continue"` on the same session within the retry bound.
-   * Handles both JSON-RPC errors and `agy`'s `end_turn` preceded by a `⚠ Request contains an invalid argument.` chunk.
+   * Recovers in-place from transient mid-stream failures after the turn already produced model output or tool calls:
+   * Google's generic `INVALID_ARGUMENT (code 400)` and `agy`'s transient network-issue disconnect warning.
+   * Re-prompts `"continue"` on the same session within the retry bound.
+   * Handles both JSON-RPC errors and `agy`'s `end_turn` preceded by a standalone warning chunk.
    */
   private maybeRecoverMidstream400(msg: Json, prompt: Prompt, promptKey: string, heldText?: string): boolean {
     if (!this.opts.recoverMidstreamInvalidArgument || !this.opts.toAgent || prompt.cancelled) return false;
     if (!prompt.hadRealOutput) return false;
-    let isGeneric400 = false;
+    let kind: "invalid_argument" | "network_issue" | undefined;
     if (msg.error !== undefined) {
       const described = describeError(msg.error);
       const err = obj(msg.error);
       const errText = `${str(described?.message) ?? str(err?.message) ?? ""} ${errorDetail(err?.data) ?? ""}`.trim();
-      isGeneric400 = isGenericMidstreamInvalidArgument(errText);
-    } else if (obj(msg.result)?.stopReason === "end_turn") {
-      isGeneric400 = heldText !== undefined && isInvalidArgWarningLine(heldText);
+      if (isGenericMidstreamInvalidArgument(errText)) kind = "invalid_argument";
+      else if (isTransientNetworkIssueError(errText)) kind = "network_issue";
+    } else if (obj(msg.result)?.stopReason === "end_turn" && heldText !== undefined) {
+      if (isInvalidArgWarningLine(heldText)) kind = "invalid_argument";
+      else if (isNetworkIssueWarningLine(heldText)) kind = "network_issue";
     }
-    if (!isGeneric400) return false;
+    if (kind === undefined) return false;
+    const label = kind === "network_issue" ? "transient network issue" : "INVALID_ARGUMENT (code 400)";
     const maxRetries = this.opts.maxMidstreamInvalidArgumentRetries ?? MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES;
     const retries = prompt.midstream400Retries ?? 0;
     if (retries >= maxRetries) {
-      this.opts.log?.(`acp-relay: mid-stream INVALID_ARGUMENT (code 400) persisted after ${retries} retries; failing turn`);
+      this.opts.log?.(`acp-relay: mid-stream ${label} persisted after ${retries} retries; failing turn`);
       return false;
     }
     prompt.midstream400Retries = retries + 1;
@@ -967,7 +1009,7 @@ export class AcpRelay {
     if (retryKey === undefined) return false;
     this.continueToPrompt.set(retryKey, promptKey);
     this.messageTail.delete(prompt.sessionId);
-    this.opts.log?.(`acp-relay: mid-stream INVALID_ARGUMENT (code 400) after model output; retrying in-place with "continue" (attempt ${prompt.midstream400Retries}/${maxRetries})`);
+    this.opts.log?.(`acp-relay: mid-stream ${label} after model output; retrying in-place with "continue" (attempt ${prompt.midstream400Retries}/${maxRetries})`);
     this.opts.toAgent(
       JSON.stringify({
         jsonrpc: "2.0",
@@ -999,7 +1041,7 @@ export class AcpRelay {
     if (typeof chunk !== "string") return held ? [...held.lines, line] : [line];
     const holdInvalidArg = checkInvalidArg && this.sessionHasRealOutput(sessionId);
     const shouldHold = (text: string, midMessage: boolean): boolean =>
-      (!midMessage && checkLimit && mayBeLimitMessage(text)) || (holdInvalidArg && mayBeInvalidArgMessage(text, midMessage));
+      (!midMessage && checkLimit && mayBeLimitMessage(text)) || (holdInvalidArg && mayBeMidstreamWarningMessage(text, midMessage));
     if (held) {
       held.lines.push(line);
       held.text += chunk;
@@ -1065,10 +1107,17 @@ export class AcpRelay {
       return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: redactText(failureText, MESSAGE_MAX), data } })];
     }
 
-    if (this.opts.recoverMidstreamInvalidArgument && !prompt.cancelled && heldText !== undefined && isInvalidArgWarningLine(heldText)) {
-      this.suppressHeld = true;
-      const data = { source: ERROR_SOURCE, code: "invalid_argument", status: 400 };
-      return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: INVALID_ARG_FULL_TEXT, data } })];
+    if (this.opts.recoverMidstreamInvalidArgument && !prompt.cancelled && heldText !== undefined) {
+      if (isInvalidArgWarningLine(heldText)) {
+        this.suppressHeld = true;
+        const data = { source: ERROR_SOURCE, code: "invalid_argument", status: 400 };
+        return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: INVALID_ARG_FULL_TEXT, data } })];
+      }
+      if (isNetworkIssueWarningLine(heldText)) {
+        this.suppressHeld = true;
+        const data = { source: ERROR_SOURCE, code: "network_issue", retryable: true };
+        return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: NETWORK_ISSUE_TEXT, data } })];
+      }
     }
 
     let outcome: TurnOutcome;

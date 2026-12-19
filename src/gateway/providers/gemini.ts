@@ -92,6 +92,82 @@ async function readCapped(res: Response, cap: number): Promise<Uint8Array | unde
 
 type PublicCtx = NonNullable<Parameters<NonNullable<ProviderAdapter["transformResponse"]>>[1]> & { frame: PublicFrame };
 
+/** Default silence interval before emitting an SSE keepalive comment on Gemini public streams. */
+export const DEFAULT_SSE_KEEPALIVE_MS = 15_000;
+const SSE_KEEPALIVE_BYTES = new TextEncoder().encode(": keepalive\n\n");
+
+/**
+ * Wraps an SSE stream so that `": keepalive\n\n"` is emitted whenever no upstream chunk arrives for `keepaliveMs`.
+ * Keeps long silent thinking gaps alive under HTTP idle timeouts; always clears its timer on close, error, or cancel.
+ */
+export function withSseKeepalive(source: ReadableStream<Uint8Array>, keepaliveMs: number = DEFAULT_SSE_KEEPALIVE_MS): ReadableStream<Uint8Array> {
+  if (!Number.isFinite(keepaliveMs) || keepaliveMs <= 0) return source;
+  let reader: ReturnType<ReadableStream<Uint8Array>["getReader"]> | undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let finished = false;
+  const clearTimer = (): void => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  return new ReadableStream<Uint8Array>({
+    start(controller) {
+      reader = source.getReader();
+      const armTimer = (): void => {
+        clearTimer();
+        if (finished) return;
+        timer = setTimeout(() => {
+          timer = undefined;
+          if (finished) return;
+          try {
+            controller.enqueue(SSE_KEEPALIVE_BYTES);
+          } catch {
+            finished = true;
+            return;
+          }
+          armTimer();
+        }, keepaliveMs);
+      };
+      armTimer();
+      void (async () => {
+        try {
+          for (;;) {
+            const r = await reader!.read();
+            if (finished) break;
+            if (r.done) {
+              finished = true;
+              clearTimer();
+              controller.close();
+              break;
+            }
+            armTimer();
+            controller.enqueue(r.value);
+          }
+        } catch (err) {
+          if (!finished) {
+            finished = true;
+            clearTimer();
+            controller.error(err);
+          }
+        } finally {
+          clearTimer();
+          try {
+            reader?.releaseLock();
+          } catch {
+            // Reader may already be released after cancel.
+          }
+        }
+      })();
+    },
+    cancel(reason) {
+      finished = true;
+      clearTimer();
+      return reader ? reader.cancel(reason).catch(() => undefined) : source.cancel(reason).catch(() => undefined);
+    },
+  });
+}
+
 /** The honest 502 for an upstream answer that was too large or broke while it was read. */
 function upstreamFailure(kind: "big" | "failed"): Response {
   const message = kind === "big" ? "AIS gateway: upstream answer too large" : "AIS gateway: the Gemini upstream answer broke while it was read";
@@ -140,7 +216,7 @@ async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response>
       : unwrapped;
     return new Response(sseToJsonArray(tapped), { status: res.status, statusText: res.statusText, headers });
   }
-  return new Response(unwrapped, { status: res.status, statusText: res.statusText, headers });
+  return new Response(withSseKeepalive(unwrapped, ctx.keepaliveMs), { status: res.status, statusText: res.statusText, headers });
 }
 
 /** Reads a whole body with a byte cap, also when no content-length is declared. */
