@@ -82,6 +82,13 @@ resolution logic of its own. Full per-file map: `docs/agents/module-map.md`.
 
 ## Hard rules (condensed; details and reasons in the topic files)
 
+Provider parity (owner rule, 20 Dec 2026, fundamental):
+- Every provider must have parity. A capability that one provider has (limit and reset detection, failed-turn reasons, snooze,
+  failover, metering, model enumeration, T3 sync, reporting, tests) must exist for every provider where it can apply. Where it cannot,
+  the code and the topic file must say why, with proof. A change that adds a capability for one provider adds it for all, or names
+  the follow-up row for each missing one. Example of the fault this prevents: the relay read Kimi's local session log for limits,
+  but not agy's, so Gemini threads lost their reset time (`src/acp/agy-turn.ts`).
+
 Identity and launch:
 - Retired identities keep their registry entry (name/aliases stay occupied) but
   lose credentials; they are excluded from every selection and live-probe path.

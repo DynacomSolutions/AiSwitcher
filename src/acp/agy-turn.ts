@@ -1,0 +1,172 @@
+/**
+ * How an agy (Antigravity CLI) turn ended, from the agent's own session log. The same reader as kimi-turn.ts, for agy.
+ *
+ * agy shows an upstream API failure as a chat message and ends the turn with `end_turn`. For a quota refusal the chat holds
+ * only `⚠ You have exhausted your quota on this model.`: agy drops the reset time that the gateway sent. agy keeps the
+ * provider's error text, with the gateway's reset sentence, in its session log: a SQLite file
+ * `<gemini-dir>/antigravity-cli/conversations/<session id>.db` (or `antigravity-acp/`), table `steps`, an error step
+ * (`step_type` 17) at the end of the turn. Measured with agy 1.5.32 against a stub gateway, 20 Dec 2026: the payload holds
+ * `RESOURCE_EXHAUSTED (code 429): You've hit your rate limit (AIS gateway reserve ...). Resets at <ISO>Z.`
+ *
+ * T3 Code reads this file itself (its `AntigravityTurnOutcome`), but only when agy runs on the same machine as T3. In
+ * cluster pods agy runs in an agent pod, so T3 cannot read it. The relay runs next to agy, so it reads the file here and
+ * gives T3 the reason and the reset (relay.ts). The rules follow T3's reader: only the steps written after the prompt
+ * started count, and only when the last of them is an error step.
+ */
+import { Database } from "bun:sqlite";
+import { existsSync } from "node:fs";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
+
+const SESSION_ID = /^[\w-]{1,128}$/;
+const ERROR_STEP_TYPE = 17;
+const MAX_ERROR_PAYLOAD_BYTES = 16384;
+/** How long to wait for the steps of this turn: the answer can reach the relay before the log is written. */
+const WAIT_MS = 600;
+const STEP_MS = 40;
+const LOG_FOLDERS = ["antigravity-cli", "antigravity-acp"] as const;
+
+// The error text forms of agy's log, as T3 Code parses them (AntigravityTurnOutcome.ts).
+const API_ERROR = /Error (\d{3}), Message: ((?:(?!, Status: |Error \d{3}, Message: ).)+), Status: ([A-Z_]+|\d{3}[^,\n]*)/s;
+const STATUS_ERROR = /(?<![A-Z_])([A-Z_]+) \(code (\d{3})\): (\P{Cc}+)/u;
+const RESET_TIMESTAMP = /\bquotaResetTimeStamp"?\s*:\s*"?([^\s\]",}]+)/;
+const RESET_DELAY = /\bquotaResetDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]",}])/;
+const RETRY_DELAY = /\bretryDelay"?\s*:\s*"?((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?=[\s\]",}])/;
+const RESETS_IN = /\bResets in ((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/;
+/** Google's own quota sentence: `Your quota will reset after 19h55m22s.` */
+const RESET_AFTER = /\breset after ((?:\d+(?:\.\d+)?(?:ns|us|µs|μs|ms|h|m|s))+)(?!\w|\.\d)/i;
+const DURATION_PART = /(\d+(?:\.\d+)?)(ns|us|µs|μs|ms|h|m|s)/g;
+const UNIT_MS: Record<string, number> = { ns: 1e-6, us: 0.001, µs: 0.001, μs: 0.001, ms: 1, s: 1e3, m: 6e4, h: 36e5 };
+export const AGY_GENERIC_FAILURE = "Antigravity stopped this turn because of an error.";
+
+/** The folders that can hold agy's `conversations/` folder: `--gemini-dir`, else `$HOME/.gemini`. */
+export function agyLogRoots(args: readonly string[], env: Record<string, string | undefined> = process.env, home = homedir()): string[] {
+  let dir: string | undefined;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i] as string;
+    if (a.startsWith("--gemini-dir=")) dir = a.slice("--gemini-dir=".length);
+    else if (a === "--gemini-dir" && i + 1 < args.length) dir = args[i + 1];
+  }
+  const bases = dir ? [dir] : [join(env.HOME || home, ".gemini")];
+  return bases.flatMap((b) => LOG_FOLDERS.map((f) => join(b, f)));
+}
+
+/** The reset the error text names (ISO), as T3 Code reads it: `quotaResetTimeStamp`, else a delay from now. */
+export function agyResetAt(text: string, nowMs: number): string | undefined {
+  const stamp = RESET_TIMESTAMP.exec(text)?.[1];
+  if (stamp !== undefined && Number.isFinite(Date.parse(stamp))) return new Date(Date.parse(stamp)).toISOString();
+  const delay = RESET_DELAY.exec(text)?.[1] ?? RETRY_DELAY.exec(text)?.[1] ?? RESETS_IN.exec(text)?.[1] ?? RESET_AFTER.exec(text)?.[1];
+  if (delay === undefined) return undefined;
+  let ms = 0;
+  for (const [, amount, unit] of delay.matchAll(DURATION_PART)) ms += Number(amount) * (UNIT_MS[unit as string] ?? 0);
+  return ms > 0 ? new Date(nowMs + ms).toISOString() : undefined;
+}
+
+/** The failure an agy error step payload describes. */
+export function agyFailureFromText(text: string, nowMs: number): TurnFailure {
+  const api = API_ERROR.exec(text);
+  const status = api ? { http: api[1] as string, message: api[2] as string, code: api[3] as string } : (() => {
+    const m = STATUS_ERROR.exec(text);
+    return m ? { http: m[2] as string, message: m[3] as string, code: m[1] as string } : undefined;
+  })();
+  const resetAt = agyResetAt(text, nowMs);
+  if (!status) return { message: AGY_GENERIC_FAILURE, ...(resetAt !== undefined ? { resetAt } : {}) };
+  const http = Number(status.http);
+  const rateLimited = http === 429 || status.code === "RESOURCE_EXHAUSTED";
+  // The log is protobuf: printable field bytes can follow the text. The gateway's limit text ends with its reset sentence.
+  const message = /^[\s\S]*?\bResets at \d{4}-\d{2}-\d{2}T[\d:.]+Z\./.exec(status.message)?.[0] ?? status.message;
+  return {
+    message: message.trim(),
+    code: status.code,
+    status: http,
+    retryable: rateLimited || http >= 500,
+    ...(resetAt !== undefined ? { resetAt } : {}),
+  };
+}
+
+interface LastStep {
+  index: number;
+  type: number;
+  payload?: Uint8Array;
+}
+
+function withDb<T>(file: string, read: (db: Database) => T): T | undefined {
+  const db = new Database(file, { readonly: true });
+  try {
+    db.exec("PRAGMA busy_timeout = 100");
+    const hasSteps = db.query("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'steps'").get() !== null;
+    return hasSteps ? read(db) : undefined;
+  } finally {
+    db.close();
+  }
+}
+
+const lastIndex = (db: Database): number => {
+  const row = db.query("SELECT max(idx) AS idx FROM steps").get() as { idx: number | null } | null;
+  return typeof row?.idx === "number" ? row.idx : -1;
+};
+
+const lastStepAfter = (index: number) => (db: Database): LastStep | undefined => {
+  const row = db.query("SELECT idx, step_type AS type, substr(step_payload, 1, ?) AS payload FROM steps WHERE idx > ? ORDER BY idx DESC LIMIT 1")
+    .get(MAX_ERROR_PAYLOAD_BYTES, index) as { idx: number; type: number; payload: Uint8Array | string | null } | null;
+  if (!row || typeof row.type !== "number") return undefined;
+  const payload = row.payload instanceof Uint8Array ? row.payload : typeof row.payload === "string" ? new TextEncoder().encode(row.payload) : undefined;
+  return { index: row.idx, type: row.type, ...(payload ? { payload } : {}) };
+};
+
+export interface AgyTurnOptions {
+  waitMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+}
+
+/** Where a prompt starts in the session log: the last step index before it (-1 for a new log). */
+interface Mark {
+  index: number;
+}
+
+export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}): RelayAdapter {
+  const waitMs = opts.waitMs ?? WAIT_MS;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const now = opts.now ?? (() => Date.now());
+  const logOf = (sessionId: string): string | undefined => {
+    if (!SESSION_ID.test(sessionId)) return undefined;
+    for (const root of roots) {
+      const file = join(root, "conversations", `${sessionId}.db`);
+      if (existsSync(file)) return file;
+    }
+    return undefined;
+  };
+  return {
+    promptStarting(sessionId: string): Mark | undefined {
+      if (!SESSION_ID.test(sessionId)) return undefined;
+      const file = logOf(sessionId);
+      if (!file) return { index: -1 };
+      try {
+        return { index: withDb(file, lastIndex) ?? -1 };
+      } catch {
+        return undefined;
+      }
+    },
+    async turnOutcome(sessionId: string, mark: unknown, expectFailure = false): Promise<TurnOutcome> {
+      const m = mark as Mark | undefined;
+      if (!m || typeof m.index !== "number") return undefined;
+      const deadline = now() + waitMs;
+      for (;;) {
+        const file = logOf(sessionId);
+        let step: LastStep | undefined;
+        try {
+          step = file ? withDb(file, lastStepAfter(m.index)) : undefined;
+        } catch {
+          step = undefined;
+        }
+        if (step?.type === ERROR_STEP_TYPE) return agyFailureFromText(new TextDecoder().decode(step.payload ?? new Uint8Array()), now());
+        // A turn that wrote other steps ended without an error, unless the chat already showed one (wait for its step).
+        if (step && !expectFailure) return undefined;
+        if (now() >= deadline) return undefined;
+        await sleep(STEP_MS);
+      }
+    },
+  };
+}

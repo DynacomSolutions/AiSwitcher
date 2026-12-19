@@ -1,0 +1,154 @@
+import { Database } from "bun:sqlite";
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { AGY_GENERIC_FAILURE, agyAdapter, agyFailureFromText, agyLogRoots, agyResetAt } from "../../src/acp/agy-turn.ts";
+import { LimitSnoozer, RESUME_DELAY_MS } from "../../src/acp/limit-snooze.ts";
+import { AcpRelay } from "../../src/acp/relay.ts";
+import { geminiReserveRefusal } from "../../src/gateway/gemini-reserve-limit.ts";
+
+const T0 = Date.parse("2026-12-20T01:00:00.000Z");
+const SESSION = "bb784f0a-a789-4912-9414-d651b92aedfb";
+const iso = (ms: number) => new Date(ms).toISOString();
+const line = (msg: Record<string, unknown>) => JSON.stringify({ jsonrpc: "2.0", ...msg });
+const chunk = (text: string) => line({ method: "session/update", params: { sessionId: SESSION, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text } } } });
+const QUOTA_CHUNK = "\n⚠ You have exhausted your quota on this model.\n";
+
+/** An agy error step payload as agy 1.5.32 writes it (protobuf: ids, the chat text, then the provider error twice). */
+function errorPayload(providerText: string): Uint8Array {
+  const enc = new TextEncoder();
+  const parts = [
+    // Byte layout measured on agy 1.5.32 (20 Dec 2026): `fa 02 0a 2c` chat text, `2e 12 8f 01` and `1a 8f 01` provider text, `32 26` id.
+    new Uint8Array([0x0a, 0x24]), enc.encode("6104a0fc-69c3-415b-88bd-a7cfe68ca9ed"),
+    new Uint8Array([0xfa, 0x02, 0x0a, 0x2c]), enc.encode("You have exhausted your quota on this model."),
+    new Uint8Array([0x12, 0x8f, 0x01]), enc.encode(providerText),
+    new Uint8Array([0x1a, 0x8f, 0x01]), enc.encode(providerText),
+    new Uint8Array([0x32, 0x26]), enc.encode("6104a0fc-69c3-415b-88bd-a7cfe68ca9ed-1"),
+  ];
+  const out = new Uint8Array(parts.reduce((n, p) => n + p.length, 0));
+  let at = 0;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+const dirs: string[] = [];
+afterEach(() => {
+  for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
+});
+
+/** A gemini dir with agy's session log for SESSION, in agy's own schema. */
+function geminiDir() {
+  const dir = mkdtempSync(join(tmpdir(), "ais-agy-turn-"));
+  dirs.push(dir);
+  const conv = join(dir, "antigravity-cli", "conversations");
+  mkdirSync(conv, { recursive: true });
+  const db = new Database(join(conv, `${SESSION}.db`));
+  db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER)");
+  const add = (idx: number, type: number, payload: Uint8Array = new Uint8Array()) =>
+    db.query("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, ?, 3, ?)").run(idx, type, payload);
+  return { dir, add, close: () => db.close() };
+}
+
+describe("agy session log reader (agy-turn.ts)", () => {
+  test("the gateway's reserve refusal text, as agy logs it, gives the reason and the gateway's reset", async () => {
+    const reset = T0 + 3 * 3600_000;
+    const body = await geminiReserveRefusal("gemini-4-neon", reset, T0, true).json() as { error: { message: string } };
+    const failure = agyFailureFromText(new TextDecoder().decode(errorPayload(`RESOURCE_EXHAUSTED (code 429): ${body.error.message}`)), T0);
+    expect(failure).toMatchObject({ code: "RESOURCE_EXHAUSTED", status: 429, retryable: true });
+    expect(failure.message).toBe(body.error.message);
+    expect(failure.message).toContain(`Resets at ${iso(reset).replace(".000Z", "Z")}.`);
+  });
+
+  test("reset forms T3 Code reads, plus Google's own sentence", () => {
+    expect(agyResetAt('"quotaResetTimeStamp": "2026-12-20T04:00:00Z"', T0)).toBe("2026-12-20T04:00:00.000Z");
+    expect(agyResetAt("Your quota will reset after 2h30m.", T0)).toBe(iso(T0 + 2.5 * 3600_000));
+    expect(agyResetAt("Resets in 90s", T0)).toBe(iso(T0 + 90_000));
+    expect(agyResetAt("no reset here", T0)).toBeUndefined();
+  });
+
+  test("printable protobuf bytes after the gateway's reset sentence are not part of the message", () => {
+    const text = 'RESOURCE_EXHAUSTED (code 429): You\'ve hit your rate limit (AIS gateway reserve). Resets at 2026-12-20T04:00:00Z.2&6104a0fc';
+    expect(agyFailureFromText(text, T0).message).toBe("You've hit your rate limit (AIS gateway reserve). Resets at 2026-12-20T04:00:00Z.");
+  });
+
+  test("an error without a status form is a generic failure, never a limit", () => {
+    expect(agyFailureFromText("something broke", T0)).toEqual({ message: AGY_GENERIC_FAILURE });
+  });
+
+  test("log roots follow --gemini-dir, else $HOME/.gemini", () => {
+    expect(agyLogRoots(["acp", "--gemini-dir=/run/a"], {}, "/home/example")).toEqual(["/run/a/antigravity-cli", "/run/a/antigravity-acp"]);
+    expect(agyLogRoots(["acp", "--gemini-dir", "/run/b"], {}, "/home/example")).toEqual(["/run/b/antigravity-cli", "/run/b/antigravity-acp"]);
+    expect(agyLogRoots(["acp"], { HOME: "/h" }, "/home/example")).toEqual(["/h/.gemini/antigravity-cli", "/h/.gemini/antigravity-acp"]);
+  });
+
+  test("only an error step written after the prompt started, and last, counts", async () => {
+    const g = geminiDir();
+    g.add(0, 14);
+    g.add(1, 17, errorPayload("RESOURCE_EXHAUSTED (code 429): an older turn. Resets at 2026-12-20T02:00:00Z."));
+    const a = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = a.promptStarting!(SESSION);
+    expect(mark).toEqual({ index: 1 });
+    expect(await a.turnOutcome!(SESSION, mark)).toBeUndefined();
+    g.add(2, 14);
+    g.add(3, 15);
+    expect(await a.turnOutcome!(SESSION, mark)).toBeUndefined();
+    g.add(4, 17, errorPayload("UNAVAILABLE (code 503): The model is overloaded."));
+    expect(await a.turnOutcome!(SESSION, mark)).toEqual({ message: "The model is overloaded.", code: "UNAVAILABLE", status: 503, retryable: true });
+    g.close();
+  });
+
+  test("a session id that is not a plain id is never turned into a path", () => {
+    const a = agyAdapter(["/x"], { waitMs: 0 });
+    expect(a.promptStarting!("../../etc/passwd")).toBeUndefined();
+  });
+});
+
+describe("relay: agy quota turn takes the gateway's reset from agy's session log", () => {
+  test("chat shows only agy's generic quota line; the turn fails as usage_limit with the gateway reset and the thread snoozes", async () => {
+    const reset = T0 + 3 * 3600_000;
+    const body = await geminiReserveRefusal("gemini-4-neon", reset, T0, true).json() as { error: { message: string } };
+    const g = geminiDir();
+    g.add(0, 14);
+    const calls: Array<[string, Record<string, unknown>]> = [];
+    const limit = new LimitSnoozer({
+      now: () => T0,
+      caller: { async call(_ep, tool, args) {
+        calls.push([tool, args]);
+        return tool === "schedule_task" ? { scheduledTaskId: "task-synthetic" } : {};
+      } },
+    });
+    limit.setEndpoint(SESSION, { url: "http://mcp.test/", authorization: "SYNTHETIC_FIXTURE" });
+    const relay = new AcpRelay({ limit, limitInMessage: true, adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 200, now: () => T0 }), now: () => T0 });
+    relay.fromClient(line({ id: 2, method: "session/prompt", params: { sessionId: SESSION, prompt: [{ type: "text", text: "hi" }] } }));
+    g.add(1, 14);
+    g.add(2, 17, errorPayload(`RESOURCE_EXHAUSTED (code 429): ${body.error.message}`));
+    expect(await relay.fromAgent(chunk(QUOTA_CHUNK))).toEqual([]);
+    const out = await relay.fromAgent(line({ id: 2, result: { stopReason: "end_turn" } }));
+    expect(out).toHaveLength(1);
+    const answer = JSON.parse(out[0] as string);
+    const resetIso = iso(reset);
+    expect(answer.error.message).toBe(body.error.message);
+    expect(answer.error.data).toMatchObject({ code: "usage_limit", status: 429, resetAt: resetIso });
+    expect(calls).toEqual([
+      ["t3_thread_organize", { action: "snooze", snoozedUntil: resetIso }],
+      ["schedule_task", expect.objectContaining({ schedule: { type: "once", runAt: iso(reset + RESUME_DELAY_MS) } })],
+    ]);
+    g.close();
+  });
+
+  test("with no error step in the log the turn still fails as usage_limit and says the reset is unavailable", async () => {
+    const g = geminiDir();
+    const relay = new AcpRelay({ limitInMessage: true, adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 }), now: () => T0 });
+    relay.fromClient(line({ id: 2, method: "session/prompt", params: { sessionId: SESSION, prompt: [{ type: "text", text: "hi" }] } }));
+    expect(await relay.fromAgent(chunk(QUOTA_CHUNK))).toEqual([]);
+    const answer = JSON.parse((await relay.fromAgent(line({ id: 2, result: { stopReason: "end_turn" } })))[0] as string);
+    expect(answer.error.message).toBe("You have exhausted your quota on this model. Reset time is unavailable.");
+    expect(answer.error.data).toMatchObject({ code: "usage_limit", status: 429 });
+    expect(answer.error.data.resetAt).toBeUndefined();
+    g.close();
+  });
+});

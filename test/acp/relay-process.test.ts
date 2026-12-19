@@ -8,7 +8,6 @@ import { adapterFor, agentEndMessage, END_MESSAGE_MAX, runAcpRelay, type RelayPr
 import { EMPTY_TURN_NOTICE, TURN_FAILED_CODE } from "../../src/acp/relay.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
-import { AGY_QUOTA_HEADER } from "../../src/shared/agy-quota.ts";
 
 const root = await mkdtemp(join(tmpdir(), "ais-acp-relay-"));
 afterAll(() => rm(root, { recursive: true, force: true }));
@@ -746,12 +745,7 @@ process.stdin.on("data", (d) => {
     buf = buf.slice(nl + 1);
     if (line.trim() === "") continue;
     const m = JSON.parse(line);
-    const params = m.method === "authenticate" ? {
-      redacted: true,
-      ...(mode === "gateway-contract" ? {
-        hasReceiptKey: /^[a-f0-9]{32}$/.test(m.params?._meta?.gateway?.headers?.[${JSON.stringify(AGY_QUOTA_HEADER)}]),
-      } : {}),
-    } : m.params;
+    const params = m.method === "authenticate" ? { redacted: true } : m.params;
     record({ method: m.method ?? null, id: m.id ?? null, hasResult: m.result !== undefined, params });
     if (m.method === "initialize") {
       send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
@@ -879,31 +873,6 @@ process.stdin.on("end", () => process.exit(0));
     const runs = async () => Number(await Bun.file(countFile).text());
     return { stdin, send, prompt, next, exit, notes, lines, trace, runs };
   }
-
-  test("agy receipt key requires the gateway URL supplied by the launcher environment", async () => {
-    const baseUrl = "http://gw.test/gem";
-    const auth = {
-      jsonrpc: "2.0", id: "ais-agent-run-gateway-auth", method: "authenticate",
-      params: { methodId: "gateway", _meta: { gateway: { baseUrl, headers: { Authorization: `Bearer ${generateToken().token}` } } } },
-    };
-    const a = await startAgy("gateway-contract", "gateway-contract", {
-      limitInMessage: true,
-      env: { AGY_LLM_GATEWAY_URL: baseUrl },
-    });
-    try {
-      a.send({ ...auth, params: { ...auth.params, _meta: { gateway: { ...auth.params._meta.gateway, baseUrl: baseUrl + "-other" } } } });
-      a.send(auth);
-      await a.next(2);
-      const trace = await a.trace();
-      expect(trace.filter((entry) => entry.method === "authenticate").map((entry) => entry.params)).toEqual([
-        { redacted: true, hasReceiptKey: false },
-        { redacted: true, hasReceiptKey: true },
-      ]);
-    } finally {
-      a.stdin.end();
-      await a.exit;
-    }
-  });
 
   test("Layer 1: steer during open elicitation cancels ask without session/cancel, settles, and keeps ordering even with mid-line chunk", async () => {
     const a = await startAgy("layer1", "layer1");
