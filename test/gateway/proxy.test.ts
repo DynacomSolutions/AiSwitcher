@@ -665,12 +665,11 @@ describe("failover and refresh", () => {
     seen.length = 0;
     expect((await callModel("claude-opus-test")).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
-    // Once a recovers for Fable, a is eligible again with no cross-request hold (round-robin visits both b and a).
+    // Once a recovers for Fable, a serves Fable immediately with no cross-request hold.
     aFableLimited = false;
     seen.length = 0;
     expect((await callModel("claude-fable-test")).status).toBe(200);
-    expect((await callModel("claude-fable-test")).status).toBe(200);
-    expect(who()).toEqual(["Bearer tok-b", "Bearer tok-a"]);
+    expect(who()).toEqual(["Bearer tok-a"]);
   });
 
   test("a streamed (over the replay cap) model-scoped 429 does not block the member across requests once recovered", async () => {
@@ -692,16 +691,15 @@ describe("failover and refresh", () => {
     current = "claude-fable-test";
     expect((await callBody(big("claude-fable-test"))).status).toBe(429); // no replay for a streamed body
     expect(who()).toEqual(["Bearer tok-a"]);
-    // Once recovered, both members serve with no cross-request hold on a.
+    // Once recovered, the next request tries a directly and succeeds.
     aFableLimited = false;
     seen.length = 0;
     expect((await callBody(big("claude-fable-test"))).status).toBe(200);
-    expect((await callBody(big("claude-fable-test"))).status).toBe(200);
-    expect(who()).toEqual(["Bearer tok-b", "Bearer tok-a"]);
+    expect(who()).toEqual(["Bearer tok-a"]);
     seen.length = 0;
     current = "claude-opus-test";
     expect((await callBody(JSON.stringify({ model: "claude-opus-test", max_tokens: 1, messages: [] }))).status).toBe(200);
-    expect(who()).toEqual(["Bearer tok-b"]);
+    expect(who()).toEqual(["Bearer tok-a"]);
   });
 
   /** A reading with a Fable weekly window, as the claude adapter gives it. */

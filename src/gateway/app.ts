@@ -1779,8 +1779,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       usageFor: async (provider, name) => (provider === app.provider && cache.has(name) ? cache.get(name) : deps.usageFor(provider, name)),
     };
   };
-  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned, roundRobin);
-  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, roundRobin);
+  // Round-robin new sessions ONLY when session affinity is active for this request, so the chosen member gets pinned
+  // and individual requests of unpinned providers never bounce across accounts and thrash prompt cache.
+  const rr = affinitySession !== undefined ? roundRobin : undefined;
+  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned, rr);
+  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
   if (affinity && affinitySession !== undefined && pinned !== undefined && !(pinReadAt !== undefined && affinity.recentRead(pinReadAt)) && "identity" in picked && picked.identity !== pinned) {
     // The preferred member could not serve. This replica may hold an old copy of the pin (another replica can have moved it within the trust
     // time), so read the store once, within the lookup budget, and prefer the stored member when it can serve. A lookup that read the store
@@ -1789,7 +1792,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const stored = await affinity.reread(app.provider, app.name, affinitySession);
     if (stored !== undefined && stored !== pinned) {
       pinned = stored;
-      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored, roundRobin);
+      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored, rr);
       if ("identity" in again) picked = again;
     }
   }
@@ -1830,7 +1833,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Another request of this replica is running auto-reset recovery right now: wait for it, then re-select.
       await waitForFlight(followed, autoResetSignal);
       if (!autoResetSignal.aborted) {
-        picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, roundRobin);
+        picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
         if ("reject" in picked && !followed.restored) followedFailedFlight = true;
       }
     }
@@ -1845,7 +1848,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           clearFullPoolProbe();
           releaseCodexProbe();
           releaseCodexProbe = undefined;
-          picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, roundRobin);
+          picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
         }
       }
     }
@@ -1857,10 +1860,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       : (await eligibleMembers(app, deps)).filter((name) => !held?.has(name));
     if (candidates.length > 0) {
       const liveDeps = await freshDepsFor(candidates);
-      picked = await pickIdentity(app, liveDeps, held, model, false, pinned, roundRobin);
+      picked = await pickIdentity(app, liveDeps, held, model, false, pinned, rr);
       if ("reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve") && reserve >= 100) {
         // Default reserve (100%): never refuse from usage readings alone; ask the provider directly.
-        picked = await pickIdentity(app, liveDeps, held, model, true, pinned, roundRobin);
+        picked = await pickIdentity(app, liveDeps, held, model, true, pinned, rr);
       }
     }
   }
@@ -2866,15 +2869,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           tried.add(name);
           const next = await whileRecovering(async () => {
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
-            const candidate = await pickIdentity(app, deps, excluded, model, false, undefined, roundRobin);
+            const candidate = await pickIdentity(app, deps, excluded, model, false, undefined, rr);
             if ("identity" in candidate || candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.
             const remaining = (await eligibleMembers(app, deps)).filter((n) => !excluded.has(n));
             if (remaining.length === 0) return candidate;
             const liveDeps = await freshDepsFor(remaining);
-            const refreshed = await pickIdentity(app, liveDeps, excluded, model, false, undefined, roundRobin);
+            const refreshed = await pickIdentity(app, liveDeps, excluded, model, false, undefined, rr);
             if ("identity" in refreshed || reserve < 100) return refreshed;
-            return pickIdentity(app, liveDeps, excluded, model, true, undefined, roundRobin);
+            return pickIdentity(app, liveDeps, excluded, model, true, undefined, rr);
           });
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
