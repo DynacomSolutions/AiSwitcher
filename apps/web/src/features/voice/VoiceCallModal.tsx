@@ -756,9 +756,11 @@ function VoiceCallModalBody({
                       ? "WebRTC"
                       : p.transport === "ws-webrtc"
                         ? "WebSocket + WebRTC"
-                        : p.transport === "personaplex-ws"
-                          ? "Local WebSocket"
-                          : "WebSocket"}
+                        : p.transport === "claude-stream"
+                          ? "OAuth Stream"
+                          : p.transport === "personaplex-ws"
+                            ? "Local WebSocket"
+                            : "WebSocket"}
                     )
                   </option>
                 ))}

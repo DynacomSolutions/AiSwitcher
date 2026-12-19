@@ -955,12 +955,12 @@ export const FALLBACK_PROVIDERS: readonly VoiceProviderSpec[] = [
   {
     id: "claude",
     label: "Claude Voice",
-    transport: "ws-webrtc",
+    transport: "claude-stream",
     defaultModel: "claude-voice",
     models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
     defaultVoice: "buttery",
     voices: ["buttery", "airy", "mellow", "glassy", "rounded"],
-    pathSuffix: "/api/ws/voice/webrtc",
+    pathSuffix: "/api/ws/speech_to_text/voice_stream",
   },
   {
     id: "personaplex",
