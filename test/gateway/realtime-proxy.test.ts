@@ -1607,3 +1607,215 @@ describe("PersonaPlex (basalt) voice websockets", () => {
     expect(Array.from(receivedBinary[0]!)).toEqual([0x01, 0x01, 0x02, 0x03, 0x04]);
   });
 });
+
+describe("early upstream frame buffering before relayOpen", () => {
+  beforeEach(async () => {
+    const { resetRealtimeDrain } = await import("../../src/gateway/realtime-proxy.ts");
+    resetRealtimeDrain();
+  });
+
+  async function prepareClaudeVoice(connect: import("../../src/gateway/realtime-proxy.ts").ConnectUpstream) {
+    const { prepareRealtime } = await import("../../src/gateway/realtime-proxy.ts");
+    const appRecord: GatewayApp = {
+      ...codexApp,
+      name: "cvoice-early",
+      provider: "claude",
+      style: "anthropic",
+      target: { kind: "pin", identity: "id1" },
+    };
+    await store.putApp(appRecord);
+    const tok = generateToken();
+    await store.addToken({ app: appRecord.name, prefix: tok.prefix, hash: tok.hash, createdAt: appRecord.createdAt });
+    const req = new Request("http://127.0.0.1/cvoice-early/api/ws/voice/webrtc/organizations/org-1234", {
+      headers: { upgrade: "websocket", authorization: `Bearer ${tok.token}` },
+    });
+    const prep = await prepareRealtime(
+      req,
+      {
+        store,
+        ledger: { push() {} } as never,
+        creds: {
+          get: async (_p: string, identity: string) => ({ identity, accessToken: MEMBER_LOGIN }),
+          refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: MEMBER_LOGIN }),
+        } as never,
+        usageFor: async () => undefined,
+        poolMembers: async () => ["id1"],
+        fetch,
+        now: () => new Date("2026-12-19T00:00:00Z"),
+        metrics: { authFailure() {}, rejection() {}, failOpen() {} } as never,
+      },
+      () => undefined,
+      { connect },
+    );
+    expect(prep.kind).toBe("upgrade");
+    if (prep.kind !== "upgrade" || prep.session.kind !== "realtime") {
+      throw new Error("expected realtime upgrade session");
+    }
+    return prep.session;
+  }
+
+  test("buffers text and binary frames emitted immediately after open and flushes in order on relayOpen", async () => {
+    const { liveRealtimeCount, relayClose, relayOpen } = await import("../../src/gateway/realtime-proxy.ts");
+    const initFrame = JSON.stringify({ type: "session_server_initialized", voice_model: "claude-sonnet-4-5" });
+    const binPayload = new Uint8Array([0xde, 0xad, 0xbe, 0xef]).buffer;
+    let upstreamTarget!: EventTarget;
+
+    const session = await prepareClaudeVoice(() => {
+      const et = new EventTarget();
+      upstreamTarget = et;
+      queueMicrotask(() => {
+        et.dispatchEvent(new Event("open"));
+        // Synchronously emit frames right after open, before prepareRealtime's caller or relayOpen runs.
+        et.dispatchEvent(new MessageEvent("message", { data: initFrame }));
+        et.dispatchEvent(new MessageEvent("message", { data: binPayload }));
+      });
+      return Object.assign(et, { binaryType: "arraybuffer", protocol: "", readyState: WebSocket.OPEN, close() {} }) as unknown as WebSocket;
+    });
+
+    const sent: Array<string | ArrayBuffer | Uint8Array> = [];
+    const closes: number[] = [];
+    const clientWs = {
+      data: session,
+      send(data: string | ArrayBuffer | Uint8Array) {
+        sent.push(data);
+      },
+      close(code?: number) {
+        if (code !== undefined) closes.push(code);
+      },
+    };
+
+    relayOpen(clientWs);
+    expect(sent).toHaveLength(2);
+    expect(sent[0]).toBe(initFrame);
+    expect(sent[1]).toBe(binPayload);
+    expect(session.model).toBe("claude-sonnet-4-5");
+    expect(closes).toEqual([]);
+    expect(liveRealtimeCount()).toBe(1);
+
+    // Subsequent live frame arrives exactly once (early listener was detached).
+    upstreamTarget.dispatchEvent(new MessageEvent("message", { data: '{"type":"ping"}' }));
+    expect(sent).toHaveLength(3);
+    expect(sent[2]).toBe('{"type":"ping"}');
+
+    relayClose(clientWs);
+    expect(liveRealtimeCount()).toBe(0);
+  });
+
+  test("flushes buffered frame and then closes client with recorded code when upstream closes before relayOpen", async () => {
+    const { liveRealtimeCount, relayOpen } = await import("../../src/gateway/realtime-proxy.ts");
+    const fatalFrame = JSON.stringify({ type: "error_fatal", message: "voice unavailable" });
+
+    const session = await prepareClaudeVoice(() => {
+      const et = new EventTarget();
+      queueMicrotask(() => {
+        et.dispatchEvent(new Event("open"));
+        et.dispatchEvent(new MessageEvent("message", { data: fatalFrame }));
+        et.dispatchEvent(new CloseEvent("close", { code: 4003, reason: "forbidden" }));
+      });
+      return Object.assign(et, { binaryType: "arraybuffer", protocol: "", readyState: WebSocket.CLOSED, close() {} }) as unknown as WebSocket;
+    });
+
+    const events: string[] = [];
+    const clientWs = {
+      data: session,
+      send(data: string | ArrayBuffer | Uint8Array) {
+        events.push(`send:${String(data)}`);
+      },
+      close(code?: number) {
+        events.push(`close:${code}`);
+      },
+    };
+
+    relayOpen(clientWs);
+    expect(events).toEqual([`send:${fatalFrame}`, "close:4003"]);
+    expect(session.closed).toBe(true);
+    expect(liveRealtimeCount()).toBe(0);
+  });
+
+  test("closes client with 1011 when upstream errors before relayOpen", async () => {
+    const { liveRealtimeCount, relayOpen } = await import("../../src/gateway/realtime-proxy.ts");
+
+    const session = await prepareClaudeVoice(() => {
+      const et = new EventTarget();
+      queueMicrotask(() => {
+        et.dispatchEvent(new Event("open"));
+        et.dispatchEvent(new Event("error"));
+      });
+      return Object.assign(et, { binaryType: "arraybuffer", protocol: "", readyState: WebSocket.CLOSED, close() {} }) as unknown as WebSocket;
+    });
+
+    const closes: number[] = [];
+    const clientWs = {
+      data: session,
+      send() {},
+      close(code?: number) {
+        if (code !== undefined) closes.push(code);
+      },
+    };
+
+    relayOpen(clientWs);
+    expect(closes).toEqual([1011]);
+    expect(session.closed).toBe(true);
+    expect(liveRealtimeCount()).toBe(0);
+  });
+
+  test("relayClose and closeAllRealtime clean up early buffer and listeners if relayOpen never runs", async () => {
+    const { closeAllRealtime, relayClose, resetRealtimeDrain } = await import("../../src/gateway/realtime-proxy.ts");
+
+    // Case 1: relayClose without relayOpen
+    let upstream1Closed = 0;
+    let upstream1Target!: EventTarget;
+    const session1 = await prepareClaudeVoice(() => {
+      const et = new EventTarget();
+      upstream1Target = et;
+      queueMicrotask(() => {
+        et.dispatchEvent(new Event("open"));
+        et.dispatchEvent(new MessageEvent("message", { data: "early-1" }));
+      });
+      return Object.assign(et, {
+        binaryType: "arraybuffer",
+        protocol: "",
+        readyState: WebSocket.OPEN,
+        close() {
+          upstream1Closed += 1;
+        },
+      }) as unknown as WebSocket;
+    });
+
+    expect(session1.early?.messages).toEqual(["early-1"]);
+    relayClose({ data: session1, send() {}, close() {} });
+    expect(session1.early).toBeUndefined();
+    expect(session1.closed).toBe(true);
+    expect(upstream1Closed).toBe(1);
+    // Further events on upstream1 must not re-buffer or throw.
+    upstream1Target.dispatchEvent(new MessageEvent("message", { data: "after-close" }));
+
+    // Case 2: closeAllRealtime without relayOpen
+    let upstream2ClosedCode: number | undefined;
+    const session2 = await prepareClaudeVoice(() => {
+      const et = new EventTarget();
+      queueMicrotask(() => {
+        et.dispatchEvent(new Event("open"));
+        et.dispatchEvent(new MessageEvent("message", { data: "early-2" }));
+      });
+      return Object.assign(et, {
+        binaryType: "arraybuffer",
+        protocol: "",
+        readyState: WebSocket.OPEN,
+        close(code?: number) {
+          upstream2ClosedCode = code;
+        },
+      }) as unknown as WebSocket;
+    });
+
+    expect(session2.early?.messages).toEqual(["early-2"]);
+    try {
+      closeAllRealtime(1012);
+      expect(session2.early).toBeUndefined();
+      expect(session2.closed).toBe(true);
+      expect(upstream2ClosedCode).toBe(1001);
+    } finally {
+      resetRealtimeDrain();
+    }
+  });
+});

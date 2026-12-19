@@ -36,6 +36,14 @@ import {
 } from "./gemini-live-bridge.ts";
 import { isGeminiLivePath } from "./gemini-surface.ts";
 
+/** Early upstream events captured between upstream `open` and `relayOpen(ws)`. */
+interface EarlyUpstreamState {
+  messages: Array<string | ArrayBuffer>;
+  closedCode?: number;
+  errored: boolean;
+  detach: () => void;
+}
+
 /** What the server keeps per relayed socket (`ws.data`). */
 export interface RealtimeSession {
   kind: "realtime";
@@ -48,6 +56,8 @@ export interface RealtimeSession {
   closed: boolean;
   /** The client socket, set when it opens. The drain closes it with 1012. */
   client?: RelaySocket;
+  /** Buffered upstream messages and close/error state captured before `relayOpen`. */
+  early?: EarlyUpstreamState;
   /** Optional ledger buffer for passive `response.done` usage metering. */
   ledger?: LedgerBuffer;
   /** Clock for ledger timestamps (defaults to `new Date()`). */
@@ -270,6 +280,8 @@ function errorMessageOf(event: Event): string | undefined {
 
 /** Live relay sessions. The drain closes them (they are not pending requests, so `waitIdle` never sees them). */
 const live = new Set<RealtimeSession>();
+/** Prepared sessions whose upstream is open but `relayOpen(ws)` has not run yet. */
+const pending = new Set<RealtimeSession>();
 /** Set when a drain starts: a relay that opens after that is closed at once (it would block `server.stop`). */
 let draining = false;
 /** Test hook: a new gateway in the same process starts without the flag of an earlier one. */
@@ -279,11 +291,84 @@ export function resetRealtimeDrain(): void {
 }
 export const liveRealtimeCount = (): number => live.size;
 
+function attachEarlyUpstream(ws: WebSocket): EarlyUpstreamState {
+  let detached = false;
+  const state: EarlyUpstreamState = {
+    messages: [],
+    errored: false,
+    detach: () => {
+      if (detached) return;
+      detached = true;
+      ws.removeEventListener("message", onMessage);
+      ws.removeEventListener("close", onClose);
+      ws.removeEventListener("error", onError);
+    },
+  };
+  const onMessage = (e: MessageEvent): void => {
+    if (detached) return;
+    state.messages.push(e.data as string | ArrayBuffer);
+  };
+  const onClose = (e: CloseEvent): void => {
+    if (detached) return;
+    if (state.closedCode === undefined) state.closedCode = e.code;
+    state.detach();
+  };
+  const onError = (): void => {
+    if (detached) return;
+    state.errored = true;
+    state.detach();
+  };
+  ws.addEventListener("message", onMessage);
+  ws.addEventListener("close", onClose);
+  ws.addEventListener("error", onError);
+  return state;
+}
+
+function detachEarly(s: RealtimeSession): EarlyUpstreamState | undefined {
+  const early = s.early;
+  if (!early) return undefined;
+  s.early = undefined;
+  early.detach();
+  return early;
+}
+
+/** Cleans up a prepared session when the client upgrade is aborted before `relayOpen`. */
+export function abortPendingRealtime(s: RealtimeSession, code?: number): void {
+  pending.delete(s);
+  const early = detachEarly(s);
+  if (early) early.messages.length = 0;
+  s.closed = true;
+  try {
+    if (code !== undefined) s.upstream.close(code);
+    else s.upstream.close();
+  } catch {
+    // already closed
+  }
+}
+
 /** Closes every relay at the start of a drain: the client with 1012 (it reconnects to another replica), the upstream with 1001. */
 export function closeAllRealtime(code = 1012): void {
   draining = true;
   closeAllGeminiLive(code);
+  for (const s of [...pending]) {
+    pending.delete(s);
+    const early = detachEarly(s);
+    if (early) early.messages.length = 0;
+    s.closed = true;
+    try {
+      s.client?.close(code, "service restart");
+    } catch {
+      // already closed
+    }
+    try {
+      s.upstream.close(1001);
+    } catch {
+      // already closed
+    }
+  }
   for (const s of [...live]) {
+    const early = detachEarly(s);
+    if (early) early.messages.length = 0;
     s.closed = true;
     live.delete(s);
     try {
@@ -364,7 +449,13 @@ function offeredProtocols(req: Request): string[] {
   return raw.split(",").map((p) => p.trim()).filter((p) => p !== "" && !isCredentialSubprotocol(p));
 }
 
-function connectOnce(connect: ConnectUpstream, url: string, headers: Record<string, string>, protocols: string[], timeoutMs: number): Promise<WebSocket> {
+function connectOnce(
+  connect: ConnectUpstream,
+  url: string,
+  headers: Record<string, string>,
+  protocols: string[],
+  timeoutMs: number,
+): Promise<{ ws: WebSocket; early: EarlyUpstreamState }> {
   return new Promise((resolve, reject) => {
     let ws: WebSocket;
     try {
@@ -392,7 +483,8 @@ function connectOnce(connect: ConnectUpstream, url: string, headers: Record<stri
       if (settled) return;
       settled = true;
       cleanup();
-      resolve(ws);
+      const early = attachEarlyUpstream(ws);
+      resolve({ ws, early });
     };
     const onError = (e: Event): void => {
       const msg = errorMessageOf(e);
@@ -625,7 +717,7 @@ export async function prepareRealtime(
     }
     let lastDialedUrl = upstreamUrl;
     let orgResolved: boolean | undefined;
-    const dial = async (c: ProviderCredential): Promise<WebSocket> => {
+    const dial = async (c: ProviderCredential): Promise<{ ws: WebSocket; early: EarlyUpstreamState }> => {
       let candidateUrls: string[] = [upstreamUrl];
       if (isBareClaudeWebrtc) {
         const baseHeaders = realtimeUpstreamHeaders(adapter, c, req.headers, upstreamUrl);
@@ -677,9 +769,9 @@ export async function prepareRealtime(
     let activeCred: ProviderCredential = cred;
     let failureLogged = false;
     try {
-      let upstream: WebSocket;
+      let connected: { ws: WebSocket; early: EarlyUpstreamState };
       try {
-        upstream = await dial(cred);
+        connected = await dial(cred);
       } catch (err) {
         const is401 = err instanceof RealtimeHandshakeError && err.httpStatus === 401;
         if (is401 && adapter.refreshable) {
@@ -714,11 +806,12 @@ export async function prepareRealtime(
             throw err;
           }
           activeCred = refreshed;
-          upstream = await dial(refreshed);
+          connected = await dial(refreshed);
         } else {
           throw err;
         }
       }
+      const { ws: upstream, early } = connected;
       const negotiated = upstream.protocol
         ? (!isCredentialSubprotocol(upstream.protocol) ? upstream.protocol : undefined)
         : (protocols[0] ??
@@ -727,24 +820,27 @@ export async function prepareRealtime(
             : app.provider === "claude"
               ? clientSecretSubprotocol(req, "claude-client-secret")
               : undefined));
+      const session: RealtimeSession = {
+        kind: "realtime",
+        upstream,
+        app: app.name,
+        provider: app.provider,
+        route,
+        identity: member,
+        closed: false,
+        early,
+        ledger: deps.ledger,
+        now: deps.now,
+        log,
+        ...(queryModel ? { model: queryModel } : {}),
+        ...(sessionKey ? { sessionKey } : {}),
+        ...(client ? { clientFamily: client } : {}),
+        ...(project ? { project } : {}),
+      };
+      pending.add(session);
       return {
         kind: "upgrade",
-        session: {
-          kind: "realtime",
-          upstream,
-          app: app.name,
-          provider: app.provider,
-          route,
-          identity: member,
-          closed: false,
-          ledger: deps.ledger,
-          now: deps.now,
-          log,
-          ...(queryModel ? { model: queryModel } : {}),
-          ...(sessionKey ? { sessionKey } : {}),
-          ...(client ? { clientFamily: client } : {}),
-          ...(project ? { project } : {}),
-        },
+        session,
         protocol: negotiated,
       };
     } catch (err) {
@@ -983,7 +1079,10 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
 export function relayOpen(ws: RelaySocket): void {
   const s = ws.data;
   s.client = ws;
+  pending.delete(s);
+  const early = detachEarly(s);
   if (draining) {
+    if (early) early.messages.length = 0;
     s.closed = true;
     try {
       ws.close(1012, "service restart");
@@ -997,6 +1096,28 @@ export function relayOpen(ws: RelaySocket): void {
     }
     return;
   }
+  if (early) {
+    const buffered = early.messages.splice(0);
+    for (const frame of buffered) {
+      if (s.closed) break;
+      try {
+        ws.send(frame);
+      } catch {
+        // the client socket is gone: its close handler ends the upstream
+      }
+      if (typeof frame === "string") observeRealtimeFrame(s, frame);
+    }
+    if (early.closedCode !== undefined || early.errored) {
+      s.closed = true;
+      try {
+        ws.close(early.closedCode !== undefined ? closeCode(early.closedCode) : 1011, "");
+      } catch {
+        // already closed
+      }
+      return;
+    }
+  }
+  if (s.closed) return;
   live.add(s);
   s.upstream.addEventListener("message", (e: MessageEvent) => {
     if (s.closed) return;
@@ -1041,6 +1162,9 @@ export function relayMessage(ws: RelaySocket, data: string | Buffer | ArrayBuffe
 
 export function relayClose(ws: RelaySocket, code?: number): void {
   const s = ws.data;
+  pending.delete(s);
+  const early = detachEarly(s);
+  if (early) early.messages.length = 0;
   live.delete(s);
   if (s.closed) return;
   s.closed = true;
