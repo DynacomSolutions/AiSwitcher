@@ -51,7 +51,6 @@
 import { redactText } from "../gateway/upstream-error.ts";
 import { fromButtonAnswer, toButtonForm, type FormMap } from "./question-form.ts";
 import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, MAX_RESET_MS, resetFromRetryDelay, resetFromText, USAGE_LIMIT_RPC_CODE, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
-import type { AgyQuota } from "./agy-quota.ts";
 
 /** Why a turn failed, from the agent's own records. */
 export interface TurnFailure {
@@ -61,6 +60,8 @@ export interface TurnFailure {
   /** The provider's HTTP status. */
   status?: number;
   retryable?: boolean;
+  /** The reset the provider named (ISO), when the agent's records hold one apart from the message text. */
+  resetAt?: string;
 }
 
 /** How a turn ended by the agent's own records: its failure, "ok" (ended without one), or undefined when nothing is known. */
@@ -75,7 +76,7 @@ export interface RelayAdapter {
    */
   promptStarting?(sessionId: string): unknown;
   /** The outcome of the turn in `sessionId` whose prompt gave `mark`. */
-  turnOutcome?(sessionId: string, mark: unknown): Promise<TurnOutcome>;
+  turnOutcome?(sessionId: string, mark: unknown, expectFailure?: boolean): Promise<TurnOutcome>;
   /** A long usage-limit retry inside the open turn whose prompt gave `mark`, or undefined. Implemented for kimi only. */
   inTurnLimit?(sessionId: string, mark: unknown): Promise<TurnFailure | undefined>;
 }
@@ -113,7 +114,6 @@ export interface RelayOptions {
    * completed) and the thread is snoozed and woken at the reset (limit-snooze.ts). On for agy only.
    */
   limitInMessage?: boolean;
-  agyQuota?: AgyQuota;
   /**
    * An `elicitation/create` or `session/request_permission` request that the client never answers is cancelled towards the
    * agent when the next `session/prompt` of its session arrives (see the header). Needs `toAgent`. On for agy only.
@@ -347,7 +347,6 @@ interface Prompt {
   sessionId: string;
   /** What the adapter returned before the prompt went to the agent. */
   mark: unknown;
-  quotaLookup?: { model: string; startedAt: number };
   /** The session's output count when the prompt was sent. */
   outputAtStart: number;
   /** Whether this turn has emitted real model output or tool calls (excluding held/standalone invalid-arg warning chunks). */
@@ -481,17 +480,8 @@ export class AcpRelay {
       this.dropForm(line);
     }
     const injected = this.opts.browserEntry && /"session\/(new|load|resume)"/.test(line) ? this.injectBrowser(line, this.opts.browserEntry) : undefined;
-    let quotaAuth: string | undefined;
-    if (this.opts.agyQuota && /"(?:authenticate|session\/[^"]+)"/.test(line)) {
-      try {
-        const msg = obj(JSON.parse(line));
-        if (msg) quotaAuth = this.opts.agyQuota.fromClient(msg);
-      } catch {
-        // Pass through an unparseable line.
-      }
-    }
     this.trackClient(injected ?? line);
-    return quotaAuth ?? injected;
+    return injected;
   }
 
   /**
@@ -652,11 +642,8 @@ export class AcpRelay {
     const sessionId = str(obj(msg.params)?.sessionId);
     if (key === undefined || sessionId === undefined) return;
     this.cancelOrphans(sessionId);
-    // The launcher key covers one agent process. Overlapping prompts cannot safely share one reset receipt.
-    const quotaModel = this.prompts.size === 0 ? this.opts.agyQuota?.model(sessionId) : undefined;
     for (const p of this.prompts.values()) {
       if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
-      p.quotaLookup = undefined;
     }
     let mark: unknown;
     try {
@@ -665,8 +652,7 @@ export class AcpRelay {
       mark = undefined;
     }
     this.messageTail.delete(sessionId);
-    const quotaLookup = quotaModel === undefined ? undefined : { model: quotaModel, startedAt: this.now() };
-    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, quotaLookup, outputAtStart: this.output.get(sessionId) ?? 0 });
+    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
   }
 
   /** `session/cancel` or `$/cancelRequest` from the client: the matching open prompts are marked cancelled. */
@@ -771,8 +757,6 @@ export class AcpRelay {
     this.held.clear();
     this.inMessage.clear();
     this.messageTail.clear();
-    this.opts.agyQuota?.resetPending();
-    for (const prompt of this.prompts.values()) prompt.quotaLookup = undefined;
     this.busyAlone.clear();
     this.orphanCancelled = false;
     this.continueToPrompt.clear();
@@ -874,7 +858,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (!this.opts.agyQuota && this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
+    if (this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -882,7 +866,6 @@ export class AcpRelay {
       return [line];
     }
     if (!msg) return [line];
-    this.opts.agyQuota?.fromAgent(msg);
     if (msg.method === "session/update") {
       const params = obj(msg.params);
       const update = obj(params?.update);
@@ -1058,6 +1041,16 @@ export class AcpRelay {
     return out;
   }
 
+  /** The failure the agent's own records hold for this turn (the adapter), or undefined. Never throws. */
+  private async loggedFailure(prompt: Prompt): Promise<TurnFailure | undefined> {
+    try {
+      const outcome = await this.opts.adapter?.turnOutcome?.(prompt.sessionId, prompt.mark, true);
+      return outcome !== undefined && outcome !== "ok" ? outcome : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   private async answerPrompt(msg: Json, prompt: Prompt, line: string, heldText?: string): Promise<string[]> {
     const hadOutput = (this.output.get(prompt.sessionId) ?? 0) > prompt.outputAtStart;
     if (!this.promptOpen(prompt.sessionId)) this.output.delete(prompt.sessionId);
@@ -1081,16 +1074,16 @@ export class AcpRelay {
     }
 
     const strippedQuota = heldText !== undefined && AGY_QUOTA_LINE.test(heldText);
-    const limitText = prompt.cancelled ? undefined : strippedQuota ? AGY_QUOTA_TEXT : this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
+    // agy keeps the gateway's own 429 text (with its reset) only in its session log, not in the chat (agy-turn.ts).
+    const logged = strippedQuota && !prompt.cancelled ? await this.loggedFailure(prompt) : undefined;
+    const limitText = prompt.cancelled ? undefined : strippedQuota ? logged?.message ?? AGY_QUOTA_TEXT : this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
     if (limitText !== undefined) {
-      const lookup = prompt.quotaLookup;
-      const reset = strippedQuota && lookup
-        ? await this.opts.agyQuota?.reset(lookup.model, lookup.startedAt, () => this.now())
-        : resetFromText(limitText, this.now());
+      const nowMs = this.now();
+      const reset = resetFromText(limitText, nowMs) ?? (logged?.resetAt !== undefined ? resetFromText(`Resets at ${logged.resetAt}`, nowMs) : undefined);
       const resetAt = reset?.toISOString();
-      const failureText = strippedQuota
-        ? `${limitText} ${resetAt === undefined ? "Reset time is unavailable." : `Resets at ${resetAt}.`}`
-        : limitText;
+      const failureText = !strippedQuota || /\bResets at \d{4}-/.test(limitText)
+        ? limitText
+        : `${limitText} ${resetAt === undefined ? "Reset time is unavailable." : `Resets at ${resetAt}.`}`;
       this.limitFailure(prompt.sessionId, failureText, 429, USAGE_LIMIT_RPC_CODE);
       await this.opts.limit?.flushSession(prompt.sessionId);
       this.suppressHeld = true;
@@ -1129,7 +1122,7 @@ export class AcpRelay {
       this.limitFailure(prompt.sessionId, failure.message, failure.status, failure.code);
       await this.opts.limit?.flushSession(prompt.sessionId);
       this.opts.log?.(`acp-relay: failed turn reported as an error (${failure.code ?? "no code"}${failure.status !== undefined ? `, HTTP ${failure.status}` : ""})`);
-      const data = { source: ERROR_SOURCE, ...(failure.code !== undefined ? { code: failure.code } : {}), ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}) };
+      const data = { source: ERROR_SOURCE, ...(failure.code !== undefined ? { code: failure.code } : {}), ...(failure.status !== undefined ? { status: failure.status } : {}), ...(failure.retryable !== undefined ? { retryable: failure.retryable } : {}), ...(failure.resetAt !== undefined ? { resetAt: failure.resetAt } : {}) };
       return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: failureMessage(failure), data } })];
     }
     if (!hadOutput && prompt.cancelled) {
