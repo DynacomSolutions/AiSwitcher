@@ -88,11 +88,12 @@ export function withoutAisQuota<T>(value: T): T {
   return out as T;
 }
 
-/** One list cache for each provider and gateway (its deps), shared by every app on it. */
+/** One list cache for each provider and gateway (keyed by store so per-request shallow copies of deps share it). */
 const listCaches = new WeakMap<object, Map<string, ModelsListCache>>();
 function listCacheOf(deps: GatewayDeps, provider: string): ModelsListCache {
-  let m = listCaches.get(deps);
-  if (!m) listCaches.set(deps, (m = new Map()));
+  const key = deps.store ?? deps;
+  let m = listCaches.get(key);
+  if (!m) listCaches.set(key, (m = new Map()));
   let c = m.get(provider);
   if (!c) {
     const note = (e: "hit" | "stale" | "upstream" | "upstream_error"): void => (provider === "codex" ? deps.metrics?.codexModelsCache?.(e) : deps.metrics?.modelsListCache?.(provider, e));
@@ -125,13 +126,17 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const ask = async (name: string): Promise<MemberAnswer> => {
     try {
       const cred = await deps.creds.get(app.provider, name);
+      const special = adapter.listRequest?.(cred, url);
       // Every provider but Gemini: one read per account for every app and replica, stale list kept on an upstream error (models-cache.ts).
+      // Public unauthenticated catalog lists (e.g. Google AI Ultra via models.dev) share one cached single-flight read across pool members.
       // The shared read is not tied to this request's signal.
       // Only the collection is cached: a single-model read (`/models/<id>`) goes live as before.
       // A read with a query or header value outside the cache's small key space goes live and is not stored (models-cache.ts, `listCacheRequest`).
-      const res = cacheable
-        ? await listCacheOf(deps, app.provider).read(name, cacheable.url, (s) => fetchMemberList(deps, adapter, cred, cacheable.url, incoming, s), { headerKey: cacheable.headerKey, signal })
-        : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
+      const res = !input.single && special?.omitAuth
+        ? await listCacheOf(deps, `${app.provider}:public`).read("public", special.url, (s) => fetchMemberList(deps, adapter, cred, url, incoming, s), { headerKey: "", signal })
+        : cacheable
+          ? await listCacheOf(deps, app.provider).read(name, cacheable.url, (s) => fetchMemberList(deps, adapter, cred, cacheable.url, incoming, s), { headerKey: cacheable.headerKey, signal })
+          : await fetchMemberList(deps, adapter, cred, url, incoming, signal);
       if (!res) return { name };
       if (!res.ok) return { name, res };
       const text = await res.text();
@@ -207,10 +212,15 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
  */
 export async function fetchMemberList(deps: Pick<GatewayDeps, "fetch">, adapter: ProviderAdapter, cred: ProviderCredential, url: string, incoming: Headers, signal: AbortSignal): Promise<Response> {
   const special = adapter.listRequest?.(cred, url);
-  const headers = upstreamHeaders(adapter, cred, incoming, special?.url ?? url);
-  if (!special) return deps.fetch(url, { method: "GET", headers, signal, redirect: "manual" });
-  // The list call may carry its own headers (Gemini: the User-Agent of the model list).
-  for (const [k, v] of new Headers(special.init.headers)) headers.set(k, v);
+  if (!special) {
+    const headers = upstreamHeaders(adapter, cred, incoming, url);
+    return deps.fetch(url, { method: "GET", headers, signal, redirect: "manual" });
+  }
+  const headers = special.omitAuth ? new Headers(special.init.headers) : upstreamHeaders(adapter, cred, incoming, special.url);
+  if (!special.omitAuth) {
+    // The list call may carry its own headers (Gemini: the User-Agent of the model list).
+    for (const [k, v] of new Headers(special.init.headers)) headers.set(k, v);
+  }
   const res = await deps.fetch(special.url, { ...special.init, headers, signal, redirect: "manual" });
   if (!res.ok || !adapter.mapList) return res;
   const text = await res.text();

@@ -2,7 +2,8 @@ import { describe, expect, test } from "bun:test";
 import {
   GEMINI_INTERACTIONS_URL,
   GEMINI_INTERACTIONS_USER_AGENT,
-  GEMINI_ULTRA_MODELS_URL,
+  MODELS_DEV_CATALOG_URL,
+  mapModelsDevGoogleCatalog,
   resolveUltraModel,
   translateInteractionsResponse,
   toJsonSchema,
@@ -37,6 +38,76 @@ describe("Google AI Ultra Interactions API translator", () => {
     expect(resolveUltraModel("")).toBeUndefined();
     expect(resolveUltraModel("   ")).toBeUndefined();
     expect(resolveUltraModel("models/")).toBeUndefined();
+  });
+
+  test("mapModelsDevGoogleCatalog filters dynamically by capability and maps to Gemini v1beta/models shape", () => {
+    const catalog = {
+      google: {
+        models: {
+          "gemini-5-future": {
+            name: "Gemini 5 Future",
+            tool_call: true,
+            modalities: { input: ["text", "image"], output: ["text"] },
+            limit: { context: 1_048_576, output: 65_536 },
+          },
+          "gemini-4-hydrogen": {
+            tool_call: true,
+            modalities: { input: ["text"], output: ["text"] },
+          },
+          "gemini-embedding-001": {
+            name: "Gemini Embedding",
+            tool_call: false,
+            modalities: { input: ["text"], output: ["text"] },
+          },
+          "gemini-2.5-flash-preview-tts": {
+            name: "Gemini TTS",
+            tool_call: true,
+            modalities: { input: ["text"], output: ["audio"] },
+          },
+          "gemini-2.5-flash-image": {
+            name: "Gemini Image Only",
+            tool_call: true,
+            modalities: { input: ["text"], output: ["image"] },
+          },
+          "lyria-002": {
+            name: "Lyria",
+            tool_call: true,
+            modalities: { input: ["text"], output: ["text"] },
+          },
+          "imagen-4.0": {
+            name: "Imagen",
+            tool_call: true,
+            modalities: { input: ["text"], output: ["text"] },
+          },
+          "gemini-no-tool-call": {
+            name: "No Tool Call",
+            modalities: { input: ["text"], output: ["text"] },
+          },
+        },
+      },
+    };
+    const mapped = mapModelsDevGoogleCatalog(catalog);
+    expect(mapped).toEqual({
+      models: [
+        {
+          name: "models/gemini-4-hydrogen",
+          version: "ais-google-ai-plan",
+          displayName: "gemini-4-hydrogen",
+          supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+        },
+        {
+          name: "models/gemini-5-future",
+          version: "ais-google-ai-plan",
+          displayName: "Gemini 5 Future",
+          inputTokenLimit: 1_048_576,
+          outputTokenLimit: 65_536,
+          supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+        },
+      ],
+    });
+    expect(mapModelsDevGoogleCatalog({ google: { models: {} } })).toBeUndefined();
+    expect(mapModelsDevGoogleCatalog({})).toBeUndefined();
+    expect(mapModelsDevGoogleCatalog(null)).toBeUndefined();
   });
 
   test("translateToInteractionsRequest converts Code Assist envelope with text, thought, tool calls, tool results, media, and thinking level", () => {
@@ -418,13 +489,29 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
   });
 
-  test("pinned google-ai-plan member refuses loadCodeAssist and countTokens with 501, serves Interactions API, and enumerates models dynamically", async () => {
+  test("pinned google-ai-plan member refuses loadCodeAssist and countTokens with 501, serves Interactions API, and enumerates models dynamically from models.dev without auth", async () => {
     const requests: Array<{ url: string; method: string; headers: Headers; body: string }> = [];
-    const upstreamModels = {
-      models: [
-        { name: "models/gemini-4-hydrogen", version: "001", displayName: "Gemini 4 Hydrogen" },
-        { name: "models/gemini-5-future", version: "001", displayName: "Gemini 5 Future" },
-      ],
+    const upstreamCatalog = {
+      google: {
+        models: {
+          "gemini-4-hydrogen": {
+            name: "Gemini 4 Hydrogen",
+            tool_call: true,
+            modalities: { input: ["text"], output: ["text"] },
+            limit: { context: 1_048_576, output: 65_536 },
+          },
+          "gemini-5-future": {
+            name: "Gemini 5 Future",
+            tool_call: true,
+            modalities: { input: ["text"], output: ["text"] },
+          },
+          "gemini-embedding-001": {
+            name: "Gemini Embedding",
+            tool_call: false,
+            modalities: { input: ["text"], output: ["text"] },
+          },
+        },
+      },
     };
     const { hono, token } = await makeTestGateway(
       { "ultra-1": "google-ai-plan" },
@@ -432,8 +519,8 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
       (async (url: string | URL | Request, init?: RequestInit) => {
         const bodyText = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body ?? "");
         requests.push({ url: String(url), method: init?.method ?? "GET", headers: new Headers(init?.headers), body: bodyText });
-        if (String(url) === GEMINI_ULTRA_MODELS_URL) {
-          return new Response(JSON.stringify(upstreamModels), { status: 200, headers: { "content-type": "application/json" } });
+        if (String(url) === MODELS_DEV_CATALOG_URL) {
+          return new Response(JSON.stringify(upstreamCatalog), { status: 200, headers: { "content-type": "application/json" } });
         }
         return sseResponse([
           { event_type: "step.start", index: 0, step: { type: "model_output" } },
@@ -481,30 +568,43 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     expect(bodyText).toContain("Ultra reply");
     expect(bodyText).toContain('"promptTokenCount":12');
 
-    // GET /v1beta/models dynamically fetches https://generativelanguage.googleapis.com/v1beta/models instead of a static list.
+    // GET /v1beta/models dynamically fetches https://models.dev/api.json without any auth headers.
     const listRes = await hono.request("/gemini-app/v1beta/models", {
       method: "GET",
-      headers: { authorization: `Bearer ${token}` },
+      headers: { authorization: `Bearer ${token}`, "x-goog-api-key": token },
     });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { models: Array<{ name: string; version: string }> };
     expect(listJson.models.map((m) => m.name)).toEqual(["models/gemini-4-hydrogen", "models/gemini-5-future"]);
     expect(requests.length).toBe(2);
-    expect(requests[1]!.url).toBe(GEMINI_ULTRA_MODELS_URL);
+    expect(requests[1]!.url).toBe(MODELS_DEV_CATALOG_URL);
     expect(requests[1]!.method).toBe("GET");
-    expect(requests[1]!.headers.get("authorization")).toBe("Bearer tok-ultra-1-SYNTHETIC_FIXTURE");
+    expect(requests[1]!.headers.get("authorization")).toBeNull();
+    expect(requests[1]!.headers.get("x-goog-api-key")).toBeNull();
+    expect(requests[1]!.headers.get("accept")).toBe("application/json");
     expect(requests[1]!.headers.get("user-agent")).toBe(GEMINI_INTERACTIONS_USER_AGENT);
   });
 
-  test("google-ai-plan pool GET /v1beta/models queries only google-ai-plan members, never antigravity members", async () => {
-    const seen: Array<{ url: string; auth: string }> = [];
+  test("google-ai-plan pool GET /v1beta/models fetches models.dev once across multiple members, omits auth, and never queries antigravity members", async () => {
+    const seen: Array<{ url: string; auth: string | null; apiKey: string | null }> = [];
     const { hono, token } = await makeTestGateway(
-      { "ultra-1": "google-ai-plan", "ag-1": "antigravity" },
+      { "ultra-1": "google-ai-plan", "ultra-2": "google-ai-plan", "ag-1": "antigravity" },
       { kind: "pool", route: "google-ai-plan" },
       (async (url: string | URL | Request, init?: RequestInit) => {
-        seen.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") ?? "" });
+        const h = new Headers(init?.headers);
+        seen.push({ url: String(url), auth: h.get("authorization"), apiKey: h.get("x-goog-api-key") });
         return new Response(
-          JSON.stringify({ models: [{ name: "models/gemini-5-ultra", version: "001", displayName: "Gemini 5 Ultra" }] }),
+          JSON.stringify({
+            google: {
+              models: {
+                "gemini-5-ultra": {
+                  name: "Gemini 5 Ultra",
+                  tool_call: true,
+                  modalities: { input: ["text"], output: ["text"] },
+                },
+              },
+            },
+          }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }) as unknown as typeof fetch,
@@ -512,11 +612,19 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
 
     const res = await hono.request("/gemini-app/v1beta/models", {
       method: "GET",
-      headers: { authorization: `Bearer ${token}` },
+      headers: { authorization: `Bearer ${token}`, "x-goog-api-key": token },
     });
     expect(res.status).toBe(200);
     const json = (await res.json()) as { models: Array<{ name: string; version: string }> };
     expect(json.models.map((m) => m.name)).toEqual(["models/gemini-5-ultra"]);
-    expect(seen).toEqual([{ url: GEMINI_ULTRA_MODELS_URL, auth: "Bearer tok-ultra-1-SYNTHETIC_FIXTURE" }]);
+    expect(seen).toEqual([{ url: MODELS_DEV_CATALOG_URL, auth: null, apiKey: null }]);
+
+    // A second request within the fresh TTL hits the shared cache without fetching again.
+    const res2 = await hono.request("/gemini-app/v1beta/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(res2.status).toBe(200);
+    expect(seen.length).toBe(1);
   });
 });

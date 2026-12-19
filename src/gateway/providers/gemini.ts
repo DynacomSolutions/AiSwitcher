@@ -32,7 +32,8 @@ import { rewriteGeminiBody, type StreamFault } from "../gemini-stream.ts";
 import {
   GEMINI_INTERACTIONS_URL,
   GEMINI_INTERACTIONS_USER_AGENT,
-  GEMINI_ULTRA_MODELS_URL,
+  MODELS_DEV_CATALOG_URL,
+  mapModelsDevGoogleCatalog,
   translateInteractionsResponse,
   translateToInteractionsRequest,
 } from "../gemini-interactions.ts";
@@ -414,9 +415,13 @@ export const geminiAdapter: ProviderAdapter = {
     if (!res.body || !ctx?.onCredits) return res;
     return new Response(observeCredits(res.body, ctx.onCredits), { status: res.status, statusText: res.statusText, headers: res.headers });
   },
-  listRequest: (cred, url) => {
+  listRequest: (cred, url): { url: string; init: RequestInit; omitAuth?: boolean } | undefined => {
     if (cred.geminiRoute === "google-ai-plan") {
-      return { url: GEMINI_ULTRA_MODELS_URL, init: { method: "GET", headers: { "user-agent": GEMINI_INTERACTIONS_USER_AGENT } } };
+      return {
+        url: MODELS_DEV_CATALOG_URL,
+        omitAuth: true,
+        init: { method: "GET", headers: { accept: "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT } },
+      };
     }
     if (!url.includes(`:${GEMINI_LIST_METHOD}`) || !cred.projectId) return undefined;
     // Built here, never from the caller's URL: a client query string (a key, a page size) cannot reach the upstream. A gateway read
@@ -425,6 +430,6 @@ export const geminiAdapter: ProviderAdapter = {
   },
   mapList: (body, cred) =>
     cred?.geminiRoute === "google-ai-plan"
-      ? (typeof body === "object" && body !== null && Array.isArray((body as { models?: unknown }).models) ? body : undefined)
+      ? mapModelsDevGoogleCatalog(body)
       : mapAvailableModels(body),
 };
