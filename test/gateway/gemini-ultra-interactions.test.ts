@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   GEMINI_INTERACTIONS_URL,
   GEMINI_INTERACTIONS_USER_AGENT,
-  GEMINI_ULTRA_MODELS,
+  GEMINI_ULTRA_MODELS_URL,
   resolveUltraModel,
   translateInteractionsResponse,
   toJsonSchema,
@@ -25,17 +25,18 @@ function sseResponse(events: unknown[], status = 200): Response {
 }
 
 describe("Google AI Ultra Interactions API translator", () => {
-  test("resolveUltraModel resolves the 5 fixed models and level suffixes, rejecting others", () => {
-    for (const m of GEMINI_ULTRA_MODELS) {
+  test("resolveUltraModel accepts any non-empty model ID and splits thinking-level suffixes without a hardcoded list", () => {
+    for (const m of ["gemini-4-hydrogen", "gemini-4-neon", "gemini-5-preview", "gemini-2.5-pro"]) {
       expect(resolveUltraModel(m)).toEqual({ model: m });
       expect(resolveUltraModel(`models/${m}`)).toEqual({ model: m });
     }
     expect(resolveUltraModel("gemini-4-hydrogen-high")).toEqual({ model: "gemini-4-hydrogen", thinkingLevel: "high" });
     expect(resolveUltraModel("models/gemini-4-neon-medium")).toEqual({ model: "gemini-4-neon", thinkingLevel: "medium" });
-    expect(resolveUltraModel("gemini-4-carbon-low")).toEqual({ model: "gemini-4-carbon", thinkingLevel: "low" });
-    expect(resolveUltraModel("claude-sonnet-5-5")).toBeUndefined();
-    expect(resolveUltraModel("gpt-5")).toBeUndefined();
-    expect(resolveUltraModel("gemini-2.5-pro")).toBeUndefined();
+    expect(resolveUltraModel("gemini-5-future-low")).toEqual({ model: "gemini-5-future", thinkingLevel: "low" });
+    expect(resolveUltraModel("gemini-5-future-minimal")).toEqual({ model: "gemini-5-future", thinkingLevel: "minimal" });
+    expect(resolveUltraModel("")).toBeUndefined();
+    expect(resolveUltraModel("   ")).toBeUndefined();
+    expect(resolveUltraModel("models/")).toBeUndefined();
   });
 
   test("translateToInteractionsRequest converts Code Assist envelope with text, thought, tool calls, tool results, media, and thinking level", () => {
@@ -386,7 +387,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     expect(seen).toEqual([]);
   });
 
-  test("non-generation RPCs, countTokens, and non-Ultra models route only to antigravity members", async () => {
+  test("non-generation RPCs and countTokens route only to antigravity members on a route-less pool", async () => {
     const seenAuth: string[] = [];
     const { hono, token } = await makeTestGateway(
       { "ultra-1": "google-ai-plan", "ag-1": "antigravity" },
@@ -415,26 +416,25 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     });
     expect(r2.status).toBe(200);
     expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
-
-    // Third-party model -> only ag-1
-    seenAuth.length = 0;
-    const r3 = await hono.request("/gemini-app/v1internal:streamGenerateContent?alt=sse", {
-      method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ project: "old", model: "claude-sonnet-5-5", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } }),
-    });
-    expect(r3.status).toBe(200);
-    expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
   });
 
-  test("pinned google-ai-plan member refuses loadCodeAssist and countTokens with 501, and serves Ultra models via Interactions API", async () => {
-    const requests: Array<{ url: string; headers: Headers; body: string }> = [];
+  test("pinned google-ai-plan member refuses loadCodeAssist and countTokens with 501, serves Interactions API, and enumerates models dynamically", async () => {
+    const requests: Array<{ url: string; method: string; headers: Headers; body: string }> = [];
+    const upstreamModels = {
+      models: [
+        { name: "models/gemini-4-hydrogen", version: "001", displayName: "Gemini 4 Hydrogen" },
+        { name: "models/gemini-5-future", version: "001", displayName: "Gemini 5 Future" },
+      ],
+    };
     const { hono, token } = await makeTestGateway(
       { "ultra-1": "google-ai-plan" },
       { kind: "pin", identity: "ultra-1" },
       (async (url: string | URL | Request, init?: RequestInit) => {
         const bodyText = init?.body instanceof Uint8Array ? new TextDecoder().decode(init.body) : String(init?.body ?? "");
-        requests.push({ url: String(url), headers: new Headers(init?.headers), body: bodyText });
+        requests.push({ url: String(url), method: init?.method ?? "GET", headers: new Headers(init?.headers), body: bodyText });
+        if (String(url) === GEMINI_ULTRA_MODELS_URL) {
+          return new Response(JSON.stringify(upstreamModels), { status: 200, headers: { "content-type": "application/json" } });
+        }
         return sseResponse([
           { event_type: "step.start", index: 0, step: { type: "model_output" } },
           { event_type: "step.delta", index: 0, delta: { type: "text", text: "Ultra reply" } },
@@ -465,7 +465,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: JSON.stringify({
         project: "ignored",
-        model: "gemini-4-hydrogen-high",
+        model: "gemini-5-future-high",
         request: { contents: [{ role: "user", parts: [{ text: "Hello Ultra" }] }] },
       }),
     });
@@ -481,14 +481,42 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     expect(bodyText).toContain("Ultra reply");
     expect(bodyText).toContain('"promptTokenCount":12');
 
-    // GET /v1beta/models returns the 5 static Ultra models without hitting fetchAvailableModels.
+    // GET /v1beta/models dynamically fetches https://generativelanguage.googleapis.com/v1beta/models instead of a static list.
     const listRes = await hono.request("/gemini-app/v1beta/models", {
       method: "GET",
       headers: { authorization: `Bearer ${token}` },
     });
     expect(listRes.status).toBe(200);
-    const listJson = (await listRes.json()) as { models: Array<{ name: string }> };
-    expect(listJson.models.map((m) => m.name)).toEqual(GEMINI_ULTRA_MODELS.map((m) => `models/${m}`));
-    expect(requests.length).toBe(1);
+    const listJson = (await listRes.json()) as { models: Array<{ name: string; version: string }> };
+    expect(listJson.models.map((m) => m.name)).toEqual(["models/gemini-4-hydrogen", "models/gemini-5-future"]);
+    expect(requests.length).toBe(2);
+    expect(requests[1]!.url).toBe(GEMINI_ULTRA_MODELS_URL);
+    expect(requests[1]!.method).toBe("GET");
+    expect(requests[1]!.headers.get("authorization")).toBe("Bearer tok-ultra-1-SYNTHETIC_FIXTURE");
+    expect(requests[1]!.headers.get("user-agent")).toBe(GEMINI_INTERACTIONS_USER_AGENT);
+  });
+
+  test("google-ai-plan pool GET /v1beta/models queries only google-ai-plan members, never antigravity members", async () => {
+    const seen: Array<{ url: string; auth: string }> = [];
+    const { hono, token } = await makeTestGateway(
+      { "ultra-1": "google-ai-plan", "ag-1": "antigravity" },
+      { kind: "pool", route: "google-ai-plan" },
+      (async (url: string | URL | Request, init?: RequestInit) => {
+        seen.push({ url: String(url), auth: new Headers(init?.headers).get("authorization") ?? "" });
+        return new Response(
+          JSON.stringify({ models: [{ name: "models/gemini-5-ultra", version: "001", displayName: "Gemini 5 Ultra" }] }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }) as unknown as typeof fetch,
+    );
+
+    const res = await hono.request("/gemini-app/v1beta/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as { models: Array<{ name: string; version: string }> };
+    expect(json.models.map((m) => m.name)).toEqual(["models/gemini-5-ultra"]);
+    expect(seen).toEqual([{ url: GEMINI_ULTRA_MODELS_URL, auth: "Bearer tok-ultra-1-SYNTHETIC_FIXTURE" }]);
   });
 });

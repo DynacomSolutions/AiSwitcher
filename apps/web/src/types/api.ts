@@ -558,7 +558,7 @@ export interface GatewayAppDto {
   namespace: string;
   provider: string;
   style: string;
-  target: { kind: "pin"; identity: string } | { kind: "pool" };
+  target: { kind: "pin"; identity: string } | { kind: "pool"; route?: string };
   models?: string[];
   dailyTokens?: number;
   reservePercent?: number;
@@ -1589,7 +1589,7 @@ export interface VoiceProviderSpec {
 export interface VoiceAppSummary {
   name: string;
   provider: VoiceProviderId;
-  target: { kind: "pin"; identity: string } | { kind: "pool" };
+  target: { kind: "pin"; identity: string } | { kind: "pool"; route?: string };
   state: "active" | "revoked";
 }
 

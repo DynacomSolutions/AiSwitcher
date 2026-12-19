@@ -688,6 +688,17 @@ export class GatewayAppsEnsurer {
     const find = async (apps: StoredApp[]): Promise<StoredApp | undefined> => {
       for (const a of apps) {
         if (a.state !== "active" || a.provider !== provider) continue;
+        // A route-less pool app carrying another route's standard name (e.g. a legacy `agents-gemini-opencode`)
+        // belongs to that route and must not be matched as a different route's pool app.
+        if (
+          target.kind === "pool" &&
+          target.route !== undefined &&
+          a.target.kind === "pool" &&
+          a.target.route === undefined &&
+          GEMINI_POOL_ROUTES.some((r) => r !== target.route && a.name === poolAppName(provider, r))
+        ) {
+          continue;
+        }
         const stored = a.target.kind === "pin" ? { kind: "pin" as const, identity: await canon(a.target.identity!).catch(() => a.target.identity!) } : a.target;
         if (sameTarget(stored, target)) return a;
       }
@@ -699,8 +710,14 @@ export class GatewayAppsEnsurer {
       // stand in for `agents-<provider>`, whatever their name sorts like, and never set the owner or namespace of a new app.
       const apps = parseApps((await admin.call("GET", "/apps")).json).filter((a) => a.owner !== PRODUCT_APP_OWNER);
       const name = target.kind === "pool" ? poolAppName(provider, target.route) : pinAppName(provider, target.identity!.toLowerCase());
+      // A legacy route-less pool app with the exact standard name (e.g. `agents-gemini-opencode` created before `target.route`
+      // existed) is matched here so `routeMissing` upgrades it via `PUT /apps/${name}` instead of failing on a name collision.
+      const exactRouteLessPool =
+        target.kind === "pool" && target.route !== undefined
+          ? apps.find((a) => a.state === "active" && a.provider === provider && a.name === name && a.target.kind === "pool" && a.target.route === undefined)
+          : undefined;
       // The standard name first: an active app of that exact name serving the target is the one this pass checks.
-      const found = (await find(apps.filter((a) => a.name === name))) ?? (await find(apps));
+      const found = (await find(apps.filter((a) => a.name === name))) ?? exactRouteLessPool ?? (await find(apps));
       if (checkOnly && (!found || found.name !== name)) return;
       if (found) {
         if (!checkOnly) result.existing.push({ name: found.name, provider, target });

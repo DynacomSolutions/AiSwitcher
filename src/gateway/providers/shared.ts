@@ -85,16 +85,12 @@ export interface ProviderAdapter {
    */
   transformResponse?(res: Response, ctx?: { log: (line: string) => void; onCredits?: (credits: Array<{ creditType: string; amount: number }>) => void; /** Gemini: the call is a public one (`/v1beta/models/<m>:<method>`), so the answer is unwrapped and framed this way. */ frame?: "sse" | "array" | "json"; /** Gemini public SSE call: keepalive comment interval in ms when upstream is silent (default 15_000). */ keepaliveMs?: number; /** Gemini public call: the serving member's project, removed from error messages. */ project?: string; /** Gemini public call, frame `array` or `json`: receives what the usage tap reads (the unwrapped events, or a digest of the answer), instead of the bytes the client gets. */ tapWrite?: (chunk: Uint8Array) => void; /** Gemini: route used by the serving member ("antigravity" or "google-ai-plan"). */ geminiRoute?: "antigravity" | "google-ai-plan"; /** Gemini Interactions API: whether the client sent a Code Assist envelope (`v1internal:*`). */ isCodeAssist?: boolean; /** Gemini Interactions API: resolved base model ID for `modelVersion`. */ model?: string; /** Gemini Interactions API: issues a follow-up POST with `continuation_token`. */ retryContinuation?: (token: string) => Promise<Response> }): Promise<Response>;
   /**
-   * Static model list returned without any upstream call (Gemini `google-ai-plan`: fixed 5 Ultra models).
-   */
-  staticList?(cred: ProviderCredential): unknown | undefined;
-  /**
-   * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project). Undefined for
-   * every provider with a plain list.
+   * A model list that is not a plain GET of the list URL (Gemini: POST `fetchAvailableModels` with the project, or
+   * GET Generative Language `v1beta/models` for Google AI Ultra). Undefined for every provider with a plain list.
    */
   listRequest?(cred: ProviderCredential, url: string): { url: string; init: RequestInit } | undefined;
   /** Turns the body of a successful list answer into the client's own list shape. */
-  mapList?(body: unknown): unknown;
+  mapList?(body: unknown, cred?: ProviderCredential): unknown;
 }
 
 /** Headers that can carry the gateway token (or a caller-supplied upstream credential). */

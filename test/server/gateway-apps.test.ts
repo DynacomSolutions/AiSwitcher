@@ -127,6 +127,17 @@ describe("loadGatewayApps", () => {
     for (const a of view.apps) expect("pool" in a).toBe(false);
   });
 
+  test("preserves target.route on pool apps when present and omits it when absent", async () => {
+    const apps = [
+      { ...APPS[0], name: "agents-gemini-opencode", provider: "gemini", style: "gemini", target: { kind: "pool", route: "google-ai-plan" } },
+      { ...APPS[0], name: "agents-gemini", provider: "gemini", style: "gemini", target: { kind: "pool" } },
+    ];
+    const { doFetch } = fakeAdmin({ "GET /apps": () => Response.json({ apps }), "GET /usage?days=1": () => usage(1, {}), "GET /usage?days=7": () => usage(7, {}) });
+    const view = await loadGatewayApps({ admin: ADMIN, fetch: doFetch });
+    expect(view.apps.find((a) => a.name === "agents-gemini-opencode")!.target).toEqual({ kind: "pool", route: "google-ai-plan" });
+    expect(view.apps.find((a) => a.name === "agents-gemini")!.target).toEqual({ kind: "pool" });
+  });
+
   test("groups keys by consumer: derived when absent, stored when present, usage summed over known figures", async () => {
     const apps = [
       { ...APPS[0], name: "agents-claude", consumer: "agents", lastUsedAt: "2026-11-03T00:00:00.000Z" },

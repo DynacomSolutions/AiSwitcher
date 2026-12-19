@@ -807,7 +807,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   - A gemini pool app has an optional `target.route` (`GeminiPoolRoute` in `src/gateway/types.ts`). The gateway then picks only
     members of that route (`src/gateway/app.ts`). Only a gemini pool app takes a route. A pool app without a route takes every member.
   - The ensurer makes one pool app per route that has a live login: `agents-gemini` (Antigravity) and `agents-gemini-opencode`
-    (Ultra). It writes the route on an older `agents-gemini` without one (`src/server/gateway-ensure.ts`).
+    (Ultra). It writes the route on an older route-less `agents-gemini` or `agents-gemini-opencode` (`src/server/gateway-ensure.ts`).
+  - Ultra model listing (`GET /<app>/v1beta/models` on `google-ai-plan` members) enumerates models dynamically from
+    `GET https://generativelanguage.googleapis.com/v1beta/models` (`src/gateway/providers/gemini.ts`), and T3 OpenCode sync
+    enumerates models dynamically from `GET <app>/v1beta/models` (`src/t3/instances/gemini-opencode.ts`) with no hardcoded model list.
   - `GET /apps` lists `route` on gemini apps: the route of a pool app, or the route of a pin's login. A pin whose route the
     gateway cannot read is listed as `unknown`. The plan then makes nothing for it and keeps its entry as it is (`heldInstanceIds`).
   - A route pool keeps its members for every request. On the Ultra pool, a request that route cannot serve gets the member's 501.

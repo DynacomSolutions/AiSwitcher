@@ -164,6 +164,40 @@ describe("ensureGatewayApps", () => {
     expect(r.created.map((c) => c.name)).toEqual(["agents-gemini-opencode", "t3-gemini-ultra"]);
   });
 
+  test("existing route-less agents-gemini-opencode is upgraded to google-ai-plan while route-less agents-gemini becomes antigravity", async () => {
+    apps = [
+      existingApp({ name: "agents-gemini", provider: "gemini", target: { kind: "pool" }, tokens: [{ prefix: "gwag0001", createdAt: new Date(clock).toISOString() }] }),
+      existingApp({ name: "agents-gemini-opencode", provider: "gemini", target: { kind: "pool" }, tokens: [{ prefix: "gwul0001", createdAt: new Date(clock).toISOString() }] }),
+    ];
+    const routes = { alice: "antigravity", ultra: "google-ai-plan" } as const;
+    const r = await ensurer({ gemini: { pins: ["alice", "ultra"], pool: true, routes } }).run();
+    expect(r.failed).toEqual([]);
+    expect(r.created.map((c) => c.name)).toEqual(["t3-gemini-alice", "t3-gemini-ultra"]);
+    expect(apps.find((a) => a.name === "agents-gemini")!.target).toEqual({ kind: "pool", route: "antigravity" });
+    expect(apps.find((a) => a.name === "agents-gemini-opencode")!.target).toEqual({ kind: "pool", route: "google-ai-plan" });
+    expect(puts).toContain("agents-gemini");
+    expect(puts).toContain("agents-gemini-opencode");
+    expect(putHeaders[puts.indexOf("agents-gemini-opencode")]).toBe("");
+    // Existing tokens stay intact.
+    expect(apps.find((a) => a.name === "agents-gemini-opencode")!.tokens).toHaveLength(1);
+    // A second pass makes no further PUTs.
+    puts.length = 0;
+    const again = await ensurer({ gemini: { pins: ["alice", "ultra"], pool: true, routes } }).run();
+    expect(again.failed).toEqual([]);
+    expect(puts).toEqual([]);
+  });
+
+  test("route-less agents-gemini-opencode without agents-gemini is upgraded to google-ai-plan and never claimed by antigravity", async () => {
+    apps = [
+      existingApp({ name: "agents-gemini-opencode", provider: "gemini", target: { kind: "pool" }, tokens: [{ prefix: "gwul0002", createdAt: new Date(clock).toISOString() }] }),
+    ];
+    const routes = { alice: "antigravity", ultra: "google-ai-plan" } as const;
+    const r = await ensurer({ gemini: { pins: ["alice", "ultra"], pool: true, routes } }).run();
+    expect(r.failed).toEqual([]);
+    expect(apps.find((a) => a.name === "agents-gemini-opencode")!.target).toEqual({ kind: "pool", route: "google-ai-plan" });
+    expect(apps.find((a) => a.name === "agents-gemini")!.target).toEqual({ kind: "pool", route: "antigravity" });
+  });
+
   describe("pool app namespace", () => {
     const saved = { pool: process.env.AIS_GATEWAY_POOL_APPS_NAMESPACE, apps: process.env.AIS_GATEWAY_APPS_NAMESPACE };
     afterEach(() => {

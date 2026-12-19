@@ -23,7 +23,7 @@ import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { LOCALLLM_TOKEN_FILE, localllmOpencodeText } from "./localllm.ts";
 import { localLlmContextLimit, localLlmModels, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
 import { BASALT_TOKEN_FILE, basaltOpencodeText } from "./basalt.ts";
-import { GEMINI_OPENCODE_TOKEN_FILE, geminiOpencodeModels, geminiOpencodeText } from "./gemini-opencode.ts";
+import { fetchGeminiOpencodeModels, GEMINI_OPENCODE_TOKEN_FILE, geminiOpencodeModels, geminiOpencodeText } from "./gemini-opencode.ts";
 import { basaltContextLimit, basaltModels, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
@@ -747,14 +747,22 @@ async function applyOpencodeGemini(c: Ctx, p: PlannedInstance, url: string, toke
     };
   });
   const cfgPath = join(folder, "opencode.json");
-  const text = geminiOpencodeText(await fileText(cfgPath), url, geminiOpencodeModels(p.models));
+  const existingText = await fileText(cfgPath);
+  let models = geminiOpencodeModels(p.models);
+  let modelNote = "";
+  if (models.length === 0 && c.o.fetch) {
+    const enumerated = await fetchGeminiOpencodeModels(url, token, c.o.fetch);
+    if (enumerated && enumerated.length > 0) models = enumerated;
+    else modelNote = "; model list unavailable from gateway (kept existing)";
+  }
+  const text = geminiOpencodeText(existingText, url, models);
   if (!c.check) {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await chmod(folder, 0o700);
   }
   if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
   if (await putFile(join(folder, GEMINI_OPENCODE_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
-  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", detail: "gemini form: OpenCode (Google AI Ultra login)" };
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", detail: `gemini form: OpenCode (Google AI Ultra login)${modelNote}` };
 }
 
 /**
