@@ -3,6 +3,7 @@ import { readHistoricalBedrockIdentities } from "../../src/gateway/historical-be
 import { bedrockRegistryFingerprint } from "../../src/gateway/historical-ingest-pg.ts";
 import { splitBedrockHistoryByProject, type HistoricalUsageEvent } from "../../src/gateway/historical-ingest.ts";
 import type { HomeFileRow, HomeStoreClient } from "../../src/gateway/home-store.ts";
+import { CODEX_CONFIG } from "../../src/identities/tool-configs.ts";
 import type { Identity } from "../../src/identities/types.ts";
 
 const BEDROCK_PATH = ".ais/bedrock/identities.json";
@@ -139,5 +140,24 @@ describe("historical Bedrock registry evidence", () => {
     const { store, reads } = fixtureStore([], [legacy], [registry(".codex/identities.json", "registry", [legacy])]);
     await expect(readHistoricalBedrockIdentities(store)).rejects.toThrow("ambiguous Codex identity registry");
     expect(reads).toEqual([]);
+  });
+
+  test("matches .codex/identities.json even when CODEX_CONFIG.identitiesJsonPath points to a temporary path", async () => {
+    const previousPath = CODEX_CONFIG.identitiesJsonPath;
+    CODEX_CONFIG.identitiesJsonPath = "/fixture-temp-dir/identities.json";
+    try {
+      const fresh = await import(
+        `../../src/gateway/historical-bedrock-identities.ts?temp-codex=${Date.now()}`
+      ) as typeof import("../../src/gateway/historical-bedrock-identities.ts");
+      const { store, reads } = fixtureStore([], [legacy]);
+      const result = await fresh.readHistoricalBedrockIdentities(store);
+      expect(reads).toEqual([[BEDROCK_PATH, CODEX_PATH]]);
+      expect(result).toEqual({
+        identities: [{ name: legacy.name, aliases: legacy.aliases }],
+        registries: ["Bedrock", "Codex"],
+      });
+    } finally {
+      CODEX_CONFIG.identitiesJsonPath = previousPath;
+    }
   });
 });
