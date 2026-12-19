@@ -306,9 +306,9 @@ describe("panel mapping", () => {
     expect(model.rows[4]).toMatchObject({ pool: null, identity: null, activeIdentity: null, identitySource: "gateway-ledger", route: "unknown" });
     expect(model.tables).toHaveLength(1);
     expect(model.tables![0]!.title).toBe("Agents");
-    expect(model.tables![0]!.columns.map((c) => c.key)).toEqual(["app", "provider", "pool", "identity", "tool", "identitySource", "accounts", "age", "lastSeen"]);
+    expect(model.tables![0]!.columns.map((c) => c.key)).toEqual(["app", "provider", "pool", "identity", "tool", "state", "inFlight", "identitySource", "accounts", "age", "lastSeen"]);
     expect(model.tables![0]!.rows).toHaveLength(5);
-    expect(model.tables![0]!.rows[0]).toEqual({ app: "agents-claude", provider: "claude", pool: "agents-claude", identity: "alice", tool: "claude", identitySource: "gateway-session", accounts: "alice 5 turns", age: "1h 2m", lastSeen: "2m" });
+    expect(model.tables![0]!.rows[0]).toEqual({ app: "agents-claude", provider: "claude", pool: "agents-claude", identity: "alice", tool: "claude", state: "waiting", inFlight: 0, identitySource: "gateway-session", accounts: "alice 5 turns", age: "1h 2m", lastSeen: "2m" });
     // No process of the console pod is listed: the panel holds the gateway sessions only.
     expect(model.tables).toHaveLength(1);
     const text = JSON.stringify(model);

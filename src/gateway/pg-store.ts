@@ -4,7 +4,7 @@ import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
-import type { GatewayApp, GatewayProvider, IdentityUsageRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { GatewayApp, GatewayProvider, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
 import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
@@ -88,6 +88,7 @@ import usageReportDetail0082 from "./migrations/0082_usage_report_detail.sql" wi
 import usageAttemptMetadata0083 from "./migrations/0083_usage_attempt_metadata.sql" with { type: "text" };
 import usageCacheWrite1h0084 from "./migrations/0084_usage_cache_write_1h.sql" with { type: "text" };
 import historicalReconcileV150085 from "./migrations/0085_historical_reconcile_v15.sql" with { type: "text" };
+import inflightRequests0086 from "./migrations/0086_inflight_requests.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -193,6 +194,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0083_usage_attempt_metadata", sql: usageAttemptMetadata0083 },
   { version: "0084_usage_cache_write_1h", sql: usageCacheWrite1h0084 },
   { version: "0085_historical_reconcile_v15", sql: historicalReconcileV150085 },
+  { version: "0086_inflight_requests", sql: inflightRequests0086 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -1455,5 +1457,54 @@ export class PgGatewayStore implements GatewayStore {
   async countDevicePairings(): Promise<number> {
     const rows = await this.sql`SELECT count(*)::int AS n FROM device_pairings`;
     return Number(rows[0]?.n ?? 0);
+  }
+
+  async recordInflightStart(row: InflightRequestRow): Promise<void> {
+    await this.sql`
+      INSERT INTO gateway_inflight_requests (request_id, replica_id, app, provider, identity, session_key, model, started_at, heartbeat_at)
+      VALUES (${row.requestId}, ${row.replicaId}, ${row.app}, ${row.provider}, ${row.identity},
+              ${row.sessionKey ?? null}, ${row.model ?? null}, ${row.startedAt}::timestamptz, ${row.heartbeatAt}::timestamptz)
+      ON CONFLICT (request_id) DO UPDATE SET
+        replica_id = EXCLUDED.replica_id,
+        app = EXCLUDED.app,
+        provider = EXCLUDED.provider,
+        identity = EXCLUDED.identity,
+        session_key = EXCLUDED.session_key,
+        model = EXCLUDED.model,
+        heartbeat_at = EXCLUDED.heartbeat_at`;
+  }
+
+  async touchInflight(requestIds: readonly string[], now: Date): Promise<void> {
+    if (requestIds.length === 0) return;
+    const ids = [...requestIds];
+    await this.sql`
+      UPDATE gateway_inflight_requests
+      SET heartbeat_at = ${now.toISOString()}::timestamptz
+      WHERE request_id = ANY(${ids}::text[])`;
+  }
+
+  async recordInflightEnd(requestId: string): Promise<void> {
+    await this.sql`DELETE FROM gateway_inflight_requests WHERE request_id = ${requestId}`;
+  }
+
+  async listInflight(staleBefore: Date): Promise<InflightRequestRow[]> {
+    const cutoff = staleBefore.toISOString();
+    await this.sql`DELETE FROM gateway_inflight_requests WHERE heartbeat_at < ${cutoff}::timestamptz`;
+    const rows = await this.sql`
+      SELECT request_id, replica_id, app, provider, identity, session_key, model, started_at, heartbeat_at
+      FROM gateway_inflight_requests
+      WHERE heartbeat_at >= ${cutoff}::timestamptz
+      ORDER BY started_at DESC, request_id ASC`;
+    return rows.map((r: Row) => ({
+      requestId: String(r.request_id),
+      replicaId: String(r.replica_id),
+      app: String(r.app),
+      provider: String(r.provider),
+      identity: String(r.identity),
+      sessionKey: r.session_key === null || r.session_key === undefined ? null : String(r.session_key),
+      model: r.model === null || r.model === undefined ? null : String(r.model),
+      startedAt: iso(r.started_at),
+      heartbeatAt: iso(r.heartbeat_at),
+    }));
   }
 }

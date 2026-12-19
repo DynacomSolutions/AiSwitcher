@@ -1,6 +1,6 @@
 import { basename } from "node:path";
 import type { HomeFileMeta } from "../gateway/home-store.ts";
-import { loadGatewayAppRoutes, loadGatewayIdentityUsage, loadGatewayRecentUsage, loadGatewaySessions, loadGatewayUsage } from "../gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayIdentityUsage, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, loadGatewayUsage } from "../gateway/usage-view.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { GEMINI_BLOCKED_FILE, GEMINI_REVOKED_FILE } from "../identities/gemini-grant.ts";
 import { GEMINI_POOL_NAME, geminiPoolIdentity } from "../identities/pool/gemini-pool.ts";
@@ -205,6 +205,7 @@ const collections: Record<string, string> = {
   "/usage/models": "models",
   "/usage/models/daily": "days",
   "/usage/sessions": "sessions",
+  "/usage/inflight": "inflight",
 };
 
 export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps, zone: () => string, env: NodeJS.ProcessEnv) {
@@ -241,6 +242,7 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
     apps: () => loadGatewayAppRoutes(options()),
     sessions: (since, until) => loadGatewaySessions(since, [], { ...options(), until }),
     requests: (since, until) => loadGatewayRecentUsage(since, { ...options(), until, byRouteKind: true }),
+    inflight: () => loadGatewayInflight(options()),
     strict: true,
   });
 

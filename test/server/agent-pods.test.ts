@@ -137,9 +137,9 @@ describe("mergeAgentPods: every running pod is an agent", () => {
     expect(merged.sessions).toHaveLength(3);
     // The pods are read oldest first, so the newest pod of a key is the idle one.
     expect(merged.idle).toEqual([
-      { app: "agents-claude", provider: "claude", identity: "swap", route: "pool", pool: "agent-pool", startedAt: ago(100) },
-      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agent-pool", startedAt: ago(50) },
-      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agent-pool", startedAt: ago(40) },
+      { app: "agents-claude", provider: "claude", identity: "swap", route: "pool", pool: "agent-pool", startedAt: ago(100), state: "idle", inFlight: 0 },
+      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agent-pool", startedAt: ago(50), state: "idle", inFlight: 0 },
+      { app: "agents-gemini", provider: "gemini", identity: "pool", route: "pool", pool: "agent-pool", startedAt: ago(40), state: "idle", inFlight: 0 },
     ]);
     expect(merged.rule).toBe(AGENT_ACTIVE_RULE + AGENT_POD_RULE_SUFFIX);
     // The groups add up to the total. An idle pod adds no identity and no last-seen time to its group.
@@ -171,7 +171,7 @@ describe("mergeAgentPods: every running pod is an agent", () => {
     // A second zcode pod on the same app is idle, and it takes the provider of the app (zai), so its group is the ledger group.
     const more = mergeAgentPods(l, podsOf(["zcode", "t3-zai-synthetic", "zed", ago(9)], ["zcode", "t3-zai-synthetic", "zed", ago(7)]), APPS);
     expect(more.total).toBe(3);
-    expect(more.idle).toEqual([{ app: "t3-zai-synthetic", provider: "zai", identity: "zed", route: "pin", pool: null, startedAt: ago(7) }]);
+    expect(more.idle).toEqual([{ app: "t3-zai-synthetic", provider: "zai", identity: "zed", route: "pin", pool: null, startedAt: ago(7), state: "idle", inFlight: 0 }]);
     expect(more.groups.filter((g) => g.app === "t3-zai-synthetic")).toHaveLength(1);
     expect(more.groups.find((g) => g.app === "t3-zai-synthetic")).toMatchObject({ provider: "zai", sessions: 2 });
     // An app that the list does not hold: the pod label gives the provider.
@@ -182,7 +182,7 @@ describe("mergeAgentPods: every running pod is an agent", () => {
 
   test("an idle pod of a pinned app is direct; with no readable app list it is never shown as direct; a pod with no annotations is idle with no route", () => {
     const pinned = mergeAgentPods(ledger, podsOf(["claude", "t3-claude-solo", "solo", ago(9)], ["claude", "t3-claude-solo", "solo", ago(8)]), APPS);
-    expect(pinned.idle).toEqual([{ app: "t3-claude-solo", provider: "claude", identity: "solo", route: "pin", pool: null, startedAt: ago(8) }]);
+    expect(pinned.idle).toEqual([{ app: "t3-claude-solo", provider: "claude", identity: "solo", route: "pin", pool: null, startedAt: ago(8), state: "idle", inFlight: 0 }]);
     const unknown = mergeAgentPods(ledger, podsOf(["gemini", "agents-gemini", "pool", ago(9)]), { configured: true, routes: new Map(), error: "admin unreachable" });
     expect(unknown.idle[0]).toMatchObject({ route: "unknown", pool: null });
     const bare = mergeAgentPods(ledger, podsOf(["", "", "", ago(9)]), APPS);

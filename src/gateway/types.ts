@@ -267,6 +267,19 @@ export interface UsageRow {
   attemptKey?: string;
 }
 
+/** One live in-flight model request tracked across gateway replicas (`gateway_inflight_requests` / `GET /usage/inflight`). */
+export interface InflightRequestRow {
+  requestId: string;
+  replicaId: string;
+  app: string;
+  provider: string;
+  identity: string;
+  sessionKey: string | null;
+  model: string | null;
+  startedAt: string;
+  heartbeatAt: string;
+}
+
 /** One imported history figure. A null `day` is an all-time figure; a null `model` covers every model of the day. */
 export interface UsageHistoryRow {
   /** Where the figures came from, for example "host-snapshot-models". Part of the key, so two sources never overwrite each other. Never add the figures of two sources together. */

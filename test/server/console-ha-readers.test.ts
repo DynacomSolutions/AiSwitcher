@@ -99,6 +99,7 @@ function fixture() {
     "/usage/projects/daily": { ...revision, rows: [{ ...row, day, project: "example/sample", client: "claude" }] },
     "/usage/projects/sessions": { slices: [], nextOffset: null },
     "/usage/sessions": { sessions: [] },
+    "/usage/inflight": { inflight: [] },
   };
   const calls: Array<{ url: URL; method: string }> = [];
   const fileReads: string[][] = [];

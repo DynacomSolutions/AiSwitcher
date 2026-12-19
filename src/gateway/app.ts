@@ -131,6 +131,10 @@ export interface GatewayDeps {
   otel?: OtelExporter;
   /** Optional configuration for local GPU preemption waiting (basalt / localllm). */
   localGpuWait?: LocalGpuWaitConfig;
+  /** Replica identifier stored in `gateway_inflight_requests` (defaults to `process.env.HOSTNAME ?? crypto.randomUUID()`). */
+  replicaId?: string;
+  /** Heartbeat interval for live in-flight requests in ms (default 30_000). */
+  inflightHeartbeatMs?: number;
 }
 
 /** Side-count database calls in flight at once for the whole gateway process (all apps share one gate); the rest queue for a slot. */
@@ -625,8 +629,9 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
     ...deps.localGpuWait,
     now: deps.localGpuWait?.now ?? (() => deps.now().getTime()),
   });
+  const replicaId = deps.replicaId ?? process.env.HOSTNAME ?? crypto.randomUUID();
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, sharedHoldDeadlines, holds, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic, localGpuWait)
+    proxy(req, deps, log, budget, sharedHoldDeadlines, holds, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic, localGpuWait, replicaId)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -646,7 +651,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, sharedHoldDeadlines: Map<string, number>, holds: Map<string, Hold>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, localGpuWait: LocalGpuWaitState): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, sharedHoldDeadlines: Map<string, number>, holds: Map<string, Hold>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, localGpuWait: LocalGpuWaitState, replicaId: string): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -771,6 +776,57 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // The project `org/repo` of the working folder, sent by the wrappers. Shape-checked: anything else is dropped. Never logged.
   let project = validProjectLabel(req.headers.get(PROJECT_HEADER));
   let recorded = false;
+  const inflightRequestId = randomUUID();
+  let inflightTracked = false;
+  let inflightEnded = false;
+  let inflightTimer: ReturnType<typeof setInterval> | undefined;
+  let inflightStreamOwned = false;
+  const inflightHeartbeatMs = deps.inflightHeartbeatMs ?? 30_000;
+  const startInflight = (activeIdentity: string): void => {
+    if (inflightTracked || inflightEnded || metaCall || routeKind !== "model") return;
+    inflightTracked = true;
+    const nowIso = deps.now().toISOString();
+    void deps.store.recordInflightStart({
+      requestId: inflightRequestId,
+      replicaId,
+      app: app.name,
+      provider: app.provider,
+      identity: activeIdentity,
+      sessionKey: sessionKey ?? null,
+      model: model ?? null,
+      startedAt: nowIso,
+      heartbeatAt: nowIso,
+    }).catch((err: unknown) => {
+      try {
+        log(JSON.stringify({ event: "inflight_write_error", op: "start", app: app.name, provider: app.provider, error: err instanceof Error ? err.message : String(err) }));
+      } catch {
+        // Observation must never affect the response.
+      }
+    });
+    if (inflightHeartbeatMs > 0) {
+      inflightTimer = setInterval(() => {
+        if (inflightEnded) return;
+        void deps.store.touchInflight([inflightRequestId], deps.now()).catch(() => undefined);
+      }, inflightHeartbeatMs);
+      inflightTimer.unref?.();
+    }
+  };
+  const endInflight = (): void => {
+    if (inflightEnded) return;
+    inflightEnded = true;
+    if (inflightTimer !== undefined) {
+      clearInterval(inflightTimer);
+      inflightTimer = undefined;
+    }
+    if (!inflightTracked) return;
+    void deps.store.recordInflightEnd(inflightRequestId).catch((err: unknown) => {
+      try {
+        log(JSON.stringify({ event: "inflight_write_error", op: "end", app: app.name, provider: app.provider, error: err instanceof Error ? err.message : String(err) }));
+      } catch {
+        // Observation must never affect the response.
+      }
+    });
+  };
   interface UpstreamAttemptMeta {
     attempt: number;
     attemptKey: string;
@@ -830,6 +886,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return isClaudeModelLabel(name) ? target : name;
   };
   const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
+    endInflight();
     if (recorded) return;
     recorded = true;
     const finalAttempt = activeAttempt;
@@ -995,6 +1052,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     record(identity, "error", 500, undefined, false, undefined, model);
     return providerError(style, 500, "internal error while handling the request", "internal_error");
   } finally {
+    if (!inflightStreamOwned) endInflight();
     // Any end without a settled probe (a refusal, a 5xx answer, a timeout, a client that left) starts the wait.
     holdFullPoolProbe();
     releaseAutoReset?.();
@@ -2575,6 +2633,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
 
   identity = await canon(pick.identity);
+  startInflight(identity);
   /** The pool member (as named in the pool) whose answer the client gets. */
   let servedBy = pick.identity;
   const handleLocalGpuPreempted = async (provider: LocalGpuProvider, preemptedAttempt?: UpstreamAttemptMeta): Promise<Response> => {
@@ -2598,6 +2657,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       req.signal.removeEventListener("abort", onAbort);
       const usageStyle = adapter.usageStyle(style, rest);
       const tap = new UsageTap(usageStyle, "text/event-stream");
+      inflightStreamOwned = true;
       return startLocalGpuWaitHold({
         provider,
         model,
@@ -3419,6 +3479,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   });
   // A client that vanishes before pulling again: the request signal ends the upstream read.
   req.signal.addEventListener("abort", () => finish("client_aborted"), { once: true });
+  inflightStreamOwned = true;
   return new Response(out, { status: httpStatus, statusText: up.statusText, headers });
   }
 }
