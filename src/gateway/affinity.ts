@@ -29,6 +29,9 @@ export const AFFINITY_MAX_ENTRIES = 50_000;
 export const AFFINITY_KV_PREFIX = "affinity:v1:";
 
 const TRUE_VALUES = new Set(["1", "true", "on", "yes"]);
+const FALSE_VALUES = new Set(["0", "false", "off", "no"]);
+/** Providers whose pool session affinity is enabled by default when their env flag is unset. */
+const DEFAULT_ON_PROVIDERS: ReadonlySet<GatewayProvider> = new Set(["codex"]);
 
 export interface AffinityConfig {
   /** The providers whose pool apps use affinity. Empty: nothing changes. */
@@ -52,12 +55,21 @@ function positive(raw: string | undefined, fallback: number): number {
 }
 
 /**
- * Reads the flags. Every flag is off unless its variable is `1`, `true`, `on` or `yes`.
+ * Reads the flags. `codex` is on by default when unset (explicit `0`, `false`, `off` or `no` disables it);
+ * every other provider flag is off unless its variable is `1`, `true`, `on` or `yes`.
  * `AIS_GATEWAY_AFFINITY_TTL_MINUTES` (default 360), `AIS_GATEWAY_AFFINITY_LOOKUP_MS` (default 20), `AIS_GATEWAY_AFFINITY_SALT` (optional).
  */
 export function affinityConfigFromEnv(env: Record<string, string | undefined> = process.env): AffinityConfig {
   const providers = new Set<GatewayProvider>();
-  for (const p of GATEWAY_PROVIDERS) if (TRUE_VALUES.has((env[affinityFlagName(p)] ?? "").trim().toLowerCase())) providers.add(p);
+  for (const p of GATEWAY_PROVIDERS) {
+    const raw = env[affinityFlagName(p)];
+    const norm = (raw ?? "").trim().toLowerCase();
+    if (DEFAULT_ON_PROVIDERS.has(p)) {
+      if (raw === undefined || norm === "" ? true : !FALSE_VALUES.has(norm) && TRUE_VALUES.has(norm)) providers.add(p);
+    } else if (TRUE_VALUES.has(norm)) {
+      providers.add(p);
+    }
+  }
   const salt = env.AIS_GATEWAY_AFFINITY_SALT?.trim();
   return {
     providers,

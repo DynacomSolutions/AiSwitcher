@@ -74,17 +74,29 @@ function config(providers: GatewayProvider[], over: Partial<AffinityConfig> = {}
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 describe("affinity flags", () => {
-  test("every provider flag is off by default", () => {
+  test("codex is on by default when unset; every other provider flag is off by default", () => {
     const cfg = affinityConfigFromEnv({});
-    expect(cfg.providers.size).toBe(0);
-    for (const p of GATEWAY_PROVIDERS) expect(new PoolAffinity(cfg).enabled(p)).toBe(false);
+    expect([...cfg.providers]).toEqual(["codex"]);
+    const affinity = new PoolAffinity(cfg);
+    for (const p of GATEWAY_PROVIDERS) expect(affinity.enabled(p)).toBe(p === "codex");
     expect(cfg.ttlMs).toBe(6 * 3_600_000);
     expect(cfg.lookupBudgetMs).toBe(20);
   });
 
-  test("each provider has its own flag that turns on that provider only", () => {
+  test("codex default-on affinity can be disabled explicitly with 0, false, off or no", () => {
+    for (const v of ["0", "false", "FALSE", "off", " no "]) {
+      const cfg = affinityConfigFromEnv({ AIS_GATEWAY_AFFINITY_CODEX: v });
+      expect(cfg.providers.has("codex")).toBe(false);
+    }
+    for (const v of ["1", "true", "on", "yes", ""]) {
+      const cfg = affinityConfigFromEnv({ AIS_GATEWAY_AFFINITY_CODEX: v });
+      expect(cfg.providers.has("codex")).toBe(true);
+    }
+  });
+
+  test("each provider has its own flag that turns on that provider", () => {
     for (const p of GATEWAY_PROVIDERS) {
-      const cfg = affinityConfigFromEnv({ [affinityFlagName(p)]: "1" });
+      const cfg = affinityConfigFromEnv({ AIS_GATEWAY_AFFINITY_CODEX: "0", [affinityFlagName(p)]: "1" });
       expect([...cfg.providers]).toEqual([p]);
     }
     expect(affinityFlagName("gemini")).toBe("AIS_GATEWAY_AFFINITY_GEMINI");

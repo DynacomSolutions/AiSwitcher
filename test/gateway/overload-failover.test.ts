@@ -157,7 +157,7 @@ describe("pool failover on overload and server errors before content", () => {
     expect(who).toEqual(["a"]);
   });
 
-  test("an overload does not mark the member exhausted: the next request tries it first again", async () => {
+  test("an overload does not mark the member exhausted: it stays eligible on subsequent requests", async () => {
     let calls = 0;
     handler = (m) => (m === "a" && calls++ === 0 ? overloaded(529, "req_a") : okStream());
     const gw = createGatewayApp(deps);
@@ -165,7 +165,8 @@ describe("pool failover on overload and server errors before content", () => {
     expect(who).toEqual(["a"]);
     who.length = 0;
     expect((await post(gw)).status).toBe(200);
-    expect(who).toEqual(["a"]);
+    expect((await post(gw)).status).toBe(200);
+    expect(who).toEqual(["b", "a"]);
   });
 
   test("a normal stream is not delayed or changed: its first event arrives while the rest is still pending", async () => {

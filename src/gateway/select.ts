@@ -147,10 +147,46 @@ export function creditsCoverFullWindow(app: GatewayApp, usage: PoolUsage | undef
   return false;
 }
 
+/** Per-app round-robin cursor storing the last picked member name for gateway pool selection. */
+export type PoolRoundRobinState = Map<string, string>;
+
+function pickRoundRobin(
+  configured: string[],
+  rows: Array<{ name: string; usage?: PoolUsage }>,
+  reserve: number,
+  state: PoolRoundRobinState,
+  key: string,
+): string | undefined {
+  const below = Math.min(reserve, 99.999);
+  const eligible = rows.filter((r) => r.usage?.status === "live" && r.usage.maxUtilization !== undefined && r.usage.maxUtilization < below);
+  if (eligible.length === 0) return undefined;
+  const last = state.get(key);
+  let chosen: string | undefined;
+  if (last !== undefined) {
+    const lastIdx = configured.indexOf(last);
+    if (lastIdx >= 0) {
+      const eligibleNames = new Set(eligible.map((r) => r.name));
+      for (let step = 1; step <= configured.length; step++) {
+        const candidate = configured[(lastIdx + step) % configured.length]!;
+        if (eligibleNames.has(candidate)) {
+          chosen = candidate;
+          break;
+        }
+      }
+    }
+  }
+  chosen ??= chooseBest(eligible, { belowPercent: below, requireKnown: true });
+  if (chosen) state.set(key, chosen);
+  return chosen;
+}
+
 /**
  * Pinned: the identity, unless its worst window is at or over the reserve.
- * Pool: the member with the lowest utilisation below the reserve; members with
- * no usage figure are allowed after those with one. A per-model window counts only for a request for that model.
+ * Pool: with a valid `prefer` (session affinity), keeps that member while it passes every eligibility check.
+ * Otherwise, when `roundRobin` is provided, round-robins across eligible members with known utilisation below
+ * the reserve (starting from the least-used member); if none have known headroom below the reserve, falls back
+ * to `chooseGatewayPoolMember` (credit-covered full members, `allowFull`, unknown usage).
+ * A per-model window counts only for a request for that model.
  * A member whose login is known-dead is never a candidate, on either path, so a streamed body (no failover) never lands on it.
  */
 export async function pickIdentity(
@@ -160,6 +196,7 @@ export async function pickIdentity(
   model?: string,
   allowFull = false,
   prefer?: string,
+  roundRobin?: PoolRoundRobinState,
 ): Promise<{ identity: string } | { reject: "reserve" | "no-headroom" | "no-identities" | "login-dead" }> {
   const reserve = app.reservePercent ?? DEFAULT_RESERVE_PERCENT;
   const nowMs = deps.now ? deps.now().getTime() : Date.now();
@@ -190,7 +227,7 @@ export async function pickIdentity(
   // configured, not logged out and not excluded; its figure is below the reserve, or credits cover a full window, or it has no fresh figure and no other member has room).
   // Headroom elsewhere is never a reason to leave it. A FULL member (100% or more) is the one exception: the normal pick spends credits
   // or `allowFull` only when no member has plan room, so a full preferred member stays only when no other member is below the reserve.
-  // Anything else falls through to the least-used choice below.
+  // Anything else falls through to round-robin (or least-used when `roundRobin` is not provided).
   if (prefer !== undefined) {
     const own = rows.find((r) => r.name === prefer);
     if (own) {
@@ -201,6 +238,7 @@ export async function pickIdentity(
       if (!roomElsewhere && chooseGatewayPoolMember([own], options) === prefer) return { identity: prefer };
     }
   }
-  const identity = chooseGatewayPoolMember(rows, options);
+  const rrKey = `${app.provider}:${app.name}`;
+  const identity = (roundRobin ? pickRoundRobin(configured, rows, reserve, roundRobin, rrKey) : undefined) ?? chooseGatewayPoolMember(rows, options);
   return identity ? { identity } : { reject: "no-headroom" };
 }
