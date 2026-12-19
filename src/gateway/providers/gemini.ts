@@ -6,6 +6,7 @@ import {
   MAX_JSON_ANSWER_BYTES,
   MAX_SSE_EVENT_BYTES,
   googleError,
+  parseInteractionsPath,
   parsePublicCall,
   publicModelFromPath,
   sseToJsonArray,
@@ -33,7 +34,9 @@ import {
   GEMINI_INTERACTIONS_URL,
   GEMINI_INTERACTIONS_USER_AGENT,
   MODELS_DEV_CATALOG_URL,
+  checkNativeInteractionsBody,
   mapModelsDevGoogleCatalog,
+  passInteractionsResponse,
   translateInteractionsResponse,
   translateToInteractionsRequest,
 } from "../gemini-interactions.ts";
@@ -295,6 +298,14 @@ export const geminiAdapter: ProviderAdapter = {
    */
   prepare: ({ cred, method, rest, search, body, publicModel, headers }) => {
     const isUltra = cred.geminiRoute === "google-ai-plan";
+    if (parseInteractionsPath(rest)) {
+      // The native Interactions API call of OpenCode (Gemini 4 models): the body is Google's own, so it goes on unchanged.
+      if (method.toUpperCase() !== "POST") return undefined;
+      if (!isUltra) return { refuse: { status: 501, message: "the Interactions API is served by Google AI Ultra logins only", slug: "unsupported_interactions_route" } };
+      const refused = checkNativeInteractionsBody(body);
+      if (refused) return refused;
+      return { url: GEMINI_INTERACTIONS_URL, body: body as Uint8Array, ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT } };
+    }
     const pub = parsePublicCall(rest);
     if (pub) {
       if (method.toUpperCase() !== "POST") return undefined;
@@ -364,6 +375,7 @@ export const geminiAdapter: ProviderAdapter = {
    * body is found while it passes: the stream fails, no complete body reaches Google, and `fault()` gives the answer for the client.
    */
   prepareStream: ({ cred, method, rest, search, body, publicModel, headers, known, onModel }) => {
+    if (parseInteractionsPath(rest)) return { refuse: { status: 413, message: "request too large for this provider", slug: "body_too_large" } };
     if (cred.geminiRoute === "google-ai-plan") {
       return { refuse: { status: 501, message: "Google AI Ultra accounts do not support streamed request bodies over the replay cap", slug: "unsupported_ultra_operation" } };
     }
@@ -392,6 +404,9 @@ export const geminiAdapter: ProviderAdapter = {
     return { url: codeAssistUrl(call, search), body: rewriteGeminiBody(body, { mode: "code-assist", project: cred.projectId, insert: call.model, ...(onModel ? { onModel } : {}), fail }), fault, setHeaders: { "content-type": "application/json" } };
   },
   transformResponse: async (res, ctx) => {
+    if (ctx?.geminiRoute === "google-ai-plan" && ctx.nativeInteractions) {
+      return passInteractionsResponse(res, { ...(ctx.model ? { model: ctx.model } : {}), ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}) });
+    }
     if (ctx?.geminiRoute === "google-ai-plan") {
       return translateInteractionsResponse(res, {
         isCodeAssist: ctx.isCodeAssist ?? !ctx.frame,

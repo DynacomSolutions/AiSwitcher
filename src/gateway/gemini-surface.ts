@@ -1,4 +1,4 @@
-import { googleError, parseGeminiListPath, parsePublicCall } from "./gemini-wire.ts";
+import { googleError, parseGeminiListPath, parseInteractionsPath, parsePublicCall } from "./gemini-wire.ts";
 
 /**
  * The fixed Gemini vendor API surface of a gateway app (owner decision, 30 Nov 2026: "Most shit should be PROXIED so Gemini should
@@ -20,8 +20,8 @@ import { googleError, parseGeminiListPath, parsePublicCall } from "./gemini-wire
 /** What a row does with a request. */
 export type SurfaceVerdict = "pass" | "refuse";
 
-/** How a passed route is served: `list` (the live pool list), `model-call` (public model method), `code-assist` (a Code Assist method as agy sends it), `live` (WebSocket-to-gRPC bridge). */
-export type SurfaceKind = "list" | "model-call" | "code-assist" | "live";
+/** How a passed route is served: `list` (the live pool list), `model-call` (public model method), `interactions` (native Interactions API create call, Ultra route only), `code-assist` (a Code Assist method as agy sends it), `live` (WebSocket-to-gRPC bridge). */
+export type SurfaceKind = "list" | "model-call" | "interactions" | "code-assist" | "live";
 
 export interface SurfaceRow {
   /** Short family name (also the `family` of a refusal). */
@@ -65,6 +65,7 @@ export const SURFACE: readonly SurfaceRow[] = [
   { family: "generate", verdict: "pass", api: "public", http: "POST", route: "/{v1|v1beta}/models/{model}:generateContent", shape: "verb", collection: "models", verb: "generateContent", versions: PUBLIC_V, kind: "model-call", upstream: "generateContent", enforcement: `${ENFORCED_MODEL}; body wrapped in the Cloud Code envelope with the member project; labels dropped` },
   { family: "stream", verdict: "pass", api: "public", http: "POST", route: "/{v1|v1beta}/models/{model}:streamGenerateContent", shape: "verb", collection: "models", verb: "streamGenerateContent", versions: PUBLIC_V, kind: "model-call", upstream: "streamGenerateContent?alt=sse", enforcement: `${ENFORCED_MODEL}; upstream is always SSE, the client gets SSE (alt=sse) or a JSON array`, },
   { family: "count", verdict: "pass", api: "public", http: "POST", route: "/{v1|v1beta}/models/{model}:countTokens", shape: "verb", collection: "models", verb: "countTokens", versions: PUBLIC_V, kind: "model-call", upstream: "countTokens", enforcement: "app token, member pick, live model bound; no usage tokens counted; no project in the envelope (contract table)" },
+  { family: "interactions", verdict: "pass", api: "public", http: "POST", route: "/{v1|v1beta}/interactions", shape: "collection", collection: "interactions", versions: PUBLIC_V, kind: "interactions", upstream: "interactions:createPerUserQuota", enforcement: `${ENFORCED_MODEL}; google-ai-plan members only (others get 501); body forwarded unchanged, SSE or JSON streamed back unchanged; no sub-path` },
   { family: "models", verdict: "pass", api: "public", http: "GET", route: "/{v1|v1beta}/models and /models (query pageSize, pageToken ignored)", shape: "collection", collection: "models", versions: LIST_V, kind: "list", upstream: "fetchAvailableModels", enforcement: "app token; the live pool list, never a static list" },
   { family: "model", verdict: "pass", api: "public", http: "GET", route: "/{v1|v1beta}/models/{model} and /models/{model}", shape: "item", collection: "models", versions: LIST_V, kind: "list", upstream: "fetchAvailableModels", enforcement: "app token; cut from the live pool list" },
   { family: "live", verdict: "pass", api: "public", http: "GET", route: "/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent", shape: "deep", collection: "ws", has: "google.ai.generativelanguage.v1beta.generativeservice.bidigeneratecontent", kind: "live", upstream: "BidiGenerateContent", enforcement: "app token, daily cap, app.models allowlist on setup.model, member pick and pre-setupComplete failover; WebSocket-to-gRPC bridge to aicode.googleapis.com" },
@@ -204,6 +205,7 @@ export function classifySurface(method: string, rest: string): SurfaceDecision {
     if (row.verdict === "pass") {
       // The table and the parsers of the adapter must agree: a pass row that its own parser would not read is not a pass (default deny).
       if (row.kind === "model-call" && parsePublicCall(rest) === undefined) return UNKNOWN;
+      if (row.kind === "interactions" && !parseInteractionsPath(rest)) return UNKNOWN;
       if (row.kind === "list" && parseGeminiListPath(rest) === undefined) return UNKNOWN;
       if (row.kind === "live" && !isGeminiLivePath(rest)) return UNKNOWN;
       return { verdict: "pass", row };

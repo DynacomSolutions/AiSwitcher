@@ -5,6 +5,7 @@ import {
   FILE_SCAN_LIMIT_SLUG,
   googleError,
   isGeminiSuspension,
+  MAX_JSON_ANSWER_BYTES,
   MAX_UPSTREAM_ERROR_BYTES,
   namesStoredResource,
   norm,
@@ -861,4 +862,142 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
 
   headers.set("content-type", "text/event-stream; charset=UTF-8");
   return new Response(sseStream, { status: res.status, statusText: res.statusText, headers });
+}
+
+// --- Native Interactions API (OpenCode, Gemini 4 models) ------------------------------------------------------------------------
+
+/** The check of a native `POST /interactions` body: one JSON object. The bytes themselves go upstream unchanged. */
+export function checkNativeInteractionsBody(body: Uint8Array | undefined): RequestRefusal | undefined {
+  if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
+  try {
+    return isObj(JSON.parse(new TextDecoder().decode(body))) ? undefined : { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
+  } catch {
+    return { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
+  }
+}
+
+/** Reads what the usage tap needs from a native Interactions answer: the last usage object and the names of the function calls. */
+class NativeInteractionsReader {
+  usage: unknown;
+  readonly calls: string[] = [];
+  private buf = "";
+  private readonly decoder = new TextDecoder();
+  private whole: Uint8Array[] = [];
+  private wholeSize = 0;
+  private overflow = false;
+
+  constructor(private readonly sse: boolean) {}
+
+  push(chunk: Uint8Array): void {
+    if (this.sse) {
+      this.buf += this.decoder.decode(chunk, { stream: true });
+      const lines = this.buf.split(/\r\n|\n|\r/);
+      this.buf = lines.pop() ?? "";
+      for (const line of lines) this.line(line);
+      return;
+    }
+    this.wholeSize += chunk.length;
+    if (this.wholeSize > MAX_JSON_ANSWER_BYTES) {
+      this.overflow = true;
+      this.whole = [];
+    } else if (!this.overflow) {
+      this.whole.push(chunk);
+    }
+  }
+
+  end(): void {
+    if (this.sse) {
+      this.line(this.buf + this.decoder.decode());
+      this.buf = "";
+      return;
+    }
+    if (this.overflow) return;
+    const bytes = new Uint8Array(this.wholeSize);
+    let at = 0;
+    for (const c of this.whole) {
+      bytes.set(c, at);
+      at += c.length;
+    }
+    this.whole = [];
+    try {
+      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      if (isObj(parsed)) this.interaction(parsed);
+    } catch {
+      // Not JSON: nothing to count.
+    }
+  }
+
+  private interaction(i: Json): void {
+    if (i.usage !== undefined) this.usage = i.usage;
+    if (Array.isArray(i.steps)) {
+      for (const s of i.steps) if (isObj(s) && s.type === "function_call" && typeof s.name === "string") this.calls.push(s.name);
+    }
+  }
+
+  private line(raw: string): void {
+    if (!raw.startsWith("data:")) return;
+    const data = raw.slice(5).trim();
+    if (!data || data === "[DONE]") return;
+    let frame: unknown;
+    try {
+      frame = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!isObj(frame)) return;
+    if (frame.event_type === "step.start" && isObj(frame.step) && frame.step.type === "function_call" && typeof frame.step.name === "string") this.calls.push(frame.step.name);
+    // The usage of an Interactions answer is cumulative: the last one seen is the total of the call.
+    if (frame.event_type === "interaction.status_update" && frame.usage !== undefined) this.usage = frame.usage;
+    if (frame.event_type === "interaction.completed") this.interaction(isObj(frame.interaction) ? frame.interaction : frame);
+  }
+
+  /** The digest line for the usage tap: the same `usageMetadata` shape the translated path writes. Undefined when nothing was read. */
+  digest(model: string | undefined): string | undefined {
+    const totals: UsageTotals = { candidatesTokenCount: 0, thoughtsTokenCount: 0, hasOutput: false, hasThoughts: false };
+    addHopUsage(totals, this.usage);
+    const usageMetadata = buildUsageMetadata(totals);
+    if (!usageMetadata && this.calls.length === 0) return undefined;
+    const digest: Json = {
+      ...(usageMetadata ? { usageMetadata } : {}),
+      ...(model ? { modelVersion: model } : {}),
+      candidates: [{ finishReason: "STOP", content: { parts: this.calls.map((name) => ({ functionCall: { name } })) } }],
+    };
+    return `data: ${JSON.stringify(digest)}\n\n`;
+  }
+}
+
+/**
+ * The answer of a native `POST /interactions` call. An error goes through the same clean-up as every other Ultra error. A success passes
+ * to the client byte for byte, without buffering, while a read-only copy feeds the usage tap one digest line when the answer ends.
+ */
+export async function passInteractionsResponse(res: Response, ctx: { model?: string; tapWrite?: (chunk: Uint8Array) => void }): Promise<Response> {
+  if (res.status >= 400 || !res.body) return translateInteractionsResponse(res, { isCodeAssist: false, frame: "json" });
+  const sse = (res.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream");
+  const reader = new NativeInteractionsReader(sse);
+  let written = false;
+  const finish = (): void => {
+    if (written) return;
+    written = true;
+    reader.end();
+    const line = reader.digest(ctx.model);
+    if (line && ctx.tapWrite) ctx.tapWrite(enc.encode(line));
+  };
+  const body = res.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(chunk, controller) {
+        try {
+          reader.push(chunk);
+        } catch {
+          // Reading is best effort: it never changes the answer.
+        }
+        controller.enqueue(chunk);
+      },
+      flush: finish,
+      cancel: finish,
+    } as Transformer<Uint8Array, Uint8Array>),
+  );
+  const headers = new Headers(res.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(body, { status: res.status, statusText: res.statusText, headers });
 }

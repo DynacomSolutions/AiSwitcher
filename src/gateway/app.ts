@@ -36,7 +36,7 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
 import { GEMINI_INTERACTIONS_URL, GEMINI_INTERACTIONS_USER_AGENT, resolveUltraModel } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
@@ -1092,7 +1092,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const geminiPost = app.provider === "gemini" && route === undefined && req.method.toUpperCase() === "POST";
   /** A public model call (`/v1beta/models/<m>:<method>`): it takes the same model path as a Code Assist call, with its body and answer converted by the adapter. */
   const publicCall = geminiPost ? parsePublicCall(rest) : undefined;
-  const codeAssist = geminiPost ? (parseCodeAssistPath(rest) ?? (publicCall ? { method: publicCall.method, model: true } : undefined)) : undefined;
+  /** The native Interactions API call (`POST /v1beta/interactions`, OpenCode with a Gemini 4 model): the Ultra route serves it, the body goes on unchanged. */
+  const interactionsCall = geminiPost && parseInteractionsPath(rest);
+  const codeAssist = geminiPost ? (parseCodeAssistPath(rest) ?? (publicCall ? { method: publicCall.method, model: true } : interactionsCall ? { method: "interactions", model: true } : undefined)) : undefined;
   const noteAgyReset = (resetAt: number | undefined): void => {
     if (!agyKey || req.signal.aborted || (codeAssist?.method !== "generateContent" && codeAssist?.method !== "streamGenerateContent")) return;
     // ACP selects the levelled model. The public path can name its base model.
@@ -1372,13 +1374,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // A gemini pool app with a route (types.ts, `GeminiPoolRoute`) takes only the members of that route: its T3 client (agy or OpenCode)
   // matches that login type. A request only the Antigravity route can serve also drops the Ultra members of a route-less pool.
   const poolRoute = app.provider === "gemini" && app.target.kind === "pool" ? app.target.route : undefined;
-  if ((geminiRequiresAntigravity || poolRoute !== undefined) && app.target.kind === "pool" && deps.creds.geminiRouteOf) {
+  if ((geminiRequiresAntigravity || interactionsCall || poolRoute !== undefined) && app.target.kind === "pool" && deps.creds.geminiRouteOf) {
     const basePoolMembers = deps.poolMembers.bind(deps);
     const routeOf = deps.creds.geminiRouteOf.bind(deps.creds);
     // A route pool keeps its own members for every request: on the Ultra pool, a request that route cannot serve (a large streamed
     // body, countTokens, another model) gets the provider's clear 501 from its member (providers/gemini.ts), never an empty pool.
     const keep = (route: string | undefined): boolean =>
-      poolRoute !== undefined ? route === poolRoute : !(geminiRequiresAntigravity && route === "google-ai-plan");
+      poolRoute !== undefined ? route === poolRoute : interactionsCall ? route === "google-ai-plan" : !(geminiRequiresAntigravity && route === "google-ai-plan");
     deps = {
       ...deps,
       poolMembers: async (provider: GatewayProvider): Promise<string[]> => {
@@ -3373,9 +3375,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         ? {
             isCodeAssist: !publicCall,
             frame: geminiUltraFrame,
+            ...(interactionsCall ? { nativeInteractions: true } : {}),
             ...(model ? { model: resolveUltraModel(model)?.model ?? model } : {}),
             ...(geminiRetryContinuation ? { retryContinuation: geminiRetryContinuation } : {}),
-            ...(publicCall ? { tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}),
+            ...(publicCall || interactionsCall ? { tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}),
           }
         : publicCall
           ? {
@@ -3401,9 +3404,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     headers.delete("content-length");
   }
   const contentType = up.headers.get("content-type") ?? "";
-  const sideFed = publicCall !== undefined && !refused && up.status < 400 && publicFrameOf(publicCall.method, url.search) !== "sse";
+  const sideFed = !refused && up.status < 400 && ((publicCall !== undefined && publicFrameOf(publicCall.method, url.search) !== "sse") || (interactionsCall && geminiCall.route === "google-ai-plan"));
   // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
-  const tap = binaryResponse ? undefined : new UsageTap(usageStyle, sideFed && publicFrameOf(publicCall!.method, url.search) === "array" ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
+  const tap = binaryResponse ? undefined : new UsageTap(usageStyle, sideFed && (interactionsCall || publicFrameOf(publicCall!.method, url.search) === "array") ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
   if (sideFed && tap) {
     sideTap = (chunk) => tap.write(chunk);
     for (const chunk of pendingTap.splice(0)) tap.write(chunk);
