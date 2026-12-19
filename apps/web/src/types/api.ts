@@ -1572,7 +1572,7 @@ export interface UsageSeriesResponse {
 /* Voice Agent */
 
 export type VoiceProviderId = "grok" | "gemini" | "codex" | "claude" | "personaplex";
-export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc" | "personaplex-ws";
+export type VoiceTransport = "websocket" | "webrtc" | "ws-webrtc" | "claude-stream" | "personaplex-ws";
 
 export interface VoiceProviderSpec {
   id: VoiceProviderId;
@@ -1697,6 +1697,8 @@ export interface VoiceSessionInfo {
   voice: string;
   app: string;
   url: string;
+  ttsUrl?: string;
+  turnUrl?: string;
   voicesUrl?: string;
   token?: string;
   expiresAt?: string;

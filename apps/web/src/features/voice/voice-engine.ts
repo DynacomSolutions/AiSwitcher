@@ -1,4 +1,4 @@
-import { api } from "../../lib/api";
+import { api, getStoredToken } from "../../lib/api";
 import { assertSecureUrl } from "../../lib/secure-url";
 import type {
   VoiceProviderId,
@@ -135,6 +135,45 @@ export const CLAUDE_KEEPALIVE_INTERVAL_MS = 15_000;
 const CLAUDE_OFFER_FALLBACK_MS = 250;
 export const CLAUDE_CONFIGURE_FALLBACK_MS = 1_500;
 const MAX_CANCELLED_RESPONSE_IDS = 32;
+/** Max conversation messages retained per Claude stream session. */
+const CLAUDE_STREAM_MAX_HISTORY = 40;
+/** Character threshold for flushing buffered Claude SSE deltas into a TTS chunk. */
+const CLAUDE_TTS_CHUNK_MAX_CHARS = 120;
+const CLAUDE_SENTENCE_BOUNDARY_RE = /[.!?]\s|\n/;
+
+/**
+ * Extracts natural speech chunks from a streaming text buffer.
+ * Flushes on sentence boundaries (`[.!?]\s`), newlines, or when `buffer.length >= maxChars`.
+ */
+export function extractClaudeTtsChunks(
+  buffer: string,
+  maxChars = CLAUDE_TTS_CHUNK_MAX_CHARS,
+): { chunks: string[]; remainder: string } {
+  const chunks: string[] = [];
+  let remaining = buffer;
+  while (remaining.length > 0) {
+    const match = CLAUDE_SENTENCE_BOUNDARY_RE.exec(remaining);
+    if (match && match.index >= 0) {
+      const cut = match.index + match[0].length;
+      const piece = remaining.slice(0, cut).trim();
+      if (piece) chunks.push(piece);
+      remaining = remaining.slice(cut);
+      continue;
+    }
+    if (remaining.length >= maxChars) {
+      let cut = remaining.lastIndexOf(" ", maxChars);
+      if (cut < Math.floor(maxChars * 0.4)) {
+        cut = maxChars;
+      }
+      const piece = remaining.slice(0, cut).trim();
+      if (piece) chunks.push(piece);
+      remaining = remaining.slice(cut).trimStart();
+      continue;
+    }
+    break;
+  }
+  return { chunks, remainder: remaining };
+}
 
 function stableStringify(value: unknown): string {
   if (value === null || typeof value !== "object") {
@@ -321,6 +360,7 @@ interface AgentSession {
   lastFinalizedTranscript: string | null;
   pcmRate: number | null;
   onPcmChunk: ((pcm16Base64: string) => void) | null;
+  onPcm16kBytes: ((pcm16Bytes: Uint8Array) => void) | null;
   onPcm24kBytes: ((pcm16Bytes: Uint8Array) => void) | null;
   suppressedTurn: boolean;
   pendingToolCalls: number;
@@ -345,6 +385,22 @@ interface AgentSession {
   geminiKeepaliveTimer: number | null;
   claudeKeepaliveTimer: number | null;
   claudeOfferFallbackTimer: number | null;
+  /** True when the Claude session uses the three-endpoint OAuth stream transport (`claude-stream`). */
+  claudeStreamMode: boolean;
+  /** Remote session metadata cached for `claude-stream` turns (TTS URL, turn URL, token, voice, model). */
+  claudeStreamRemote: VoiceSessionInfo | null;
+  /** Latest system instructions for `claude-stream` turns. */
+  claudeStreamInstructions: string;
+  /** Pending STT transcript chunks accumulated before `TranscriptEndpoint` or manual commit. */
+  claudePendingUtterance: string;
+  /** Bounded conversation history sent to `POST /api/voice/claude/turn`. */
+  claudeHistory: Array<{ role: "user" | "assistant"; content: string }>;
+  /** Active `AbortController` for the in-flight `/api/voice/claude/turn` fetch. */
+  claudeTurnAbort: AbortController | null;
+  /** Active TTS WebSocket for the current Claude reply. */
+  claudeTtsWs: WebSocket | null;
+  /** Monotonic counter for `claude-stream` turns to ignore stale async callbacks. */
+  claudeTurnSeq: number;
   reconnectTimer: number | null;
   reconnectAttempts: number;
   lastWsSendAt: number;
@@ -1782,6 +1838,7 @@ export class VoiceRoomEngine {
       lastFinalizedTranscript: null,
       pcmRate: null,
       onPcmChunk: null,
+      onPcm16kBytes: null,
       onPcm24kBytes: null,
       suppressedTurn: false,
       pendingToolCalls: 0,
@@ -1806,6 +1863,14 @@ export class VoiceRoomEngine {
       geminiKeepaliveTimer: null,
       claudeKeepaliveTimer: null,
       claudeOfferFallbackTimer: null,
+      claudeStreamMode: false,
+      claudeStreamRemote: null,
+      claudeStreamInstructions: opts.instructions,
+      claudePendingUtterance: "",
+      claudeHistory: [],
+      claudeTurnAbort: null,
+      claudeTtsWs: null,
+      claudeTurnSeq: 0,
       reconnectTimer: null,
       reconnectAttempts: 0,
       lastWsSendAt: Date.now(),
@@ -1859,6 +1924,8 @@ export class VoiceRoomEngine {
           : opts;
       if (remoteSession.transport === "personaplex-ws" || session.agent.provider === "personaplex") {
         await this.connectPersonaPlexWebSocket(session, remoteSession, initialConnectOpts, gen);
+      } else if (remoteSession.transport === "claude-stream") {
+        await this.connectClaudeStreamSession(session, remoteSession, initialConnectOpts, gen);
       } else if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
         await this.connectClaudeVoice(session, remoteSession, initialConnectOpts, gen);
       } else if (remoteSession.transport === "webrtc") {
@@ -2222,6 +2289,16 @@ export class VoiceRoomEngine {
     this.emitSnapshot();
   }
 
+  /** Alias for `sendUserTextMessage` for callers using the `sendTextMessage` name. */
+  sendTextMessage(text: string, preferredAgentId?: string): boolean {
+    return this.sendUserTextMessage(text, preferredAgentId);
+  }
+
+  /** Flushes any pending spoken utterance (e.g. PTT release or manual commit). */
+  commitSpeech(): void {
+    this.commitTurnForRoom();
+  }
+
   private commitTurnForRoom(): void {
     const live = this.getActiveLiveSessions();
     if (live.length === 0) return;
@@ -2265,7 +2342,11 @@ export class VoiceRoomEngine {
           this.enterThinking(session);
         }
       } else if (session.agent.provider === "claude") {
-        if (shouldRespond) {
+        if (session.claudeStreamMode) {
+          if (shouldRespond) {
+            this.flushClaudePendingUtterance(session);
+          }
+        } else if (shouldRespond) {
           this.enterThinking(session);
         }
       } else if (session.agent.provider === "gemini") {
@@ -2290,6 +2371,16 @@ export class VoiceRoomEngine {
     if (session.closed) return;
     if (session.agent.provider === "personaplex") return;
     if (session.agent.provider === "claude") {
+      if (session.claudeStreamMode) {
+        const clean = text.trim();
+        if (!clean) return;
+        if (triggerResponse) {
+          void this.runClaudeStreamTurn(session, clean);
+        } else {
+          this.appendClaudeHistoryMessage(session, { role: "user", content: clean });
+        }
+        return;
+      }
       this.sendWire(session, {
         type: "agent_peer",
         data: {
@@ -2382,6 +2473,15 @@ export class VoiceRoomEngine {
       return;
     }
     if (session.agent.provider === "claude") {
+      if (session.claudeStreamMode) {
+        if (session.ws?.readyState !== WebSocket.OPEN) {
+          this.releaseFloor(session.agent.id);
+          return;
+        }
+        const prompt = optionalPrompt ?? "Please respond concisely to the conversation now.";
+        void this.runClaudeStreamTurn(session, prompt);
+        return;
+      }
       if (session.ws?.readyState !== WebSocket.OPEN) {
         this.releaseFloor(session.agent.id);
         return;
@@ -2498,6 +2598,9 @@ export class VoiceRoomEngine {
       session.agent.provider === "claude" ||
       session.agent.provider === "personaplex"
     ) {
+      if (session.claudeStreamMode) {
+        this.abortClaudeStreamTurn(session);
+      }
       session.hasActiveResponse = false;
       return;
     }
@@ -2823,8 +2926,13 @@ export class VoiceRoomEngine {
     session.closed = true;
     session.connectGen += 1;
     session.onPcmChunk = null;
+    session.onPcm16kBytes = null;
     session.onPcm24kBytes = null;
     session.pcmRate = null;
+    if (session.claudeStreamMode) {
+      this.abortClaudeStreamTurn(session);
+      session.claudePendingUtterance = "";
+    }
     session.setupComplete = false;
     session.hasActiveResponse = false;
     session.grokAutoResponseBeforeTranscript = false;
@@ -2878,7 +2986,7 @@ export class VoiceRoomEngine {
       deadWs.onclose = null;
       if (session.agent.provider === "claude" && deadWs.readyState === WebSocket.OPEN) {
         try {
-          deadWs.send(JSON.stringify({ type: "close_stream" }));
+          deadWs.send(JSON.stringify({ type: session.claudeStreamMode ? "CloseStream" : "close_stream" }));
         } catch {
           // ignore
         }
@@ -3107,13 +3215,17 @@ export class VoiceRoomEngine {
         const downsampled16k = downsample(input, sampleRate, 16_000);
         this.speakerDiarizer.pushAudio(downsampled16k);
         let pcm16k: string | null = null;
+        let pcm16kBytes: Uint8Array | null = null;
         let pcm24k: string | null = null;
         let downsampled24k: Float32Array | null = null;
         let pcm24kBytes: Uint8Array | null = null;
         for (const s of this.sessions.values()) {
-          if (s.closed || (!s.onPcmChunk && !s.onPcm24kBytes) || !s.pcmRate) continue;
+          if (s.closed || (!s.onPcmChunk && !s.onPcm16kBytes && !s.onPcm24kBytes) || !s.pcmRate) continue;
           if (!this.shouldForwardMicToSession(s)) continue;
-          if (s.onPcm24kBytes && s.pcmRate === 24_000) {
+          if (s.onPcm16kBytes && s.pcmRate === 16_000) {
+            if (pcm16kBytes === null) pcm16kBytes = float32ToPcm16Bytes(downsampled16k);
+            s.onPcm16kBytes(pcm16kBytes);
+          } else if (s.onPcm24kBytes && s.pcmRate === 24_000) {
             if (downsampled24k === null) downsampled24k = downsample(input, sampleRate, 24_000);
             if (pcm24kBytes === null) pcm24kBytes = float32ToPcm16Bytes(downsampled24k);
             s.onPcm24kBytes(pcm24kBytes);
@@ -3579,13 +3691,17 @@ export class VoiceRoomEngine {
         },
       });
     } else if (session.agent.provider === "claude") {
-      this.sendWire(session, {
-        type: "agent_peer",
-        data: {
-          type: "agent.news",
-          text: `[Room rules & identity refresh]\n${refreshed}`,
-        },
-      });
+      if (session.claudeStreamMode) {
+        session.claudeStreamInstructions = refreshed;
+      } else {
+        this.sendWire(session, {
+          type: "agent_peer",
+          data: {
+            type: "agent.news",
+            text: `[Room rules & identity refresh]\n${refreshed}`,
+          },
+        });
+      }
     }
   }
 
@@ -5098,8 +5214,13 @@ export class VoiceRoomEngine {
     this.clearThinkingTimer(session);
     this.stopAgentPlayback(session);
     session.onPcmChunk = null;
+    session.onPcm16kBytes = null;
     session.onPcm24kBytes = null;
     session.pcmRate = null;
+    if (session.claudeStreamMode) {
+      this.abortClaudeStreamTurn(session);
+      session.claudePendingUtterance = "";
+    }
     session.setupComplete = false;
     session.hasActiveResponse = false;
     session.grokAutoResponseBeforeTranscript = false;
@@ -5138,7 +5259,7 @@ export class VoiceRoomEngine {
       deadWs.onclose = null;
       if (session.agent.provider === "claude" && deadWs.readyState === WebSocket.OPEN) {
         try {
-          deadWs.send(JSON.stringify({ type: "close_stream" }));
+          deadWs.send(JSON.stringify({ type: session.claudeStreamMode ? "CloseStream" : "close_stream" }));
         } catch {
           // ignore
         }
@@ -5275,6 +5396,8 @@ export class VoiceRoomEngine {
           };
           if (remoteSession.transport === "personaplex-ws" || session.agent.provider === "personaplex") {
             await this.connectPersonaPlexWebSocket(session, remoteSession, reconnectOpts, reconnectGen);
+          } else if (remoteSession.transport === "claude-stream") {
+            await this.connectClaudeStreamSession(session, remoteSession, reconnectOpts, reconnectGen);
           } else if (remoteSession.transport === "ws-webrtc" || session.agent.provider === "claude") {
             await this.connectClaudeVoice(session, remoteSession, reconnectOpts, reconnectGen);
           } else if (remoteSession.transport === "webrtc") {
@@ -5780,7 +5903,12 @@ export class VoiceRoomEngine {
     if (session.closed || gen !== session.connectGen || session.pc !== pc) return;
   }
 
-  private startClaudeKeepalive(session: AgentSession, ws: WebSocket, gen: number): void {
+  private startClaudeKeepalive(
+    session: AgentSession,
+    ws: WebSocket,
+    gen: number,
+    payloadType: "keep_alive" | "KeepAlive" = "keep_alive",
+  ): void {
     if (session.claudeKeepaliveTimer !== null) {
       window.clearInterval(session.claudeKeepaliveTimer);
       session.claudeKeepaliveTimer = null;
@@ -5795,8 +5923,588 @@ export class VoiceRoomEngine {
         return;
       }
       if (!session.setupComplete || ws.readyState !== WebSocket.OPEN) return;
-      this.sendWire(session, { type: "keep_alive" });
+      this.sendWire(session, { type: payloadType });
     }, this.claudeKeepaliveMs);
+  }
+
+  private appendClaudeHistoryMessage(
+    session: AgentSession,
+    entry: { role: "user" | "assistant"; content: string },
+  ): void {
+    const clean = entry.content.trim();
+    if (!clean) return;
+    session.claudeHistory.push({ role: entry.role, content: clean });
+    if (session.claudeHistory.length > CLAUDE_STREAM_MAX_HISTORY) {
+      session.claudeHistory.splice(0, session.claudeHistory.length - CLAUDE_STREAM_MAX_HISTORY);
+    }
+  }
+
+  private abortClaudeStreamTurn(session: AgentSession): void {
+    session.claudeTurnSeq += 1;
+    if (session.claudeTurnAbort) {
+      const controller = session.claudeTurnAbort;
+      session.claudeTurnAbort = null;
+      try {
+        controller.abort();
+      } catch {
+        // ignore
+      }
+    }
+    if (session.claudeTtsWs) {
+      const deadTts = session.claudeTtsWs;
+      session.claudeTtsWs = null;
+      deadTts.onopen = null;
+      deadTts.onmessage = null;
+      deadTts.onerror = null;
+      deadTts.onclose = null;
+      try {
+        deadTts.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private flushClaudePendingUtterance(session: AgentSession): void {
+    const clean = session.claudePendingUtterance.trim();
+    session.claudePendingUtterance = "";
+    if (!clean) return;
+    this.handleUserTranscript(clean, { isFinal: true, agentId: session.agent.id });
+    if (this.userSpeaking) {
+      this.userSpeaking = false;
+      this.touchUserSpeakingSafety();
+    }
+    void this.runClaudeStreamTurn(session, clean);
+  }
+
+  private async runClaudeStreamTurn(session: AgentSession, userText: string): Promise<void> {
+    const clean = userText.trim();
+    if (!clean || session.closed || !session.claudeStreamMode) return;
+    const remoteSession = session.claudeStreamRemote;
+    if (!remoteSession) return;
+
+    const gen = session.connectGen;
+
+    // Abort any previous in-flight turn, close its TTS socket, and flush audio playback.
+    this.abortClaudeStreamTurn(session);
+    this.stopAgentPlayback(session);
+
+    const turnSeq = ++session.claudeTurnSeq;
+    const controller = new AbortController();
+    session.claudeTurnAbort = controller;
+
+    this.appendClaudeHistoryMessage(session, { role: "user", content: clean });
+    const messagesSnapshot = session.claudeHistory.map((m) => ({ role: m.role, content: m.content }));
+
+    session.suppressedTurn = false;
+    if (session.outputGain) {
+      session.outputGain.gain.value = 1;
+    }
+    this.grantFloor(session.agent.id, { forceReset: true });
+    session.hasActiveResponse = true;
+    session.assistantDraft = "";
+    session.pendingFinalTranscript = null;
+    session.pendingAudioOnlyAdvance = false;
+    this.enterThinking(session);
+    this.emitSnapshot();
+
+    const isTurnActive = (): boolean =>
+      !session.closed &&
+      session.connectGen === gen &&
+      session.claudeTurnSeq === turnSeq &&
+      !controller.signal.aborted;
+
+    // Open TTS WebSocket in parallel so chunks can stream immediately.
+    const effectiveVoice =
+      normalizeVoiceForProvider("claude", remoteSession.voice || session.agent.voice) || "buttery";
+    const ttsQueue: Array<Record<string, unknown>> = [];
+    let ttsWs: WebSocket | null = null;
+    let ttsOpen = false;
+    let ttsDone = false;
+    let receivedTtsAudio = false;
+    let llmDone = false;
+
+    const maybeFinishClaudeTurn = (): void => {
+      if (!isTurnActive()) return;
+      if (!llmDone || !ttsDone) return;
+      session.hasActiveResponse = false;
+      const playbackDrained =
+        !this.audioCtx ||
+        (session.activeSources.size === 0 && session.nextPlayTime <= this.audioCtx.currentTime + 0.05);
+      if (!receivedTtsAudio || playbackDrained) {
+        if (session.speakingResetTimer !== null) {
+          window.clearTimeout(session.speakingResetTimer);
+          session.speakingResetTimer = null;
+        }
+        this.finishAgentSpeaking(session);
+      } else {
+        const remainingMs = Math.max(
+          180,
+          Math.round((session.nextPlayTime - this.audioCtx!.currentTime) * 1000) + 120,
+        );
+        this.armSpeakingWatchdog(session, remainingMs);
+      }
+    };
+
+    const sendOrQueueTts = (frame: Record<string, unknown>): void => {
+      if (!isTurnActive() || !ttsWs) return;
+      if (ttsOpen && ttsWs.readyState === WebSocket.OPEN) {
+        try {
+          ttsWs.send(JSON.stringify(frame));
+        } catch {
+          // ignore send errors on closing socket
+        }
+      } else {
+        ttsQueue.push(frame);
+      }
+    };
+
+    if (remoteSession.ttsUrl) {
+      try {
+        const ttsUrl = new URL(assertSecureUrl(remoteSession.ttsUrl, "Claude TTS WebSocket"));
+        ttsUrl.searchParams.set("output_format", "pcm_16000");
+        ttsUrl.searchParams.set("voice", effectiveVoice);
+        const protocols = remoteSession.token ? [`claude-client-secret.${remoteSession.token}`] : undefined;
+        const socket = protocols
+          ? new WebSocket(ttsUrl.toString(), protocols)
+          : new WebSocket(ttsUrl.toString());
+        socket.binaryType = "arraybuffer";
+        ttsWs = socket;
+        session.claudeTtsWs = socket;
+
+        socket.onopen = () => {
+          if (!isTurnActive() || session.claudeTtsWs !== socket) {
+            try {
+              socket.close();
+            } catch {
+              // ignore
+            }
+            return;
+          }
+          ttsOpen = true;
+          while (ttsQueue.length > 0 && socket.readyState === WebSocket.OPEN) {
+            const next = ttsQueue.shift();
+            if (!next) continue;
+            try {
+              socket.send(JSON.stringify(next));
+            } catch {
+              break;
+            }
+          }
+        };
+
+        socket.onmessage = (ev) => {
+          if (!isTurnActive() || session.claudeTtsWs !== socket) return;
+          const handleBinary = (bytes: Uint8Array): void => {
+            if (!isTurnActive() || bytes.byteLength < 2) return;
+            receivedTtsAudio = true;
+            const samples = pcm16BytesToFloat32(bytes);
+            this.playPcm16Samples(session, samples, 16_000);
+          };
+          if (ev.data instanceof ArrayBuffer) {
+            handleBinary(new Uint8Array(ev.data));
+            return;
+          }
+          if (ArrayBuffer.isView(ev.data)) {
+            handleBinary(new Uint8Array(ev.data.buffer, ev.data.byteOffset, ev.data.byteLength));
+            return;
+          }
+          if (typeof Blob !== "undefined" && ev.data instanceof Blob) {
+            void ev.data.arrayBuffer().then((buf) => {
+              if (!isTurnActive() || session.claudeTtsWs !== socket) return;
+              handleBinary(new Uint8Array(buf));
+            });
+            return;
+          }
+          if (typeof ev.data === "string") {
+            try {
+              const msg = JSON.parse(ev.data) as Record<string, unknown>;
+              const msgType = typeof msg.type === "string" ? msg.type : "";
+              if (msgType === "SpeechComplete") {
+                ttsDone = true;
+                try {
+                  socket.close();
+                } catch {
+                  // ignore
+                }
+                if (session.claudeTtsWs === socket) {
+                  session.claudeTtsWs = null;
+                }
+                maybeFinishClaudeTurn();
+              }
+            } catch {
+              // ignore non-JSON text frame
+            }
+          }
+        };
+
+        socket.onerror = () => {
+          if (!isTurnActive() || session.claudeTtsWs !== socket) return;
+          ttsDone = true;
+          session.claudeTtsWs = null;
+          maybeFinishClaudeTurn();
+        };
+
+        socket.onclose = () => {
+          if (session.claudeTtsWs === socket) {
+            session.claudeTtsWs = null;
+          }
+          if (!isTurnActive()) return;
+          ttsDone = true;
+          maybeFinishClaudeTurn();
+        };
+      } catch {
+        ttsDone = true;
+      }
+    } else {
+      ttsDone = true;
+    }
+
+    const turnUrl = remoteSession.turnUrl ?? "/api/voice/claude/turn";
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      "X-AIS-Console": "1",
+    };
+    const consoleToken = getStoredToken();
+    if (consoleToken) {
+      headers.authorization = `Bearer ${consoleToken}`;
+    }
+
+    const modelToSend = (session.agent.model || remoteSession.model || "claude-voice").trim();
+    const systemPrompt = session.claudeStreamInstructions.trim();
+
+    let fullText = "";
+    let chunkBuffer = "";
+    let sseDone = false;
+
+    const flushSpeechChunks = (forceAll: boolean): void => {
+      if (forceAll) {
+        const tail = chunkBuffer.trim();
+        chunkBuffer = "";
+        if (tail) {
+          sendOrQueueTts({ type: "text_chunk", text: tail });
+        }
+        return;
+      }
+      const { chunks, remainder } = extractClaudeTtsChunks(chunkBuffer);
+      chunkBuffer = remainder;
+      for (const chunk of chunks) {
+        sendOrQueueTts({ type: "text_chunk", text: chunk });
+      }
+    };
+
+    try {
+      const response = await fetch(turnUrl, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({
+          model: modelToSend,
+          ...(systemPrompt ? { system: systemPrompt } : {}),
+          messages: messagesSnapshot,
+        }),
+        signal: controller.signal,
+      });
+
+      if (!isTurnActive()) return;
+
+      if (!response.ok) {
+        let errMessage = `Claude turn failed (${response.status})`;
+        try {
+          const errJson = (await response.json()) as { error?: unknown; message?: unknown };
+          if (typeof errJson?.error === "string" && errJson.error.trim()) {
+            errMessage = errJson.error.trim();
+          } else if (typeof errJson?.message === "string" && errJson.message.trim()) {
+            errMessage = errJson.message.trim();
+          }
+        } catch {
+          // ignore
+        }
+        throw new Error(errMessage);
+      }
+
+      if (!response.body) {
+        throw new Error("Claude turn returned an empty stream");
+      }
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let sseBuffer = "";
+
+      const handleSseBlock = (block: string): void => {
+        if (!isTurnActive()) return;
+        const lines = block.split(/\r?\n/);
+        let eventName = "message";
+        const dataLines: string[] = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith("data:")) {
+            dataLines.push(line.slice(5).trimStart());
+          }
+        }
+        const dataStr = dataLines.join("\n").trim();
+        let payload: Record<string, unknown> = {};
+        if (dataStr) {
+          try {
+            const parsed = JSON.parse(dataStr) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              payload = parsed as Record<string, unknown>;
+            }
+          } catch {
+            // ignore malformed JSON
+          }
+        }
+
+        if (eventName === "delta") {
+          const deltaText = typeof payload.text === "string" ? payload.text : "";
+          if (!deltaText) return;
+          this.noteOutputChunk(session);
+          this.clearThinkingTimer(session);
+          fullText += deltaText;
+          session.assistantDraft = fullText;
+          this.callbacks.onAssistantTranscript(session.agent.id, fullText, false);
+          chunkBuffer += deltaText;
+          flushSpeechChunks(false);
+        } else if (eventName === "error") {
+          const errMsg =
+            typeof payload.message === "string" && payload.message.trim()
+              ? payload.message.trim()
+              : "Claude voice turn error";
+          throw new Error(errMsg);
+        } else if (eventName === "done") {
+          sseDone = true;
+        }
+      };
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (!isTurnActive()) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (done) break;
+        if (value) {
+          sseBuffer += decoder.decode(value, { stream: true });
+          let sepIdx = sseBuffer.search(/\r?\n\r?\n/);
+          while (sepIdx !== -1) {
+            const block = sseBuffer.slice(0, sepIdx);
+            const match = /\r?\n\r?\n/.exec(sseBuffer.slice(sepIdx));
+            sseBuffer = sseBuffer.slice(sepIdx + (match ? match[0].length : 2));
+            handleSseBlock(block);
+            if (sseDone) break;
+            sepIdx = sseBuffer.search(/\r?\n\r?\n/);
+          }
+          if (sseDone) break;
+        }
+      }
+      sseBuffer += decoder.decode();
+      if (!sseDone && sseBuffer.trim().length > 0) {
+        handleSseBlock(sseBuffer);
+      }
+
+      if (!isTurnActive()) return;
+
+      flushSpeechChunks(true);
+      if (ttsWs) {
+        sendOrQueueTts({ type: "close_stream" });
+      }
+
+      const finalText = fullText.trim();
+      session.assistantDraft = "";
+      if (finalText) {
+        this.appendClaudeHistoryMessage(session, { role: "assistant", content: finalText });
+        this.onAgentTranscriptFinal(session, finalText);
+      }
+
+      llmDone = true;
+      if (session.claudeTurnAbort === controller) {
+        session.claudeTurnAbort = null;
+      }
+      maybeFinishClaudeTurn();
+    } catch (err) {
+      if (session.claudeTurnAbort === controller) {
+        session.claudeTurnAbort = null;
+      }
+      if (!isTurnActive()) return;
+      if (ttsWs && session.claudeTtsWs === ttsWs) {
+        session.claudeTtsWs = null;
+        try {
+          ttsWs.close();
+        } catch {
+          // ignore
+        }
+      }
+      session.hasActiveResponse = false;
+      session.assistantDraft = "";
+      this.clearThinkingTimer(session);
+      this.releaseFloor(session.agent.id);
+      if (!session.closed) {
+        session.state = "listening";
+      }
+      const message = err instanceof Error && err.message.trim() ? err.message.trim() : "Claude voice turn failed";
+      this.callbacks.onError(session.agent.id, session.agent.name, message);
+      this.emitSnapshot();
+    }
+  }
+
+  private async connectClaudeStreamSession(
+    session: AgentSession,
+    remoteSession: VoiceSessionInfo,
+    opts: VoiceAgentConnectOptions,
+    gen: number,
+  ): Promise<void> {
+    if (session.closed || gen !== session.connectGen) return;
+
+    session.claudeStreamMode = true;
+    session.claudeStreamRemote = remoteSession;
+    session.claudeStreamInstructions = opts.instructions;
+    session.claudePendingUtterance = "";
+    session.pcmRate = 16_000;
+
+    const sttUrl = new URL(assertSecureUrl(remoteSession.url, "Claude STT WebSocket"));
+    const setQueryIfMissing = (key: string, value: string): void => {
+      if (!sttUrl.searchParams.has(key)) {
+        sttUrl.searchParams.set(key, value);
+      }
+    };
+    setQueryIfMissing("encoding", "linear16");
+    setQueryIfMissing("sample_rate", "16000");
+    setQueryIfMissing("channels", "1");
+    setQueryIfMissing("endpointing_ms", "300");
+    setQueryIfMissing("utterance_end_ms", "1000");
+    setQueryIfMissing("language", "en");
+    setQueryIfMissing("interactive", "true");
+    setQueryIfMissing("keepalive_ack", "true");
+
+    const protocols = remoteSession.token ? [`claude-client-secret.${remoteSession.token}`] : undefined;
+    const ws = protocols ? new WebSocket(sttUrl.toString(), protocols) : new WebSocket(sttUrl.toString());
+    session.ws = ws;
+    session.lastWsSendAt = Date.now();
+
+    session.onPcm16kBytes = (pcmBytes: Uint8Array) => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (!session.setupComplete || ws.readyState !== WebSocket.OPEN) return;
+      try {
+        ws.send(
+          pcmBytes.buffer instanceof ArrayBuffer
+            ? new Uint8Array(pcmBytes.buffer, pcmBytes.byteOffset, pcmBytes.byteLength)
+            : new Uint8Array(pcmBytes),
+        );
+        session.lastWsSendAt = Date.now();
+      } catch {
+        // ignore transient send errors
+      }
+    };
+
+    const bargeInIfSpeaking = (): void => {
+      const isBusy =
+        session.state === "speaking" ||
+        session.state === "thinking" ||
+        session.hasActiveResponse ||
+        session.activeSources.size > 0 ||
+        session.claudeTurnAbort !== null ||
+        session.claudeTtsWs !== null;
+      if (!isBusy) return;
+      this.handleAgentBargeIn(session, { serverConfirmed: true });
+    };
+
+    ws.onopen = () => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      session.setupComplete = true;
+      session.reconnectAttempts = 0;
+      session.lastSyncedSeq = this.roomTurnSeq;
+      session.state = "listening";
+      this.clearConnectingStatus(session);
+      this.startClaudeKeepalive(session, ws, gen, "KeepAlive");
+      this.syncTurnDetectionForAllSessions();
+      this.syncTrackEnabled();
+      this.emitSnapshot();
+    };
+
+    ws.onmessage = (ev) => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (typeof ev.data !== "string") return;
+      let msg: Record<string, unknown>;
+      try {
+        msg = JSON.parse(ev.data) as Record<string, unknown>;
+      } catch {
+        return;
+      }
+      const type = typeof msg.type === "string" ? msg.type : "";
+      this.debug.frame("in", msg, { agent: session.agent.id, provider: session.agent.provider });
+
+      if (type === "TranscriptInterim") {
+        const text = typeof msg.data === "string" ? msg.data : "";
+        if (text.trim().length > 0) {
+          if (!this.userSpeaking) {
+            this.userSpeaking = true;
+            this.touchUserSpeakingSafety();
+            this.beginUserTurn();
+          }
+          bargeInIfSpeaking();
+          const combined = session.claudePendingUtterance
+            ? `${session.claudePendingUtterance} ${text.trim()}`
+            : text.trim();
+          this.handleUserTranscript(combined, { isFinal: false, agentId: session.agent.id });
+        }
+        return;
+      }
+
+      if (type === "TranscriptText") {
+        const text = typeof msg.data === "string" ? msg.data.trim() : "";
+        if (text.length > 0) {
+          if (!this.userSpeaking) {
+            this.userSpeaking = true;
+            this.touchUserSpeakingSafety();
+            this.beginUserTurn();
+          }
+          bargeInIfSpeaking();
+          session.claudePendingUtterance = session.claudePendingUtterance
+            ? `${session.claudePendingUtterance} ${text}`
+            : text;
+          this.handleUserTranscript(session.claudePendingUtterance, { isFinal: false, agentId: session.agent.id });
+        }
+        return;
+      }
+
+      if (type === "TranscriptEndpoint") {
+        if (session.claudePendingUtterance.trim().length > 0) {
+          this.flushClaudePendingUtterance(session);
+        } else if (this.userSpeaking) {
+          this.userSpeaking = false;
+          this.touchUserSpeakingSafety();
+          this.emitSnapshot();
+        }
+        return;
+      }
+
+      if (type === "TranscriptError" || type === "error") {
+        const detail = this.formatClaudeVoiceError(msg);
+        this.handleAgentDrop(session, detail);
+      }
+    };
+
+    ws.onerror = () => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      if (!session.setupComplete && session.reconnectAttempts === 0) {
+        this.handleAgentDrop(session, "Claude STT WebSocket connection error");
+      }
+    };
+
+    ws.onclose = (ev) => {
+      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
+      const reason = typeof ev.reason === "string" && ev.reason.trim() ? `: ${ev.reason.trim()}` : "";
+      const detail = `Claude STT WebSocket closed (${ev.code}${reason})`;
+      if (session.setupComplete || session.reconnectAttempts > 0) {
+        this.scheduleSessionReconnect(session, gen, detail);
+      } else {
+        this.handleAgentDrop(session, detail);
+      }
+    };
   }
 
   private extractClaudeMessageSseDelta(msg: Record<string, unknown>): string {

@@ -65,12 +65,12 @@ describe("voice console API", () => {
     expect(body.providers.find((p) => p.id === "claude")).toMatchObject({
       id: "claude",
       label: "Claude Voice",
-      transport: "ws-webrtc",
+      transport: "claude-stream",
       defaultModel: "claude-voice",
       models: ["claude-voice", "claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"],
       defaultVoice: "buttery",
       voices: ["buttery", "airy", "mellow", "glassy", "rounded"],
-      pathSuffix: "/api/ws/voice/webrtc",
+      pathSuffix: "/api/ws/speech_to_text/voice_stream",
     });
     expect(body.providers.find((p) => p.id === "personaplex")).toMatchObject({
       id: "personaplex",
@@ -2190,15 +2190,19 @@ describe("voice console API", () => {
           voice: string;
           app: string;
           url: string;
+          ttsUrl?: string;
+          turnUrl?: string;
           token?: string;
         };
       };
       expect(sessionBody.session.provider).toBe("claude");
-      expect(sessionBody.session.transport).toBe("ws-webrtc");
+      expect(sessionBody.session.transport).toBe("claude-stream");
       expect(sessionBody.session.model).toBe("claude-voice");
       expect(sessionBody.session.voice).toBe("buttery");
       expect(sessionBody.session.app).toBe("ais-voice-claude");
-      expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
+      expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/speech_to_text/voice_stream");
+      expect(sessionBody.session.ttsUrl).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/text_to_speech/text_stream");
+      expect(sessionBody.session.turnUrl).toBe("/api/voice/claude/turn");
       expect(sessionBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-claude`);
 
       // Legacy caller-supplied app override is ignored and locked to ais-voice-claude
@@ -2208,10 +2212,14 @@ describe("voice console API", () => {
         body: JSON.stringify({ provider: "claude", app: "claude-personal", model: "claude-sonnet-5-5" }),
       });
       expect(pinnedRes.status).toBe(200);
-      const pinnedBody = (await pinnedRes.json()) as { session: { app: string; model: string; url: string } };
+      const pinnedBody = (await pinnedRes.json()) as {
+        session: { app: string; model: string; url: string; ttsUrl?: string; turnUrl?: string };
+      };
       expect(pinnedBody.session.app).toBe("ais-voice-claude");
       expect(pinnedBody.session.model).toBe("claude-sonnet-5-5");
-      expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/voice/webrtc");
+      expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/speech_to_text/voice_stream");
+      expect(pinnedBody.session.ttsUrl).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/text_to_speech/text_stream");
+      expect(pinnedBody.session.turnUrl).toBe("/api/voice/claude/turn");
       expect(mintedFor).toEqual(["ais-voice-claude", "ais-voice-claude"]);
 
       // Preview returns audio/wav with disk caching (legacy "default" normalises to "buttery")
@@ -2507,5 +2515,159 @@ describe("voice console API", () => {
     });
     expect(geminiRes.status).toBe(409);
     expect(mintedFor).toEqual(["ais-voice-grok", "ais-voice-personaplex"]);
+  });
+
+  test("POST /api/voice/claude/turn streams Anthropic SSE text deltas, maps claude-voice, validates payloads, and handles upstream errors", async () => {
+    const upstreamRequests: Array<{
+      url: string;
+      headers: Record<string, string>;
+      body: Record<string, unknown>;
+    }> = [];
+    let nextUpstreamMode: "stream" | "error-500" = "stream";
+
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url === "https://admin.example.com/apps") {
+        return Response.json({
+          apps: [
+            { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+          ],
+        });
+      }
+      if (url === "https://admin.example.com/apps/ais-voice-claude/instance-token" && init?.method === "POST") {
+        return Response.json({ token: `${INSTANCE_TOKEN}-ais-voice-claude`, expiresAt: "2026-12-31T00:00:00Z" });
+      }
+      if (url === "https://gw.example.com/gateway/ais-voice-claude/v1/messages" && init?.method === "POST") {
+        const headers: Record<string, string> = {};
+        if (init.headers) {
+          for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+            headers[k.toLowerCase()] = v;
+          }
+        }
+        const parsedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
+        upstreamRequests.push({ url, headers, body: parsedBody });
+
+        if (nextUpstreamMode === "error-500") {
+          return new Response(
+            JSON.stringify({
+              error: {
+                type: "api_error",
+                message: `Upstream failed while authenticating Bearer ${INSTANCE_TOKEN}-ais-voice-claude`,
+              },
+            }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          );
+        }
+
+        const ssePayload = [
+          `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n`,
+          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}\n\n`,
+          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n`,
+          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from Claude!"}}\n\n`,
+          `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
+        ];
+        const encoder = new TextEncoder();
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            for (const chunk of ssePayload) {
+              controller.enqueue(encoder.encode(chunk));
+            }
+            controller.close();
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "content-type": "text/event-stream; charset=utf-8" },
+        });
+      }
+      return new Response("not found", { status: 404 });
+    }) as typeof fetch;
+
+    const app = makeApp({
+      adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
+      proxyUrl: async () => "https://gw.example.com/gateway",
+      t3Config: async () => undefined,
+      fetch: mockFetch,
+    });
+
+    // 1. Streams normalized SSE deltas + done, mapping "claude-voice" -> "claude-sonnet-5-5"
+    const okRes = await app.request("/api/voice/claude/turn", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        model: "claude-voice",
+        system: "Be concise.",
+        messages: [{ role: "user", content: "Say hello" }],
+      }),
+    });
+    expect(okRes.status).toBe(200);
+    expect(okRes.headers.get("content-type")).toContain("text/event-stream");
+    expect(okRes.headers.get("cache-control")).toBe("no-store");
+    const sseText = await okRes.text();
+    expect(sseText).toContain(`event: delta\ndata: {"text":"Hello "}\n\n`);
+    expect(sseText).toContain(`event: delta\ndata: {"text":"from Claude!"}\n\n`);
+    expect(sseText).toContain(`event: done\ndata: {}\n\n`);
+    expect(sseText).not.toContain("input_json_delta");
+
+    expect(upstreamRequests).toHaveLength(1);
+    expect(upstreamRequests[0]?.headers.authorization).toBe(`Bearer ${INSTANCE_TOKEN}-ais-voice-claude`);
+    expect(upstreamRequests[0]?.headers["anthropic-version"]).toBe("2023-06-01");
+    expect(upstreamRequests[0]?.body).toEqual({
+      model: "claude-sonnet-5-5",
+      max_tokens: 1024,
+      stream: true,
+      system: "Be concise.",
+      messages: [{ role: "user", content: "Say hello" }],
+    });
+
+    // 2. Empty model also defaults to "claude-sonnet-5-5"; explicit model passes through
+    const explicitRes = await app.request("/api/voice/claude/turn", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        model: "claude-opus-5-5",
+        messages: [{ role: "user", content: "Hi" }],
+      }),
+    });
+    expect(explicitRes.status).toBe(200);
+    await explicitRes.text();
+    expect(upstreamRequests[1]?.body.model).toBe("claude-opus-5-5");
+    expect("system" in (upstreamRequests[1]?.body ?? {})).toBe(false);
+
+    // 3. Rejects invalid payloads with 400
+    const emptyMsgsRes = await app.request("/api/voice/claude/turn", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ messages: [] }),
+    });
+    expect(emptyMsgsRes.status).toBe(400);
+
+    const badRoleRes = await app.request("/api/voice/claude/turn", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ messages: [{ role: "system", content: "nope" }] }),
+    });
+    expect(badRoleRes.status).toBe(400);
+
+    const emptyContentRes = await app.request("/api/voice/claude/turn", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({ messages: [{ role: "user", content: "   " }] }),
+    });
+    expect(emptyContentRes.status).toBe(400);
+
+    // 4. Returns 502 on upstream non-2xx without leaking bearer tokens
+    nextUpstreamMode = "error-500";
+    const errRes = await app.request("/api/voice/claude/turn", {
+      method: "POST",
+      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+      body: JSON.stringify({
+        messages: [{ role: "user", content: "Trigger upstream failure" }],
+      }),
+    });
+    expect(errRes.status).toBe(502);
+    const errBody = await errRes.text();
+    expect(errBody).toContain("500");
+    expect(errBody).not.toContain(INSTANCE_TOKEN);
   });
 });

@@ -296,11 +296,11 @@ describe("Claude voice model helpers and storage validation", () => {
     expect(claudeSpec).toMatchObject({
       id: "claude",
       label: "Claude Voice",
-      transport: "ws-webrtc",
+      transport: "claude-stream",
       defaultModel: "claude-voice",
       defaultVoice: "buttery",
       voices: ["buttery", "airy", "mellow", "glassy", "rounded"],
-      pathSuffix: "/api/ws/voice/webrtc",
+      pathSuffix: "/api/ws/speech_to_text/voice_stream",
     });
     expect(normalizeVoiceForProvider("claude", "default")).toBe("buttery");
     expect(normalizeVoiceForProvider("claude", "airy")).toBe("airy");
