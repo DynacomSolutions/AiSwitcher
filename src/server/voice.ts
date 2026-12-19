@@ -1136,7 +1136,11 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
 
     const chosen = await resolveDedicatedVoiceApp(admin, "claude", fetchImpl);
     const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
-    const messagesUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}/v1/messages`;
+    const messagesUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}/v1/messages?beta=true`;
+    const systemBlocks: Array<{ type: "text"; text: string }> = [
+      { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
+      ...(system ? [{ type: "text" as const, text: system }] : []),
+    ];
 
     let upstream: Response;
     try {
@@ -1146,12 +1150,15 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
           authorization: `Bearer ${token}`,
           "content-type": "application/json",
           "anthropic-version": "2023-06-01",
+          "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
+          "user-agent": "claude-cli/2.1.100 (external, cli)",
+          "x-app": "cli",
         },
         body: JSON.stringify({
           model: resolvedModel,
           max_tokens: 1024,
           stream: true,
-          ...(system ? { system } : {}),
+          system: systemBlocks,
           messages,
         }),
         signal: c.req.raw.signal,
