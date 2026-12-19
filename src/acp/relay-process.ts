@@ -27,7 +27,7 @@ import { basename } from "node:path";
 import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
-import { AgyQuota } from "./agy-quota.ts";
+import { agyAdapter, agyLogRoots } from "./agy-turn.ts";
 import { AcpRelay, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
 
 /** How often the in-turn limit watch reads the agent's log while a prompt is open. */
@@ -72,8 +72,10 @@ export class LineSplitter {
 }
 
 /** The adapter for a registry agent id; agents without one get the protocol rules only. */
-export function adapterFor(agentId: string, env: Record<string, string | undefined> = process.env): RelayAdapter | undefined {
-  return agentId === "kimi-code" ? kimiAdapter(kimiHome(env)) : undefined;
+export function adapterFor(agentId: string, env: Record<string, string | undefined> = process.env, args: readonly string[] = []): RelayAdapter | undefined {
+  if (agentId === "kimi-code") return kimiAdapter(kimiHome(env));
+  if (agentId === "agy") return agyAdapter(agyLogRoots(args, env));
+  return undefined;
 }
 
 /** The longest message the relay puts in an error it sends for an open prompt. */
@@ -287,8 +289,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     flushHeld();
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
-  const agyQuota = opts.limitInMessage ? new AgyQuota((opts.env ?? process.env).AGY_LLM_GATEWAY_URL) : undefined;
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), agyQuota, ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;

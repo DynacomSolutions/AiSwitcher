@@ -83,7 +83,7 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   // As T3 Code does for its own installs: the agent's bin directory comes first on PATH.
   const env = { ...process.env };
   if (install.binDirectory) env.PATH = `${install.binDirectory}${process.platform === "win32" ? ";" : ":"}${env.PATH ?? ""}`;
-  const adapter = adapterFor(agentId, env);
+  const adapter = adapterFor(agentId, env, agentArgs);
   const browserEntry = await browserEntryFor(agentId, env).catch(() => undefined);
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
