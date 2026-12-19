@@ -1529,17 +1529,50 @@ describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => 
     });
   });
 
-  test("pre-model warning (no prior output/tool calls) and specific 400 warning are not suppressed and fail honestly", async () => {
-    // Pre-model warning (with limitInMessage enabled too, as on agy) must not count as real output and must not retry.
+  test("pre-model warning (no prior output/tool calls) does not retry and converts end_turn into a structured error", async () => {
+    // Pre-model warning + JSON-RPC error (with limitInMessage enabled too, as on agy) must not retry.
     const toAgent: string[] = [];
     const r = new AcpRelay({ toAgent: (l) => toAgent.push(l), limitInMessage: true, recoverMidstreamInvalidArgument: true });
     r.fromClient(prompt(26));
     const p1 = textChunk("\n⚠ ");
     const p2 = textChunk("Request contains an invalid argument.\n");
     expect(await r.fromAgent(p1)).toEqual([]);
-    expect(await r.fromAgent(p2)).toEqual([p1, p2]);
+    expect(await r.fromAgent(p2)).toEqual([]);
     const errLine = generic400(26);
-    expect(await r.fromAgent(errLine)).toEqual([errLine]);
+    expect(await r.fromAgent(errLine)).toEqual([p1, p2, errLine]);
+    expect(toAgent).toEqual([]);
+
+    // Pre-model warning + end_turn (single chunk) must NOT retry, must suppress the warning chunk, and must fail the turn.
+    r.fromClient(prompt(261));
+    expect(await r.fromAgent(textChunk("⚠ Request contains an invalid argument."))).toEqual([]);
+    const outSingle = await r.fromAgent(endTurn(261));
+    expect(outSingle).toHaveLength(1);
+    expect(JSON.parse(outSingle[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 261,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+        data: { source: ERROR_SOURCE, code: "invalid_argument", status: 400 },
+      },
+    });
+    expect(toAgent).toEqual([]);
+
+    // Pre-model warning + end_turn (chunked with leading newline) must also suppress and fail without retry.
+    r.fromClient(prompt(262));
+    expect(await r.fromAgent(textChunk("\n⚠ "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("Request contains an invalid argument.\n"))).toEqual([]);
+    const outChunked = await r.fromAgent(endTurn(262));
+    expect(outChunked).toHaveLength(1);
+    expect(JSON.parse(outChunked[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 262,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument.",
+        data: { source: ERROR_SOURCE, code: "invalid_argument", status: 400 },
+      },
+    });
     expect(toAgent).toEqual([]);
 
     // Specific 400 after tool_call is released immediately and fails honestly without retry.
@@ -1650,6 +1683,91 @@ describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => 
       },
     });
     expect(logs.some((l) => l.includes("transient network issue persisted after 1 retries"))).toBe(true);
+  });
+
+  test("network issue retries exhausted after real prose holds mid-message warning and fails turn", async () => {
+    const { r, toAgent, logs } = setup({ maxRetries: 1 });
+    r.fromClient(prompt(331));
+    const prose = textChunk("Checking the cluster state.");
+    expect(await r.fromAgent(prose)).toEqual([prose]);
+    expect(await r.fromAgent(textChunk("\n⚠ There was a network issue connecting to the server, please try again."))).toEqual([]);
+    expect(await r.fromAgent(endTurn(331))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retry1 = JSON.parse(toAgent[0]!);
+    const prose2 = textChunk("Still checking.");
+    expect(await r.fromAgent(prose2)).toEqual([prose2]);
+    expect(await r.fromAgent(textChunk("\n⚠ There was a network issue connecting to the server, please try again."))).toEqual([]);
+    const out = await r.fromAgent(endTurn(retry1.id));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 331,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "There was a network issue connecting to the server, please try again.",
+        data: { source: ERROR_SOURCE, code: "network_issue", retryable: true },
+      },
+    });
+    expect(logs.some((l) => l.includes("transient network issue persisted after 1 retries"))).toBe(true);
+  });
+
+  test("zero-output network issue warning + end_turn suppresses warning and fails turn without retry", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({ toAgent: (l) => toAgent.push(l), limitInMessage: true, recoverMidstreamInvalidArgument: true });
+
+    // Single chunk
+    r.fromClient(prompt(35));
+    expect(await r.fromAgent(textChunk("⚠ There was a network issue connecting to the server, please try again."))).toEqual([]);
+    const out = await r.fromAgent(endTurn(35));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 35,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "There was a network issue connecting to the server, please try again.",
+        data: { source: ERROR_SOURCE, code: "network_issue", retryable: true },
+      },
+    });
+    expect(toAgent).toEqual([]);
+
+    // Split across chunks with leading newline
+    r.fromClient(prompt(36));
+    expect(await r.fromAgent(textChunk("\n⚠ "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("There was a network issue connecting to the server, please try again.\n"))).toEqual([]);
+    const outChunked = await r.fromAgent(endTurn(36));
+    expect(outChunked).toHaveLength(1);
+    expect(JSON.parse(outChunked[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 36,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "There was a network issue connecting to the server, please try again.",
+        data: { source: ERROR_SOURCE, code: "network_issue", retryable: true },
+      },
+    });
+    expect(toAgent).toEqual([]);
+  });
+
+  test("normal prose starting with warning sign on a zero-output turn is released normally and completes with end_turn", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({ toAgent: (l) => toAgent.push(l), limitInMessage: true, recoverMidstreamInvalidArgument: true });
+
+    // Single chunk
+    r.fromClient(prompt(37));
+    const single = textChunk("⚠ Note: here is the summary");
+    expect(await r.fromAgent(single)).toEqual([single]);
+    expect(await r.fromAgent(endTurn(37))).toEqual([endTurn(37)]);
+    expect(toAgent).toEqual([]);
+
+    // Split across chunks ("⚠ " then "Note: here is the summary")
+    r.fromClient(prompt(38));
+    const c1 = textChunk("⚠ ");
+    const c2 = textChunk("Note: here is the summary");
+    expect(await r.fromAgent(c1)).toEqual([]);
+    expect(await r.fromAgent(c2)).toEqual([c1, c2]);
+    expect(await r.fromAgent(endTurn(38))).toEqual([endTurn(38)]);
+    expect(toAgent).toEqual([]);
   });
 
   test("normal prose mentioning network issue is never held or swallowed", async () => {

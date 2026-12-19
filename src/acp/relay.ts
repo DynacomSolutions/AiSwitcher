@@ -968,13 +968,6 @@ export class AcpRelay {
     }
   }
 
-  private sessionHasRealOutput(sessionId: string): boolean {
-    for (const p of this.prompts.values()) {
-      if (p.sessionId === sessionId && !p.cancelled && p.hadRealOutput) return true;
-    }
-    return false;
-  }
-
   /**
    * Recovers in-place from transient mid-stream failures after the turn already produced model output or tool calls:
    * Google's generic `INVALID_ARGUMENT (code 400)` and `agy`'s transient network-issue disconnect warning.
@@ -1023,12 +1016,12 @@ export class AcpRelay {
 
   /**
    * Holds back `agent_message_chunk` lines while they may still be a gateway usage-limit sentence (`limitInMessage`) or
-   * `agy`'s mid-stream `⚠ Request contains an invalid argument.` warning (`recoverMidstreamInvalidArgument` after real output),
-   * so recovered or converted warnings never leak into the client's chat UI. Other text is released at once, in order.
+   * `agy`'s standalone `⚠` warning line (`recoverMidstreamInvalidArgument`), so recovered or converted warnings never
+   * leak into the client's chat UI. Other text is released at once, in order.
    */
   private holdLimitChunks(sessionId: string | undefined, kind: unknown, params: Json | undefined, line: string): string[] {
     const checkLimit = Boolean(this.opts.limitInMessage);
-    const checkInvalidArg = Boolean(this.opts.recoverMidstreamInvalidArgument && this.opts.toAgent);
+    const checkInvalidArg = Boolean(this.opts.recoverMidstreamInvalidArgument);
     if ((!checkLimit && !checkInvalidArg) || sessionId === undefined || !this.promptOpen(sessionId)) return [line];
     const held = this.held.get(sessionId);
     if (kind !== "agent_message_chunk") {
@@ -1039,9 +1032,8 @@ export class AcpRelay {
     }
     const chunk = obj(obj(params?.update)?.content)?.text;
     if (typeof chunk !== "string") return held ? [...held.lines, line] : [line];
-    const holdInvalidArg = checkInvalidArg && this.sessionHasRealOutput(sessionId);
     const shouldHold = (text: string, midMessage: boolean): boolean =>
-      (!midMessage && checkLimit && mayBeLimitMessage(text)) || (holdInvalidArg && mayBeMidstreamWarningMessage(text, midMessage));
+      (!midMessage && checkLimit && mayBeLimitMessage(text)) || (checkInvalidArg && mayBeMidstreamWarningMessage(text, midMessage));
     if (held) {
       held.lines.push(line);
       held.text += chunk;
@@ -1110,11 +1102,13 @@ export class AcpRelay {
     if (this.opts.recoverMidstreamInvalidArgument && !prompt.cancelled && heldText !== undefined) {
       if (isInvalidArgWarningLine(heldText)) {
         this.suppressHeld = true;
+        this.opts.log?.("acp-relay: invalid-argument warning shown as the final message, the turn is reported as an error");
         const data = { source: ERROR_SOURCE, code: "invalid_argument", status: 400 };
         return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: INVALID_ARG_FULL_TEXT, data } })];
       }
       if (isNetworkIssueWarningLine(heldText)) {
         this.suppressHeld = true;
+        this.opts.log?.("acp-relay: network-issue warning shown as the final message, the turn is reported as an error");
         const data = { source: ERROR_SOURCE, code: "network_issue", retryable: true };
         return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: NETWORK_ISSUE_TEXT, data } })];
       }
