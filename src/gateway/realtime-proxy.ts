@@ -579,13 +579,14 @@ export async function prepareRealtime(
   const target = realtimeSocketUrl(app.provider, rest);
   if (!target) return { kind: "none" };
   const isClaudeWebrtc = app.provider === "claude" && isClaudeVoiceWebrtcPath(target);
+  const isClaudeTts = app.provider === "claude" && target.endsWith("/api/ws/text_to_speech/text_stream");
   const route =
     app.provider === "basalt"
       ? "basalt:personaplex"
       : app.provider === "grok"
         ? `grok:${target.slice(target.lastIndexOf("/") + 1)}`
         : app.provider === "claude"
-          ? `claude:${isClaudeWebrtc ? "voice" : "stt"}`
+          ? `claude:${isClaudeWebrtc ? "voice" : isClaudeTts ? "tts" : "stt"}`
           : "codex:realtime";
   const style = app.style;
   const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
@@ -649,7 +650,7 @@ export async function prepareRealtime(
   const isBareClaudeWebrtc = app.provider === "claude" && target.endsWith("/api/ws/voice/webrtc");
   const prefetchedCreds = new Map<string, ProviderCredential>();
   let orderedMembers = members;
-  if (isClaudeWebrtc && members.length > 1) {
+  if (app.provider === "claude" && members.length > 1) {
     const scopeChecks = await Promise.all(
       members.map(async (member) => {
         let scopes: readonly string[] | undefined;

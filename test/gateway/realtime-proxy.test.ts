@@ -1496,6 +1496,94 @@ describe("Claude voice websockets", () => {
     expect(fallbackUrls).toEqual(["wss://api.anthropic.com/api/ws/voice/webrtc?voice=buttery"]);
     expect(logs.some((line) => line.includes('"orgResolved":false'))).toBe(true);
   });
+
+  test("prepareRealtime proxies /api/ws/text_to_speech/text_stream with query params, logs claude:tts, and prefers user:voice members for TTS and STT", async () => {
+    const { isClaudeVoiceWebrtcPath, logRealtimeUpgrade, prepareRealtime } = await import("../../src/gateway/realtime-proxy.ts");
+    expect(isClaudeVoiceWebrtcPath("wss://api.anthropic.com/api/ws/text_to_speech/text_stream")).toBe(false);
+
+    const appRecord: GatewayApp = {
+      ...codexApp,
+      name: "cvoice-tts",
+      provider: "claude",
+      style: "anthropic",
+      target: { kind: "pool" },
+    };
+    await store.putApp(appRecord);
+    const tok = generateToken();
+    await store.addToken({ app: appRecord.name, prefix: tok.prefix, hash: tok.hash, createdAt: appRecord.createdAt });
+
+    const ttsQuery = "?output_format=pcm_24000&voice=buttery&tts_speed=1.15&organization_uuid=org_11112222-3333-4444-5555-666677778888";
+    const dialed: Array<{ url: string; auth: string }> = [];
+    const deps = {
+      store,
+      ledger: { push() {} } as never,
+      creds: {
+        scopesOf: async (_p: string, identity: string) =>
+          identity === "id-voice-ready" ? ["user:inference", "user:voice"] : ["user:inference"],
+        get: async (_p: string, identity: string) => ({ identity, accessToken: `${MEMBER_LOGIN}-${identity}` }),
+        refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: `${MEMBER_LOGIN}-${identity}` }),
+      } as never,
+      usageFor: async () => undefined,
+      poolMembers: async () => ["id-no-voice-1", "id-no-voice-2", "id-voice-ready"],
+      fetch: (async () => new Response("unused", { status: 500 })) as unknown as typeof fetch,
+      now: () => new Date("2026-12-19T00:00:00Z"),
+      metrics: { authFailure() {}, rejection() {}, failOpen() {} } as never,
+    };
+
+    const connect = (url: string, headers: Record<string, string>) => {
+      dialed.push({ url, auth: headers["authorization"] ?? headers["Authorization"] ?? "" });
+      const et = new EventTarget();
+      queueMicrotask(() => et.dispatchEvent(new Event("open")));
+      return Object.assign(et, { binaryType: "arraybuffer", protocol: "", close() {} }) as unknown as WebSocket;
+    };
+
+    const ttsReq = new Request(`http://127.0.0.1/cvoice-tts/api/ws/text_to_speech/text_stream${ttsQuery}`, {
+      headers: { upgrade: "websocket", authorization: `Bearer ${tok.token}` },
+    });
+    const ttsPrep = await prepareRealtime(ttsReq, deps, () => undefined, { connect });
+    expect(ttsPrep.kind).toBe("upgrade");
+    if (ttsPrep.kind !== "upgrade" || ttsPrep.session.kind !== "realtime") {
+      throw new Error("expected realtime upgrade session for claude:tts");
+    }
+    expect(ttsPrep.session.route).toBe("claude:tts");
+    expect(ttsPrep.session.identity).toBe("id-voice-ready");
+    expect(dialed).toEqual([
+      {
+        url: `wss://api.anthropic.com/api/ws/text_to_speech/text_stream${ttsQuery}`,
+        auth: `Bearer ${MEMBER_LOGIN}-id-voice-ready`,
+      },
+    ]);
+
+    const upgradeLogs: Array<Record<string, unknown>> = [];
+    logRealtimeUpgrade((line) => upgradeLogs.push(JSON.parse(line) as Record<string, unknown>), ttsPrep.session, true);
+    expect(upgradeLogs).toHaveLength(1);
+    expect(upgradeLogs[0]).toMatchObject({
+      app: "cvoice-tts",
+      provider: "claude",
+      identity: "id-voice-ready",
+      http: 101,
+      reason: "claude:tts",
+    });
+
+    // STT also prefers user:voice-scoped pool members and logs claude:stt.
+    dialed.length = 0;
+    const sttReq = new Request("http://127.0.0.1/cvoice-tts/api/ws/speech_to_text/voice_stream?encoding=linear16", {
+      headers: { upgrade: "websocket", authorization: `Bearer ${tok.token}` },
+    });
+    const sttPrep = await prepareRealtime(sttReq, deps, () => undefined, { connect });
+    expect(sttPrep.kind).toBe("upgrade");
+    if (sttPrep.kind !== "upgrade" || sttPrep.session.kind !== "realtime") {
+      throw new Error("expected realtime upgrade session for claude:stt");
+    }
+    expect(sttPrep.session.route).toBe("claude:stt");
+    expect(sttPrep.session.identity).toBe("id-voice-ready");
+    expect(dialed).toEqual([
+      {
+        url: "wss://api.anthropic.com/api/ws/speech_to_text/voice_stream?encoding=linear16",
+        auth: `Bearer ${MEMBER_LOGIN}-id-voice-ready`,
+      },
+    ]);
+  });
 });
 
 describe("PersonaPlex (basalt) voice websockets", () => {
