@@ -23,7 +23,7 @@ import { levelModelId,
 } from "../../src/gateway/gemini-wire.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
 import { isModelCall } from "../../src/gateway/overload.ts";
-import { geminiAdapter } from "../../src/gateway/providers/gemini.ts";
+import { geminiAdapter, withSseKeepalive } from "../../src/gateway/providers/gemini.ts";
 import { CredentialCache, GatewayCredentialError, NotRefreshableError, RefreshCooldownError, geminiExcluded, geminiPoolMemberNames, loadRegistryFor, loginCommand } from "../../src/gateway/credentials.ts";
 import { memberDir } from "../../src/identities/gateway-members.ts";
 import { GeminiLoginError, type GeminiClient } from "../../src/identities/gemini-oauth.ts";
@@ -1544,5 +1544,118 @@ describe("gateway: Gemini pass-through forwards a client call once", () => {
     const res = await post(r, SUMMARY);
     expect(res.status).toBe(403);
     expect(r.calls.map(uaOf)).toEqual([CLIENT_UA]);
+  });
+});
+
+describe("gateway: Gemini public SSE keepalives", () => {
+  const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
+
+  test("emits : keepalive comments during silent gaps on frame=sse and forwards unwrapped events", async () => {
+    const upstream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        controller.enqueue(enc.encode(wrapped(chunk("first"))));
+        await sleep(75);
+        controller.enqueue(enc.encode(wrapped({ ...chunk("second"), usageMetadata: usage })));
+        controller.close();
+      },
+    });
+    const res = await geminiAdapter.transformResponse!(
+      new Response(upstream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      { log: () => undefined, frame: "sse", keepaliveMs: 25 },
+    );
+    const body = await res.text();
+    const keepalives = body.match(/: keepalive\n\n/g) ?? [];
+    expect(keepalives.length).toBeGreaterThanOrEqual(2);
+    expect(body).toContain('"text":"first"');
+    expect(body).toContain('"text":"second"');
+    // UsageTap cleanly ignores SSE keepalive comments and extracts exact Gemini token counts.
+    const tap = new UsageTap("gemini", "text/event-stream");
+    tap.write(enc.encode(": keepalive\n\n"));
+    tap.write(enc.encode(body));
+    expect(tap.status()).toBe("ok");
+    expect(tap.result()).toMatchObject({ inputTokens: 60, outputTokens: 25, cacheReadTokens: 40 });
+  });
+
+  test("resets the keepalive timer whenever an upstream chunk arrives", async () => {
+    const upstream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (let i = 0; i < 4; i++) {
+          await sleep(15);
+          controller.enqueue(enc.encode(wrapped(chunk(`c${i}`))));
+        }
+        controller.close();
+      },
+    });
+    const res = await geminiAdapter.transformResponse!(
+      new Response(upstream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      { log: () => undefined, frame: "sse", keepaliveMs: 50 },
+    );
+    const body = await res.text();
+    expect(body).not.toContain(": keepalive");
+    expect(body).toContain('"text":"c0"');
+    expect(body).toContain('"text":"c3"');
+  });
+
+  test("clears timers and propagates upstream error and downstream cancel", async () => {
+    // Upstream error
+    const errStream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await sleep(10);
+        controller.error(new Error("SYNTHETIC_FIXTURE upstream boom"));
+      },
+    });
+    const wrappedErr = withSseKeepalive(errStream, 20);
+    await expect(readAll(wrappedErr)).rejects.toThrow("SYNTHETIC_FIXTURE upstream boom");
+
+    // Downstream cancel
+    let cancelled = false;
+    const silentStream = new ReadableStream<Uint8Array>({
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const wrappedCancel = withSseKeepalive(silentStream, 20);
+    const reader = wrappedCancel.getReader();
+    const first = await reader.read();
+    expect(first.done).toBe(false);
+    expect(dec.decode(first.value)).toBe(": keepalive\n\n");
+    await reader.cancel("client_left");
+    expect(cancelled).toBe(true);
+    // Allow another interval to pass to confirm no unhandled timer error occurs.
+    await sleep(35);
+  });
+
+  test("does not emit SSE keepalive comments on frame=array or frame=json", async () => {
+    // frame=array
+    const arrayUpstream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await sleep(45);
+        controller.enqueue(enc.encode(wrapped(chunk("arr"))));
+        controller.close();
+      },
+    });
+    const arrayRes = await geminiAdapter.transformResponse!(
+      new Response(arrayUpstream, { status: 200, headers: { "content-type": "text/event-stream" } }),
+      { log: () => undefined, frame: "array", keepaliveMs: 15 },
+    );
+    const arrayText = await arrayRes.text();
+    expect(arrayText).not.toContain(": keepalive");
+    expect(JSON.parse(arrayText)).toEqual([chunk("arr")]);
+
+    // frame=json
+    const jsonUpstream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        await sleep(45);
+        controller.enqueue(enc.encode(JSON.stringify({ response: chunk("one") })));
+        controller.close();
+      },
+    });
+    const jsonRes = await geminiAdapter.transformResponse!(
+      new Response(jsonUpstream, { status: 200, headers: { "content-type": "application/json" } }),
+      { log: () => undefined, frame: "json", keepaliveMs: 15 },
+    );
+    const jsonText = await jsonRes.text();
+    expect(jsonText).not.toContain(": keepalive");
+    expect(JSON.parse(jsonText)).toEqual(chunk("one"));
   });
 });

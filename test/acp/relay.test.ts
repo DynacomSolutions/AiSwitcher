@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, mayBeInvalidArgMessage, mayBeLimitMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isTransientNetworkIssueError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
@@ -1571,5 +1571,96 @@ describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => 
     expect(await r2.r.fromAgent(endTurn(29))).toEqual([endTurn(29)]);
     expect(toAgent).toEqual([]);
     expect(r2.toAgent).toEqual([]);
+  });
+
+  test("network issue matcher and hold-back helper accept agy warning variants and reject prose", () => {
+    expect(isNetworkIssueWarningLine("⚠ There was a network issue connecting to the server, please try again.")).toBe(true);
+    expect(isNetworkIssueWarningLine("\n⚠\uFE0F There was a network issue connecting to the server, please try again\n")).toBe(true);
+    expect(isNetworkIssueWarningLine("There was a network issue connecting to the server, please try again.")).toBe(false);
+    expect(isNetworkIssueWarningLine("⚠ There was a network issue connecting to the server, please try again. Extra text.")).toBe(false);
+    expect(isTransientNetworkIssueError("There was a network issue connecting to the server, please try again.")).toBe(true);
+    expect(isTransientNetworkIssueError("⚠ There was a network issue connecting to the server, please try again.")).toBe(true);
+    expect(isTransientNetworkIssueError("There was a network issue connecting to the server, please try again: certificate revoked")).toBe(false);
+
+    expect(mayBeNetworkIssueMessage("\n⚠ ")).toBe(true);
+    expect(mayBeNetworkIssueMessage("\n⚠ There was a network issue ")).toBe(true);
+    expect(mayBeNetworkIssueMessage("⚠\uFE0F There was a network issue connecting to the server, please try again.\n")).toBe(true);
+    expect(mayBeNetworkIssueMessage("There was a network issue connecting to the server, please try again.")).toBe(false);
+    expect(mayBeNetworkIssueMessage("⚠ Warning: there was a network issue")).toBe(false);
+    expect(mayBeNetworkIssueMessage("\n", true)).toBe(false);
+    expect(mayBeNetworkIssueMessage("\n⚠ ", true)).toBe(true);
+  });
+
+  test("holds and recovers in-place with continue when agy emits network issue warning after tool calls or real output", async () => {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({ toAgent: (l) => toAgent.push(l), log: (l) => logs.push(l), limitInMessage: true, recoverMidstreamInvalidArgument: true });
+
+    // After tool_call, split across chunks, followed by end_turn.
+    r.fromClient(prompt(30));
+    expect((await r.fromAgent(update("tool_call"))).length).toBe(1);
+    expect(await r.fromAgent(textChunk("\n⚠ "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("There was a network issue "))).toEqual([]);
+    expect(await r.fromAgent(textChunk("connecting to the server, please try again.\n"))).toEqual([]);
+    expect(await r.fromAgent(endTurn(30))).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retry1 = JSON.parse(toAgent[0]!);
+    expect(retry1.params).toEqual({ sessionId: "s1", prompt: [{ type: "text", text: "continue" }] });
+    const recovered = textChunk("Continued after reconnect.");
+    expect(await r.fromAgent(recovered)).toEqual([recovered]);
+    expect(JSON.parse((await r.fromAgent(endTurn(retry1.id)))[0]!)).toEqual({ jsonrpc: "2.0", id: 30, result: { stopReason: "end_turn" } });
+    expect(logs.some((l) => l.includes("transient network issue") && l.includes('retrying in-place with "continue"'))).toBe(true);
+
+    // After real prose output, followed by standalone warning + end_turn.
+    r.fromClient(prompt(31));
+    const prose = textChunk("Checking the build.");
+    expect(await r.fromAgent(prose)).toEqual([prose]);
+    expect(await r.fromAgent(textChunk("\n⚠ There was a network issue connecting to the server, please try again.\n"))).toEqual([]);
+    expect(await r.fromAgent(endTurn(31))).toEqual([]);
+    expect(toAgent).toHaveLength(2);
+    const retry2 = JSON.parse(toAgent[1]!);
+    expect(JSON.parse((await r.fromAgent(endTurn(retry2.id)))[0]!)).toEqual({ jsonrpc: "2.0", id: 31, result: { stopReason: "end_turn" } });
+
+    // As a JSON-RPC error after tool_call.
+    r.fromClient(prompt(32));
+    await r.fromAgent(update("tool_call"));
+    expect(await r.fromAgent(generic400(32, "There was a network issue connecting to the server, please try again."))).toEqual([]);
+    expect(toAgent).toHaveLength(3);
+    const retry3 = JSON.parse(toAgent[2]!);
+    expect(JSON.parse((await r.fromAgent(endTurn(retry3.id)))[0]!)).toEqual({ jsonrpc: "2.0", id: 32, result: { stopReason: "end_turn" } });
+  });
+
+  test("network issue retries exhausted converts end_turn into a structured JSON-RPC error", async () => {
+    const { r, toAgent, logs } = setup({ maxRetries: 1 });
+    r.fromClient(prompt(33));
+    await r.fromAgent(update("tool_call"));
+    expect(await r.fromAgent(textChunk("⚠ There was a network issue connecting to the server, please try again."))).toEqual([]);
+    expect(await r.fromAgent(endTurn(33))).toEqual([]);
+    const retry1 = JSON.parse(toAgent[0]!);
+    expect(await r.fromAgent(textChunk("⚠ There was a network issue connecting to the server, please try again."))).toEqual([]);
+    const out = await r.fromAgent(endTurn(retry1.id));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 33,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "There was a network issue connecting to the server, please try again.",
+        data: { source: ERROR_SOURCE, code: "network_issue", retryable: true },
+      },
+    });
+    expect(logs.some((l) => l.includes("transient network issue persisted after 1 retries"))).toBe(true);
+  });
+
+  test("normal prose mentioning network issue is never held or swallowed", async () => {
+    const { r, toAgent } = setup();
+    r.fromClient(prompt(34));
+    await r.fromAgent(update("tool_call"));
+    const plain = textChunk("There was a network issue connecting to the server, please try again.");
+    expect(await r.fromAgent(plain)).toEqual([plain]);
+    const prose = textChunk("I investigated the network issue and fixed the retry logic.");
+    expect(await r.fromAgent(prose)).toEqual([prose]);
+    expect(await r.fromAgent(endTurn(34))).toEqual([endTurn(34)]);
+    expect(toAgent).toEqual([]);
   });
 });
