@@ -580,12 +580,25 @@ describe("failover and refresh", () => {
   };
 
   test("burst 429 without unified headers holds the member back at most 60 s", async () => {
-    const { call, who } = await burstSetup("pair");
+    const { clock, call, who } = await burstSetup("pair");
     const raw = '{"error":"ordinary throttle"}';
-    handler = () => new Response(raw, { status: 429, headers: { "retry-after": "30" } });
-    const res = await call();
-    expect(res.status).toBe(429);
-    expect(await res.text()).toBe(raw);
+    let aThrottled = true;
+    handler = (_req, s) =>
+      aThrottled && s.headers.get("authorization") === "Bearer tok-a"
+        ? new Response(raw, { status: 429, headers: { "retry-after": "30" } })
+        : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
+    // a answers burst 429 -> immediately fails over to b (200) and holds a for 30 s.
+    expect((await call()).status).toBe(200);
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
+    // While a is burst-held, next request goes straight to b without hitting a.
+    seen.length = 0;
+    expect((await call()).status).toBe(200);
+    expect(who()).toEqual(["Bearer tok-b"]);
+    // Once the 30 s burst hold expires, a is eligible again.
+    aThrottled = false;
+    clock.ms += 31_000;
+    seen.length = 0;
+    expect((await call()).status).toBe(200);
     expect(who()).toEqual(["Bearer tok-a"]);
   });
   test("burst 429 honours retry-after seconds and HTTP dates, capped at 60 s", async () => {
@@ -780,7 +793,7 @@ describe("failover and refresh", () => {
     const res = await call();
     expect(res.status).toBe(429);
     expect(await res.text()).toBe(raw);
-    expect(who()).toEqual(["Bearer tok-a"]);
+    expect(new Set(who())).toEqual(new Set(["Bearer tok-a", "Bearer tok-b"]));
     expect(refreshes).toBe(0);
   });
   test("an account upgraded or reset out of band serves immediately without waiting for a probe interval", async () => {
@@ -899,12 +912,14 @@ describe("failover and refresh", () => {
     const { clock, call, who } = await burstSetup("pair");
     const start = clock.ms;
     const raw = '{"error":"busy"}';
-    handler = () => new Response(raw, { status: 429, headers: { "retry-after": "5" } });
+    handler = () =>
+      clock.ms < start + 5_000
+        ? new Response(raw, { status: 429, headers: { "retry-after": "5" } })
+        : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
     const res = await call();
-    expect(res.status).toBe(429);
-    expect(await res.text()).toBe(raw);
-    expect(who()).toEqual(["Bearer tok-a"]);
-    expect(clock.ms).toBe(start);
+    expect(res.status).toBe(200);
+    expect(who().slice(0, 2)).toEqual(["Bearer tok-a", "Bearer tok-b"]);
+    expect(clock.ms).toBe(start + 5_000);
   });
   test("a new request while every member is burst-held waits instead of being rejected", async () => {
     const { clock, call } = await burstSetup("pair");
@@ -948,12 +963,16 @@ describe("failover and refresh", () => {
     usage.full1 = staleFull();
     usage.full2 = undefined;
     const start = clock.ms;
-    const raw = "ordinary throttle";
-    handler = () => new Response(raw, { status: 429, headers: { "retry-after": "5" } });
+    const reset = Math.floor((start + 3 * 86_400_000) / 1000);
+    handler = (_req, s) =>
+      s.headers.get("authorization") === "Bearer tok-h"
+        ? clock.ms < start + 5_000
+          ? new Response("ordinary throttle", { status: 429, headers: { "retry-after": "5" } })
+          : ok()
+        : rejected(reset);
     const res = await call();
-    expect(res.status).toBe(429);
-    expect(await res.text()).toBe(raw);
-    expect(clock.ms).toBe(start);
+    expect(res.status).toBe(200);
+    expect(clock.ms).toBe(start + 5_000);
   });
   test("a burst member that keeps refusing gives the short retry 429, never a full member's weekly answer", async () => {
     const { call } = await poolOf(["h", "full1"]);
@@ -1124,9 +1143,8 @@ describe("failover and refresh", () => {
   test("a credential hold is not overwritten by an earlier member's burst hold", async () => {
     const { call, who } = await credSetup(["a", "b", "c"], deadLogin(["b"]), (w) => (w === "a" ? new Response("ordinary throttle", { status: 429 }) : new Response(anthropicJson, { headers: { "content-type": "application/json" } })));
     const res = await call();
-    expect(res.status).toBe(429);
-    expect(await res.text()).toBe("ordinary throttle");
-    expect(who()).toEqual(["Bearer tok-a"]);
+    expect(res.status).toBe(200);
+    expect(who()).toEqual(["Bearer tok-a", "Bearer tok-c"]);
   });
   test("a second 401 after successful renewal passes through without trying another member", async () => {
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
@@ -1201,8 +1219,8 @@ describe("failover and refresh", () => {
     const res = await call("/pool/v1/messages", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
     expect(await res.text()).toBe(raw);
-    expect(seen).toHaveLength(1);
-    expect((await rows())[0]).toMatchObject({ status: "upstream_error", httpStatus: 429 });
+    expect(seen).toHaveLength(2);
+    expect((await rows()).at(-1)).toMatchObject({ status: "upstream_error", httpStatus: 429 });
   });
   test("a member at 100% is skipped even with reserve 100", async () => {
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" }, reservePercent: 100 }));
@@ -1910,7 +1928,7 @@ describe("native limit answers", () => {
     handler = () => new Response(realBody, { status: 429, headers: realHeaders });
     const res = await call("/k/v1/messages", t, { method: "POST", body: "{}" });
     expect(res.status).toBe(429);
-    expect(seen).toHaveLength(1);
+    expect(seen).toHaveLength(2);
     expect(await res.text()).toBe(realBody);
     for (const [k, v] of Object.entries(realHeaders)) expect(res.headers.get(k)).toBe(v);
   });

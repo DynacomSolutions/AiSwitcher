@@ -46,7 +46,7 @@ import { earliestReserveReset, geminiReserveRefusal, geminiReserveResetAt } from
 import { AGY_QUOTA_HEADER, AGY_QUOTA_PATH, agyQuotaKey, agyQuotaModel } from "../shared/agy-quota.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { classifiedPath, collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
-import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, parseResetMs, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf } from "./select.ts";
+import { DEFAULT_RESERVE_PERCENT, allowedMembers, creditsCoverFullWindow, eligibleMembers, memberUsages, parseResetMs, pickIdentity, reserveUtilisationOf, usageForModel, utilisationOf, type PoolRoundRobinState } from "./select.ts";
 import type { GatewayStore } from "./store.ts";
 import { verifyToken } from "./tokens.ts";
 
@@ -624,6 +624,8 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   const holds = new Map<string, Hold>();
   /** The claimed full-pool probes of this replica that run now, by claim key. A follower waits on one. */
   const fullPoolFlights = new Map<string, FullPoolFlight>();
+  /** Per-app round-robin cursor for new (unpinned) pool sessions across eligible members with headroom. */
+  const roundRobin: PoolRoundRobinState = new Map();
   const geminiState = deps.geminiState ?? new GeminiState(undefined, deps.kvCache);
   const localGpuWait = createLocalGpuWaitState({
     ...deps.localGpuWait,
@@ -631,7 +633,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   });
   const replicaId = deps.replicaId ?? process.env.HOSTNAME ?? crypto.randomUUID();
   const handle = (req: Request): Promise<Response> =>
-    proxy(req, deps, log, budget, sharedHoldDeadlines, holds, fullPoolFlights, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic, localGpuWait, replicaId)
+    proxy(req, deps, log, budget, sharedHoldDeadlines, holds, fullPoolFlights, roundRobin, resetCredits, sideCounts, sideGate, codexProbeGate, accountState, geminiState, allowZeroUsageDiagnostic, localGpuWait, replicaId)
       .then(withRetryInfo)
       .catch(async () => providerError(await styleForPath(deps, new URL(req.url).pathname), 500, "internal error while handling the request", "internal_error"));
   // Before the catch-all proxy routes: "browser" is not an app name.
@@ -651,7 +653,7 @@ export function createGatewayApp(deps: GatewayDeps): Hono {
   return hono;
 }
 
-async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, sharedHoldDeadlines: Map<string, number>, holds: Map<string, Hold>, fullPoolFlights: Map<string, FullPoolFlight>, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, localGpuWait: LocalGpuWaitState, replicaId: string): Promise<Response> {
+async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => void, budget: BodyBudget, sharedHoldDeadlines: Map<string, number>, holds: Map<string, Hold>, fullPoolFlights: Map<string, FullPoolFlight>, roundRobin: PoolRoundRobinState, resetCredits: ResetCreditsCache, sideCounts: Map<string, number>, sideGate: Gate, codexProbeGate: Gate, accountState: AccountState, geminiState: GeminiState, allowZeroUsageDiagnostic: (app: GatewayApp) => boolean, localGpuWait: LocalGpuWaitState, replicaId: string): Promise<Response> {
   const started = performance.now();
   const startedWallMs = deps.now().getTime();
   const url = new URL(req.url);
@@ -1777,8 +1779,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       usageFor: async (provider, name) => (provider === app.provider && cache.has(name) ? cache.get(name) : deps.usageFor(provider, name)),
     };
   };
-  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned);
-  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
+  // Round-robin new sessions ONLY when session affinity is active for this request, so the chosen member gets pinned
+  // and individual requests of unpinned providers never bounce across accounts and thrash prompt cache.
+  const rr = affinitySession !== undefined ? roundRobin : undefined;
+  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned, rr);
+  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
   if (affinity && affinitySession !== undefined && pinned !== undefined && !(pinReadAt !== undefined && affinity.recentRead(pinReadAt)) && "identity" in picked && picked.identity !== pinned) {
     // The preferred member could not serve. This replica may hold an old copy of the pin (another replica can have moved it within the trust
     // time), so read the store once, within the lookup budget, and prefer the stored member when it can serve. A lookup that read the store
@@ -1787,7 +1792,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const stored = await affinity.reread(app.provider, app.name, affinitySession);
     if (stored !== undefined && stored !== pinned) {
       pinned = stored;
-      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored);
+      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored, rr);
       if ("identity" in again) picked = again;
     }
   }
@@ -1828,7 +1833,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // Another request of this replica is running auto-reset recovery right now: wait for it, then re-select.
       await waitForFlight(followed, autoResetSignal);
       if (!autoResetSignal.aborted) {
-        picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
+        picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
         if ("reject" in picked && !followed.restored) followedFailedFlight = true;
       }
     }
@@ -1843,7 +1848,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           clearFullPoolProbe();
           releaseCodexProbe();
           releaseCodexProbe = undefined;
-          picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned);
+          picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
         }
       }
     }
@@ -1855,10 +1860,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       : (await eligibleMembers(app, deps)).filter((name) => !held?.has(name));
     if (candidates.length > 0) {
       const liveDeps = await freshDepsFor(candidates);
-      picked = await pickIdentity(app, liveDeps, held, model, false, pinned);
+      picked = await pickIdentity(app, liveDeps, held, model, false, pinned, rr);
       if ("reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve") && reserve >= 100) {
         // Default reserve (100%): never refuse from usage readings alone; ask the provider directly.
-        picked = await pickIdentity(app, liveDeps, held, model, true, pinned);
+        picked = await pickIdentity(app, liveDeps, held, model, true, pinned, rr);
       }
     }
   }
@@ -2228,7 +2233,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
 
   /** 429 is quota or rate limit. 402 is a payment-required signal some providers use for exhausted credit. A 403 counts only when its (bounded) JSON body names a quota error type or code. */
-  const isQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response; relay?: true; suspended?: true }> => {
+  const isQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; burst?: true; res: Response; relay?: true; suspended?: true }> => {
     if (side) return { quota: false, res }; // a side route's 402/403/429 is its own, not a sign this login is out of quota
     if (res.headers.get(SUBSCRIPTION_EXHAUSTED_HEADER) === "1" || res.headers.has(GEMINI_LIMIT_HEADER)) return { quota: true, res };
     if (app.provider === "gemini" && (res.status === 402 || res.status === 403 || res.status === 412)) return geminiSuspension(res, name, signal);
@@ -2286,7 +2291,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       } else if (initialSignal) {
         releaseAutoReset?.();
       }
-      if (!quota && !(recoverable && firstQuota)) return { quota: false, res: p.res };
+      if (!quota && !(recoverable && firstQuota)) {
+        // Non-quota HTTP 429 (for example Codex `route_rate_limit_exceeded` or an ordinary per-minute throttle):
+        // mark as a burst 429 so `holdQuota` records a brief shared burst hold, the failover loop tries another
+        // eligible member immediately, and `waitForShortHold` waits when every eligible member is burst-held.
+        // Never set `SUBSCRIPTION_EXHAUSTED_HEADER`, push `limitResets`, or start auto-reset recovery.
+        if (res.status === 429) return { quota: true, burst: true, res: p.res };
+        return { quota: false, res: p.res };
+      }
       const headers = new Headers(p.res.headers);
       headers.set(SUBSCRIPTION_EXHAUSTED_HEADER, "1");
       const reset = subscriptionResetAt(p.bytes);
@@ -2769,6 +2781,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (poolReplay) {
       let quota = false;
+      /** True when the answer in `cur` is a non-quota burst 429 (briefly held, never triggers credential-error override or synthetic usage limit). */
+      let burst = false;
       /** Set while the answer in `cur` is a Gemini suspension: the next member gets the request, and the answer stands when none is left (never the pool's limit answer). */
       let suspended = false;
       /** Set while the answer in `cur` is an overload or server error: the next member gets the request. It is not quota, so no member is held back for it. */
@@ -2823,6 +2837,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const q = await isQuota(cur, servedBy);
           cur = q.res;
           quota = q.quota;
+          burst = q.burst === true;
           suspended = q.suspended === true;
           if (quota && !suspended) holdQuota(servedBy, cur);
           else if (!q.relay) {
@@ -2832,6 +2847,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             retry = o.retry;
             if (retry?.quota) {
               quota = true;
+              burst = false;
               holdQuota(servedBy, cur!);
               retry = undefined;
             } else if (retry) overloaded.add(servedBy);
@@ -2853,15 +2869,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           tried.add(name);
           const next = await whileRecovering(async () => {
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
-            const candidate = await pickIdentity(app, deps, excluded, model);
+            const candidate = await pickIdentity(app, deps, excluded, model, false, undefined, rr);
             if ("identity" in candidate || candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.
             const remaining = (await eligibleMembers(app, deps)).filter((n) => !excluded.has(n));
             if (remaining.length === 0) return candidate;
             const liveDeps = await freshDepsFor(remaining);
-            const refreshed = await pickIdentity(app, liveDeps, excluded, model);
+            const refreshed = await pickIdentity(app, liveDeps, excluded, model, false, undefined, rr);
             if ("identity" in refreshed || reserve < 100) return refreshed;
-            return pickIdentity(app, liveDeps, excluded, model, true);
+            return pickIdentity(app, liveDeps, excluded, model, true, undefined, rr);
           });
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
@@ -3033,7 +3049,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             servedBy = next.identity;
             break;
           }
-          const left = quota || suspended ? "quota" : capacityFailover ? "model_capacity" : retry ? retry.reason : "credential";
+          // Record whether this member had a burst 429 before the loop overwrites `burst`.
+          const left = burst ? "burst_rate_limit" : quota || suspended ? "quota" : capacityFailover ? "model_capacity" : retry ? retry.reason : "credential";
           const from = identity;
           const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
           if (cur) {
@@ -3052,6 +3069,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           identity = to;
           servedBy = next.identity;
           quota = sq.quota;
+          burst = sq.burst === true;
           suspended = sq.suspended === true;
           retry = o.retry;
           capacityFailover = false;
@@ -3066,7 +3084,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (!cur) throw credErr;
       // An enabled recovery still needs fresh proof from members with failed credentials.
-      if (quota && credErr && !firstQuota && app.provider !== "gemini") {
+      // A burst 429 (short hold) is not a quota exhaustion and must not be replaced by an earlier credential error (502).
+      if (quota && !burst && credErr && !firstQuota && app.provider !== "gemini") {
         void discard(cur);
         throw credErr;
       }
@@ -3140,9 +3159,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         record(identity, "rejected", g.status, undefined, false, undefined, model, g.kind);
         return new Response(g.bytes, { status: g.status, statusText: g.statusText, headers: g.headers });
       }
-      if (quota && !suspended && app.provider !== "grokbuild") {
-        // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension is not
-        // a limit: its answer reaches the client as it is. Grok Build keeps the provider's native 429 unchanged.
+      if (quota && !burst && !suspended && app.provider !== "grokbuild") {
+        // No member is left: the client gets the pool's own out-of-capacity answer, not the last member's 429. A suspension or
+        // burst 429 is not a usage limit: its answer reaches the client as it is. Grok Build keeps the provider's native 429 unchanged.
         const out = await outOfCapacity("no-headroom", "no-headroom:exhausted", "no pool member has headroom below the reserve", true);
         if (out) {
           await discard(cur);

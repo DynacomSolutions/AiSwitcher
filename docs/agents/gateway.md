@@ -117,12 +117,13 @@ calls. A model list is never refused by the reserve (see "Extra routes" below).
 - codex: `429` with `error.type` `usage_limit_reached`, `resets_at` and `resets_in_seconds`, plus `x-codex-primary-*`
   and `x-codex-secondary-*` headers.
 
-A pool switches members only when an answer confirms subscription usage exhaustion. It tries each eligible member for the requested model.
-When every member confirms exhaustion, the gateway returns one native limit answer with the earliest known reset. Usage readings count only when current and valid.
-A payment error, ordinary throttle, invalid request or authentication error is not proof of subscription exhaustion. The gateway returns that provider answer intact.
+A pool switches members when an answer confirms subscription usage exhaustion or a non-quota burst HTTP 429 (such as Codex `route_rate_limit_exceeded`). It tries each eligible member for the requested model.
+When every member confirms subscription exhaustion, the gateway returns one native limit answer with the earliest known reset. Usage readings count only when current and valid.
+A non-quota burst 429 places only a short shared burst hold (`Retry-After`, capped at 60 s, default 15 s) on that member, never marks subscription exhaustion, never triggers auto-reset or usage refreshes, fails over immediately to the next eligible member (`ais_gateway_failovers_total{reason="burst_rate_limit"}`), and waits via `waitForShortHold` when every eligible member is briefly burst-held.
+A payment error, invalid request or authentication error is not proof of subscription exhaustion. The gateway returns that provider answer intact.
 A pinned app also passes provider errors through unchanged. Other providers use their native error shape when available, or a gateway limit answer with the known reset.
 
-A pool switches members only when an answer confirms subscription usage exhaustion. The gateway returns other provider errors intact, including HTTP 500, 502, 503, 504 and 529 answers, plus SSE `overloaded_error` and `api_error` events. It does not replay a request after those answers. A provider quota error may switch only before the gateway emits answer or tool effects. A request whose upstream response body fails before the gateway receives a response can still retry another member. File uploads, message batches and other create calls never replay. Each confirmed quota retry counts in `ais_gateway_failovers_total{reason}` and writes one `failover` log line.
+The gateway returns non-429 provider errors intact, including HTTP 500, 502, 503, 504 and 529 answers, plus SSE `overloaded_error` and `api_error` events. It does not replay a request after those answers. A provider quota or burst-429 error may switch only before the gateway emits answer or tool effects. A request whose upstream response body fails before the gateway receives a response can still retry another member. File uploads, message batches and other create calls never replay. Each failover counts in `ais_gateway_failovers_total{reason}` and writes one `failover` log line.
 
 Answers the gateway builds itself carry `x-ais-gateway-error: <reason>`, and their message starts with `AIS gateway: `
 (limit answers keep their `You've hit your ... limit` opening and name the gateway inside the brackets). They never use
@@ -162,8 +163,9 @@ replica sets them every 60 s from the shared usage readings, with the other gate
 
 Owner rule (5 Dec 2026, final): each conversation stays on its own account until that account cannot serve it. Then it moves to
 another account and stays there. How many conversations share one account does not matter. There is NO balancing move: a
-conversation never leaves a working account because another account has more headroom. A new conversation (no pin yet) goes to the
-least-used eligible account, which is what `pickIdentity` does without affinity.
+conversation never leaves a working account because another account has more headroom. A new conversation (no pin yet, or whose
+pinned member cannot serve) round-robins across eligible pool members with headroom below the reserve (starting from the least-used
+member), so concurrent new sessions spread across accounts instead of hitting one member's burst rate limit.
 
 Why: the prompt cache is per account (Gemini: per Code Assist project of the member). When a conversation hops between members, each
 hop misses the cache and costs quota. `pickIdentity` chooses the least-used member for every request, so two members with close
@@ -205,13 +207,13 @@ Rules:
   is kept in memory. Memory is the fallback only for a pin that this replica already holds.
 - The Claude swap pools (`claude-swap-pools.md`) are a separate mechanism and are not touched.
 
-Flags (all off by default; one per provider; a replica restart reads them):
+Flags (`codex` is on by default when unset; all other providers are off by default; one per provider; a replica restart reads them):
 
 | Variable | Provider |
 |---|---|
 | `AIS_GATEWAY_AFFINITY_GEMINI` | gemini (Antigravity, first to enable in production) |
 | `AIS_GATEWAY_AFFINITY_CLAUDE` | claude |
-| `AIS_GATEWAY_AFFINITY_CODEX` | codex |
+| `AIS_GATEWAY_AFFINITY_CODEX` | codex (default on when unset; set `0`, `false`, `off` or `no` to disable) |
 | `AIS_GATEWAY_AFFINITY_KIMI` | kimi |
 | `AIS_GATEWAY_AFFINITY_ZAI` | zai |
 | `AIS_GATEWAY_AFFINITY_SUBQ` | subq |
