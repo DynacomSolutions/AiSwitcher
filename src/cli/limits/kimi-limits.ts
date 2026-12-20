@@ -16,6 +16,7 @@ const TOKEN_URL = "https://auth.kimi.com/api/oauth/token";
  * quota fetcher uses the same value). */
 const OAUTH_CLIENT_ID = "17e5f671-d194-4dfb-9706-5516cb48c098"; // gitleaks:allow
 const FETCH_TIMEOUT_MS = 10_000;
+export { OAUTH_CLIENT_ID as KIMI_CLIENT_ID, TOKEN_URL as KIMI_TOKEN_URL, FETCH_TIMEOUT_MS as KIMI_FETCH_TIMEOUT_MS };
 /** Proactively refresh when the token expires within this many seconds, so a
  * token that is technically still valid but about to die mid-report doesn't
  * turn a live read into a 401 round-trip. */
@@ -471,7 +472,7 @@ export async function fetchKimiUsageForCredentials(
       }
     }
     if (response.status === 401 || response.status === 403) {
-      return { error: `authentication rejected (HTTP ${response.status}); the cluster gateway owns and renews this login, so there is nothing to run here` };
+      return { error: `authentication rejected (HTTP ${response.status}); the cluster gateway owns this login. Select Reauthenticate on the Kimi identity in the AIS console` };
     }
   } else if ((response.status === 401 || response.status === 403) && credentials.refresh_token && !refreshAttempted) {
     refreshAttempted = true;

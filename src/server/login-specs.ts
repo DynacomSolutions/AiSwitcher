@@ -63,6 +63,7 @@ export const LOGIN_FLOW_SPECS: Partial<Record<ToolConfig["toolName"], LoginFlowS
     instruction:
       "Open the URL on any device and confirm the code; grok detects completion itself.",
   },
+  // Local only. The gateway console uses Kimi device authorisation over HTTP.
   kimi: {
     args: ["login"],
     mode: "pipes",

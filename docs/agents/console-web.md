@@ -32,30 +32,16 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 12
    therefore deliberately NOT used for user-supplied paths inside the files
    API (there, relative means "relative to the selected root").
 
-- **WebUI logins run the real CLIs' own flows with piped stdio (or a
-  script PTY), surfaced to a remote browser — never a second auth
-  implementation.** The console's Identities page can start a per-identity login
-  for claude/codex/grok/kimi (`POST /api/auth/login` -> LoginFlowManager,
-  src/server/login-flows.ts). The design constraints, all verified live on
-  this machine (2026-09-10): the user's browser is on a DIFFERENT device
-  (SSH-hosted daemon), so the daemon surfaces the flow's auth URL/device
-  code through the API instead of opening anything locally.
-  A reload must not strand a running flow: the 409 of a second start carries `flowId`, and the Identities card shows "Resume sign-in" for any flow with no `endedAt` (`apps/web/src/lib/login-resume.ts`). The one-flow-per-identity rule stays.
-  claude's `auth login` renders an Ink UI that prints NOTHING under plain
-  pipes, so the daemon allocates a pseudo-terminal with util-linux `script`
-  (`-qfec`); claude's redirect URI is a remote page that displays a code, so
-  completion works from any device and the pasted code (or full redirect
-  URL) is injected on the CLI's own stdin prompt ("Paste code here if
-  prompted") — injection verified live down to the real token exchange
-  (an invalid code visibly reached it). codex/grok/kimi ship device-code
-  flows that work under plain pipes and poll to completion themselves
-  (`--device-auth`, `--device-auth`, bare `login`), so no injection is
-  needed; device codes are surfaced to the UI (they are display values, not
-  secrets). pi has no login subcommand and opencode's clack prompts proved
-  non-injectable under a script PTY (verified live: keystrokes reached the
-  pty but the prompt never submitted), so both fall back to the legacy
-  terminal handoff, and zai remains a key write by design.
-  Load-bearing details: the flows spawn `resolveRealBinary()`'s REAL binary,
+- **WebUI logins** use `POST /api/auth/login` and `LoginFlowManager`. The browser can be on a different device.
+  A second start returns 409 with the active `flowId`. The Identities card offers Resume sign-in until the flow ends.
+  Claude and Codex use the console's HTTP OAuth flows. In gateway mode Kimi uses its HTTP device flow too.
+  The console requests a code from Kimi, shows the verification URL and user code, then polls with the private device code.
+  The browser never receives the private device code or tokens. Approval writes the Kimi login to the registered
+  `credentials/kimi-code.json` store row. The console needs no Kimi executable or credential folder in gateway mode.
+  The gateway still owns refresh. If a refresh has an unknown outcome, select Reauthenticate for a new grant.
+  Local Kimi and Grok use their real CLIs. Pi and OpenCode require a terminal outside gateway mode.
+  Gateway mode refuses a terminal handoff. Z.ai uses an API key.
+  CLI flows spawn `resolveRealBinary()`'s REAL binary,
   never the shim (spawning the shim from a daemon with a nonstandard HOME
   recursed shim-into-shim, observed live, because the managed-bin dir moves
   with HOME); session-marker env vars are stripped for the same reason

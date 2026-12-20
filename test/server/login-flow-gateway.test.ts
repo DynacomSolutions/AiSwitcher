@@ -428,6 +428,107 @@ describe("gateway mode direct-to-store persistence (zero pod disk writes)", () =
     };
   }
 
+  const kimiName = "SYNTHETIC_FIXTURE-device";
+  const kimiDir = join(homedir(), ".kimi-code", "identities", kimiName);
+  const kimiRow = `.kimi-code/identities/${kimiName}/credentials/kimi-code.json`;
+  const kimiGrant = {
+    access_token: "at-SYNTHETIC_FIXTURE-kimi", refresh_token: "rt-SYNTHETIC_FIXTURE-kimi", expires_in: 900,
+  };
+  function kimiDevice(reply: () => Response | Promise<Response>, verification = "https://auth.kimi.com/verify") {
+    const m = makeMemStore({
+      ".kimi-code/identities.json": {
+        content: JSON.stringify({ version: 1, identities: [{ name: kimiName, label: "Test", configDir: kimiDir }] }),
+      },
+      [kimiRow]: { kind: "login", account: `kimi/${kimiName}`, content: "previous" },
+    });
+    const calls: string[] = [];
+    const signedIn: string[] = [];
+    const mgr = new LoginFlowManager({
+      gatewayStore: { store: m.store }, devicePollIntervalMs: 1, now: () => Date.parse(NEW),
+      resolveBin: () => { throw new Error("No CLI in the console image"); },
+      ensureDir: async () => { throw new Error("No local folder"); },
+      onSignedIn: (tool, name) => signedIn.push(`${tool}/${name}`),
+      oauthFetch: (async (input: string, init: RequestInit) => {
+        const body = init.body as URLSearchParams;
+        calls.push(new URL(input).pathname);
+        if (!body.get("client_id") || init.redirect !== "error" || init.method !== "POST") throw new Error("Invalid request");
+        if (input.endsWith("/device_authorization")) return Response.json({
+          verification_uri_complete: verification, device_code: "dc-SYNTHETIC_FIXTURE-private",
+          user_code: "uc-SYNTHETIC_FIXTURE-public", expires_in: 600, interval: 5,
+        });
+        if (body.get("grant_type") !== "urn:ietf:params:oauth:grant-type:device_code"
+          || body.get("device_code") !== "dc-SYNTHETIC_FIXTURE-private") throw new Error("Invalid grant");
+        return reply();
+      }) as unknown as typeof fetch,
+    });
+    const end = async (id: string) => {
+      while (mgr.get(id).status === "waiting") await Bun.sleep(1);
+      return mgr.get(id);
+    };
+    return { m, mgr, calls, signedIn, end };
+  }
+
+  test("Kimi device approval replaces the gateway login without a CLI, disk copy or token in the response", async () => {
+    let pending = true;
+    const { m, mgr, calls, signedIn, end } = kimiDevice(() => {
+      if (!pending) return Response.json(kimiGrant);
+      pending = false;
+      return Response.json({ error: "authorization_pending" }, { status: 400 });
+    });
+    const flow = await mgr.start("kimi", kimiName);
+    expect(flow.status).toBe("waiting");
+    expect(flow.deviceCode).toBe("uc-SYNTHETIC_FIXTURE-public");
+    expect(flow.authUrl).toBe("https://auth.kimi.com/verify");
+    expect(JSON.stringify(flow)).not.toContain("dc-SYNTHETIC_FIXTURE-private");
+    await expect(mgr.start("kimi", kimiName)).rejects.toMatchObject({ status: 409 });
+    const done = await end(flow.flowId);
+    expect(done.gateway?.outcome).toBe("adopted");
+    expect(calls).toEqual(["/api/oauth/device_authorization", "/api/oauth/token", "/api/oauth/token"]);
+    expect(JSON.parse(m.text(kimiRow)!)).toMatchObject({ ...kimiGrant, expires_at: Date.parse(NEW) / 1000 + 900 });
+    expect(m.puts).toEqual([{ path: kimiRow, account: `kimi/${kimiName}`, kind: "login", expectedVersion: 2 }]);
+    expect(signedIn).toEqual([`kimi/${kimiName}`]);
+    expect(existsSync(kimiDir)).toBe(false);
+    expect(JSON.stringify(mgr.list())).not.toContain(kimiGrant.access_token);
+    expect(JSON.stringify(mgr.list())).not.toContain(kimiGrant.refresh_token);
+  });
+
+  test("Kimi cancellation prevents a late approval from replacing the login", async () => {
+    const response = Promise.withResolvers<Response>();
+    const { mgr, m, calls } = kimiDevice(() => response.promise);
+    const flow = await mgr.start("kimi", kimiName);
+    while (calls.length < 2) await Bun.sleep(1);
+    mgr.cancel(flow.flowId);
+    response.resolve(Response.json(kimiGrant));
+    await Bun.sleep(1);
+    expect(mgr.get(flow.flowId).status).toBe("cancelled");
+    expect(m.puts).toHaveLength(0);
+  });
+
+  test("Kimi rejects foreign verification URLs and reports failed storage without a success signal", async () => {
+    const bad = kimiDevice(() => Response.json(kimiGrant), "https://example.com/verify");
+    expect((await bad.mgr.start("kimi", kimiName)).status).toBe("failed");
+    expect(bad.calls).toHaveLength(1);
+    const { mgr, m, signedIn, end } = kimiDevice(() => Response.json(kimiGrant));
+    m.failNextPuts(() => new Error(kimiGrant.refresh_token));
+    const done = await end((await mgr.start("kimi", kimiName)).flowId);
+    expect(done.gateway?.outcome).toBe("error");
+    expect(JSON.stringify(done)).not.toContain(kimiGrant.refresh_token);
+    expect(signedIn).toEqual([]);
+    expect(m.text(kimiRow)).toBe("previous");
+  });
+
+  for (const error of ["access_denied", "expired_token", "incomplete"]) {
+    test(`Kimi ${error} keeps the previous login and suppresses the raw error`, async () => {
+      const { mgr, m, end } = kimiDevice(() => error === "incomplete"
+        ? Response.json({ access_token: kimiGrant.access_token })
+        : Response.json({ error, error_description: kimiGrant.access_token }, { status: 400 }));
+      const done = await end((await mgr.start("kimi", kimiName)).flowId);
+      expect(done.status).toBe("failed");
+      expect(JSON.stringify(done)).not.toContain(kimiGrant.access_token);
+      expect(m.puts).toHaveLength(0);
+    });
+  }
+
   test("codex device-code flow in gateway mode writes directly to PostgreSQL store with zero disk writes", async () => {
     const previousMembers = process.env.AIS_GATEWAY_MEMBERS_DIR;
     delete process.env.AIS_GATEWAY_MEMBERS_DIR;

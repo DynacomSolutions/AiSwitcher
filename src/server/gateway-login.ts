@@ -100,7 +100,7 @@ async function pushLoginEntries(
 }
 
 /**
- * Direct-to-store adoption for pure HTTP OAuth flows (claude, codex): writes
+ * Direct-to-store adoption for pure HTTP OAuth flows (claude, codex, kimi): writes
  * credential contents straight into PostgreSQL without creating or touching any
  * scratch directory or file on pod disk. Preserves the replaced-login marker
  * check for rotated refresh tokens.
@@ -111,6 +111,21 @@ export async function gatewayAdoptLoginContent(
   files: Record<string, string>,
   deps: GatewayRegistryDeps = {},
 ): Promise<AdoptResult> {
+  if (toolName === "kimi") {
+    const content = files["kimi-code.json"];
+    if (!content) return failDirect("the sign-in produced no Kimi login");
+    try {
+      // Recheck the registry on approval. The user may have retired the identity while the code was pending.
+      const current = await gatewayResolveLoginIdentity(toolName, identityName, deps);
+      if (current.identityName !== identityName) return failDirect("the Kimi identity changed during sign-in");
+      const [login] = loginFiles(toolName, identityName, current.configDir);
+      if (!login) return failDirect("the Kimi login path is unavailable");
+      await putGatewayCredential(toolName, identityName, login.row, deps, () => content);
+      return { outcome: "adopted", message: "The gateway saved the Kimi login." };
+    } catch {
+      return failDirect("the Kimi identity or credential store is unavailable");
+    }
+  }
   if (!isMemberStoreTool(toolName)) {
     return failDirect(`direct store adoption is not supported for tool "${toolName}"`);
   }
