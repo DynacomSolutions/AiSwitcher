@@ -38,5 +38,6 @@ test("a 401 for a gateway-owned kimi login re-reads the store and retries once, 
   const stuck = await fetchKimiUsageForCredentials({ access_token: "at-old", refresh_token: "rt", expires_at: Date.now() / 1000 + 3600 } as never, async () => {}, ctx("at-old"));
   expect(used).toEqual(["Bearer at-old"]); // nothing newer to retry with
   expect(stuck.error).toContain("cluster gateway owns");
+  expect(stuck.error).toContain("Reauthenticate");
   expect(stuck.error).not.toContain("running `kimi`");
 });

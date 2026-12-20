@@ -19,6 +19,7 @@ import {
   OPENAI_CODEX_TOKEN_URL,
 } from "../identities/oauth-refresh.ts";
 import { jwtAccountId } from "../identities/codex-auth.ts";
+import { kimiDeviceRequest, kimiLoginContent, kimiVerificationUrl } from "./kimi-device.ts";
 import { credentialPathsForTool } from "./auth.ts";
 import { requireTool } from "./registries.ts";
 import { CODEX_BROWSER_SPEC, LOGIN_FLOW_SPECS, type LoginFlowSpec } from "./login-specs.ts";
@@ -739,6 +740,8 @@ export class LoginFlowManager {
       identityName,
     );
     const spec: LoginFlowSpec = toolName === "codex" && codexLoginMethod === "browser" ? CODEX_BROWSER_SPEC : baseSpec;
+    // Resolve store ownership before checking the active flow. No await between that check and reserving the flow.
+    const kimiGateway = toolName === "kimi" && await this.isDirectGatewayStore();
 
     for (const record of this.flows.values()) {
       if (!record.done && record.dto.toolName === toolName && record.dto.identity === canonicalName) {
@@ -803,6 +806,7 @@ export class LoginFlowManager {
       return this.startCodexDeviceOAuth(canonicalName, configDir, spec);
     }
 
+    if (kimiGateway) return this.startKimiDeviceOAuth(canonicalName, configDir, spec);
     const realBin = this.resolveBin(cfg.realBinaryName);
     if (!realBin) {
       // startLogin downgrades 503 to the terminal handoff, which has its own
@@ -1132,6 +1136,82 @@ export class LoginFlowManager {
     record.timeout.unref?.();
     this.prune();
     return { ...record.dto };
+  }
+
+  /** The gateway console has no Kimi CLI. Keep device authorisation and the new login in memory. */
+  private async startKimiDeviceOAuth(identity: string, configDir: string, spec: LoginFlowSpec): Promise<LoginFlowDto> {
+    const startedAt = new Date(this.now()).toISOString();
+    const deviceAbort = new AbortController();
+    const record: FlowRecord = {
+      dto: {
+        flowId: randomUUID(), toolName: "kimi", identity, status: "starting", mode: "oauth",
+        acceptsPaste: false, startedAt, updatedAt: startedAt,
+        ...(spec.instruction ? { instruction: spec.instruction } : {}),
+      },
+      configDir, credentialPaths: [], deviceAbort, outputTail: "", done: false,
+    };
+    this.flows.set(record.dto.flowId, record);
+    this.prune();
+    const expire = () => {
+      if (record.adopting || record.done) return;
+      deviceAbort.abort();
+      this.finish(record, "failed", "Kimi sign-in expired. Select Reauthenticate to start again.");
+    };
+    record.timeout = setTimeout(expire, this.flowTimeoutMs);
+    record.timeout.unref?.();
+    try {
+      const { status, data } = await kimiDeviceRequest(this.oauthFetch, deviceAbort.signal);
+      if (record.done) return { ...record.dto };
+      const url = kimiVerificationUrl(data.verification_uri_complete) ?? kimiVerificationUrl(data.verification_uri);
+      const code = data.device_code;
+      const userCode = data.user_code;
+      if (status !== 200 || !url || typeof code !== "string" || !code.trim() || typeof userCode !== "string" || !userCode.trim()) {
+        this.finish(record, "failed", `Kimi did not issue a valid device code (HTTP ${status}).`);
+        return { ...record.dto };
+      }
+      const expires = Number(data.expires_in) * 1000;
+      const remaining = this.flowTimeoutMs - (this.now() - Date.parse(startedAt));
+      if (Number.isFinite(expires) && expires > 0 && expires < remaining) {
+        clearTimeout(record.timeout);
+        record.timeout = setTimeout(expire, expires);
+        record.timeout.unref?.();
+      }
+      record.dto.authUrl = url;
+      record.dto.deviceCode = userCode;
+      this.bumpStatus(record, "waiting");
+      // RFC 8628 specifies five seconds if the device endpoint omits the polling interval.
+      const seconds = Number(data.interval);
+      const interval = this.devicePollIntervalMs ?? (Number.isFinite(seconds) && seconds > 0 ? seconds : 5) * 1000;
+      void this.pollKimiDevice(record, code, interval, deviceAbort.signal);
+    } catch {
+      this.finish(record, "failed", "Could not obtain a sign-in code from Kimi. Try again.");
+    }
+    return { ...record.dto };
+  }
+
+  private async pollKimiDevice(record: FlowRecord, code: string, interval: number, signal: AbortSignal): Promise<void> {
+    try {
+      while (await sleepAbortable(interval, signal)) {
+        if (record.done || signal.aborted) return;
+        const { status, data } = await kimiDeviceRequest(this.oauthFetch, signal, code);
+        if (record.done || signal.aborted) return;
+        if (status === 200) {
+          const content = kimiLoginContent(data, this.now());
+          if (!content) return this.finish(record, "failed", "Kimi returned an incomplete login. Sign in again.");
+          await this.completeWithContent(record, { "kimi-code.json": content });
+          return;
+        }
+        if (data.error === "authorization_pending") continue;
+        if (data.error === "slow_down") {
+          interval += 5_000; // RFC 8628 section 3.5
+          continue;
+        }
+        const reason = data.error === "expired_token" ? "expired" : data.error === "access_denied" ? "was denied" : `failed (HTTP ${status})`;
+        return this.finish(record, "failed", `Kimi sign-in ${reason}. Select Reauthenticate to start again.`);
+      }
+    } catch {
+      this.finish(record, "failed", "Could not complete Kimi sign-in. Try again.");
+    }
   }
 
   /** Starts a pure HTTP device-code OAuth flow for Codex: requests a user code

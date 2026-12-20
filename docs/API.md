@@ -1857,7 +1857,10 @@ works on a headless machine. Per tool:
   from the output; the redirect page is remote (no localhost callback), so
   the user completes sign-in on any device and pastes the shown code (or the
   full redirect URL) back, which the daemon injects on the CLI's stdin.
-- **codex / grok / kimi** — device-code flows (`codex login --device-auth`,
+- **kimi in gateway mode** uses HTTP device authorisation. The managed OAuth flow shows the verification URL and
+  user code. The console polls Kimi until approval, denial, cancellation or expiry. It saves the approved login in the
+  gateway store. Check `gateway.outcome` for storage errors. No CLI, local credential file or pasted code is needed.
+- **codex / grok / local kimi** — device-code flows (`codex login --device-auth`,
   `grok login --device-auth`, `kimi login`) under plain pipes: the CLI
   prints the verification URL plus a one-time code (both surfaced here) and
   polls the provider itself, so no paste is needed.
