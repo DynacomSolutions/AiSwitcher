@@ -827,6 +827,30 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     - A body over the replay cap is refused with 413. No other `/interactions` sub-path is open (default deny, 404).
     - Proof: the real `opencode run -m google/gemini-4-neon|gemini-4-carbon|gemini-4-hydrogen` against a local gateway and a fake
       upstream (text turn, tool turn, title request). `test/gateway/gemini-ultra-native-interactions.test.ts` holds the unit proof.
+  - Context overflow (20 Dec 2026, owner approved). A long session can pass the input window of a Gemini model
+    (1,048,576 tokens for the Gemini 4 models). For this fault Google answers only HTTP 400,
+    `{"error":{"code":400,"message":"Invalid input received.","status":"INVALID_ARGUMENT"}}`, with no details. The native
+    `/interactions` call and the translated `generateContent` call give the same answer, so the conversion is not at fault.
+    OpenCode compacts a session only when the error text matches one of its overflow patterns. Google's text matches none,
+    so OpenCode never compacts and every later turn fails.
+    - The gateway keeps the last prompt token count that Google measured for each conversation, model and app
+      (`notePromptTokens` in `src/gateway/gemini-state.ts`). The key is the session key of the request. A success of the Ultra
+      route writes it. The map holds 10,000 entries and drops the oldest. It is per replica and is an observation only.
+    - When Google answers exactly that 400 (`isGenericInvalidInput`), the gateway reads `inputTokenLimit` and `outputTokenLimit`
+      of the model from the enumerated model list (`listAppModels`, the models.dev catalogue). If the last count plus the output
+      limit is more than the input limit, the answer becomes a 400 with the text
+      `The input token count (<n>) plus the output reserve (<o>) exceeds the maximum number of tokens allowed (<limit>). Google said: Invalid input received.`
+      (`contextOverflowError` in `src/gateway/gemini-interactions.ts`). It matches the OpenCode 2.6.0 pattern
+      `/input token count.*exceeds the maximum/i`.
+    - In every other case the gateway relays Google's error unchanged: no count for this conversation, no limit in the list,
+      a count under the limit, another 400 text. No number is in the code.
+    - Every Google 4xx on a Gemini app writes one log line `gemini_upstream_4xx` with `http`, the error `status` word and
+      `detailTypes` (the `@type` of each detail). It holds no message text, no prompt data and no token.
+    - The T3 sync writes `limit.context` and `limit.output` of each model of the `opencode.json` from `inputTokenLimit` and
+      `outputTokenLimit` of the same list (`src/t3/instances/gemini-opencode.ts`). It leaves out a limit that the list does not give.
+      When the gateway cannot give the list, the limits already in the file stay.
+    - Proof: `test/gateway/gemini-context-overflow.test.ts`, `test/t3/instances-gemini-opencode.test.ts`, and a real
+      `opencode run` against an in-process gateway with a fake Google upstream (OpenCode sends its summary request and continues).
   - A route pool keeps its members for every request. On the Ultra pool, a request that route cannot serve gets the member's 501.
   - With no live Antigravity login, the ensurer still sets the route on an existing route-less `agents-gemini`, but creates no app.
   - The plan gives an Ultra app the kind `opencode-gemini`, id `t3-gemini-<x>-opencode`, display name `<X> (Gemini OpenCode)`.
