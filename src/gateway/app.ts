@@ -3436,7 +3436,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   /** The overflow facts of one conversation: the last count Google measured, and the input and output limits of the model from the enumerated list. */
   if (geminiCall.route === "google-ai-plan" && model !== undefined) geminiCall.ultraModel = resolveUltraModel(model)?.model ?? model;
   const geminiOverflowFacts = (session: string, ultraModel: string) => async (): Promise<ContextOverflowFacts | undefined> => {
-    const last = geminiState.lastPromptTokens(app.name, session, ultraModel);
+    // First source: the replica's memory. When it is empty (a restart, or another replica served the last turn), the ledger gives the last count.
+    const last = geminiState.lastPromptTokens(app.name, session, ultraModel)
+      ?? (await deps.store.lastPromptTokens(app.name, session, ultraModel, new Date(deps.now().getTime() - PROMPT_COUNT_LOOKBACK_MS)).catch(() => undefined));
     if (last === undefined) return undefined;
     const listed = await listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).catch(() => undefined);
     const entry = listed?.find((e) => e.id === ultraModel);
@@ -3623,6 +3625,8 @@ async function credentialSignature(deps: GatewayDeps, provider: GatewayProvider,
 const BURST_HOLD_DEFAULT_MS = 15_000;
 /** Longest read of the live model list (the model bound of a public Gemini call). */
 const LIVE_MODELS_READ_MS = 10_000;
+/** How far back the ledger is read for the last prompt count of a conversation: the time bound lets the database skip old chunks (no index on the session key). */
+const PROMPT_COUNT_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
 /** Internal marker on a Gemini 429 that the gateway classified (`quota` or `rate`); stripped before the client sees it. */
 const GEMINI_LIMIT_HEADER = "x-ais-gemini-limit";
 /** `model` on a Gemini quota refusal whose Google body names its model: the hold is for that model alone. */

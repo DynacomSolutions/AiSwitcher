@@ -78,6 +78,11 @@ export interface GatewayStore {
    * `since` (before `until` when given). A session that changed account has one row per account.
    */
   usageBySession(since: Date, until?: Date, filter?: SessionUsageFilter): Promise<SessionIdentityUsageRow[]>;
+  /**
+   * The prompt token count (input plus cache read) of the newest served model request of one conversation on one model, for rows at or
+   * after `since`. Undefined when the ledger holds none. Read only on a Google generic 400, never on the hot path.
+   */
+  lastPromptTokens(app: string, sessionKey: string, model: string, since: Date): Promise<number | undefined>;
   usageSince(app: string, since: Date): Promise<number>;
   /** usageSince for every app at once (one ledger scan), keyed by app; apps with no rows are absent. */
   usageTotalsSince(since: Date): Promise<Map<string, number>>;
@@ -322,6 +327,18 @@ export class MemoryGatewayStore implements GatewayStore {
   }
 
   /** Sum of input, output and cache-write tokens for the app at or after `since` (the daily-cap rule). */
+  async lastPromptTokens(app: string, sessionKey: string, model: string, since: Date): Promise<number | undefined> {
+    const from = since.getTime();
+    let best: UsageRow | undefined;
+    for (const r of this.usage) {
+      if (r.app !== app || r.sessionKey !== sessionKey || r.status !== "ok" || (r.routeKind !== undefined && r.routeKind !== "model")) continue;
+      if (r.model !== model && r.requestedModel !== model) continue;
+      if (Date.parse(r.ts) < from || (best && Date.parse(r.ts) < Date.parse(best.ts))) continue;
+      best = r;
+    }
+    return best ? best.inputTokens + best.cacheReadTokens : undefined;
+  }
+
   async usageSince(app: string, since: Date): Promise<number> {
     const cutoff = since.getTime();
     let total = 0;

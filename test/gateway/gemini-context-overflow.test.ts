@@ -65,7 +65,7 @@ async function rig(upstream: Array<() => Response>, cat: unknown = catalog({ con
   const headers = (session: string) => ({ "x-goog-api-key": t.token, "content-type": "application/json", "x-opencode-session-id": session });
   const native = (session = "ses_synthetic_a") => hono.request("/gem/v1beta/interactions", { method: "POST", headers: headers(session), body: NATIVE });
   const translated = (session = "ses_synthetic_a") => hono.request("/gem/v1beta/models/gemini-4-neon:generateContent", { method: "POST", headers: headers(session), body: PUBLIC });
-  return { native, translated, logs };
+  return { native, translated, logs, store };
 }
 
 describe("Google AI Ultra context overflow (generic 400 mapped to an overflow text)", () => {
@@ -124,6 +124,35 @@ describe("Google AI Ultra context overflow (generic 400 mapped to an overflow te
       const res = await r[path]();
       expect(res.status).toBe(400);
       expect((await res.json()) as unknown).toEqual(other);
+    });
+  }
+
+  for (const path of ["native", "translated"] as const) {
+    const stored = (session: string, input: number, status = "ok") => ({
+      ts: "2026-12-11T00:00:00.000Z", app: "gem", provider: "gemini" as const, identity: "ultra-1", model: "gemini-4-neon", inputTokens: input, outputTokens: 2, cacheReadTokens: 0, cacheWriteTokens: 0,
+      status, httpStatus: status === "ok" ? 200 : 400, latencyMs: 5, streamed: true, sessionKey: session, routeKind: "model" as const,
+    });
+    test(`${path}: a fresh gateway reads the last count of the conversation from the ledger and maps the generic 400`, async () => {
+      const r = await rig([() => bad()]);
+      await r.store.appendUsage([stored("ses_synthetic_a", 990_000)]);
+      const res = await r[path]();
+      expect(res.status).toBe(400);
+      const body = (await res.json()) as { error: { message: string } };
+      expect(body.error.message).toMatch(OPENCODE_OVERFLOW);
+      expect(body.error.message).toContain("990000");
+    });
+
+    test(`${path}: no ledger row for the conversation (or another conversation, or a failed row only) relays Google's error unchanged`, async () => {
+      const r = await rig([() => bad(), () => bad()]);
+      await r.store.appendUsage([stored("ses_synthetic_b", 990_000), stored("ses_synthetic_a", 990_000, "rejected")]);
+      expect((await (await r[path]()).json()) as unknown).toEqual(GENERIC);
+      expect((await (await r[path]("ses_synthetic_c")).json()) as unknown).toEqual(GENERIC);
+    });
+
+    test(`${path}: a ledger read that fails relays Google's error unchanged`, async () => {
+      const r = await rig([() => bad()]);
+      r.store.lastPromptTokens = async () => { throw new Error("db down"); };
+      expect((await (await r[path]()).json()) as unknown).toEqual(GENERIC);
     });
   }
 

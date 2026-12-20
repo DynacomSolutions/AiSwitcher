@@ -347,6 +347,10 @@ export class CachedGatewayStore implements GatewayStore {
     return this.inner.usageBySession(since, until, filter);
   }
 
+  lastPromptTokens(app: string, sessionKey: string, model: string, since: Date): Promise<number | undefined> {
+    return this.inner.lastPromptTokens(app, sessionKey, model, since);
+  }
+
   usageSince(app: string, since: Date): Promise<number> {
     return this.inner.usageSince(app, since);
   }

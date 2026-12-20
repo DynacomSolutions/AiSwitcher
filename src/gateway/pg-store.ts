@@ -759,6 +759,18 @@ export class PgGatewayStore implements GatewayStore {
     return out.sort((x, y) => cmp(x.sessionKey, y.sessionKey) || cmp(x.provider, y.provider) || cmp(x.app, y.app) || cmp(x.identity, y.identity));
   }
 
+  async lastPromptTokens(app: string, sessionKey: string, model: string, since: Date): Promise<number | undefined> {
+    // One bounded read on the transaction pool. No index on session_key: the ts bound (chunk exclusion) and the app filter narrow it.
+    const rows = await this.sql`
+      SELECT input_tokens + cache_read_tokens AS prompt_tokens
+      FROM gateway_usage
+      WHERE ts >= ${since.toISOString()}::timestamptz AND app = ${app} AND session_key = ${sessionKey}
+        AND status = 'ok' AND (route_kind IS NULL OR route_kind = 'model')
+        AND (model = ${model} OR requested_model = ${model})
+      ORDER BY ts DESC LIMIT 1`;
+    return rows[0] ? Number(rows[0].prompt_tokens) : undefined;
+  }
+
   async usageSince(app: string, since: Date): Promise<number> {
     const rows = await this.sql`
       SELECT COALESCE(SUM(input_tokens + output_tokens + cache_write_tokens), 0) AS total

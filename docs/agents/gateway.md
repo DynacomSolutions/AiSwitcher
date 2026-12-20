@@ -836,6 +836,12 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     - The gateway keeps the last prompt token count that Google measured for each conversation, model and app
       (`notePromptTokens` in `src/gateway/gemini-state.ts`). The key is the session key of the request. A success of the Ultra
       route writes it. The map holds 10,000 entries and drops the oldest. It is per replica and is an observation only.
+    - The memory is empty after a restart, and another replica can have served the last turn. A session that is already over the
+      limit never has a good turn again, so memory alone would never learn its count. When memory has no count, the gateway reads
+      the newest served model row of the same app, session key and model from the ledger (`lastPromptTokens` of the store:
+      `input_tokens + cache_read_tokens`, the last 7 days). The read runs only after Google's generic 400, on the transaction
+      pool (no session-only statement), never on the hot path. Memory stays the first source. With no row, or a failed read,
+      Google's error goes through unchanged.
     - When Google answers exactly that 400 (`isGenericInvalidInput`), the gateway reads `inputTokenLimit` and `outputTokenLimit`
       of the model from the enumerated model list (`listAppModels`, the models.dev catalogue). If the last count plus the output
       limit is more than the input limit, the answer becomes a 400 with the text
@@ -849,7 +855,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     - The T3 sync writes `limit.context` and `limit.output` of each model of the `opencode.json` from `inputTokenLimit` and
       `outputTokenLimit` of the same list (`src/t3/instances/gemini-opencode.ts`). It leaves out a limit that the list does not give.
       When the gateway cannot give the list, the limits already in the file stay.
-    - Proof: `test/gateway/gemini-context-overflow.test.ts`, `test/t3/instances-gemini-opencode.test.ts`, and a real
+    - Proof: `test/gateway/gemini-context-overflow.test.ts` (with a fresh gateway and a stored row), the store contract `lastPromptTokens`, `test/t3/instances-gemini-opencode.test.ts`, and a real
       `opencode run` against an in-process gateway with a fake Google upstream (OpenCode sends its summary request and continues).
   - A route pool keeps its members for every request. On the Ultra pool, a request that route cannot serve gets the member's 501.
   - With no live Antigravity login, the ensurer still sets the route on an existing route-less `agents-gemini`, but creates no app.
