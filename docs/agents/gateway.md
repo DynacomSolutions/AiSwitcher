@@ -1837,38 +1837,16 @@ Where the text comes from (measured with the real `agy` 1.5.20 against a stub ga
   agy runs in an agent pod, and the T3 pod cannot read that file. T3 then sees `end_turn` and records a completed run. The log text
   (`RESOURCE_EXHAUSTED (code 429): ...`) has no `quotaResetTimeStamp` or `retryDelay`, so T3 would have no reset time even with the file.
 
-The fix is in the AIS relay (`src/acp/relay.ts`, option `limitInMessage`, on for `ais __acp_relay agy ...`):
+The gateway keeps the validated absolute reset on a quota 429. It includes the reset in the message because agy can discard the metadata.
+The pod runs `ais __acp_relay agy`. The relay holds the quota warning, including split chunks, and discards it on failure.
+It reads only the final error step written during this prompt in the agent pod. Other text passes through.
 
-- It keeps the tail of the message text of each open prompt. When the prompt ends with `end_turn` and the last line is the gateway
-  limit sentence (an optional `⚠`, `You've hit your <5-hour|weekly|usage|rate> limit ... Resets at <ISO>Z.`), the answer becomes a JSON-RPC error
-  (`-32603`, message is the limit sentence, `data.code` `usage_limit`, `data.resetAt`). T3 records a failed run, never a completed one.
-  The relay also recognises agy's standalone warning, `⚠ You have exhausted your quota on this model.`
-  It holds split warning chunks after tool updates and releases quoted or ordinary reply text.
-- **Reset from agy's session log (20 Dec 2026, row 0.591, `src/acp/agy-turn.ts`).** For a quota refusal agy shows only
-  `⚠ You have exhausted your quota on this model.` in the chat and drops the reset. It keeps the provider's error text in its own session log:
-  the SQLite file `<gemini-dir>/antigravity-cli/conversations/<session>.db` (or `antigravity-acp/`), table `steps`, an error step
-  (`step_type` 17) at the end of the turn. Measured with agy 1.5.32 against a stub gateway: the step holds
-  `RESOURCE_EXHAUSTED (code 429): You've hit your rate limit (AIS gateway reserve ...). Resets at <ISO>Z.`, the gateway's own sentence.
-  T3 Code reads this file itself (`AntigravityTurnOutcome`), but only when agy runs on the T3 machine. In cluster pods agy runs in an agent
-  pod, so the relay, which runs next to agy, reads it in the same way (the same pattern as the Kimi reader, `kimi-turn.ts`).
-  The relay notes the last step index when the prompt starts. Only an error step written after that point, and last, counts.
-  The turn then fails with `usage_limit`, the gateway's message and `data.resetAt`, and the thread snoozes until the reset.
-  The relay also reads `quotaResetTimeStamp`, `quotaResetDelay`, `retryDelay`, `Resets in` and Google's `reset after <duration>`.
-  With no error step, the turn still fails with `usage_limit` and reports that the reset time is unavailable.
-  Other agy error steps (for example `UNAVAILABLE (code 503)`) fail the turn with their reason, as in T3 Code.
-  This replaces the receipt side call (`GET /<app>/ais/agy-quota`, removed from the relay). That call broke when the `.cluster` pod
-  compaction proxy (#5986) rewrote `AGY_LLM_GATEWAY_URL` for the relay process. The gateway receipt route is dead code until its removal.
-- **No chat text (1 Dec 2026).** The gateway already answers this case with an HTTP `429` Gemini error (`RESOURCE_EXHAUSTED` plus `RetryInfo` of
-  the reset), not a 200 stream, and agy 1.5.20 still turns it into chat text. So the relay holds back the chunks that start an agent message
-  while the text may still be the limit sentence (`mayBeLimitMessage`: a prefix of `You've hit your <kind> limit ... Resets at <ISO>Z.`, or the
-  whole sentence). Other text is released at once, with the chunks held so far, in order. When the turn then ends with the sentence as its last
-  line, the held chunks are dropped and T3 gets only the JSON-RPC error. Held chunks of any other turn end, a tool call or an agent exit are
-  written before the next line, so no text is lost.
-- The same call runs the snooze of row 5.246 (`src/acp/limit-snooze.ts`): `t3_thread_organize` snooze until the reset, and a `schedule_task`
-  resume at the reset plus 30 s, bound to the thread. A reset in the past, or more than 8 days away, snoozes and resumes nothing.
-- A child that a coordinator or person started (`relationshipToParent` `subagent` with `delegatedFrom` set, or a creation source other than `provider`)
-  keeps its resume: the resume goes to the child itself, and the parent gets the child's real result when the child finishes. Only a
-  provider-native subagent (made by the agent itself, creation source `provider`) loses the resume, because that resume would wake the parent.
+T3's native Antigravity driver hides JSON-RPC prompt errors behind a general failure. It recognises ACP `stopReason: "refusal"` as a usage limit.
+The relay sends that result and puts only the session ID and known reset in `_meta["ais/usage_limit"]`.
+The cluster launcher makes the reset available to the native reader in the T3 profile before it forwards the result.
+T3 records the error, snoozes the thread and resumes the same turn at reset. An unknown reset gives a refusal without a timer.
+The relay never writes a quota message to chat or schedules a separate wake for this driver.
+Other drivers retain their own error transport. The native Antigravity reader alone needs this local session step.
 
 **Orphaned question cards (2 Dec 2026).** T3 can close an `elicitation/create` card (or a permission card) without a response and without
 `session/cancel`, for example when a delegated child ends while the card is open. agy then waits for the answer and rejects every later
@@ -1878,11 +1856,6 @@ answers it, sends `session/cancel` for the session, or the prompt ends. A new `s
 the agent `{"result":{"action":"cancel"}}` per elicitation (`{"result":{"outcome":{"outcome":"cancelled"}}}` per permission request), then
 `session/cancel`, then the prompt. The relay logs `acp-relay: cancelled orphaned elicitation <id> ... before new prompt`. A late client answer
 to a cancelled id is dropped (`fromClient` returns null).
-
-Wiring: `ais __acp_relay agy --binary=<launcher> [args]` works with any launcher. The T3 native entry starts the cluster launcher
-(`t3-cluster/bin/t3-antigravity-launch` in the `.cluster` repository, `AIS_GATEWAY_AGY_NATIVE_BIN`). That launcher must start itself behind
-the relay for the fix to act in a pod: `exec ais __acp_relay agy --binary=<the launcher, with a guard variable so it does not wrap itself twice> "$@"`.
-That change is in `.cluster`, not here. The relay needs the T3 MCP endpoint that T3 gives in `session/new` (HTTP, because the native driver sets `mcpOverHttp`).
 
 ### Codex credits per identity (`src/gateway/codex-settings.ts`, 13 Dec 2026)
 

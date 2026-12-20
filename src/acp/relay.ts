@@ -69,6 +69,8 @@ export type TurnOutcome = TurnFailure | "ok" | undefined;
 
 /** What the relay knows about one agent beyond the protocol. */
 export interface RelayAdapter {
+  /** T3's Antigravity driver classifies a refusal as quota and hides JSON-RPC prompt errors. */
+  nativeQuotaRefusal?: boolean;
   /**
    * Called for a prompt before it is passed to the agent. What it returns (a place in the agent's records) is given back
    * to `turnOutcome`, so the end of this turn is told apart from the end of an earlier one. Must be quick: it runs in
@@ -110,8 +112,7 @@ export interface RelayOptions {
   /**
    * The agent shows a usage limit as a chat message and ends the turn with `end_turn` (agy, measured 1 Dec 2026, 1.5.20:
    * `agent_message_chunk` "⚠ You've hit your usage limit (...). Resets at <ISO>Z." then `{"stopReason":"end_turn"}`).
-   * When the final message of a turn is such a text, the turn becomes a JSON-RPC error (so T3 never records it as
-   * completed) and the thread is snoozed and woken at the reset (limit-snooze.ts). On for agy only.
+   * The native adapter reports a refusal. Other adapters keep the JSON-RPC error and relay recovery path.
    */
   limitInMessage?: boolean;
   /**
@@ -1051,15 +1052,32 @@ export class AcpRelay {
     }
   }
 
+  /** Only the typed refusal crosses ACP. T3 owns user feedback and recovery. */
+  private quotaRefusal(msg: Json, prompt: Prompt, reason: string, stamp?: string): string[] {
+    const now = this.now();
+    const reset = resetFromText(reason, now) ?? (stamp ? resetFromText(`Resets at ${stamp}`, now) : undefined);
+    this.suppressHeld = true;
+    const result = obj(msg.result);
+    const quota = { sessionId: prompt.sessionId, resetAt: reset?.toISOString() };
+    return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: {
+      ...result, stopReason: "refusal", _meta: { ...obj(result?._meta), "ais/usage_limit": quota },
+    } })];
+  }
+
   private async answerPrompt(msg: Json, prompt: Prompt, line: string, heldText?: string): Promise<string[]> {
     const hadOutput = (this.output.get(prompt.sessionId) ?? 0) > prompt.outputAtStart;
     if (!this.promptOpen(prompt.sessionId)) this.output.delete(prompt.sessionId);
     if (hadOutput) this.busyAlone.delete(prompt.sessionId);
 
+    const nativeQuota = this.opts.adapter?.nativeQuotaRefusal && !prompt.cancelled;
     if (msg.error !== undefined) {
       const described = describeError(msg.error);
       const err = obj(msg.error);
       const errText = `${str(described?.message) ?? str(err?.message) ?? ""} ${errorDetail(err?.data) ?? ""}`.trim();
+      const data = obj(err?.data);
+      if (nativeQuota && (data?.code === "usage_limit" || isLimitFailure({ text: errText, code: String(err?.code) }))) {
+        return this.quotaRefusal(msg, prompt, errText, str(data?.resetAt));
+      }
       this.limitFailure(prompt.sessionId, errText, undefined, err?.code !== undefined ? String(err.code) : undefined);
       await this.opts.limit?.flushSession(prompt.sessionId);
       if (!described) return [line];
@@ -1068,6 +1086,10 @@ export class AcpRelay {
     }
     const tail = this.messageTail.get(prompt.sessionId);
     if (!this.promptOpen(prompt.sessionId)) this.messageTail.delete(prompt.sessionId);
+    if (nativeQuota && obj(msg.result)?.stopReason === "refusal") {
+      const logged = await this.loggedFailure(prompt);
+      return this.quotaRefusal(msg, prompt, logged?.message ?? AGY_QUOTA_TEXT, logged?.resetAt);
+    }
     if (obj(msg.result)?.stopReason !== "end_turn") {
       await this.opts.limit?.flushSession(prompt.sessionId);
       return [line];
@@ -1078,6 +1100,7 @@ export class AcpRelay {
     const logged = strippedQuota && !prompt.cancelled ? await this.loggedFailure(prompt) : undefined;
     const limitText = prompt.cancelled ? undefined : strippedQuota ? logged?.message ?? AGY_QUOTA_TEXT : this.opts.limitInMessage ? limitTextAtEnd(tail) : undefined;
     if (limitText !== undefined) {
+      if (nativeQuota) return this.quotaRefusal(msg, prompt, limitText, logged?.resetAt);
       const nowMs = this.now();
       const reset = resetFromText(limitText, nowMs) ?? (logged?.resetAt !== undefined ? resetFromText(`Resets at ${logged.resetAt}`, nowMs) : undefined);
       const resetAt = reset?.toISOString();
@@ -1119,6 +1142,9 @@ export class AcpRelay {
     }
     const failure = outcome;
     if (failure) {
+      if (nativeQuota && (failure.status === 429 || failure.code === "RESOURCE_EXHAUSTED" || isLimitFailure({ text: failure.message }))) {
+        return this.quotaRefusal(msg, prompt, failure.message, failure.resetAt);
+      }
       this.limitFailure(prompt.sessionId, failure.message, failure.status, failure.code);
       await this.opts.limit?.flushSession(prompt.sessionId);
       this.opts.log?.(`acp-relay: failed turn reported as an error (${failure.code ?? "no code"}${failure.status !== undefined ? `, HTTP ${failure.status}` : ""})`);
