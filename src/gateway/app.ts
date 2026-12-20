@@ -36,8 +36,8 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
-import { GEMINI_INTERACTIONS_URL, GEMINI_INTERACTIONS_USER_AGENT, resolveUltraModel } from "./gemini-interactions.ts";
+import { classifyGeminiError, geminiErrorShape, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
+import { GEMINI_INTERACTIONS_URL, GEMINI_INTERACTIONS_USER_AGENT, resolveUltraModel, type ContextOverflowFacts } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
@@ -862,6 +862,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     route?: "antigravity" | "google-ai-plan";
     interactionsBody?: Uint8Array;
     interactionsToken?: string;
+    /** Google AI Ultra: the model the call ran on, as the prompt-count key (the `model` parameter of `record` is the served label). */
+    ultraModel?: string;
     google?: GeminiRefusalLog;
   } = {};
   /** Milliseconds from the request's arrival to the first upstream body byte; set once by the response pump. */
@@ -934,6 +936,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const served = status === "ok";
     try {
       if (inference || hasUsageTokens(c)) deps.ledger.push(row);
+      // Google AI Ultra: the prompt count Google measured is kept per conversation, to prove a context overflow when Google later answers its generic 400.
+      if (inference && status === "ok" && geminiCall.route === "google-ai-plan" && sessionKey !== undefined && geminiCall.ultraModel !== undefined && counts) {
+        geminiState.notePromptTokens(app.name, sessionKey, geminiCall.ultraModel, counts.inputTokens + counts.cacheReadTokens);
+      }
       if (!inference) deps.metrics.metaRequest?.(app.name, app.provider, otelRouteKind === "model" ? "other" : otelRouteKind);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
@@ -3375,6 +3381,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // What Google said (reason, metadata without ids, retry delay, quota violations) goes in the request log line.
     const google = p.whole ? geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method) : undefined;
     if (google) geminiCall.google = google;
+    // One line for every 4xx Google gave: the status, the error `status` field and the `@type` of each detail. No text, no prompt data, no token.
+    if (up.status < 500 && p.whole) {
+      const shape = geminiErrorShape(p.bytes);
+      log(JSON.stringify({ event: "gemini_upstream_4xx", app: app.name, http: up.status, ...(shape.status ? { status: shape.status } : {}), detailTypes: shape.detailTypes }));
+    }
     if (isGeminiModelNotFound(up.status, p.whole ? p.bytes : undefined)) {
       geminiState.invalidateLiveModels(app.name);
     }
@@ -3422,6 +3433,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         });
       }
     : undefined;
+  /** The overflow facts of one conversation: the last count Google measured, and the input and output limits of the model from the enumerated list. */
+  if (geminiCall.route === "google-ai-plan" && model !== undefined) geminiCall.ultraModel = resolveUltraModel(model)?.model ?? model;
+  const geminiOverflowFacts = (session: string, ultraModel: string) => async (): Promise<ContextOverflowFacts | undefined> => {
+    // First source: the replica's memory. When it is empty (a restart, or another replica served the last turn), the ledger gives the last count.
+    const last = geminiState.lastPromptTokens(app.name, session, ultraModel)
+      ?? (await deps.store.lastPromptTokens(app.name, session, ultraModel, new Date(deps.now().getTime() - PROMPT_COUNT_LOOKBACK_MS)).catch(() => undefined));
+    if (last === undefined) return undefined;
+    const listed = await listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).catch(() => undefined);
+    const entry = listed?.find((e) => e.id === ultraModel);
+    return { lastPromptTokens: last, ...(entry?.inputTokenLimit !== undefined ? { inputTokenLimit: entry.inputTokenLimit } : {}), ...(entry?.outputTokenLimit !== undefined ? { outputTokenLimit: entry.outputTokenLimit } : {}) };
+  };
   const geminiUltraFrame = geminiCall.route === "google-ai-plan"
     ? (publicCall ? publicFrameOf(publicCall.method, url.search) : codeAssist?.method === "generateContent" ? "json" : "sse")
     : undefined;
@@ -3437,6 +3459,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             ...(interactionsCall ? { nativeInteractions: true } : {}),
             ...(model ? { model: resolveUltraModel(model)?.model ?? model } : {}),
             ...(geminiRetryContinuation ? { retryContinuation: geminiRetryContinuation } : {}),
+            ...(sessionKey !== undefined && geminiCall.ultraModel !== undefined ? { contextOverflow: geminiOverflowFacts(sessionKey, geminiCall.ultraModel) } : {}),
             ...(publicCall || interactionsCall ? { tapWrite: (chunk: Uint8Array) => (sideTap ? sideTap(chunk) : void pendingTap.push(chunk)) } : {}),
           }
         : publicCall
@@ -3602,6 +3625,8 @@ async function credentialSignature(deps: GatewayDeps, provider: GatewayProvider,
 const BURST_HOLD_DEFAULT_MS = 15_000;
 /** Longest read of the live model list (the model bound of a public Gemini call). */
 const LIVE_MODELS_READ_MS = 10_000;
+/** How far back the ledger is read for the last prompt count of a conversation: the time bound lets the database skip old chunks (no index on the session key). */
+const PROMPT_COUNT_LOOKBACK_MS = 7 * 24 * 60 * 60_000;
 /** Internal marker on a Gemini 429 that the gateway classified (`quota` or `rate`); stripped before the client sees it. */
 const GEMINI_LIMIT_HEADER = "x-ais-gemini-limit";
 /** `model` on a Gemini quota refusal whose Google body names its model: the hold is for that model alone. */

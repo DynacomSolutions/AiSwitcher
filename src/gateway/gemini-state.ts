@@ -20,6 +20,8 @@ export interface GeminiCreditReading {
 const LIVE_MODELS_FRESH_MS = 10 * 60_000;
 /** How long a cached live model list may serve stale while revalidating. */
 const LIVE_MODELS_STALE_MS = 24 * 60 * 60_000;
+/** Memory bound of the per-conversation prompt counts (see `notePromptTokens`). */
+const PROMPT_COUNT_SESSIONS = 10_000;
 const AGY_QUOTA_PREFIX = "gemini-agy-quota:";
 
 function isQuotaReceipt(value: unknown): value is AgyQuotaReceipt {
@@ -108,6 +110,29 @@ export class GeminiState {
       nowMs,
     );
     return this.toSet(app, list);
+  }
+
+  /**
+   * The last prompt token count Google measured per conversation (app, session, model), from successful Google AI Ultra turns.
+   * It is read only to prove a context overflow when Google answers its generic 400. Per replica, an observation, never a decision.
+   * The map holds `PROMPT_COUNT_SESSIONS` entries at most (memory bound): the least recently noted conversation leaves first.
+   */
+  private readonly promptCounts = new Map<string, number>();
+
+  notePromptTokens(app: string, session: string, model: string, tokens: number): void {
+    if (!Number.isSafeInteger(tokens) || tokens <= 0) return;
+    const key = JSON.stringify([app, session, model]);
+    this.promptCounts.delete(key);
+    this.promptCounts.set(key, tokens);
+    while (this.promptCounts.size > PROMPT_COUNT_SESSIONS) {
+      const oldest = this.promptCounts.keys().next().value;
+      if (oldest === undefined) break;
+      this.promptCounts.delete(oldest);
+    }
+  }
+
+  lastPromptTokens(app: string, session: string, model: string): number | undefined {
+    return this.promptCounts.get(JSON.stringify([app, session, model]));
   }
 
   private readonly credits = new Map<string, GeminiCreditReading>();

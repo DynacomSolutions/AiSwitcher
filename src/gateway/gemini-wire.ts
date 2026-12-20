@@ -1413,6 +1413,18 @@ export interface GeminiRefusalLog {
 const cleanLogText = (v: unknown, projectId: string | undefined, max: number): string | undefined => (typeof v === "string" && v !== "" ? scrubGoogleText(linksToHost(v), projectId).slice(0, max) : undefined);
 
 /**
+ * The shape of a Google error body for the log: the `error.status` word and the `@type` of every detail. Never a message, never a value.
+ * Each is shape-checked, so no free text can pass into the log.
+ */
+export function geminiErrorShape(bytes: Uint8Array): { status?: string; detailTypes: string[] } {
+  const err = parseGoogleErrorBody(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+  if (!err) return { detailTypes: [] };
+  const status = typeof err.status === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(err.status) ? err.status : undefined;
+  const detailTypes = (Array.isArray(err.details) ? err.details : []).flatMap((d) => (isObj(d) && typeof d["@type"] === "string" && /^[A-Za-z0-9./_-]{1,120}$/.test(d["@type"]) ? [d["@type"]] : []));
+  return { ...(status ? { status } : {}), detailTypes };
+}
+
+/**
  * The refusal of a Google error body for the log: `error.status`, the first `ErrorInfo` (reason, domain, metadata without private keys),
  * `RetryInfo.retryDelay` and the `QuotaFailure` violations (the subject is cut to its kind when it names a project or an account).
  * `projectId` (the login's own) is removed from every text. Undefined when the body is not a Google error with any of these.

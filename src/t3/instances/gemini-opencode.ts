@@ -16,8 +16,16 @@ export const GEMINI_OPENCODE_PROVIDER_ID = "google";
 /** The token file of the instance folder, read by `{file:token}` (relative to the folder of `opencode.json`). */
 export const GEMINI_OPENCODE_TOKEN_FILE = "token";
 
-/** Context and output limits OpenCode shows and plans with. Google states 1M input tokens and 64K output for the Gemini models. */
-export const GEMINI_OPENCODE_LIMITS = { context: 1_048_576, output: 65_536 } as const;
+/** The token limits of one model, as the gateway model list gives them (`inputTokenLimit`, `outputTokenLimit`). A limit the list does not give is absent. */
+export interface GeminiOpencodeLimits {
+  inputTokenLimit?: number;
+  outputTokenLimit?: number;
+}
+
+/** A model of the gateway list: its normalised ID and its limits. */
+export interface GeminiOpencodeListedModel extends GeminiOpencodeLimits {
+  id: string;
+}
 
 /** Normalises a list of Gemini model IDs (stripping whitespace and optional `models/` prefixes, deduplicating). */
 export function geminiOpencodeModels(appModels: readonly string[] | undefined): string[] {
@@ -27,14 +35,14 @@ export function geminiOpencodeModels(appModels: readonly string[] | undefined): 
 
 /**
  * Enumerates Gemini models dynamically from the gateway's `GET <gatewayUrl>/v1beta/models`.
- * Returns normalised model IDs on success, or `undefined` when the gateway is unreachable or returns no models.
+ * Returns the normalised model IDs with their token limits on success, or `undefined` when the gateway is unreachable or returns no models.
  */
 export async function fetchGeminiOpencodeModels(
   gatewayUrl: string,
   token: string,
   fetchFn: typeof fetch = fetch,
   timeoutMs: number = FETCH_TIMEOUT_MS,
-): Promise<string[] | undefined> {
+): Promise<GeminiOpencodeListedModel[] | undefined> {
   const endpoint = `${gatewayUrl.replace(/\/+$/, "")}/v1beta/models`;
   try {
     const res = await fetchFn(endpoint, {
@@ -45,15 +53,19 @@ export async function fetchGeminiOpencodeModels(
     if (!res.ok) return undefined;
     const body = obj(await res.json());
     if (!body || !Array.isArray(body.models)) return undefined;
-    const raw: string[] = [];
+    const out = new Map<string, GeminiOpencodeListedModel>();
     for (const entry of body.models) {
       const e = obj(entry);
       if (!e) continue;
       const name = typeof e.name === "string" ? e.name : typeof e.id === "string" ? e.id : undefined;
-      if (name) raw.push(name);
+      const id = name ? geminiOpencodeModels([name])[0] : undefined;
+      if (!id || out.has(id)) continue;
+      const limit = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
+      const inputTokenLimit = limit(e.inputTokenLimit);
+      const outputTokenLimit = limit(e.outputTokenLimit);
+      out.set(id, { id, ...(inputTokenLimit !== undefined ? { inputTokenLimit } : {}), ...(outputTokenLimit !== undefined ? { outputTokenLimit } : {}) });
     }
-    const ids = geminiOpencodeModels(raw);
-    return ids.length > 0 ? ids : undefined;
+    return out.size > 0 ? [...out.values()] : undefined;
   } catch {
     return undefined;
   }
@@ -61,10 +73,13 @@ export async function fetchGeminiOpencodeModels(
 
 /**
  * The text of the folder `opencode.json`. `existing` is the text now on disk (undefined: none). Only the keys of this instance are
- * set; any other key and any other provider of the file stay. `enabled_providers` is `["google"]`, so OpenCode's own `opencode/*`
+ * set; any other key and any other provider of the file stay. `listed` is the gateway model list: each model's `limit` is written from its
+ * `inputTokenLimit` (context) and `outputTokenLimit` (output), and a limit the list does not give is left out. With no list (`undefined`,
+ * the gateway was unreachable) the limits already in the file stay. `enabled_providers` is `["google"]`, so OpenCode's own `opencode/*`
  * models never appear. Throws when `existing` is not a JSON object (the file is the user's: it is never overwritten).
  */
-export function geminiOpencodeText(existing: string | undefined, gatewayUrl: string, models: readonly string[]): string {
+export function geminiOpencodeText(existing: string | undefined, gatewayUrl: string, ids: readonly string[], listed?: readonly GeminiOpencodeListedModel[]): string {
+  const models = ids;
   let own: Json = { $schema: "https://opencode.ai/config.json", permission: { "*": "allow", external_directory: "allow" } };
   if (existing !== undefined && existing.trim() !== "") {
     let parsed: unknown;
@@ -84,16 +99,23 @@ export function geminiOpencodeText(existing: string | undefined, gatewayUrl: str
   const entries = Object.fromEntries(
     models.map((id) => {
       const prev = obj(existingModels?.[id]);
+      const known = listed?.find((m) => m.id === id);
+      const { context: _context, output: _output, ...otherLimits } = obj(prev?.limit) ?? {};
+      const limit: Json | undefined =
+        listed === undefined
+          ? obj(prev?.limit)
+          : { ...otherLimits, ...(known?.inputTokenLimit !== undefined ? { context: known.inputTokenLimit } : {}), ...(known?.outputTokenLimit !== undefined ? { output: known.outputTokenLimit } : {}) };
+      const { limit: _prevLimit, ...prevRest } = prev ?? {};
       return [
         id,
         {
-          ...prev,
+          ...prevRest,
           name: id,
           tool_call: true,
           reasoning: true,
           attachment: true,
           modalities: { input: ["text", "image", "pdf"], output: ["text"] },
-          limit: { ...obj(prev?.limit), context: GEMINI_OPENCODE_LIMITS.context, output: GEMINI_OPENCODE_LIMITS.output },
+          ...(limit !== undefined && Object.keys(limit).length > 0 ? { limit } : {}),
         },
       ];
     }),
