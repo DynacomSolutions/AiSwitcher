@@ -16,6 +16,7 @@ import { alternateFormTarget, isManagedInstanceId, isPodUsageCompanionId, legacy
 import { AGY_APP_ENV, AGY_ENV, AGY_GATEWAY_COMMAND_ARGS, AGY_GATEWAY_ENV, AGY_HOST_ACP_PROBLEM, AGY_NATIVE_AUTH_METHOD, AGY_NATIVE_BIN_ENV, AGY_NATIVE_DROP_CONFIG, agyAcpLaunch, agyAppToken, agyInstanceEnabled, agyNativeBin, agyNativeBinProblem, agyPassthroughIgnored, AGY_DISABLED_DETAIL, AGY_PASSTHROUGH_GATE, AGY_PASSTHROUGH_WARNING, isAgyOverrideVariable, isAgyProxyVariable } from "./agy.ts";
 import { planAgyProfile, readAgyLegacyEnv, readAgyProfile } from "./agy-profile.ts";
 import { instanceFileStat, stageInstanceFiles, type InstanceFileTransaction } from "./file-transaction.ts";
+import { installOpencodeWebsearchPlugin } from "./opencode-websearch.ts";
 import { withT3InstanceSyncLock } from "./sync-lock.ts";
 import { auditGeminiEntry } from "./audit.ts";
 import { GEMINI_QUOTA_MARKER, GEMINI_QUOTA_SOURCE_ID, planQuotaSource, planQuotaSourceRemoval, quotaKeyHash, type GeminiQuotaSource } from "./quota-source.ts";
@@ -295,8 +296,18 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
   },
 };
 
+/** Every OpenCode ACP instance (host and pod) gets the AIS web search plugin, so its `websearch` tool uses DonSeTch and shows no provider form. */
+const OPENCODE_KINDS: ReadonlySet<InstanceKind> = new Set(["opencode", "opencode-gemini", "opencode-subq", "opencode-localllm", "opencode-basalt"]);
+
 async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
-  return putAccent(c, p, legacyNotMigrated(c, p, await applyInstance(c, p)));
+  const item = await putAccent(c, p, legacyNotMigrated(c, p, await applyInstance(c, p)));
+  if (!OPENCODE_KINDS.has(p.kind) || item.status === "failed" || item.status === "skipped") return item;
+  try {
+    if (await installOpencodeWebsearchPlugin(folderOf(c, p.id), c.check) && item.status === "current") item.status = "updated";
+  } catch (e) {
+    return { ...item, status: "failed", detail: `web search plugin: ${e instanceof Error ? e.message : String(e)}` };
+  }
+  return item;
 }
 
 /**

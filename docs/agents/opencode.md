@@ -30,3 +30,27 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 33
 - OpenCode can share its cache affinity ID across conversations. The gateway gives the conversation header priority over the cache affinity headers.
 - T3 instance sync removes the old fixed `x-opencode-session` from managed gateway provider settings. It keeps other provider headers.
 - Clients that send only `x-opencode-session` can continue to use it as their session ID.
+
+### Web search through DonSeTch (mo-kfir16, owner decision 20 Dec 2026)
+
+- OpenCode 2.x has a built-in `websearch` tool. With no provider chosen it shows a form (Exa, Firecrawl, Parallel, Tavily, TinyFish).
+  The owner wants the cluster search instead: DonSeTch, the engine behind `donsetch__web_search` of the AIS MCP gateway.
+- `src/t3/instances/opencode-websearch-plugin.js` is the one source file. It registers the provider `ais-donsetch` through
+  `context.websearch.transform` and sets it as the plugin default. The plugin default wins over the stored `websearch:provider` key, so
+  OpenCode never shows the form. The file is plain JavaScript because OpenCode loads it as is.
+- `src/t3/instances/opencode-websearch.ts` embeds the file as text. Every T3 instance sync (`applyOne` in `sync.ts`) writes it to
+  `<instance folder>/plugins/ais-websearch.js` for the kinds `opencode`, `opencode-gemini`, `opencode-subq`, `opencode-localllm` and
+  `opencode-basalt`. The same sync runs on hosts and in agent pods, so AiSwitcher owns the file and no pod copy exists. The earlier
+  foreground-only plugin of `.cluster` is not changed.
+- Call path: the plugin runs `donsetch search --json` with the command from the `donsetch` entry of the gateway config
+  (`AIS_MCP_GATEWAY_CONFIG`, else `~/.ais/config/mcp-gateway.json`). Without an entry it uses the name `donsetch` on `PATH`. It
+  does not start `ais mcp gateway`. Reasons: the CLI and the `donsetch mcp` server run the same search engine and return the same
+  sources (measured: both gave `searxng`), the CLI gives full URLs and snippets where the MCP text gives handles, and no long-lived
+  child is needed. Measured on hq0: CLI about 300 ms per search (first call 720 ms), a warm MCP server about 215 ms, a cold MCP start about 250 ms.
+  The CLI inherits the whole environment, so it sees every variable the gateway passes through (`DONSETCH_*`).
+- Honesty: a failed envelope or a missing binary rejects with the reason, and the reason goes to stderr (OpenCode shows the model only
+  "Unable to search the web"). A degraded search keeps its results and marks the first one. An empty answer stays empty.
+- The plugin is only loaded when OpenCode starts. OpenCode lists the provider a few seconds after start. Tests:
+  `test/t3/opencode-websearch.test.ts`. Real-CLI proof: OpenCode 2.6.0 with the plugin shows `ais-donsetch` in
+  `/api/websearch/provider` and a `websearch` call returns DonSeTch results with no form.
+- Open: `webfetch` stays the built-in tool. It could use a plugin tool override to call `donsetch fetch`; that is a separate change.
