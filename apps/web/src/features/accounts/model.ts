@@ -60,6 +60,27 @@ export interface Account {
   attention: boolean;
 }
 
+/** A failed status read cannot change how an identity signs in. Cluster credentials have no per-account login. */
+export function reauthenticationMethod(provider: string) {
+  switch (provider) {
+    case "claude":
+    case "codex":
+    case "grok":
+    case "kimi":
+    case "opencode":
+    case "pi":
+      return "login";
+    case "gemini":
+    case "bedrock":
+    case "grokbuild":
+    case "subq":
+    case "zai":
+      return provider;
+    default:
+      return null;
+  }
+}
+
 /** One pool with its members and, once usage and limits have loaded, its summed figures. */
 export interface PoolModel {
   /** `<provider>/<name>`. */

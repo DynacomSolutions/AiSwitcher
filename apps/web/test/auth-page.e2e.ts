@@ -43,7 +43,7 @@ const RENEWALS: RenewalRow[] = [
 const AUTH: AuthResponse = {
   entries: [
     { toolName: "claude", identity: "SYNTHETIC_FIXTURE-claude-healthy", kind: "oauth", state: "ok", detail: "via gateway: renewed", fixable: ["login"], expiresAt: iso(6 * H), account: { source: "gateway-member", email: "SYNTHETIC_FIXTURE@example.invalid" } },
-    { toolName: "codex", identity: "SYNTHETIC_FIXTURE-codex-healthy", kind: "oauth", state: "ok", detail: "via gateway: renewed", fixable: ["login"], expiresAt: iso(6 * H) },
+    { toolName: "codex", identity: "SYNTHETIC_FIXTURE-codex-healthy", kind: "oauth", state: "ok", detail: "via gateway: renewed", fixable: [], expiresAt: iso(6 * H) },
     { toolName: "codex", identity: "SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name", kind: "oauth", state: "expired", detail: "refresh token revoked at the gateway: re-login required", fixable: ["login"] },
     { toolName: "kimi", identity: "SYNTHETIC_FIXTURE-kimi-host", kind: "oauth", state: "ok", detail: "token valid", fixable: ["refresh", "login"], expiresAt: iso(20 * H) },
     { toolName: "kimi", identity: "SYNTHETIC_FIXTURE-kimi-plain", kind: "oauth", state: "ok", detail: "token valid", fixable: ["refresh", "login"], expiresAt: iso(20 * H) },
@@ -57,6 +57,7 @@ const REFRESH: AuthRefreshResponse = { results: [], rows: RENEWALS, gateway: { s
 // longer than a test waits (it answered nothing for 20 s after the 45 s limits cache ran out), so no test may depend on its speed.
 const ANSWERS: Record<string, unknown> = {
   "/api/auth": AUTH,
+  "/api/auth/flows": { flows: [] },
   "/api/auth/refresh": REFRESH,
   "/api/identities": { registries: [] },
   "/api/limits": { results: [], cached: true, fetchedAt: new Date(NOW).toISOString() },
@@ -265,6 +266,39 @@ afterAll(async () => {
   if (runDir) await rm(runDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
 }, 60_000);
 
+test("Reauthenticate starts a healthy account's login and opens the key editor for a key account", async () => {
+  await openIdentities();
+  const request = await page.eval<unknown>(`new Promise(resolve => {
+    const previous = window.fetch;
+    window.fetch = (input, init) => {
+      if (input !== "/api/auth/login") return previous(input, init);
+      resolve({ method: init.method, body: JSON.parse(init.body) });
+      return Promise.resolve(Response.json({ kind: "terminal", spawned: false, command: "SYNTHETIC_FIXTURE" }));
+    };
+    document.querySelector('main [data-key="codex/SYNTHETIC_FIXTURE-codex-healthy"] [data-slot=login-actions] button').click();
+  })`);
+  expect(request).toEqual({ method: "POST", body: { tool: "codex", identity: "SYNTHETIC_FIXTURE-codex-healthy", redirectToConsole: true } });
+  await page.eval(`document.querySelector('main [data-key="zai/SYNTHETIC_FIXTURE-zai-key"] [data-slot=login-actions] button').click()`);
+  await waitFor("the API key dialog", 20_000, () => page.eval<boolean>(`!!document.querySelector('[role=dialog] #api-key-input')`));
+}, 60_000);
+
+test("a failed auth probe leaves Reauthenticate available in the account detail", async () => {
+  // The renewal report still names this account when the login status request fails.
+  const failed = await page.send<{ identifier: string }>("Page.addScriptToEvaluateOnNewDocument", { source: `(() => {
+    const previous = window.fetch;
+    window.fetch = (input, init) => input === "/api/auth"
+      ? Promise.resolve(Response.json({ error: "SYNTHETIC_FIXTURE" }, { status: 503 }))
+      : previous(input, init);
+  })()` });
+  try {
+    await openDetail("codex/SYNTHETIC_FIXTURE-codex-healthy");
+    const label = await page.eval<string>(`document.querySelector('[data-slot=account-detail] [data-slot=login-actions] button:enabled').textContent.trim()`);
+    expect(label).toBe("Reauthenticate");
+  } finally {
+    await page.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: failed.identifier });
+  }
+}, 60_000);
+
 const WIDTHS = [360, 600, 800, 1000, 1280, 1366, 1440, 1536, 1680, 1920];
 
 for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { width: 1920, height: 1000 }]) {
@@ -283,8 +317,11 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
       expect(m.text.toLowerCase(), "retired identity stays hidden").not.toContain("synthetic_fixture-retired");
       for (const label of ["Last renewal", "Next renewal", "Renewed by", "Renewal status", "Detail and last error"]) expect(m.text.toLowerCase(), label).not.toContain(label.toLowerCase());
       expect(await page.eval<number>(`document.querySelectorAll('main [data-slot=login-section]').length`)).toBe(0);
-      // The primary action stays on a card that needs a login. A retired login stays hidden.
-      expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-codex-revoked-with-a-very-long-identity-name"] [data-slot=login-actions] button').length`)).toBe(1);
+      for (const key of KEYS) {
+        const count = await page.eval<number>(`[...document.querySelectorAll('main [data-key="${key}"] [data-slot=login-actions] button')]
+          .filter(b => b.textContent.trim() === "Reauthenticate" && !b.disabled).length`);
+        expect(count, key).toBe(key === "claude/SYNTHETIC_FIXTURE-pool" ? 0 : 1);
+      }
       expect(await page.eval<number>(`document.querySelectorAll('main [data-key="codex/SYNTHETIC_FIXTURE-retired"]').length`)).toBe(0);
       expect(m.scrollWidth <= m.clientWidth, detail).toBe(true);
       expect(m.offenders, detail).toEqual([]);
@@ -297,7 +334,7 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
     test("the detail of each identity holds every login field and action", async () => {
       await setViewport(vp.width, vp.height);
       let text = "";
-      const counts = { hostRenewal: 0, kimiHostRefresh: 0, kimiPlainRefresh: 0, logIn: 0, refreshNow: 0 };
+      const counts = { hostRenewal: 0, kimiHostRefresh: 0, kimiPlainRefresh: 0, refreshNow: 0 };
       for (const key of KEYS) {
         await openDetail(key);
         const m = await page.eval<Measure>(MEASURE);
@@ -306,7 +343,7 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
         expect(m.tables, detail).toBe(0);
         const buttons = (label: string) => page.eval<number>(`[...document.querySelectorAll(${JSON.stringify(DETAIL)} + ' button')].filter(b => b.textContent.trim() === ${JSON.stringify(label)}).length`);
         counts.hostRenewal += await buttons("Run host renewal");
-        counts.logIn += await buttons("Log in");
+        expect(await buttons("Reauthenticate"), key).toBe(key === "claude/SYNTHETIC_FIXTURE-pool" ? 0 : 1);
         counts.refreshNow += await buttons("Refresh now");
         if (key === "kimi/SYNTHETIC_FIXTURE-kimi-host") counts.kimiHostRefresh += await buttons("Refresh token");
         if (key === "kimi/SYNTHETIC_FIXTURE-kimi-plain") counts.kimiPlainRefresh += await buttons("Refresh token");
@@ -329,7 +366,6 @@ for (const vp of [{ width: 360, height: 740 }, { width: 1280, height: 900 }, { w
       expect(counts.kimiHostRefresh).toBe(0);
       expect(counts.kimiPlainRefresh).toBe(1);
       expect(counts.refreshNow).toBe(0);
-      expect(counts.logIn).toBeGreaterThanOrEqual(4);
       if (evidence) {
         await mkdir(evidence, { recursive: true });
         await writeFile(join(evidence, `identities-detail-${vp.width}.png`), await page.send<{ data: string }>("Page.captureScreenshot", { format: "png", captureBeyondViewport: true }).then((r) => Buffer.from(r.data, "base64")));
@@ -458,6 +494,7 @@ describe("Identities page while the renewal report is slow", () => {
       expect(await search(), "URL while the renewal report is pending").toBe("?provider=grok");
       await waitFor("the grok card", 20_000, async () => (await rowKeys()).length === 1);
       expect(await rowKeys()).toEqual(["grok/SYNTHETIC_FIXTURE-grok-renewal-only"]);
+      expect(await page.eval<string>(`document.querySelector('main [data-slot=login-actions] button').textContent.trim()`)).toBe("Reauthenticate");
       await sleep(300);
       expect(await search(), "URL after both answers").toBe("?provider=grok");
     } finally {

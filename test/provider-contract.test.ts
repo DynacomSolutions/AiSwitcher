@@ -20,6 +20,7 @@ import { adapterFor as poolAdapterFor } from "../src/identities/pool/registry.ts
 import { recordAdapterFor } from "../src/identities/pool/record-adapter.ts";
 import { GEMINI_POOL_NAME } from "../src/identities/pool/gemini-pool.ts";
 import { validPoolRoute } from "../src/gateway/pool-reset-view.ts";
+import { reauthenticationMethod } from "../apps/web/src/features/accounts/model.ts";
 import { MODELS_PROVIDERS } from "../apps/web/src/lib/models-check.ts";
 
 /**
@@ -237,13 +238,13 @@ function probe(p: GatewayProvider, cap: Cap): Cell {
       return namedOrNoList("src/gateway/admin-sessions.ts", p) ? yes("generic over the session rows") : no("a provider list without it");
     case "page-auth": {
       const wrapped = new RegExp(`"${p}"`).test(/export type ToolName =([^;]+);/.exec(read("apps/web/src/types/api.ts"))?.[1] ?? "");
-      // SubQ and Bedrock have no login flow: their Auth page rows offer a key dialog ("Set API key", "Set Bedrock API key").
+      const method = reauthenticationMethod(p);
       const keyRow =
-        (p === "subq" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "subq-key")') && has("src/server/subq-auth.ts", "subqAuthEntries")) ||
-        (p === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog") && has("src/server/gateway-registry.ts", "gatewayBedrockAuthEntries")) ||
-        (p === "grokbuild" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "grokbuild-key")') && has("src/server/gateway-registry.ts", "gatewayGrokbuildAuthEntries"));
-      const geminiRow = p === "gemini" && has("apps/web/src/features/accounts/account-actions.tsx", 'supportsFix(entry, "login")') && has("src/server/gemini-login.ts", 'toolName: "gemini"');
-      return wrapped || keyRow || geminiRow ? yes("Auth page row") : no("no Auth page row");
+        (p === "subq" && method === "subq" && has("src/server/subq-auth.ts", "subqAuthEntries")) ||
+        (p === "bedrock" && method === "bedrock" && has("apps/web/src/features/accounts/account-actions.tsx", "BedrockKeyDialog") && has("src/server/gateway-registry.ts", "gatewayBedrockAuthEntries")) ||
+        (p === "grokbuild" && method === "grokbuild" && has("src/server/gateway-registry.ts", "gatewayGrokbuildAuthEntries"));
+      const geminiRow = p === "gemini" && method === "gemini" && has("src/server/gemini-login.ts", 'toolName: "gemini"');
+      return (wrapped && method !== null) || keyRow || geminiRow ? yes("Auth page row") : no("no Auth page row");
     }
     case "browser":
       return browserCell(p, BROWSER_CLIENTS[p], p in BROWSER_REGISTRIES);
