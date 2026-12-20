@@ -129,7 +129,7 @@ describe("gemini: the reserve decides on a fresh reading at request time", () =>
     expect(JSON.parse(text)).toEqual({
       error: {
         code: 429,
-        message: `You've hit your rate limit (AIS gateway reserve for ${NEON}; resets ${formatLimitTimes(buffered)}). Resets in ${delaySec}s. Resets at ${noMillis(buffered)}.`,
+        message: `You've hit your rate limit (AIS gateway reserve for ${NEON}; resets ${formatLimitTimes(buffered)}). Resets at ${noMillis(buffered)}.`,
         status: "RESOURCE_EXHAUSTED",
         details: [
           { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", domain: "cloudcode-pa.googleapis.com", metadata: { model: NEON, quotaResetDelay: `${delaySec}s`, quotaResetTimeStamp: noMillis(buffered) } },

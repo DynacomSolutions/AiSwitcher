@@ -50,8 +50,7 @@ function refusalWithReset(message: string, model: string | undefined, resetSec: 
   const body = {
     error: {
       code: 429,
-      // agy retains only the message in its error step. T3 reads "Resets in" there.
-      message: message.replace("Resets at <reset>", `Resets in ${delay}s. Resets at ${stamp}`),
+      message: message.replace("<reset>", stamp),
       status: "RESOURCE_EXHAUSTED",
       details: [
         { "@type": ERROR_INFO, reason: "QUOTA_EXHAUSTED", domain: DOMAIN, metadata: { ...(model !== undefined ? { model } : {}), quotaResetDelay: `${delay}s`, quotaResetTimeStamp: stamp } },
