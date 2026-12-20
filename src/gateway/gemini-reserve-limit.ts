@@ -44,18 +44,13 @@ export function earliestReserveReset(readings: ReadonlyArray<PoolUsage | undefin
   return earliest !== undefined && earliest > nowMs ? earliest : undefined;
 }
 
-/** The refusal. The reset is rounded up to a whole second and buffered unless it already includes the settle buffer. */
-export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number, buffered = false): Response {
-  const resetSec = buffered ? Math.ceil(resetAtMs / 1000) : geminiReserveResetAt(resetAtMs) / 1000;
-  const delay = Math.max(1, resetSec - Math.floor(nowMs / 1000));
+/** The native refusal body of a limit with a known reset: ErrorInfo `QUOTA_EXHAUSTED`, a `RetryInfo` delay and the `retry-after` header. */
+function refusalWithReset(message: string, model: string | undefined, resetSec: number, delay: number, reason: string): Response {
   const stamp = new Date(resetSec * 1000).toISOString().replace(/\.\d{3}Z$/, "Z");
-  const local = `resets ${formatLimitTimes(resetSec * 1000)}`;
-  // The message ends with the sentence the ACP relay reads (src/acp/relay.ts LIMIT_LINE), so T3 snoozes the thread until the reset.
-  const message = `You've hit your rate limit (AIS gateway reserve${model !== undefined ? ` for ${model}` : ""}; ${local}). Resets at ${stamp}.`;
   const body = {
     error: {
       code: 429,
-      message,
+      message: message.replace("<reset>", stamp),
       status: "RESOURCE_EXHAUSTED",
       details: [
         { "@type": ERROR_INFO, reason: "QUOTA_EXHAUSTED", domain: DOMAIN, metadata: { ...(model !== undefined ? { model } : {}), quotaResetDelay: `${delay}s`, quotaResetTimeStamp: stamp } },
@@ -63,5 +58,35 @@ export function geminiReserveRefusal(model: string | undefined, resetAtMs: numbe
       ],
     },
   };
-  return new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", "retry-after": String(delay), [GATEWAY_ERROR_HEADER]: GEMINI_RESERVE_REASON } });
+  return new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", "retry-after": String(delay), [GATEWAY_ERROR_HEADER]: reason } });
+}
+
+/** The refusal. The reset is rounded up to a whole second and buffered unless it already includes the settle buffer. */
+export function geminiReserveRefusal(model: string | undefined, resetAtMs: number, nowMs: number, buffered = false): Response {
+  const resetSec = buffered ? Math.ceil(resetAtMs / 1000) : geminiReserveResetAt(resetAtMs) / 1000;
+  const delay = Math.max(1, resetSec - Math.floor(nowMs / 1000));
+  const local = `resets ${formatLimitTimes(resetSec * 1000)}`;
+  // The message ends with the sentence the ACP relay reads (src/acp/relay.ts LIMIT_LINE), so T3 snoozes the thread until the reset.
+  const message = `You've hit your rate limit (AIS gateway reserve${model !== undefined ? ` for ${model}` : ""}; ${local}). Resets at <reset>.`;
+  return refusalWithReset(message, model, resetSec, delay, GEMINI_RESERVE_REASON);
+}
+
+export const GEMINI_ALLOWANCE_REASON = "allowance";
+
+/**
+ * The refusal when the plan allowance of EVERY Google AI Ultra pool member is used up (owner rule, 20 Dec 2026: a pool that is out of
+ * allowance shows a usage limit with its resume time, never Google's raw error). With a reset it has the same native shape and the same last
+ * sentence as the reserve refusal, so a client that snoozes on that sentence snoozes here too. With no reset (no reader could name one) it
+ * says so and carries no reset field and no `retry-after`: a time is never guessed.
+ */
+export function geminiAllowanceRefusal(model: string | undefined, resetAtMs: number | undefined, nowMs: number): Response {
+  if (resetAtMs !== undefined && resetAtMs > nowMs) {
+    const resetSec = Math.ceil(resetAtMs / 1000);
+    const delay = Math.max(1, resetSec - Math.floor(nowMs / 1000));
+    const message = `You've hit your usage limit (Google AI Ultra plan allowance${model !== undefined ? ` for ${model}` : ""}; resets ${formatLimitTimes(resetSec * 1000)}). Resets at <reset>.`;
+    return refusalWithReset(message, model, resetSec, delay, GEMINI_ALLOWANCE_REASON);
+  }
+  const message = `You've hit your usage limit (Google AI Ultra plan allowance${model !== undefined ? ` for ${model}` : ""}, every pool member). Reset time is unavailable.`;
+  const body = { error: { code: 429, message, status: "RESOURCE_EXHAUSTED" } };
+  return new Response(JSON.stringify(body), { status: 429, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: GEMINI_ALLOWANCE_REASON } });
 }

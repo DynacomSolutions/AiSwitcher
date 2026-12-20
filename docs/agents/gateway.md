@@ -839,6 +839,30 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     - A body over the replay cap is refused with 413. No other `/interactions` sub-path is open (default deny, 404).
     - Proof: the real `opencode run -m google/gemini-4-neon|gemini-4-carbon|gemini-4-hydrogen` against a local gateway and a fake
       upstream (text turn, tool turn, title request). `test/gateway/gemini-ultra-native-interactions.test.ts` holds the unit proof.
+  - Used-up plan allowance (20 Dec 2026, owner rule: a pool that is out shows a usage limit with the resume time, never a provider error).
+    When a member's monthly allowance is gone, Google answers HTTP 429, status `RESOURCE_EXHAUSTED`, with only the text
+    `You've reached your monthly Google AI Ultra allowance in third-party apps. Switch to a Gemini API key ... or wait for it to reset.`
+    The gateway log (`gemini_upstream_4xx`, `gemini_refusal`) shows no `ErrorInfo`, no `RetryInfo` and no `google` detail for it, so the body
+    names no reset time. Before this change `classifyGeminiError` read it as a burst `rate` refusal, and every pool member refused in turn.
+    The client then got Google's raw 429. Measured with the real `opencode` 2.6.0 against a stub that answers this text: it retries without
+    end (12 calls in 75 s, "retrying (attempt N)"). Against the new limit text it stops after 3 calls and shows the text as the error.
+    - `geminiAllowanceExhausted` (`gemini-wire.ts`) matches the sentence (a period word and `allowance`, never a per-minute text). The
+      refusal is then `quota` (log `gemini_refusal` has `allowance: true` and a `shape` of the body: status and detail types, no text).
+      The member still holds nothing across requests (rule of 7 Dec 2026): only this request fails over.
+    - When every eligible member refused with it, `allowanceAnswer` (`app.ts`) replaces Google's first refusal with `geminiAllowanceRefusal`
+      (`gemini-reserve-limit.ts`): 429, `RESOURCE_EXHAUSTED`, the same native quota shape and the same last sentence as the reserve
+      refusal (`You've hit your usage limit (Google AI Ultra plan allowance for <model>; resets ...). Resets at <ISO>Z.`), so the ACP relay
+      reads it like the Antigravity text. Log `gemini_allowance_refusal`, metric `ais_gateway_rejections_total{reason="allowance"}`.
+    - The only honest reset source is the Ultra usage reader (`opencode-ultra-usage.ts`, OpenCode's own `usage/limits` call, `resetAt`).
+      `ultraAllowanceReset` (`gemini-allowance.ts`) takes the EARLIEST reset of the members and only when EVERY member has a future one
+      (a member with none can be back at any time). It reads the unwrapped usage source, refreshes a member that has no reset (one read,
+      cut after the reader's own 9 s plus 1 s), and keeps each reset per replica in `GeminiState` (an observation, never a hold). With no
+      reset the answer says `Reset time is unavailable.` and carries no `retry-after`: a time is never guessed.
+    - The `gemini_usage_degraded ... timeout` lines were ours. `geminiFreshUsage` waited up to 3 s for a reader that starts OpenCode and takes
+      longer, for every request. A member with a cached Ultra reading (or an `unknown` one) now returns at once, and the refresh runs in the
+      background. An Ultra reading never gated a request, so no decision changed. Proof: `test/gateway/gemini-ultra-allowance.test.ts`.
+    - Not done here: the T3 OpenCode instance shows the error text as the turn error (no relay wraps OpenCode, so no T3 snooze or resume
+      from the reset). A follow-up row is the OpenCode ACP agent behind the relay.
   - Context overflow (20 Dec 2026, owner approved). A long session can pass the input window of a Gemini model
     (1,048,576 tokens for the Gemini 4 models). For this fault Google answers only HTTP 400,
     `{"error":{"code":400,"message":"Invalid input received.","status":"INVALID_ARGUMENT"}}`, with no details. The native
