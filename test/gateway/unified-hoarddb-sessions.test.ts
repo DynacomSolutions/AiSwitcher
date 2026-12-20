@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { Encrypter } from "age-encryption";
-import { chmod, mkdir, rm } from "node:fs/promises";
+import { chmod, mkdir, readdir, rm } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { RESTORE_KINDS } from "../../src/gateway/admin-sessions-restore.ts";
@@ -22,7 +22,7 @@ import {
   type SessionImportSource,
 } from "../../src/gateway/transcripts/import-sessions.ts";
 import { openPart, sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
-import { snapshotSqliteDatabase, TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
+import { TranscriptShipper, withSqliteSnapshot } from "../../src/gateway/transcripts/shipper.ts";
 import { FakeObjects, makeKeys, sha, type Keys } from "./sessions-enrich-kit.ts";
 import { AGE, CLAUDE_A, CODEX_C, makeRoot, MemoryIndex, MemoryStore, plainOfStored, UUID_A, writeRel } from "./transcript-kit.ts";
 
@@ -166,8 +166,8 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
     try {
       const index = new MemoryIndex();
       const store = new MemoryStore();
-      let now = Date.UTC(2026, 11, 15, 10, 0, 0);
-      const shipper = new TranscriptShipper({
+      let now = Date.now() + 60_000;
+      const options = {
         root: r,
         node: "node-a",
         index,
@@ -175,11 +175,12 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
         concurrency: 2,
         flushGapMs: 30_000,
         settleMs: 300_000,
-        partBytes: 4096,
+        partBytes: 5000,
         retryMs: 30_000,
         recipient: AGE.recipient,
         now: () => now,
-      });
+      };
+      const shipper = new TranscriptShipper(options);
 
       // Pass 1: initial live WAL snapshot ships cleanly in contiguous parts.
       const s1 = await shipper.scanOnce();
@@ -193,10 +194,17 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
       // Reassemble and decrypt all parts, then open as a live SQLite DB and verify all WAL rows are intact!
       const g0Parts = index.parts.get(g0.id)!;
       const chunks: Uint8Array[] = [];
+      let offset = 0;
+      expect(g0Parts.length).toBeGreaterThan(1);
       for (const p of g0Parts) {
+        expect(p.startOffset).toBe(offset);
+        expect(p.endOffset - p.startOffset).toBe(p.plainBytes);
+        expect(p.plainBytes).toBeLessThanOrEqual(options.partBytes);
+        offset = p.endOffset;
         expect(p.objectKey).toEndWith(".sqlite.gz.age");
         chunks.push(await plainOfStored(store.objects.get(p.objectKey)!));
       }
+      expect(g0Parts.at(-1)!.plainBytes).toBeLessThan(options.partBytes);
       const restoredBytes = Buffer.concat(chunks);
       const checkDb = Database.deserialize(new Uint8Array(restoredBytes));
       expect(checkDb.query("SELECT id, body FROM sessions ORDER BY id").all()).toEqual([
@@ -206,9 +214,10 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
       checkDb.close();
 
       // Pass 2: unchanged database ships nothing.
-      const s2 = await shipper.scanOnce();
+      const s2 = await new TranscriptShipper(options).scanOnce();
       expect(s2.shippedParts).toBe(0);
       expect(s2.complete).toBe(true);
+      expect(index.files).toHaveLength(1);
 
       // Write a new row to the live WAL database and advance past flushGapMs.
       writer.run("INSERT INTO sessions (id, body) VALUES (?, ?)", [3, "SYNTHETIC_FIXTURE_wal_row_3"]);
@@ -239,6 +248,55 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
     }
   });
 
+  test.each(["upload failure", "stop request"])("cleans up and retries a partial SQLite upload after %s", async (reason) => {
+    const r = await root();
+    const temp = await root();
+    const dbPath = join(r, "opencode", "oc1", "opencode.db");
+    const body = "x".repeat(18_000);
+    const writer = await createWalSqliteDb(dbPath, [{ id: 1, body }]);
+    writer.close();
+
+    const index = new MemoryIndex();
+    const store = new MemoryStore();
+    const options = {
+      root: r, node: "node-a", index, store, concurrency: 1, flushGapMs: 0, settleMs: 0,
+      partBytes: 4096, retryMs: 1000, recipient: AGE.recipient, snapshotTempDir: temp, log: () => undefined,
+    };
+    const shipper = new TranscriptShipper(options);
+    const put = store.put.bind(store);
+    const inFlightSnapshots: string[][] = [];
+    store.put = async (key, bytes) => {
+      const dirs = await readdir(temp);
+      inFlightSnapshots.push(dirs.length === 1 ? await readdir(join(temp, dirs[0]!)) : []);
+      await put(key, bytes);
+      if (reason === "stop request") shipper.requestStop();
+    };
+    if (reason === "upload failure") store.failPut = () => store.puts.length === 1;
+    const interrupted = await shipper.scanOnce();
+    expect(interrupted.complete).toBe(false);
+    expect(interrupted.failures).toBe(reason === "upload failure" ? 1 : 0);
+    expect(store.puts).toHaveLength(1);
+    expect(inFlightSnapshots[0]).toContain("snapshot.sqlite");
+    expect(await readdir(temp)).toEqual([]);
+
+    store.put = put;
+    store.failPut = undefined;
+    const retried = await new TranscriptShipper(options).scanOnce();
+    expect(retried.failures).toBe(0);
+    expect(retried.complete).toBe(true);
+    expect(await readdir(temp)).toEqual([]);
+    expect(index.files).toHaveLength(2);
+    expect(index.files[0]!.shippedBytes).toBe(options.partBytes);
+    const finalParts = index.parts.get(index.files[1]!.id)!;
+    const chunks = await Promise.all(finalParts.map((part) => plainOfStored(store.objects.get(part.objectKey)!)));
+    const restored = Database.deserialize(new Uint8Array(Buffer.concat(chunks)));
+    try {
+      expect(restored.query("SELECT id, body FROM sessions").all()).toEqual([{ id: 1, body }]);
+    } finally {
+      restored.close();
+    }
+  });
+
   test("snapshots a WAL SQLite database from a read-only directory without modifying the source", async () => {
     const r = await root();
     const dbDir = join(r, "zcode", "zc1", "cli", "db");
@@ -247,12 +305,18 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
     try {
       await chmod(dbDir, 0o555);
       roDirs.push(dbDir);
-      const snap = await snapshotSqliteDatabase(dbPath);
-      const checkDb = Database.deserialize(snap);
-      expect(checkDb.query("SELECT id, body FROM sessions").all()).toEqual([
-        { id: 42, body: "SYNTHETIC_FIXTURE_ro_mount" },
-      ]);
-      checkDb.close();
+      const temp = await root();
+      await withSqliteSnapshot(dbPath, temp, async (snapshotPath) => {
+        const checkDb = new Database(snapshotPath, { readonly: true });
+        try {
+          expect(checkDb.query("SELECT id, body FROM sessions").all()).toEqual([
+            { id: 42, body: "SYNTHETIC_FIXTURE_ro_mount" },
+          ]);
+        } finally {
+          checkDb.close();
+        }
+      });
+      expect(await readdir(temp)).toEqual([]);
     } finally {
       await chmod(dbDir, 0o755);
       writer.close();
