@@ -616,10 +616,53 @@ async function* parseSseJsonFrames(body: ReadableStream<Uint8Array>): AsyncGener
   }
 }
 
+/** What the gateway knows about one conversation turn when Google answers its generic 400: the last count Google measured and the model limits. */
+export interface ContextOverflowFacts {
+  /** The prompt token count Google measured on the last successful turn of the same conversation and model. */
+  lastPromptTokens?: number;
+  /** The model's input token limit (`inputTokenLimit` of the enumerated model list). */
+  inputTokenLimit?: number;
+  /** The model's output token limit (`outputTokenLimit` of the enumerated model list). */
+  outputTokenLimit?: number;
+}
+
+/** The one generic text Google gives for a prompt over the model's input window. */
+const GENERIC_INVALID_INPUT = "Invalid input received.";
+
+/** True when `bytes` is exactly Google's generic input refusal: HTTP 400, `INVALID_ARGUMENT`, the text "Invalid input received.". */
+export function isGenericInvalidInput(status: number, bytes: Uint8Array): boolean {
+  if (status !== 400) return false;
+  try {
+    const body: unknown = JSON.parse(new TextDecoder().decode(bytes.subarray(0, 64 * 1024)));
+    if (!isObj(body) || !isObj(body.error)) return false;
+    return body.error.status === "INVALID_ARGUMENT" && typeof body.error.message === "string" && body.error.message.trim() === GENERIC_INVALID_INPUT;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The context-overflow answer for Google's generic 400, or undefined when the facts do not prove an overflow. An overflow is proved
+ * when the last count plus the model's output limit is over the model's input limit. The text matches the Gemini-style overflow
+ * pattern of OpenCode (`input token count ... exceeds the maximum`), so OpenCode compacts the session. Google's own text stays in it.
+ */
+export function contextOverflowError(facts: ContextOverflowFacts | undefined): { error: Json } | undefined {
+  const last = facts?.lastPromptTokens;
+  const limit = facts?.inputTokenLimit;
+  const out = facts?.outputTokenLimit;
+  if (last === undefined || limit === undefined || out === undefined) return undefined;
+  if (![last, limit, out].every((n) => Number.isSafeInteger(n) && n >= 0)) return undefined;
+  if (last + out <= limit) return undefined;
+  const message = `The input token count (${last}) plus the output reserve (${out}) exceeds the maximum number of tokens allowed (${limit}). Google said: ${GENERIC_INVALID_INPUT}`;
+  return { error: { code: 400, message, status: "INVALID_ARGUMENT" } };
+}
+
 export interface InteractionsResponseContext {
   isCodeAssist: boolean;
   frame: PublicFrame;
   model?: string;
+  /** Reads the overflow facts of this call's conversation. Called only when Google answered its generic 400. */
+  contextOverflow?: () => Promise<ContextOverflowFacts | undefined>;
   retryContinuation?: (token: string) => Promise<Response>;
   tapWrite?: (chunk: Uint8Array) => void;
 }
@@ -637,6 +680,10 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
     headers.delete("content-length");
     headers.delete("content-encoding");
     if (isGeminiSuspension(res.status, bytes)) headers.set(GATEWAY_ERROR_HEADER, "upstream_suspended");
+    if (ctx.contextOverflow && isGenericInvalidInput(res.status, bytes)) {
+      const overflow = contextOverflowError(await ctx.contextOverflow().catch(() => undefined));
+      if (overflow) return new Response(JSON.stringify(overflow), { status: 400, statusText: res.statusText, headers });
+    }
     if (!ctx.isCodeAssist) {
       return new Response(JSON.stringify(cleanPublicError(res.status, bytes)), { status: res.status, statusText: res.statusText, headers });
     }
@@ -1005,8 +1052,8 @@ class NativeInteractionsReader {
  * The answer of a native `POST /interactions` call. An error goes through the same clean-up as every other Ultra error. A success passes
  * to the client byte for byte, without buffering, while a read-only copy feeds the usage tap one digest line when the answer ends.
  */
-export async function passInteractionsResponse(res: Response, ctx: { model?: string; tapWrite?: (chunk: Uint8Array) => void }): Promise<Response> {
-  if (res.status >= 400 || !res.body) return translateInteractionsResponse(res, { isCodeAssist: false, frame: "json" });
+export async function passInteractionsResponse(res: Response, ctx: { model?: string; tapWrite?: (chunk: Uint8Array) => void; contextOverflow?: () => Promise<ContextOverflowFacts | undefined> }): Promise<Response> {
+  if (res.status >= 400 || !res.body) return translateInteractionsResponse(res, { isCodeAssist: false, frame: "json", ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}) });
   const sse = (res.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream");
   const reader = new NativeInteractionsReader(sse);
   let written = false;

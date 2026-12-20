@@ -243,7 +243,7 @@ const NAME_FIELDS = ["display_name", "displayName", "name"] as const;
  * The models an app can serve, as `{id, name}`: the union over a pool's members, or the one list of a pin.
  * It uses the same route and the same member lists as `GET /<app>/models`. Throws when no list could be read, so a caller can show a fixed notice.
  */
-export async function listAppModels(app: GatewayApp, deps: GatewayDeps, signal: AbortSignal): Promise<Array<{ id: string; name: string }>> {
+export async function listAppModels(app: GatewayApp, deps: GatewayDeps, signal: AbortSignal): Promise<Array<{ id: string; name: string; inputTokenLimit?: number; outputTokenLimit?: number }>> {
   const route = routeFor(app.provider, app.style, "GET", "/models");
   if (route?.kind !== "upstream" || route.models === undefined) throw new Error("this provider has no model list");
   const res = await poolModels({ app, deps, style: app.style, url: listUrl(app.provider, route.url), incoming: new Headers(LIST_HEADERS[app.style]), signal, single: false });
@@ -253,7 +253,7 @@ export async function listAppModels(app: GatewayApp, deps: GatewayDeps, signal: 
   }
   const shape = listOf(await res.json().catch(() => undefined));
   if (!shape) throw new Error("model list has no entries");
-  const out: Array<{ id: string; name: string }> = [];
+  const out: Array<{ id: string; name: string; inputTokenLimit?: number; outputTokenLimit?: number }> = [];
   const seen = new Set<string>();
   for (const e of shape.entries) {
     const id = entryName(e);
@@ -261,7 +261,11 @@ export async function listAppModels(app: GatewayApp, deps: GatewayDeps, signal: 
     seen.add(id);
     let name = id;
     if (isObj(e)) for (const f of NAME_FIELDS) if (typeof e[f] === "string" && (e[f] as string).length > 0) { name = e[f] as string; break; }
-    out.push({ id, name });
+    // Gemini lists give the token limits of a model: kept when present, so a caller can plan with them.
+    const limit = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
+    const inputTokenLimit = isObj(e) ? limit(e.inputTokenLimit) : undefined;
+    const outputTokenLimit = isObj(e) ? limit(e.outputTokenLimit) : undefined;
+    out.push({ id, name, ...(inputTokenLimit !== undefined ? { inputTokenLimit } : {}), ...(outputTokenLimit !== undefined ? { outputTokenLimit } : {}) });
   }
   return out;
 }

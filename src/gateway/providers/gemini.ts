@@ -407,7 +407,7 @@ export const geminiAdapter: ProviderAdapter = {
   },
   transformResponse: async (res, ctx) => {
     if (ctx?.geminiRoute === "google-ai-plan" && ctx.nativeInteractions) {
-      return passInteractionsResponse(res, { ...(ctx.model ? { model: ctx.model } : {}), ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}) });
+      return passInteractionsResponse(res, { ...(ctx.model ? { model: ctx.model } : {}), ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}), ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}) });
     }
     if (ctx?.geminiRoute === "google-ai-plan") {
       return translateInteractionsResponse(res, {
@@ -416,6 +416,7 @@ export const geminiAdapter: ProviderAdapter = {
         ...(ctx.model ? { model: ctx.model } : {}),
         ...(ctx.retryContinuation ? { retryContinuation: ctx.retryContinuation } : {}),
         ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}),
+        ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}),
       });
     }
     if (ctx?.frame) return transformPublic(res, ctx as PublicCtx);

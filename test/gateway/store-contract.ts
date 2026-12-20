@@ -249,6 +249,26 @@ export function storeContract(makeStore: () => Promise<GatewayStore>): void {
     expect(got[0]!.client).toBe("client-b");
   });
 
+  test("lastPromptTokens reads the newest served model row of one conversation (input plus cache read), and nothing else", async () => {
+    const s = await makeStore();
+    const since = new Date("2026-11-01T00:00:00.000Z");
+    const mk = (ts: string, extra: Partial<UsageRow>): UsageRow => ({ ...row("a", ts, 100, 5), identity: "m1", sessionKey: "ses_synthetic_a", model: "mx", routeKind: "model", ...extra });
+    await s.appendUsage([
+      mk("2026-11-02T01:00:00.000Z", { inputTokens: 500, cacheReadTokens: 7 }),
+      mk("2026-11-02T02:00:00.000Z", { inputTokens: 900, cacheReadTokens: 100 }),
+      mk("2026-11-02T03:00:00.000Z", { inputTokens: 5000, status: "rejected", httpStatus: 400 }),
+      mk("2026-11-02T03:30:00.000Z", { inputTokens: 6000, model: "my" }),
+      mk("2026-11-02T03:40:00.000Z", { inputTokens: 7000, sessionKey: "ses_synthetic_b" }),
+      mk("2026-11-02T03:50:00.000Z", { inputTokens: 8000, routeKind: "side" }),
+      { ...mk("2026-11-02T03:55:00.000Z", { inputTokens: 9000 }), app: "other" },
+    ]);
+    expect(await s.lastPromptTokens("a", "ses_synthetic_a", "mx", since)).toBe(1000);
+    expect(await s.lastPromptTokens("a", "ses_synthetic_a", "my", since)).toBe(6000);
+    expect(await s.lastPromptTokens("a", "ses_synthetic_a", "mz", since)).toBeUndefined();
+    expect(await s.lastPromptTokens("a", "ses_synthetic_c", "mx", since)).toBeUndefined();
+    expect(await s.lastPromptTokens("a", "ses_synthetic_a", "mx", new Date("2026-11-03T00:00:00.000Z"))).toBeUndefined();
+  });
+
   test("usageBySession splits a session over accounts, leaves out rows without a key and the '-' identity, and counts rejected rows in failedRequests", async () => {
     const s = await makeStore();
     const sid = "6cc07c23-4501-42cb-ba6e-3c14d864219e";
