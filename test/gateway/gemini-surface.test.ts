@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { GeminiState } from "../../src/gateway/gemini-state.ts";
 import { classifySurface, refusedFamilies, sanitiseSurfacePath, surfaceTableMarkdown, SURFACE } from "../../src/gateway/gemini-surface.ts";
-import { checkCodeAssistFileRefs, hasDuplicateKeys, parsePublicCall, sseToJsonArray, unwrapJsonText, unwrapSseStream, wrapCountTokens, wrapGenerate } from "../../src/gateway/gemini-wire.ts";
+import { cleanPublicError, checkCodeAssistFileRefs, hasDuplicateKeys, parsePublicCall, sseToJsonArray, unwrapJsonText, unwrapSseStream, wrapCountTokens, wrapGenerate } from "../../src/gateway/gemini-wire.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
@@ -535,6 +535,20 @@ describe("gemini surface: review fixes", () => {
     // Only the account writes are refused.
     for (const method of ["onboardUser", "setCodeAssistGlobalUserSetting"]) expect((await r.request(`/gem/v1internal:${method}`, post({}))).status).toBe(403);
     expect(urls).not.toContain("https://daily-cloudcode-pa.googleapis.com/v1internal:onboardUser");
+  });
+
+  test("only a valid quota reset survives the public error filter and the client message", () => {
+    const stamp = "2031-06-20T11:00:00.000Z";
+    const clean = (quotaResetTimeStamp: string, reason = "QUOTA_EXHAUSTED", status = 429) => cleanPublicError(status,
+      new TextEncoder().encode(JSON.stringify({ error: { code: status, message: "Quota", details: [
+        { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason, metadata: { quotaResetTimeStamp, consumer: "private" } },
+      ] } }))).error;
+    expect(clean(stamp)).toEqual({ code: 429, status: "RESOURCE_EXHAUSTED", message: `Quota Resets at ${stamp}.`,
+      details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", metadata: { quotaResetTimeStamp: stamp } }] });
+    for (const error of [clean("2031-02-30T11:00:00Z"), clean(stamp + " private"), clean(stamp, "VALIDATION_REQUIRED"), clean(stamp, undefined, 403)]) {
+      expect(error.message).toBe("Quota");
+      expect(JSON.stringify(error)).not.toMatch(/metadata|private/);
+    }
   });
 
   test("M1: a public upstream error is rebuilt: no project, email or link; reason, quota reset and retry delay stay", async () => {

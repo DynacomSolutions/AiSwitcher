@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGY_GENERIC_FAILURE, agyAdapter, agyFailureFromText, agyLogRoots, agyResetAt } from "../../src/acp/agy-turn.ts";
-import { LimitSnoozer, RESUME_DELAY_MS } from "../../src/acp/limit-snooze.ts";
+import { LimitSnoozer } from "../../src/acp/limit-snooze.ts";
 import { AcpRelay } from "../../src/acp/relay.ts";
 import { geminiReserveRefusal } from "../../src/gateway/gemini-reserve-limit.ts";
 
@@ -108,7 +108,7 @@ describe("agy session log reader (agy-turn.ts)", () => {
 });
 
 describe("relay: agy quota turn takes the gateway's reset from agy's session log", () => {
-  test("chat shows only agy's generic quota line; the turn fails as usage_limit with the gateway reset and the thread snoozes", async () => {
+  test("only a native refusal with the gateway reset reaches T3, without text or a second wake", async () => {
     const reset = T0 + 3 * 3600_000;
     const body = await geminiReserveRefusal("gemini-4-neon", reset, T0, true).json() as { error: { message: string } };
     const g = geminiDir();
@@ -130,25 +130,35 @@ describe("relay: agy quota turn takes the gateway's reset from agy's session log
     const out = await relay.fromAgent(line({ id: 2, result: { stopReason: "end_turn" } }));
     expect(out).toHaveLength(1);
     const answer = JSON.parse(out[0] as string);
-    const resetIso = iso(reset);
-    expect(answer.error.message).toBe(body.error.message);
-    expect(answer.error.data).toMatchObject({ code: "usage_limit", status: 429, resetAt: resetIso });
-    expect(calls).toEqual([
-      ["t3_thread_organize", { action: "snooze", snoozedUntil: resetIso }],
-      ["schedule_task", expect.objectContaining({ schedule: { type: "once", runAt: iso(reset + RESUME_DELAY_MS) } })],
-    ]);
+    expect(answer).toEqual({ jsonrpc: "2.0", id: 2, result: {
+      stopReason: "refusal", _meta: { "ais/usage_limit": { sessionId: SESSION, resetAt: iso(reset) } },
+    } });
+    expect(calls).toEqual([]);
     g.close();
   });
 
-  test("with no error step in the log the turn still fails as usage_limit and says the reset is unavailable", async () => {
+  test("a structured quota error is native, preserves only the reset and never affects a later prompt", async () => {
+    const relay = new AcpRelay({ adapter: agyAdapter([], { waitMs: 0 }), now: () => T0 });
+    const prompt = (id: number) => relay.fromClient(line({ id, method: "session/prompt", params: { sessionId: SESSION, prompt: [] } }));
+    prompt(1);
+    const resetAt = iso(T0 + 60000);
+    const out = await relay.fromAgent(line({ id: 1, error: { code: -32603, message: "Quota", data: { code: "usage_limit", resetAt } } }));
+    expect(out.map((v) => JSON.parse(v))).toEqual([{ jsonrpc: "2.0", id: 1, result: {
+      stopReason: "refusal", _meta: { "ais/usage_limit": { sessionId: SESSION, resetAt } },
+    } }]);
+    prompt(2);
+    expect(await relay.fromAgent(chunk("OK"))).toEqual([chunk("OK")]);
+    const ok = line({ id: 2, result: { stopReason: "end_turn" } });
+    expect(await relay.fromAgent(ok)).toEqual([ok]);
+  });
+
+  test("no error step still gives a refusal without inventing a reset", async () => {
     const g = geminiDir();
     const relay = new AcpRelay({ limitInMessage: true, adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 }), now: () => T0 });
     relay.fromClient(line({ id: 2, method: "session/prompt", params: { sessionId: SESSION, prompt: [{ type: "text", text: "hi" }] } }));
     expect(await relay.fromAgent(chunk(QUOTA_CHUNK))).toEqual([]);
     const answer = JSON.parse((await relay.fromAgent(line({ id: 2, result: { stopReason: "end_turn" } })))[0] as string);
-    expect(answer.error.message).toBe("You have exhausted your quota on this model. Reset time is unavailable.");
-    expect(answer.error.data).toMatchObject({ code: "usage_limit", status: 429 });
-    expect(answer.error.data.resetAt).toBeUndefined();
+    expect(answer.result).toEqual({ stopReason: "refusal", _meta: { "ais/usage_limit": { sessionId: SESSION } } });
     g.close();
   });
 });

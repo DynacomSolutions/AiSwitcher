@@ -139,6 +139,7 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     return undefined;
   };
   return {
+    nativeQuotaRefusal: true,
     promptStarting(sessionId: string): Mark | undefined {
       if (!SESSION_ID.test(sessionId)) return undefined;
       const file = logOf(sessionId);

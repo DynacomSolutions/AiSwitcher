@@ -533,7 +533,7 @@ const RETRY_INFO_TYPE = "type.googleapis.com/google.rpc.RetryInfo";
 
 /**
  * A Google error body for the client of a public call, rebuilt from the upstream error: the code, the status name, the message (cleaned of
- * links, emails, project ids and long ids by `scrubGoogleText`), each `ErrorInfo` reason with its `quotaResetDelay` only, and each `RetryInfo`
+ * links, emails, project ids and long ids by `scrubGoogleText`), each `ErrorInfo` reason with only validated quota reset fields, and each `RetryInfo`
  * delay. Every other detail and metadata value (a project, an account, a validation link) is dropped, so an app never sees member data. A body
  * that is not a Google error gives a plain one of the same status.
  */
@@ -544,17 +544,23 @@ export function cleanPublicError(status: number, bytes: Uint8Array, projectId?: 
   const message = typeof err.message === "string" ? scrubGoogleText(err.message, projectId).slice(0, 300) : "";
   const base = googleError(status, message || generic).error;
   const named = reviewedCode(err.status, GOOGLE_ERROR_STATUSES);
+  let quotaReset: string | undefined;
   const details: Json[] = [];
   for (const d of (Array.isArray(err.details) ? err.details : []).slice(0, 20)) {
     if (!isObj(d)) continue;
     if (d["@type"] === ERROR_INFO_TYPE && typeof d.reason === "string" && /^[A-Z][A-Z0-9_]{1,63}$/.test(d.reason)) {
       const reset = isObj(d.metadata) && typeof d.metadata.quotaResetDelay === "string" && parseGoogleDuration(d.metadata.quotaResetDelay) !== undefined ? d.metadata.quotaResetDelay : undefined;
-      details.push({ "@type": ERROR_INFO_TYPE, reason: d.reason, ...(reset ? { metadata: { quotaResetDelay: reset } } : {}) });
+      const at = status === 429 && d.reason === "QUOTA_EXHAUSTED" && isObj(d.metadata) ? quotaTimestamp(d.metadata.quotaResetTimeStamp) : undefined;
+      if (at !== undefined) quotaReset ??= new Date(at).toISOString();
+      const metadata = { ...(reset ? { quotaResetDelay: reset } : {}), ...(at !== undefined ? { quotaResetTimeStamp: new Date(at).toISOString() } : {}) };
+      details.push({ "@type": ERROR_INFO_TYPE, reason: d.reason, ...(Object.keys(metadata).length ? { metadata } : {}) });
     } else if (d["@type"] === RETRY_INFO_TYPE && typeof d.retryDelay === "string" && parseGoogleDuration(d.retryDelay) !== undefined) {
       details.push({ "@type": RETRY_INFO_TYPE, retryDelay: d.retryDelay });
     }
   }
-  return { error: { code: status, message: base.message, status: named ?? base.status, ...(details.length > 0 ? { details } : {}) } };
+  // The native client saves only the message in its error step. Keep the canonical reset there too.
+  const publicMessage = quotaReset && !/\bResets at \d{4}-/.test(String(base.message)) ? `${base.message} Resets at ${quotaReset}.` : base.message;
+  return { error: { code: status, message: publicMessage, status: named ?? base.status, ...(details.length > 0 ? { details } : {}) } };
 }
 
 /**
@@ -1006,6 +1012,14 @@ export function geminiAllowanceExhausted(bytes: Uint8Array): boolean {
 
 export type GeminiResetSource = "quota_timestamp" | "quota_delay";
 
+function quotaTimestamp(stamp: unknown): number | undefined {
+  if (typeof stamp !== "string" || !/^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) return undefined;
+  const at = Date.parse(stamp);
+  const day = stamp.slice(0, 10);
+  const midnight = new Date(`${day}T00:00:00Z`);
+  return Number.isFinite(at) && Number.isFinite(midnight.getTime()) && midnight.toISOString().startsWith(day) ? at : undefined;
+}
+
 /** Google can report the same reset as an absolute timestamp and a relative delay. Prefer the timestamp. */
 function geminiQuotaReset(bytes: Uint8Array, nowMs: number, models?: readonly string[]): { resetAtSec: number; resetSource: GeminiResetSource } | undefined {
   let relative: number | undefined;
@@ -1014,14 +1028,8 @@ function geminiQuotaReset(bytes: Uint8Array, nowMs: number, models?: readonly st
     const named = d.metadata.model;
     if (models !== undefined && typeof named === "string" && !models.some((id) => id.replace(/^models\//, "") === named.replace(/^models\//, ""))) continue;
     const stamp = d.metadata.quotaResetTimeStamp;
-    if (typeof stamp === "string" && /^\d{4}-\d\d-\d\dT(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)$/.test(stamp)) {
-      const at = Date.parse(stamp);
-      const day = stamp.slice(0, 10);
-      const midnight = new Date(`${day}T00:00:00Z`);
-      if (at > nowMs && !Number.isNaN(midnight.getTime()) && midnight.toISOString().startsWith(day)) {
-        return { resetAtSec: Math.ceil(at / 1000), resetSource: "quota_timestamp" };
-      }
-    }
+    const at = quotaTimestamp(stamp);
+    if (at !== undefined && at > nowMs) return { resetAtSec: Math.ceil(at / 1000), resetSource: "quota_timestamp" };
     const secs = parseGoogleDuration(d.metadata.quotaResetDelay);
     if (secs !== undefined && secs > 0 && !Number.isNaN(new Date(nowMs + secs * 1000).getTime())) relative ??= Math.ceil(nowMs / 1000 + secs);
   }
