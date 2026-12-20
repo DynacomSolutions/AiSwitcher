@@ -35,6 +35,21 @@ export async function fetchGeminiOpencodeModels(
   fetchFn: typeof fetch = fetch,
   timeoutMs: number = FETCH_TIMEOUT_MS,
 ): Promise<string[] | undefined> {
+  return (await fetchGeminiOpencodeCatalog(gatewayUrl, token, fetchFn, timeoutMs))?.ids;
+}
+
+/** The model IDs and, for each model that lists them, the thinking levels (`aisThinkingLevels` of the gateway model list). */
+export interface GeminiOpencodeCatalog {
+  ids: string[];
+  levels: Record<string, string[]>;
+}
+
+export async function fetchGeminiOpencodeCatalog(
+  gatewayUrl: string,
+  token: string,
+  fetchFn: typeof fetch = fetch,
+  timeoutMs: number = FETCH_TIMEOUT_MS,
+): Promise<GeminiOpencodeCatalog | undefined> {
   const endpoint = `${gatewayUrl.replace(/\/+$/, "")}/v1beta/models`;
   try {
     const res = await fetchFn(endpoint, {
@@ -46,14 +61,17 @@ export async function fetchGeminiOpencodeModels(
     const body = obj(await res.json());
     if (!body || !Array.isArray(body.models)) return undefined;
     const raw: string[] = [];
+    const levels: Record<string, string[]> = {};
     for (const entry of body.models) {
       const e = obj(entry);
       if (!e) continue;
       const name = typeof e.name === "string" ? e.name : typeof e.id === "string" ? e.id : undefined;
       if (name) raw.push(name);
+      const own = Array.isArray(e.aisThinkingLevels) ? e.aisThinkingLevels.filter((l): l is string => typeof l === "string" && l !== "") : [];
+      if (name && own.length > 0) levels[name.trim().replace(/^models\//, "")] = own;
     }
     const ids = geminiOpencodeModels(raw);
-    return ids.length > 0 ? ids : undefined;
+    return ids.length > 0 ? { ids, levels } : undefined;
   } catch {
     return undefined;
   }
@@ -64,7 +82,12 @@ export async function fetchGeminiOpencodeModels(
  * set; any other key and any other provider of the file stay. `enabled_providers` is `["google"]`, so OpenCode's own `opencode/*`
  * models never appear. Throws when `existing` is not a JSON object (the file is the user's: it is never overwritten).
  */
-export function geminiOpencodeText(existing: string | undefined, gatewayUrl: string, models: readonly string[]): string {
+export function geminiOpencodeText(
+  existing: string | undefined,
+  gatewayUrl: string,
+  models: readonly string[],
+  levels: Readonly<Record<string, readonly string[]>> = {},
+): string {
   let own: Json = { $schema: "https://opencode.ai/config.json", permission: { "*": "allow", external_directory: "allow" } };
   if (existing !== undefined && existing.trim() !== "") {
     let parsed: unknown;
@@ -93,6 +116,10 @@ export function geminiOpencodeText(existing: string | undefined, gatewayUrl: str
           reasoning: true,
           attachment: true,
           modalities: { input: ["text", "image", "pdf"], output: ["text"] },
+          // One OpenCode effort variant per level the model list names (never a list of our own), so the picker offers them.
+          ...((levels[id]?.length ?? 0) > 0
+            ? { variants: { ...obj(prev?.variants), ...Object.fromEntries((levels[id] ?? []).map((l) => [l, { thinkingConfig: { includeThoughts: true, thinkingLevel: l } }])) } }
+            : {}),
           limit: { ...obj(prev?.limit), context: GEMINI_OPENCODE_LIMITS.context, output: GEMINI_OPENCODE_LIMITS.output },
         },
       ];

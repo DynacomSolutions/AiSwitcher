@@ -35,6 +35,7 @@ import {
   GEMINI_INTERACTIONS_USER_AGENT,
   MODELS_DEV_CATALOG_URL,
   checkNativeInteractionsBody,
+  withThoughtSummaries,
   mapModelsDevGoogleCatalog,
   passInteractionsResponse,
   translateInteractionsResponse,
@@ -299,12 +300,13 @@ export const geminiAdapter: ProviderAdapter = {
   prepare: ({ cred, method, rest, search, body, publicModel, headers }) => {
     const isUltra = cred.geminiRoute === "google-ai-plan";
     if (parseInteractionsPath(rest)) {
-      // The native Interactions API call of OpenCode (Gemini 4 models): the body is Google's own, so it goes on unchanged.
+      // The native Interactions API call of OpenCode (Gemini 4 models): the body is Google's own and goes on as it is, except that
+      // thought summaries are asked for when the client names no value (OpenCode names none until an effort variant is chosen).
       if (method.toUpperCase() !== "POST") return undefined;
       if (!isUltra) return { refuse: { status: 501, message: "the Interactions API is served by Google AI Ultra logins only", slug: "unsupported_interactions_route" } };
       const refused = checkNativeInteractionsBody(body);
       if (refused) return refused;
-      return { url: GEMINI_INTERACTIONS_URL, body: body as Uint8Array, ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT } };
+      return { url: GEMINI_INTERACTIONS_URL, body: withThoughtSummaries(body as Uint8Array), ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT } };
     }
     const pub = parsePublicCall(rest);
     if (pub) {

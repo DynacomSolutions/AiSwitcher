@@ -23,7 +23,7 @@ import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { LOCALLLM_TOKEN_FILE, localllmOpencodeText } from "./localllm.ts";
 import { localLlmContextLimit, localLlmModels, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
 import { BASALT_TOKEN_FILE, basaltOpencodeText } from "./basalt.ts";
-import { fetchGeminiOpencodeModels, GEMINI_OPENCODE_TOKEN_FILE, geminiOpencodeModels, geminiOpencodeText } from "./gemini-opencode.ts";
+import { fetchGeminiOpencodeCatalog, GEMINI_OPENCODE_TOKEN_FILE, geminiOpencodeModels, geminiOpencodeText } from "./gemini-opencode.ts";
 import { basaltContextLimit, basaltModels, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
@@ -750,12 +750,12 @@ async function applyOpencodeGemini(c: Ctx, p: PlannedInstance, url: string, toke
   const existingText = await fileText(cfgPath);
   let models = geminiOpencodeModels(p.models);
   let modelNote = "";
+  const catalog = c.o.fetch ? await fetchGeminiOpencodeCatalog(url, token, c.o.fetch) : undefined;
   if (models.length === 0 && c.o.fetch) {
-    const enumerated = await fetchGeminiOpencodeModels(url, token, c.o.fetch);
-    if (enumerated && enumerated.length > 0) models = enumerated;
+    if (catalog) models = catalog.ids;
     else modelNote = "; model list unavailable from gateway (kept existing)";
   }
-  const text = geminiOpencodeText(existingText, url, models);
+  const text = geminiOpencodeText(existingText, url, models, catalog?.levels);
   if (!c.check) {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await chmod(folder, 0o700);

@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
-import { fetchGeminiOpencodeModels, geminiOpencodeModels, geminiOpencodeText } from "../../src/t3/instances/gemini-opencode.ts";
+import { fetchGeminiOpencodeCatalog, fetchGeminiOpencodeModels, geminiOpencodeModels, geminiOpencodeText } from "../../src/t3/instances/gemini-opencode.ts";
 import { heldInstanceIds, instanceIdsForApp, isManagedInstanceId, isNativeGeminiId, isPoolInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
@@ -69,6 +69,23 @@ describe("opencode.json of a Gemini OpenCode instance", () => {
     expect(cfg.provider.google.options).toEqual({ baseURL: `${ROOT}/agents-gemini-opencode/v1beta`, apiKey: "{file:token}" });
     expect(Object.keys(cfg.provider.google.models)).toEqual(enumerated);
     expect(cfg.model).toBe("google/gemini-4-hydrogen");
+  });
+
+  test("writes one effort variant per level the model list names, and none for a model that lists none", () => {
+    const cfg = JSON.parse(geminiOpencodeText(undefined, ROOT, ["gemini-4-neon", "gemini-4-plain"], { "gemini-4-neon": ["low", "high"] }));
+    expect(cfg.provider.google.models["gemini-4-neon"].variants).toEqual({
+      low: { thinkingConfig: { includeThoughts: true, thinkingLevel: "low" } },
+      high: { thinkingConfig: { includeThoughts: true, thinkingLevel: "high" } },
+    });
+    expect(cfg.provider.google.models["gemini-4-plain"].variants).toBeUndefined();
+    expect(cfg.provider.google.models["gemini-4-neon"].reasoning).toBe(true);
+  });
+
+  test("fetchGeminiOpencodeCatalog reads aisThinkingLevels from the gateway model list", async () => {
+    const mockFetch = (async () =>
+      Response.json({ models: [{ name: "models/gemini-4-neon", aisThinkingLevels: ["low", "high"] }, { name: "models/gemini-4-plain" }] })) as unknown as typeof fetch;
+    const catalog = await fetchGeminiOpencodeCatalog(ROOT, TOKEN, mockFetch);
+    expect(catalog).toEqual({ ids: ["gemini-4-neon", "gemini-4-plain"], levels: { "gemini-4-neon": ["low", "high"] } });
   });
 
   test("keeps the user's keys and model choice, preserves existing models when empty, and refuses a file that is not a JSON object", () => {
@@ -199,5 +216,13 @@ describe("sync and audit: Gemini OpenCode", () => {
     const cfg2 = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
     expect(Object.keys(cfg2.provider.google.models)).toEqual(["gemini-4-neon", "gemini-5-live"]);
     expect(cfg2.model).toBe("google/gemini-4-neon");
+  });
+  test("sync writes effort variants from the levels in the gateway model list", async () => {
+    const levelFetch = (async () =>
+      Response.json({ models: [{ name: "models/gemini-4-neon", aisThinkingLevels: ["low", "medium"] }, { name: "models/gemini-4-plain" }] })) as unknown as typeof fetch;
+    await run([ULTRA_POOL], levelFetch);
+    const cfg = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
+    expect(Object.keys(cfg.provider.google.models["gemini-4-neon"].variants)).toEqual(["low", "medium"]);
+    expect(cfg.provider.google.models["gemini-4-plain"].variants).toBeUndefined();
   });
 });
