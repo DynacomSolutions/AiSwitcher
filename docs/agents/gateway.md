@@ -853,10 +853,10 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
       (`gemini-reserve-limit.ts`): 429, `RESOURCE_EXHAUSTED`, the same native quota shape and the same last sentence as the reserve
       refusal (`You've hit your usage limit (Google AI Ultra plan allowance for <model>; resets ...). Resets at <ISO>Z.`), so the ACP relay
       reads it like the Antigravity text. Log `gemini_allowance_refusal`, metric `ais_gateway_rejections_total{reason="allowance"}`.
-    - The only honest reset source is the Ultra usage reader (`opencode-ultra-usage.ts`, OpenCode's own `usage/limits` call, `resetAt`).
+    - Google's current refusal takes priority. If it omits the reset, use the Ultra usage reader (`opencode-ultra-usage.ts`, OpenCode's own `usage/limits` call, `resetAt`).
       `ultraAllowanceReset` (`gemini-allowance.ts`) takes the EARLIEST reset of the members and only when EVERY member has a future one
       (a member with none can be back at any time). It reads the unwrapped usage source, refreshes a member that has no reset (one read,
-      cut after the reader's own 9 s plus 1 s), and keeps each reset per replica in `GeminiState` (an observation, never a hold). With no
+      subject to the reader's own deadline), and keeps each reset per replica in `GeminiState` (an observation, never a hold). With no
       reset the answer says `Reset time is unavailable.` and carries no `retry-after`: a time is never guessed.
     - The `gemini_usage_degraded ... timeout` lines were ours. `geminiFreshUsage` waited up to 3 s for a reader that starts OpenCode and takes
       longer, for every request. A member with a cached Ultra reading (or an `unknown` one) now returns at once, and the refresh runs in the

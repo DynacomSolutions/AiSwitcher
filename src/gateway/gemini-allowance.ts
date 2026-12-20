@@ -4,7 +4,7 @@ import type { GeminiState } from "./gemini-state.ts";
 /**
  * When the plan allowance of the Google AI Ultra pool is back (owner rule, 20 Dec 2026).
  *
- * Google's refusal for an used-up allowance names no reset time. The only honest source is the Ultra usage reader (OpenCode's own
+ * When Google omits the reset time, use the Ultra usage reader (OpenCode's own
  * `usage/limits` call, `opencode-ultra-usage.ts`), which gives `resetAt` of the allowance for one login. The pool is back when its FIRST
  * member is back, so the answer is the earliest reset, and only when EVERY member has a reset in the future: one member with no known
  * reset can be back at any time, so no time is named. Nothing is guessed. `undefined` means "reset unknown".
@@ -35,16 +35,22 @@ async function memberReset(input: AllowanceResetInput, member: string): Promise<
   if (remembered !== undefined) return remembered;
   const cached = futureReset(await input.source.usageFor("gemini", member).catch(() => undefined), input.now());
   if (cached !== undefined) return cached;
+  if (input.signal?.aborted) return undefined;
   if (input.source.refreshUsage) {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), input.readMs); });
-    const aborted = input.signal ? new Promise<never>((_, reject) => input.signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true })) : undefined;
+    let onAbort: (() => void) | undefined;
+    const aborted = input.signal ? new Promise<never>((_, reject) => {
+      onAbort = () => reject(new Error("aborted"));
+      input.signal?.addEventListener("abort", onAbort, { once: true });
+    }) : undefined;
     try {
       await Promise.race([input.source.refreshUsage("gemini", member), late, ...(aborted ? [aborted] : [])]);
     } catch {
       return undefined;
     } finally {
       if (timer) clearTimeout(timer);
+      if (onAbort) input.signal?.removeEventListener("abort", onAbort);
     }
   }
   return futureReset(await input.source.usageFor("gemini", member).catch(() => undefined), input.now());

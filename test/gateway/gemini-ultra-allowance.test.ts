@@ -153,6 +153,13 @@ describe("a pool out of allowance answers a usage limit", () => {
     expect(r.logs.some((l) => l.includes("gemini_allowance_refusal") && l.includes('"reset"'))).toBe(true);
     expect(r.logs.some((l) => l.includes("gemini_refusal") && l.includes('"allowance":true'))).toBe(true);
   });
+  test("the current refusal takes precedence over a different cached reset", async () => {
+    const at = new Date(NOW.getTime() + 3_600_000).toISOString();
+    const error = { ...ALLOWANCE.error, details: [{ "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "QUOTA_EXHAUSTED", metadata: { quotaResetTimeStamp: at } }] };
+    const r = await rig(["a", "b"], { a: ultra(reset), b: ultra(reset) }, {}, () => Response.json({ error }, { status: 429 }));
+    const res = await r.call();
+    expect(res.headers.get("retry-after")).toBe(String((Date.parse(at) - NOW.getTime()) / 1000));
+  });
   test("no reader can name a reset: the same limit, with reset time unavailable and no guessed time", async () => {
     const r = await rig(["a", "b"], { a: undefined, b: undefined });
     const res = await r.call();

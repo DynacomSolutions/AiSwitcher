@@ -2143,12 +2143,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (allowanceMembers.size === 0) return undefined;
     const members = await eligibleMembers(app, deps).catch(() => [] as string[]);
     if (members.length === 0 || !members.every((name) => allowanceMembers.has(name))) return undefined;
-    const nowMs = deps.now().getTime();
     const signal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
-    const resetAt = await ultraAllowanceReset({ app: app.name, members, state: geminiState, source: usageBase, now: () => deps.now().getTime(), readMs: ULTRA_USAGE_REQUEST_MS + 1_000, signal }).catch(() => undefined);
+    const resetAt = await ultraAllowanceReset({ app: app.name, members, state: geminiState, source: usageBase, now: () => deps.now().getTime(), readMs: ULTRA_USAGE_REQUEST_MS, signal }).catch(() => undefined);
     log(JSON.stringify({ event: "gemini_allowance_refusal", app: app.name, ...(model !== undefined ? { model } : {}), members: members.length, ...(resetAt !== undefined ? { reset: new Date(resetAt).toISOString() } : { reset_known: false }) }));
     deps.metrics.rejection(app.name, "allowance");
-    return geminiAllowanceRefusal(model, resetAt, nowMs);
+    return geminiAllowanceRefusal(model, resetAt, deps.now().getTime());
   };
   const geminiQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response }> => {
     const p = await peek(res, ERROR_PEEK_BYTES, signal);
@@ -2165,8 +2164,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
     const googleReset = limit.kind === "quota" && limit.resetAtSec !== undefined ? new Date(limit.resetAtSec * 1000).toISOString() : undefined;
     // `allowance` marks Google's used-up plan allowance of the Ultra route. `shape` is the error `status` and detail types of the body (no text).
-    const allowance = geminiAllowanceExhausted(p.bytes);
-    if (allowance) allowanceMembers.add(name);
+    const allowance = geminiCall.route === "google-ai-plan" && geminiAllowanceExhausted(p.bytes);
+    if (allowance) {
+      allowanceMembers.add(name);
+      if (limit.kind === "quota" && limit.resetAtSec !== undefined && limit.resetAtSec * 1000 > now) {
+        geminiState.noteAllowanceReset(app.name, name, limit.resetAtSec * 1000);
+      }
+    }
     const shape = geminiErrorShape(p.bytes);
     log(JSON.stringify({ event: "gemini_refusal", app: app.name, member: name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(allowance ? { allowance: true } : {}), ...(googleReset ? { reset: googleReset } : {}), ...(google ? { google } : {}), shape: { ...(shape.status ? { status: shape.status } : {}), detailTypes: shape.detailTypes } }));
     // The label comes from the client, so only a model of the app's live pool list is a label; any other is "other".

@@ -981,11 +981,11 @@ export function geminiQuotaExhausted(bytes: Uint8Array): boolean {
  * `QUOTA_EXHAUSTED` ErrorInfo and no `RetryInfo` (the `gemini_refusal` log line had no `google` details), so the text is the only mark.
  * The pattern needs a sentence about a period allowance, never a per-minute rate text.
  */
-const ALLOWANCE_TEXT = /\b(?:reached|exceeded|used(?: up)?|exhausted)\b[^.\n]{0,40}\b(?:monthly|weekly|daily|annual|period)\b[^.\n]{0,60}\ballowance\b/i;
+const ALLOWANCE_TEXT = /\b(?:reached|exceeded|used(?: up)?|exhausted)\b[^.\n]*\b(?:monthly|weekly|daily|annual|period)\b[^.\n]*\ballowance\b/i;
 
 /** The message of a Google error body: `error.message` of an object or array-wrapped body, a top-level `message`, or the plain text of a body that is not JSON. */
 function geminiErrorMessage(bytes: Uint8Array): string | undefined {
-  const text = new TextDecoder().decode(bytes.subarray(0, 64 * 1024));
+  const text = new TextDecoder().decode(bytes);
   try {
     const parsed: unknown = JSON.parse(text);
     const root = Array.isArray(parsed) ? parsed[0] : parsed;
