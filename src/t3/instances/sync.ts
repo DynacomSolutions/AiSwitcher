@@ -296,7 +296,7 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
   },
 };
 
-/** Every OpenCode ACP instance (host and pod) gets the AIS web search plugin, so its `websearch` tool uses DonSeTch and shows no provider form. */
+/** Every OpenCode ACP instance on a host gets the AIS web search plugin, so its `websearch` tool uses DonSeTch and shows no provider form. */
 const OPENCODE_KINDS: ReadonlySet<InstanceKind> = new Set(["opencode", "opencode-gemini", "opencode-subq", "opencode-localllm", "opencode-basalt"]);
 
 async function applyOne(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
