@@ -40,8 +40,14 @@ _Moved unchanged from the former monolithic AGENTS.md (original line numbers: 33
   OpenCode never shows the form. The file is plain JavaScript because OpenCode loads it as is.
 - `src/t3/instances/opencode-websearch.ts` embeds the file as text. Every T3 instance sync (`applyOne` in `sync.ts`) writes it to
   `<instance folder>/plugins/ais-websearch.js` for the kinds `opencode`, `opencode-gemini`, `opencode-subq`, `opencode-localllm` and
-  `opencode-basalt`. The same sync runs on hosts and in agent pods, so AiSwitcher owns the file and no pod copy exists. The earlier
-  foreground-only plugin of `.cluster` is not changed.
+  `opencode-basalt`. That covers hosts only. Cluster agent pods do NOT run OpenCode from the T3 sync folder: agent-runtime renders an
+  identity folder (`OPENCODE_CONFIG_DIR=<home>/.opencode/identities/<identity>`, for example identity `google-ultra`) and starts
+  `agent-shim opencode-acp`, which is `agent-runtime/bin/acp-relay` and then `ais __acp_relay opencode`. So the relay installs the
+  plugin too: `runAcpRelayProcess` (`src/cli/gateway/t3-acp.ts`) calls `installOpencodeWebsearchPluginForRelay` for agent `opencode`.
+  It writes `<OPENCODE_CONFIG_DIR, else XDG_CONFIG_HOME/opencode, else ~/.config/opencode>/plugins/ais-websearch.js` with the same writer
+  (`installOpencodeWebsearchPlugin`) when the file is missing or different. A failed install is logged to stderr and never stops the
+  agent. AiSwitcher owns the file; a pod with a current `ais` needs no copy from `.cluster`. The earlier foreground-only plugin of
+  `.cluster` is not changed.
 - Call path: the plugin runs `donsetch search --json` with the command from the `donsetch` entry of the gateway config
   (`AIS_MCP_GATEWAY_CONFIG`, else `~/.ais/config/mcp-gateway.json`). Without an entry it uses the name `donsetch` on `PATH`. It
   does not start `ais mcp gateway`. Reasons: the CLI and the `donsetch mcp` server run the same search engine and return the same

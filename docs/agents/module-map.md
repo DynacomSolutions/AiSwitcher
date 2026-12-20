@@ -184,7 +184,7 @@ src/
                           (the T3 `http` usage limit source for the Gemini Limits tab; the route it
                           reads is src/gateway/admin-t3-quota.ts), opencode-websearch-plugin.js and
                           opencode-websearch.ts (the OpenCode plugin that routes `websearch` to DonSeTch, and the
-                          writer that installs it in every OpenCode instance folder; see opencode.md, "Web search through DonSeTch").
+                          writer that installs it in every OpenCode instance folder and, through the ACP relay, in a pod identity folder; see opencode.md, "Web search through DonSeTch").
                           See gateway.md, "Gemini", "Gemini on T3's `antigravity` driver" and "T3 Limits tab for Gemini"
   mcp-gateway/         `ais mcp gateway` (src/cli/mcp.ts): one stdio MCP server with tool_search, tool_call
                           and tool_servers over every configured upstream MCP server. config.ts (the

@@ -1,9 +1,11 @@
 // The AIS web search plugin of every OpenCode T3 instance (mo-kfir16). The plugin source is one file,
 // `opencode-websearch-plugin.js`. It is embedded here as raw text (Bun `type: "text"` import), so a compiled `ais` carries it, and
-// every T3 instance sync writes it into `<instance folder>/plugins/`. OpenCode loads that folder on start. The same sync runs on
-// hosts and in agent pods, so this one writer serves both and no second copy exists.
+// every T3 instance sync writes it into `<instance folder>/plugins/`. OpenCode loads that folder on start. Cluster pods do not use
+// the sync folder: their OpenCode runs with an identity folder from agent-runtime, so the ACP relay installs the same file there
+// (`installOpencodeWebsearchPluginForRelay`). One writer serves both paths and no second copy of the file exists.
 import { readFileSync } from "node:fs";
 import { chmod, mkdir, readFile, stat } from "node:fs/promises";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 // eslint-disable-next-line
@@ -34,4 +36,23 @@ export async function installOpencodeWebsearchPlugin(instanceFolder: string, che
     await chmod(path, 0o644);
   }
   return true;
+}
+
+/** The folder OpenCode reads its config and plugins from, by its own rules: `OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`. */
+export function opencodeConfigDir(env: Readonly<Record<string, string | undefined>>): string {
+  if (env.OPENCODE_CONFIG_DIR) return env.OPENCODE_CONFIG_DIR;
+  return join(env.XDG_CONFIG_HOME || join(env.HOME || homedir(), ".config"), "opencode");
+}
+
+/**
+ * The relay step for agent `opencode` (pods and hosts): installs the plugin into the folder this OpenCode will load, when missing or
+ * different. A failure is logged and never stops the agent. Returns true when the file changed.
+ */
+export async function installOpencodeWebsearchPluginForRelay(env: Readonly<Record<string, string | undefined>>, log: (line: string) => void = (l) => process.stderr.write(`${l}\n`)): Promise<boolean> {
+  try {
+    return await installOpencodeWebsearchPlugin(opencodeConfigDir(env), false);
+  } catch (e) {
+    log(`ais __acp_relay: could not install the OpenCode web search plugin: ${e instanceof Error ? e.message : String(e)}`);
+    return false;
+  }
 }

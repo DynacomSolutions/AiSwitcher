@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { chmod, mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { installOpencodeWebsearchPlugin, OPENCODE_WEBSEARCH_PLUGIN_SOURCE, opencodeWebsearchPluginPath } from "../../src/t3/instances/opencode-websearch.ts";
+import { installOpencodeWebsearchPlugin, installOpencodeWebsearchPluginForRelay, OPENCODE_WEBSEARCH_PLUGIN_SOURCE, opencodeConfigDir, opencodeWebsearchPluginPath } from "../../src/t3/instances/opencode-websearch.ts";
 import type { GatewayApp } from "../../src/t3/instances/plan.ts";
+import { runAcpRelayProcess } from "../../src/cli/gateway/t3-acp.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
 // The plugin is plain JavaScript that ships as text, so the test loads it as a module through an untyped import.
@@ -166,5 +167,46 @@ describe("instance sync", () => {
     expect(await readFile(path, "utf8")).toBe(OPENCODE_WEBSEARCH_PLUGIN_SOURCE);
     const third = await syncT3Instances(opts);
     expect(third.find((i) => i.id === "t3-subq-dynacom")?.status).toBe("current");
+  });
+});
+
+describe("relay install (pods)", () => {
+  test("the config folder follows OpenCode: OPENCODE_CONFIG_DIR, then XDG_CONFIG_HOME, then HOME", () => {
+    expect(opencodeConfigDir({ OPENCODE_CONFIG_DIR: "/a", XDG_CONFIG_HOME: "/b", HOME: "/c" })).toBe("/a");
+    expect(opencodeConfigDir({ XDG_CONFIG_HOME: "/b", HOME: "/c" })).toBe(join("/b", "opencode"));
+    expect(opencodeConfigDir({ HOME: "/c" })).toBe(join("/c", ".config", "opencode"));
+  });
+  test("writes the plugin into the identity folder, replaces a stale copy and leaves a current one alone", async () => {
+    const env = { OPENCODE_CONFIG_DIR: join(dir, "identities", "google-ultra") };
+    expect(await installOpencodeWebsearchPluginForRelay(env)).toBe(true);
+    const path = opencodeWebsearchPluginPath(env.OPENCODE_CONFIG_DIR);
+    expect(await readFile(path, "utf8")).toBe(OPENCODE_WEBSEARCH_PLUGIN_SOURCE);
+    expect(await installOpencodeWebsearchPluginForRelay(env)).toBe(false);
+    await writeFile(path, "stale");
+    expect(await installOpencodeWebsearchPluginForRelay(env)).toBe(true);
+    expect(await readFile(path, "utf8")).toBe(OPENCODE_WEBSEARCH_PLUGIN_SOURCE);
+  });
+  test("a failed install is logged and never throws", async () => {
+    const blocker = join(dir, "blocker");
+    await writeFile(blocker, "a file, not a folder");
+    const lines: string[] = [];
+    expect(await installOpencodeWebsearchPluginForRelay({ OPENCODE_CONFIG_DIR: join(blocker, "x") }, (l) => lines.push(l))).toBe(false);
+    expect(lines.join("\n")).toContain("could not install the OpenCode web search plugin");
+  });
+  test("`__acp_relay opencode` installs the plugin before it starts the agent, and other agents get none", async () => {
+    const agent = join(dir, "agent");
+    await writeFile(agent, "#!/bin/sh\nexit 0\n");
+    await chmod(agent, 0o755);
+    const folder = join(dir, "pod-identity");
+    const saved = { ...process.env };
+    process.env.OPENCODE_CONFIG_DIR = folder;
+    try {
+      await runAcpRelayProcess(["kimi-code", `--fallback=${agent}`]);
+      await expect(stat(opencodeWebsearchPluginPath(folder))).rejects.toThrow();
+      await runAcpRelayProcess(["opencode", `--fallback=${agent}`]);
+      expect(await readFile(opencodeWebsearchPluginPath(folder), "utf8")).toBe(OPENCODE_WEBSEARCH_PLUGIN_SOURCE);
+    } finally {
+      process.env = saved;
+    }
   });
 });

@@ -4007,6 +4007,6 @@ real 429 passthrough; failover; reserve refusal snapshot; the relay contract; ac
 
 ### OpenCode web search (mo-kfir16)
 
-Every OpenCode T3 instance, on a host and in a pod, gets the plugin `plugins/ais-websearch.js` from the T3 instance sync. It
-routes the built-in `websearch` tool to DonSeTch, so no provider form shows. Design, call path and measurements:
+Every OpenCode T3 instance on a host gets the plugin `plugins/ais-websearch.js` from the T3 instance sync. A pod gets it from the ACP
+relay (`ais __acp_relay opencode`), which writes it into the pod identity folder. It routes the built-in `websearch` tool to DonSeTch, so no provider form shows. Design, call path and measurements:
 `docs/agents/opencode.md`, "Web search through DonSeTch".
