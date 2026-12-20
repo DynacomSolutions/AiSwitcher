@@ -87,7 +87,19 @@ describe("native Interactions API on a google-ai-plan app (OpenCode, Gemini 4 mo
     expect(r.all[0]!.url).toBe(GEMINI_INTERACTIONS_URL);
     expect(r.all[0]!.auth).toBe("Bearer tok-ultra-1-SYNTHETIC_FIXTURE");
     expect(r.all[0]!.headers.get("x-goog-api-key")).toBeNull();
-    expect(JSON.parse(r.all[0]!.body)).toEqual(JSON.parse(NATIVE_BODY));
+    expect(JSON.parse(r.all[0]!.body)).toEqual({ ...JSON.parse(NATIVE_BODY), generation_config: { thinking_summaries: "auto" } });
+  });
+
+  test("thought summaries are asked for only when the client names no value", async () => {
+    const send = async (generation_config?: unknown) => {
+      const r = await rig({ "ultra-1": "google-ai-plan" }, "google-ai-plan", () => sse(NATIVE_FRAMES));
+      await (await r.post("/v1beta/interactions", JSON.stringify({ ...JSON.parse(NATIVE_BODY), ...(generation_config === undefined ? {} : { generation_config }) }))).text();
+      return JSON.parse(r.all[0]!.body).generation_config;
+    };
+    expect(await send({ max_output_tokens: 100 })).toEqual({ max_output_tokens: 100, thinking_summaries: "auto" });
+    expect(await send({ thinking_level: "high" })).toEqual({ thinking_level: "high", thinking_summaries: "auto" });
+    expect(await send({ thinking_summaries: "none" })).toEqual({ thinking_summaries: "none" });
+    expect(await send({ thinking_summaries: "auto", thinking_level: "low" })).toEqual({ thinking_summaries: "auto", thinking_level: "low" });
   });
 
   test("usage and model are metered from the Interactions frames", async () => {
