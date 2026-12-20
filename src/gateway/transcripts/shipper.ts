@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
-import { copyFile, lstat, mkdtemp, readFile, rm, type FileHandle } from "node:fs/promises";
+import { copyFile, lstat, mkdtemp, open, rm, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { codexSessionMetaId, codexSessionMetaProject } from "../../cli/sessions/codex.ts";
@@ -578,9 +578,13 @@ export function eventTimesOfBytes(plain: Uint8Array): { first: number | null; la
  * Captures a clean, self-contained SQLite snapshot using `VACUUM INTO` on a read-only connection so live WAL databases
  * are read safely without locking out writers or writing to the source directory. When the source directory is mounted
  * read-only (preventing SQLite from creating `-shm`), stages the database and any regular `-wal`/`-shm` sidecars into a
- * private temporary directory before running `VACUUM INTO`.
+ * private temporary directory before running `VACUUM INTO`. The snapshot path is valid only until the consumer returns.
  */
-export async function snapshotSqliteDatabase(dbPath: string, tempRoot?: string): Promise<Uint8Array> {
+export async function withSqliteSnapshot<T>(
+  dbPath: string,
+  tempRoot: string | undefined,
+  consume: (snapshotPath: string) => Promise<T>,
+): Promise<T> {
   const dir = await mkdtemp(join(tempRoot ?? tmpdir(), "ais-sqlite-snap-"));
   const snapPath = join(dir, "snapshot.sqlite");
   let db: Database | undefined;
@@ -592,6 +596,8 @@ export async function snapshotSqliteDatabase(dbPath: string, tempRoot?: string):
     } catch {
       db?.close();
       db = undefined;
+      // A failed VACUUM can leave its destination behind. The retry needs a fresh file.
+      await rm(snapPath, { force: true });
       const stagedPath = join(dir, "staged.sqlite");
       await copyFile(dbPath, stagedPath);
       for (const suffix of ["-wal", "-shm"]) {
@@ -608,9 +614,9 @@ export async function snapshotSqliteDatabase(dbPath: string, tempRoot?: string):
     } finally {
       db?.close();
     }
-    return new Uint8Array(await readFile(snapPath));
+    return await consume(snapPath);
   } finally {
-    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    await rm(dir, { recursive: true, force: true });
   }
 }
 
@@ -820,9 +826,8 @@ export class TranscriptShipper {
     const row = this.tracked.get(key)?.row;
     if (!row || row.shippedBytes <= 0) return false;
     const seen = this.lastCheck.get(key);
-    if (seen && seen.size === f.size && seen.mtimeMs === f.mtimeMs) return true;
-    if (!seen && row.lastShippedAtMs !== null && f.mtimeMs <= row.lastShippedAtMs + 1000) return true;
-    return false;
+    // The index cursor alone cannot distinguish a complete snapshot from a partial upload after a restart.
+    return seen !== undefined && seen.size === f.size && seen.mtimeMs === f.mtimeMs;
   }
 
   private pendingOf(f: TranscriptFile): number {
@@ -932,18 +937,29 @@ export class TranscriptShipper {
       }
       throw err;
     }
-    const snapshot = await snapshotSqliteDatabase(f.path, this.o.snapshotTempDir);
-    if (snapshot.byteLength === 0) {
+    return withSqliteSnapshot(f.path, this.o.snapshotTempDir, async (snapshotPath) => {
+      const snapshot = await open(snapshotPath, "r");
+      try {
+        return await this.shipSnapshot(f, key, snapshot, mtimeMs);
+      } finally {
+        await snapshot.close();
+      }
+    });
+  }
+
+  private async shipSnapshot(f: TranscriptFile, key: string, snapshot: FileHandle, mtimeMs: number): Promise<{ parts: number; bytes: number }> {
+    const { size } = await snapshot.stat();
+    if (size === 0) {
       this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
       return { parts: 0, bytes: 0 };
     }
-    const headLen = Math.min(HEAD_BYTES, snapshot.byteLength);
-    const headSha = sha256(snapshot.subarray(0, headLen));
-    const tailLen = Math.min(HEAD_BYTES, snapshot.byteLength);
-    const tailSha = sha256(snapshot.subarray(snapshot.byteLength - tailLen));
+    const headLen = Math.min(HEAD_BYTES, size);
+    const headSha = sha256(await readSnapshotAt(snapshot, 0, new Uint8Array(headLen)));
 
     let row = this.tracked.get(key)?.row;
-    if (row && row.shippedBytes === snapshot.byteLength && row.headSha256 === headSha && row.tailSha256 === tailSha) {
+    if (row && row.shippedBytes === size && row.headSha256 === headSha && row.tailSha256 &&
+        row.tailLen > 0 && row.tailLen <= headLen &&
+        row.tailSha256 === sha256(await readSnapshotAt(snapshot, size - row.tailLen, new Uint8Array(row.tailLen)))) {
       this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
       return { parts: 0, bytes: 0 };
     }
@@ -960,9 +976,11 @@ export class TranscriptShipper {
     let offset = row.shippedBytes;
     let parts = 0;
     let bytes = 0;
-    while (offset < snapshot.byteLength && !this.stopping) {
-      const end = Math.min(offset + this.o.partBytes, snapshot.byteLength);
-      const plain = snapshot.subarray(offset, end);
+    // One worker owns this buffer and reuses it only after the current part has been sealed and committed.
+    const buffer = new Uint8Array(Math.min(this.o.partBytes, size));
+    while (offset < size && !this.stopping) {
+      const end = Math.min(offset + buffer.byteLength, size);
+      const plain = await readSnapshotAt(snapshot, offset, buffer.subarray(0, end - offset));
       const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"));
       const plainHash = sha256(plain);
       const sealed = await sealPart(plain, this.o.recipient);
@@ -1012,7 +1030,7 @@ export class TranscriptShipper {
       bytes += plain.byteLength;
       offset = end;
     }
-    this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
+    if (offset === size) this.lastCheck.set(key, { size: f.size, mtimeMs: f.mtimeMs });
     return { parts, bytes };
   }
 
@@ -1185,15 +1203,24 @@ export class TranscriptShipper {
   }
 }
 
-async function readAt(fh: FileHandle, position: number, length: number): Promise<Uint8Array> {
-  const buf = new Uint8Array(length);
+function readAt(fh: FileHandle, position: number, length: number): Promise<Uint8Array> {
+  return readIntoAt(fh, position, new Uint8Array(length));
+}
+
+async function readSnapshotAt(fh: FileHandle, position: number, buffer: Uint8Array): Promise<Uint8Array> {
+  const bytes = await readIntoAt(fh, position, buffer);
+  if (bytes.byteLength !== buffer.byteLength) throw new Error("SQLite snapshot ended before the expected offset");
+  return bytes;
+}
+
+async function readIntoAt(fh: FileHandle, position: number, buffer: Uint8Array): Promise<Uint8Array> {
   let got = 0;
-  while (got < length) {
-    const { bytesRead } = await fh.read(buf, got, length - got, position + got);
+  while (got < buffer.byteLength) {
+    const { bytesRead } = await fh.read(buffer, got, buffer.byteLength - got, position + got);
     if (bytesRead === 0) break;
     got += bytesRead;
   }
-  return got === length ? buf : buf.subarray(0, got);
+  return got === buffer.byteLength ? buffer : buffer.subarray(0, got);
 }
 
 const minNull = (a: number | null, b: number | null): number | null => (a === null ? b : b === null ? a : Math.min(a, b));
