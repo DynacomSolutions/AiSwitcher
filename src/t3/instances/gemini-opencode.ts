@@ -22,9 +22,10 @@ export interface GeminiOpencodeLimits {
   outputTokenLimit?: number;
 }
 
-/** A model of the gateway list: its normalised ID and its limits. */
+/** A model of the gateway list: its normalised ID, its limits and the thinking levels it names (`aisThinkingLevels`; absent when it names none). */
 export interface GeminiOpencodeListedModel extends GeminiOpencodeLimits {
   id: string;
+  thinkingLevels?: string[];
 }
 
 /** Normalises a list of Gemini model IDs (stripping whitespace and optional `models/` prefixes, deduplicating). */
@@ -35,7 +36,7 @@ export function geminiOpencodeModels(appModels: readonly string[] | undefined): 
 
 /**
  * Enumerates Gemini models dynamically from the gateway's `GET <gatewayUrl>/v1beta/models`.
- * Returns the normalised model IDs with their token limits on success, or `undefined` when the gateway is unreachable or returns no models.
+ * Returns the normalised model IDs with their token limits and thinking levels on success, or `undefined` when the gateway is unreachable or returns no models.
  */
 export async function fetchGeminiOpencodeModels(
   gatewayUrl: string,
@@ -63,7 +64,13 @@ export async function fetchGeminiOpencodeModels(
       const limit = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
       const inputTokenLimit = limit(e.inputTokenLimit);
       const outputTokenLimit = limit(e.outputTokenLimit);
-      out.set(id, { id, ...(inputTokenLimit !== undefined ? { inputTokenLimit } : {}), ...(outputTokenLimit !== undefined ? { outputTokenLimit } : {}) });
+      const thinkingLevels = Array.isArray(e.aisThinkingLevels) ? e.aisThinkingLevels.filter((l): l is string => typeof l === "string" && l !== "") : [];
+      out.set(id, {
+        id,
+        ...(inputTokenLimit !== undefined ? { inputTokenLimit } : {}),
+        ...(outputTokenLimit !== undefined ? { outputTokenLimit } : {}),
+        ...(thinkingLevels.length > 0 ? { thinkingLevels } : {}),
+      });
     }
     return out.size > 0 ? [...out.values()] : undefined;
   } catch {
@@ -75,7 +82,8 @@ export async function fetchGeminiOpencodeModels(
  * The text of the folder `opencode.json`. `existing` is the text now on disk (undefined: none). Only the keys of this instance are
  * set; any other key and any other provider of the file stay. `listed` is the gateway model list: each model's `limit` is written from its
  * `inputTokenLimit` (context) and `outputTokenLimit` (output), and a limit the list does not give is left out. With no list (`undefined`,
- * the gateway was unreachable) the limits already in the file stay. `enabled_providers` is `["google"]`, so OpenCode's own `opencode/*`
+ * the gateway was unreachable) the limits already in the file stay. Each model gets one effort `variants` entry per thinking level the list
+ * names (never a list of our own), so the T3 picker offers them; a model that names none gets none. `enabled_providers` is `["google"]`, so OpenCode's own `opencode/*`
  * models never appear. Throws when `existing` is not a JSON object (the file is the user's: it is never overwritten).
  */
 export function geminiOpencodeText(existing: string | undefined, gatewayUrl: string, ids: readonly string[], listed?: readonly GeminiOpencodeListedModel[]): string {
@@ -115,6 +123,10 @@ export function geminiOpencodeText(existing: string | undefined, gatewayUrl: str
           reasoning: true,
           attachment: true,
           modalities: { input: ["text", "image", "pdf"], output: ["text"] },
+          // One OpenCode effort variant per level the model list names (never a list of our own), so the picker offers them.
+          ...((known?.thinkingLevels?.length ?? 0) > 0
+            ? { variants: { ...obj(prev?.variants), ...Object.fromEntries((known?.thinkingLevels ?? []).map((l) => [l, { thinkingConfig: { includeThoughts: true, thinkingLevel: l } }])) } }
+            : {}),
           ...(limit !== undefined && Object.keys(limit).length > 0 ? { limit } : {}),
         },
       ];

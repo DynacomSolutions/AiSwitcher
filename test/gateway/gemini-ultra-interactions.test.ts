@@ -110,6 +110,53 @@ describe("Google AI Ultra Interactions API translator", () => {
     expect(mapModelsDevGoogleCatalog(null)).toBeUndefined();
   });
 
+  describe("thought summaries (OpenCode sends no thinkingConfig without an effort variant)", () => {
+    const gen = (generationConfig: unknown, model = "gemini-4-neon") => {
+      const res = translateToInteractionsRequest(
+        enc.encode(JSON.stringify({ model, contents: [{ role: "user", parts: [{ text: "hi" }] }], ...(generationConfig === undefined ? {} : { generationConfig }) })),
+        { isCodeAssist: false },
+      );
+      expect(res.kind).toBe("ok");
+      return res.kind === "ok" ? (res.json.generation_config as Record<string, unknown>) : {};
+    };
+
+    test("asks for summaries with no generationConfig and no thinkingConfig, and sends no level", () => {
+      expect(gen(undefined)).toEqual({ thinking_summaries: "auto" });
+      expect(gen({ temperature: 0.5 })).toEqual({ temperature: 0.5, thinking_summaries: "auto" });
+    });
+
+    test("includeThoughts true with no level asks for summaries and sends no level", () => {
+      expect(gen({ thinkingConfig: { includeThoughts: true } })).toEqual({ thinking_summaries: "auto" });
+      expect(gen({ thinkingConfig: { includeThoughts: true, thinkingBudget: -1 } })).toEqual({ thinking_summaries: "auto" });
+    });
+
+    test("includeThoughts false turns summaries off", () => {
+      expect(gen({ thinkingConfig: { includeThoughts: false } })).toEqual({ thinking_summaries: "none" });
+      expect(gen({ thinkingConfig: { include_thoughts: false, thinkingLevel: "low" } })).toEqual({ thinking_level: "low", thinking_summaries: "none" });
+    });
+
+    test("passes the level from the body or the model suffix through, and the body level may be one the model list names", () => {
+      expect(gen({ thinkingConfig: { includeThoughts: true, thinkingLevel: "medium" } })).toEqual({ thinking_level: "medium", thinking_summaries: "auto" });
+      expect(gen({ thinkingConfig: { thinkingLevel: "xhigh" } })).toEqual({ thinking_level: "xhigh", thinking_summaries: "auto" });
+      expect(gen(undefined, "gemini-4-neon-low")).toEqual({ thinking_level: "low", thinking_summaries: "auto" });
+      expect(gen({ thinkingConfig: { thinkingLevel: "not a level!" } })).toEqual({ thinking_summaries: "auto" });
+    });
+
+    test("the model list carries the effort levels of each model from reasoning_options", () => {
+      const mapped = mapModelsDevGoogleCatalog({
+        google: {
+          models: {
+            "gemini-4-neon": { tool_call: true, reasoning_options: [{ type: "effort", values: ["low", "high", null] }] },
+            "gemini-4-plain": { tool_call: true, reasoning_options: [{ type: "toggle" }] },
+          },
+        },
+      });
+      const byName = Object.fromEntries((mapped?.models ?? []).map((m) => [m.name as string, m]));
+      expect(byName["models/gemini-4-neon"]?.aisThinkingLevels).toEqual(["low", "high"]);
+      expect(byName["models/gemini-4-plain"]?.aisThinkingLevels).toBeUndefined();
+    });
+  });
+
   test("translateToInteractionsRequest converts Code Assist envelope with text, thought, tool calls, tool results, media, and thinking level", () => {
     const body = enc.encode(JSON.stringify({
       project: "ignored-project",

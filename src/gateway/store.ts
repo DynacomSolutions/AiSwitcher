@@ -326,7 +326,6 @@ export class MemoryGatewayStore implements GatewayStore {
     return n;
   }
 
-  /** Sum of input, output and cache-write tokens for the app at or after `since` (the daily-cap rule). */
   async lastPromptTokens(app: string, sessionKey: string, model: string, since: Date): Promise<number | undefined> {
     const from = since.getTime();
     let best: UsageRow | undefined;
@@ -339,6 +338,7 @@ export class MemoryGatewayStore implements GatewayStore {
     return best ? best.inputTokens + best.cacheReadTokens : undefined;
   }
 
+  /** Sum of input, output and cache-write tokens for the app at or after `since` (the daily-cap rule). */
   async usageSince(app: string, since: Date): Promise<number> {
     const cutoff = since.getTime();
     let total = 0;

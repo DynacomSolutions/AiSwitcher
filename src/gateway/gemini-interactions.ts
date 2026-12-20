@@ -52,6 +52,17 @@ export function resolveUltraModel(rawModel: string): { model: string; thinkingLe
   return { model: bare };
 }
 
+/** The effort levels a catalog entry lists in `reasoning_options` (`{type: "effort", values}`); empty when it lists none. */
+function thinkingLevelsOf(options: unknown): string[] {
+  if (!Array.isArray(options)) return [];
+  const levels: string[] = [];
+  for (const o of options) {
+    if (!isObj(o) || o.type !== "effort" || !Array.isArray(o.values)) continue;
+    for (const v of o.values) if (typeof v === "string" && v.trim() !== "" && v !== "null") levels.push(v.trim());
+  }
+  return [...new Set(levels)];
+}
+
 /**
  * Maps the public `models.dev/api.json` catalog's `google.models` entries into Gemini `v1beta/models` shape.
  * Filters dynamically by capability (no hardcoded model IDs): `gemini-*` models with `tool_call: true` and text output.
@@ -70,12 +81,14 @@ export function mapModelsDevGoogleCatalog(body: unknown): { models: Json[] } | u
     const limit = isObj(entry.limit) ? entry.limit : undefined;
     const ctx = limit?.context;
     const out = limit?.output;
+    const levels = thinkingLevelsOf(entry.reasoning_options);
     models.push({
       name: `models/${id}`,
       version: "ais-google-ai-plan",
       displayName: typeof entry.name === "string" && entry.name ? entry.name : id,
       ...(typeof ctx === "number" ? { inputTokenLimit: ctx } : {}),
       ...(typeof out === "number" ? { outputTokenLimit: out } : {}),
+      ...(levels.length > 0 ? { aisThinkingLevels: levels } : {}),
       supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
     });
   }
@@ -405,6 +418,7 @@ export function translateToInteractionsRequest(
   const genCfg: Json = {};
   const rawGen = getField(inner, "generationConfig", "generation_config");
   let bodyThinkingLevel: string | undefined;
+  let includeThoughts = true;
   if (isObj(rawGen)) {
     const maxOut = getField(rawGen, "maxOutputTokens", "max_output_tokens");
     if (typeof maxOut === "number" && Number.isFinite(maxOut)) genCfg.max_output_tokens = maxOut;
@@ -419,17 +433,20 @@ export function translateToInteractionsRequest(
     }
     const thinking = getField(rawGen, "thinkingConfig", "thinking_config");
     if (isObj(thinking)) {
+      if (getField(thinking, "includeThoughts", "include_thoughts") === false) includeThoughts = false;
       const level = getField(thinking, "thinkingLevel", "thinking_level");
-      if (typeof level === "string" && /^(minimal|low|medium|high)$/i.test(level.trim())) {
+      // Google decides which level a model accepts (the model list names them), so any level word passes through.
+      if (typeof level === "string" && /^[a-z][a-z0-9_-]{0,31}$/i.test(level.trim())) {
         bodyThinkingLevel = level.trim().toLowerCase();
       }
     }
   }
   const thinkingLevel = resolved.thinkingLevel ?? bodyThinkingLevel;
-  if (thinkingLevel) {
-    genCfg.thinking_level = thinkingLevel;
-    genCfg.thinking_summaries = "auto";
-  }
+  if (thinkingLevel) genCfg.thinking_level = thinkingLevel;
+  // Thought summaries are asked for on every request, whether or not the client names a level. Google returns empty thought
+  // parts (signature only) otherwise, so OpenCode with no effort variant would show no reasoning. Only an explicit
+  // `includeThoughts: false` turns them off.
+  genCfg.thinking_summaries = includeThoughts ? "auto" : "none";
 
   // Tool config -> generation_config.tool_choice.
   const rawToolConfig = getField(inner, "toolConfig", "tool_config");
@@ -912,6 +929,24 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
 }
 
 // --- Native Interactions API (OpenCode, Gemini 4 models) ------------------------------------------------------------------------
+
+/**
+ * The native body with `generation_config.thinking_summaries: "auto"` added when the client names no value. OpenCode sends no
+ * thinking setting until the user picks an effort variant, and Google then returns thought parts with empty text. A value the
+ * client set (`"none"` too) stays. Any other member of the body passes unchanged. A body that is not one JSON object passes as is.
+ */
+export function withThoughtSummaries(body: Uint8Array): Uint8Array {
+  try {
+    const parsed: unknown = JSON.parse(new TextDecoder().decode(body));
+    if (!isObj(parsed)) return body;
+    const gen = parsed.generation_config;
+    if (gen !== undefined && !isObj(gen)) return body;
+    if (isObj(gen) && gen.thinking_summaries !== undefined) return body;
+    return new TextEncoder().encode(JSON.stringify({ ...parsed, generation_config: { ...(isObj(gen) ? gen : {}), thinking_summaries: "auto" } }));
+  } catch {
+    return body;
+  }
+}
 
 /** The check of a native `POST /interactions` body: one JSON object. The bytes themselves go upstream unchanged. */
 export function checkNativeInteractionsBody(body: Uint8Array | undefined): RequestRefusal | undefined {

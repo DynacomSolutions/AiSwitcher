@@ -811,6 +811,15 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   - Ultra model listing (`GET /<app>/v1beta/models` on `google-ai-plan` members) enumerates models dynamically from
     `GET https://models.dev/api.json` (`src/gateway/providers/gemini.ts`, `mapModelsDevGoogleCatalog` in `src/gateway/gemini-interactions.ts`), unauthenticated and cached across pool members, because Google's `peruserquota` OAuth scope does not grant `ModelService.ListModels`. T3 OpenCode sync
     enumerates models dynamically from `GET <app>/v1beta/models` (`src/t3/instances/gemini-opencode.ts`) with no hardcoded model list.
+  - Thought summaries on the translated path (`generateContent`, Google AI Ultra members only): `translateToInteractionsRequest` asks for
+    `thinking_summaries: "auto"` on every request, with or without a level. Only `generationConfig.thinkingConfig.includeThoughts: false`
+    sends `"none"`. A level goes through when the body (`thinkingLevel`) or the model suffix (`<id>-<level>`) names one. The gateway holds
+    no list of levels: Google rejects a level the model does not accept. The Antigravity route is unchanged. The stream translator turns
+    each `thought_summary` delta into a `{thought: true, text}` part, which OpenCode shows as reasoning.
+  - Effort levels: the Ultra model list carries `aisThinkingLevels` for each model, read from the `reasoning_options` effort values of
+    models.dev (a model with none has no field). T3 OpenCode sync writes one `variants` entry per level
+    (`{thinkingConfig: {includeThoughts: true, thinkingLevel}}`), so the effort picker offers them. No level list is in the code.
+    `fetchGeminiOpencodeModels` in `src/t3/instances/gemini-opencode.ts` reads them (`thinkingLevels`). The default model does not change.
   - `GET /apps` lists `route` on gemini apps: the route of a pool app, or the route of a pin's login. A pin whose route the
     gateway cannot read is listed as `unknown`. The plan then makes nothing for it and keeps its entry as it is (`heldInstanceIds`).
   - Native Interactions API (`POST /<app>/v1beta/interactions`, also `/v1/interactions`). OpenCode 2.6.0 sends the Gemini 4 models
@@ -824,6 +833,9 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     - Metering reads a copy of the answer. The last `usage` object (`interaction.status_update` or `interaction.completed`) gives the
       input, output and thought tokens, and each `function_call` step gives a tool call. The model is the `model` of the body. No model
       list is in the code: Google decides which model it serves.
+    - Thought summaries (Dec 2026): OpenCode sends no thinking setting until the user picks an effort variant, and Google then returns thought
+      parts with empty text. So the gateway adds `generation_config.thinking_summaries: "auto"` to a native body that names no value
+      (`withThoughtSummaries`). A value the client set, `"none"` too, stays. Every other member passes unchanged.
     - A body over the replay cap is refused with 413. No other `/interactions` sub-path is open (default deny, 404).
     - Proof: the real `opencode run -m google/gemini-4-neon|gemini-4-carbon|gemini-4-hydrogen` against a local gateway and a fake
       upstream (text turn, tool turn, title request). `test/gateway/gemini-ultra-native-interactions.test.ts` holds the unit proof.

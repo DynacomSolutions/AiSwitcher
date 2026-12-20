@@ -750,7 +750,7 @@ async function applyOpencodeGemini(c: Ctx, p: PlannedInstance, url: string, toke
   const existingText = await fileText(cfgPath);
   let models = geminiOpencodeModels(p.models);
   let modelNote = "";
-  // The gateway list gives the model IDs (when the plan names none) and the token limits of every model (`inputTokenLimit`, `outputTokenLimit`).
+  // The gateway list gives the model IDs (when the plan names none) and the token limits (`inputTokenLimit`, `outputTokenLimit`) and thinking levels (`aisThinkingLevels`) of every model.
   const listed = c.o.fetch ? await fetchGeminiOpencodeModels(url, token, c.o.fetch) : undefined;
   if (models.length === 0 && c.o.fetch) {
     if (listed) models = listed.map((m) => m.id);
