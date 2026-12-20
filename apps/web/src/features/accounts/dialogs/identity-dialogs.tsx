@@ -426,7 +426,7 @@ export function AddGatewayIdentityDialog({
                 <span className="font-mono text-xs">
                   {tool}/{added}
                 </span>{" "}
-                is in the gateway store. {subq || grokbuild ? "It has no API key yet. Open its card and press Set API key." : bedrock ? "It has no API key yet. Open its card and press Set Bedrock API key." : "It has no login yet. Open its card and press Log in."}
+                is in the gateway store. Select Reauthenticate on its card to finish setup.
                 {gemini ? " After the Google sign-in it joins the agent-pool." : ""}
               </DialogDescription>
             </DialogHeader>
@@ -450,7 +450,7 @@ export function AddGatewayIdentityDialog({
               <DialogTitle>{gemini ? "Add Gemini account" : subq ? "Add SubQ account" : bedrock ? "Add Bedrock account" : grokbuild ? "Add Grok Build account" : `Add ${tool} identity`}</DialogTitle>
               <DialogDescription>
                 Adds a login slot to the gateway store. No file on this host changes.{" "}
-                {subq || grokbuild ? "Set its API key afterwards with Set API key on its card." : bedrock ? "Set its Bedrock API key and AWS region afterwards with Set Bedrock API key on its card." : "Sign it in afterwards with Log in on its card."}
+                Select Reauthenticate on its card to {bedrock ? "set the API key and AWS region" : subq || grokbuild || tool === "zai" ? "set the API key" : "sign in"}.
               </DialogDescription>
             </DialogHeader>
             <form

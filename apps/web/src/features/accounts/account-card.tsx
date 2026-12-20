@@ -18,7 +18,6 @@ import { accountPath } from "@/features/accounts/paths";
 import { useAccountRefresh } from "@/features/accounts/refresh-context";
 import { ResetCreditsDetail } from "@/features/accounts/reset-credits";
 import { visibleResetLines } from "@/features/accounts/reset-lines";
-import { supportsFix } from "@/lib/api";
 import { creditsNote, geminiCreditsLabel, visibleOverage } from "@/lib/credits-note";
 import { relTime } from "@/lib/format";
 import { rememberedHeight, useRememberHeight } from "@/lib/remembered-height";
@@ -63,77 +62,81 @@ function SubValue({ label, children }: { label: string; children: React.ReactNod
 
 const DASH = <span className="text-muted-foreground">-</span>;
 
-/** Login state, expiry, renewal and the login actions of one account. */
+/** Keep the action mounted while the status changes, including when a dialog is open. */
 function LoginSection({ account, state }: { account: Account; state: SectionState }) {
-  if (state === "loading") return <LoginSkeleton />;
-  const row = account.auth;
-  if (state === "error" && !row) {
-    return <p data-slot="login-section" className={cn("text-meta text-muted-foreground", LOGIN_MIN)}>The login state could not be loaded.</p>;
-  }
   return (
-    <div data-slot="login-section" className={cn("space-y-3", LOGIN_MIN)}>
-      <div className="grid grid-cols-2 gap-x-4 gap-y-3">
-        <Cell label="Auth state">
-          <AuthStateBadge state={account.state} />
-          <SubValue label="Kind">
-            {row?.kind ? <Badge variant="outline" className="font-mono text-caption">{row.kind}</Badge> : DASH}
-          </SubValue>
-        </Cell>
-        <Cell label="Expires">
-          <span title={row?.entry?.expiresAt ? new Date(row.entry.expiresAt).toLocaleString() : undefined}>{row?.expires ?? "-"}</span>
-        </Cell>
-        <Cell label="Last renewal">{row?.lastRenewal ?? "-"}</Cell>
-        <Cell label="Next renewal">{row?.nextRenewal ?? "-"}</Cell>
-        <Cell label="Renewal status" className="col-span-2">
-          {row?.status ? (
-            <Badge variant={TONE_VARIANT[row.status.tone]} title={row.status.label} className="max-w-full shrink whitespace-normal break-words text-left">
-              {row.status.label}
-            </Badge>
-          ) : DASH}
-          <SubValue label="Renewed by">
-            <span className="text-muted-foreground" title={row?.renewedBy}>{row?.renewedBy ?? "-"}</span>
-          </SubValue>
-        </Cell>
-        <Cell label="Detail and last error" className="col-span-2">
-          {row?.error ? <span className="block break-words text-destructive" title={row.error}>{row.error}</span> : row?.detail ? null : DASH}
-          {row?.detail ? <span className="mt-0.5 block break-words text-muted-foreground">{row.detail}</span> : null}
-        </Cell>
-        {(row?.missingScopes.length ?? 0) > 0 || row?.needsReauthReason || (row?.grantedScopes.length ?? 0) > 0 ? (
-          <Cell label="Permissions" className="col-span-2">
-            {(row?.missingScopes.length ?? 0) > 0 || row?.needsReauthReason ? (
-              <div className="min-w-0 space-y-1">
-                <Badge
-                  variant="warning"
-                  data-slot="missing-scopes-badge"
-                  className="max-w-full shrink whitespace-normal break-words text-left"
-                >
-                  {(row?.missingScopes.length ?? 0) > 0
-                    ? `Missing permissions: ${row!.missingScopes.join(", ")}`
-                    : "Reauthentication needed"}
-                </Badge>
-                {row?.needsReauthReason ? (
-                  <span data-slot="reauth-reason" className="block min-w-0 break-words text-xs text-amber-600 dark:text-amber-400">
-                    {row.needsReauthReason}
-                  </span>
-                ) : null}
-              </div>
-            ) : null}
-            {(row?.grantedScopes.length ?? 0) > 0 ? (
-              <span className="block min-w-0 break-words font-mono text-caption text-muted-foreground">
-                Granted: {row!.grantedScopes.join(", ")}
-              </span>
-            ) : null}
-          </Cell>
-        ) : null}
-      </div>
+    <div data-slot="login-section" aria-busy={state === "loading" || undefined} className={cn("space-y-3", LOGIN_MIN)}>
+      {state === "loading" ? <LoginSkeleton /> : state === "error" && !account.auth ? (
+        <p className="text-meta text-muted-foreground">The login state could not be loaded.</p>
+      ) : <LoginStatus account={account} />}
       <LoginActions account={account} />
+    </div>
+  );
+}
+
+function LoginStatus({ account }: { account: Account }) {
+  const row = account.auth;
+  return (
+    <div className="grid grid-cols-2 gap-x-4 gap-y-3">
+      <Cell label="Auth state">
+        <AuthStateBadge state={account.state} />
+        <SubValue label="Kind">
+          {row?.kind ? <Badge variant="outline" className="font-mono text-caption">{row.kind}</Badge> : DASH}
+        </SubValue>
+      </Cell>
+      <Cell label="Expires">
+        <span title={row?.entry?.expiresAt ? new Date(row.entry.expiresAt).toLocaleString() : undefined}>{row?.expires ?? "-"}</span>
+      </Cell>
+      <Cell label="Last renewal">{row?.lastRenewal ?? "-"}</Cell>
+      <Cell label="Next renewal">{row?.nextRenewal ?? "-"}</Cell>
+      <Cell label="Renewal status" className="col-span-2">
+        {row?.status ? (
+          <Badge variant={TONE_VARIANT[row.status.tone]} title={row.status.label} className="max-w-full shrink whitespace-normal break-words text-left">
+            {row.status.label}
+          </Badge>
+        ) : DASH}
+        <SubValue label="Renewed by">
+          <span className="text-muted-foreground" title={row?.renewedBy}>{row?.renewedBy ?? "-"}</span>
+        </SubValue>
+      </Cell>
+      <Cell label="Detail and last error" className="col-span-2">
+        {row?.error ? <span className="block break-words text-destructive" title={row.error}>{row.error}</span> : row?.detail ? null : DASH}
+        {row?.detail ? <span className="mt-0.5 block break-words text-muted-foreground">{row.detail}</span> : null}
+      </Cell>
+      {(row?.missingScopes.length ?? 0) > 0 || row?.needsReauthReason || (row?.grantedScopes.length ?? 0) > 0 ? (
+        <Cell label="Permissions" className="col-span-2">
+          {(row?.missingScopes.length ?? 0) > 0 || row?.needsReauthReason ? (
+            <div className="min-w-0 space-y-1">
+              <Badge
+                variant="warning"
+                data-slot="missing-scopes-badge"
+                className="max-w-full shrink whitespace-normal break-words text-left"
+              >
+                {(row?.missingScopes.length ?? 0) > 0
+                  ? `Missing permissions: ${row!.missingScopes.join(", ")}`
+                  : "Reauthentication needed"}
+              </Badge>
+              {row?.needsReauthReason ? (
+                <span data-slot="reauth-reason" className="block min-w-0 break-words text-xs text-amber-600 dark:text-amber-400">
+                  {row.needsReauthReason}
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+          {(row?.grantedScopes.length ?? 0) > 0 ? (
+            <span className="block min-w-0 break-words font-mono text-caption text-muted-foreground">
+              Granted: {row!.grantedScopes.join(", ")}
+            </span>
+          ) : null}
+        </Cell>
+      ) : null}
     </div>
   );
 }
 
 function LoginSkeleton() {
   return (
-    <div data-slot="login-section" aria-busy="true" className={cn("space-y-3", LOGIN_MIN)}>
+    <div aria-busy="true" className={cn("space-y-3", LOGIN_MIN)}>
       <div className="grid grid-cols-2 gap-x-4 gap-y-3">
         {[0, 1, 2, 3].map((i) => (
           <div key={i} className="space-y-1">
@@ -406,13 +409,11 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
   const place: CardPlace = embedded ? "identity" : where;
   const compact = variant === "compact";
   const result = account.primaryLimit;
-  const authEntry = account.auth?.entry ?? null;
   const missingScopes = account.auth?.missingScopes ?? [];
   const needsReauthReason = account.auth?.needsReauthReason ?? null;
   const hasMissingScopes = missingScopes.length > 0 || needsReauthReason !== null;
-  const hasApiKeyAction = authEntry !== null && (supportsFix(authEntry, "subq-key") || supportsFix(authEntry, "zai-key") || supportsFix(authEntry, "bedrock-key"));
   const hasAccountWarning = Boolean(account.accountInfo?.mismatch || (account.accountInfo?.sharedWith?.length ?? 0) > 0);
-  // On narrow viewports (360/390 px), late badges (Cached/Unavailable) or login actions (Set API key / Log in) can wrap the header row.
+  // On narrow viewports, late badges or login actions can wrap the header row.
   // Remember the settled header height per place and width so repeat visits hold the header height while auth and limits load.
   const headerKey = `card-header:${place}:${account.key}`;
   const headerSettled = compact && sections.login === "ready" && sections.limits === "ready" && !account.auth?.error;
@@ -491,9 +492,7 @@ export function AccountCard({ account, sections, search, embedded = false, nameL
             <Badge variant="secondary" title={`Member of ${account.pools.join(", ")}`}>Pool member</Badge>
           ) : null}
           {embedded && account.label !== account.name ? <span className="min-w-0 break-all text-caption text-muted-foreground">{account.label}</span> : null}
-          {compact && (account.attention || hasApiKeyAction) && sections.login !== "loading" ? (
-            <div className="ml-auto"><LoginActions account={account} align="end" /></div>
-          ) : null}
+          {compact ? <LoginActions account={account} align="end" /> : null}
         </div>
         {compact ? (
           <>

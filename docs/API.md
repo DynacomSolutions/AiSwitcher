@@ -835,8 +835,8 @@ first other identity of the tool.
 The route reads the tool's registry row from the store over the gateway admin
 API (`/store/files`), adds the entry, and writes the row back with the version
 check. It writes no host identity file and no host login file. The gateway and
-console pick the entry up from the store on their own. Sign it in afterwards
-with Log in on its card of the Identities page. It needs `AIS_GATEWAY_ADMIN_URL`,
+console pick the entry up from the store on their own. Select Reauthenticate on its card
+on the Identities page. It needs `AIS_GATEWAY_ADMIN_URL`,
 `AIS_GATEWAY_ADMIN_TOKEN` and `AIS_GATEWAY_STORE_KEY` (environment or
 `~/.secrets`).
 

@@ -16,16 +16,12 @@ import {
   DeleteIdentityDialog, EditIdentityDialog, PatternsDialog, RetireIdentityDialog, type IdentityRef,
 } from "@/features/accounts/dialogs/identity-dialogs";
 import { ApiKeyDialog, BedrockKeyDialog, LoginFlowDialog } from "@/features/accounts/dialogs/login-dialogs";
-import type { Account } from "@/features/accounts/model";
+import { reauthenticationMethod, type Account } from "@/features/accounts/model";
 import { qk, useLoginFlowsQuery } from "@/hooks/queries";
 import { api, supportsFix } from "@/lib/api";
 import { showTokenRefresh } from "@/lib/auth-list";
 import { findActiveFlow, startOrResumeLogin } from "@/lib/login-resume";
 import type { GeminiRoute, IdentityDto, ToolName } from "@/types/api";
-
-/** Providers with a real sign-in flow. This stays independent of the current
- * auth probe so a healthy or temporarily unreadable login can be replaced. */
-const REAUTHENTICATABLE_PROVIDERS = new Set(["claude", "codex", "grok", "kimi", "gemini", "pi", "opencode"]);
 
 /** Starts a managed or terminal login for one account and reports what happened. */
 function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) => void) {
@@ -47,9 +43,8 @@ function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) 
 }
 
 /**
- * The login actions of one account: Reauthenticate, Refresh token, Set API key
- * and the host renewal. Reauthentication stays available while the identity is
- * active, regardless of the current auth probe state. A retired account offers none.
+ * Each account can replace its login or API key independently of the status probe.
+ * Token refresh and host renewal still depend on the capabilities the server reports.
  */
 export function LoginActions({ account, align = "start" }: { account: Account; align?: "start" | "end" }) {
   const qc = useQueryClient();
@@ -57,7 +52,6 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   const row = account.auth;
   const [flowId, setFlowId] = useState<string | null>(null);
   const [keyDialog, setKeyDialog] = useState(false);
-  const [bedrockDialog, setBedrockDialog] = useState(false);
 
   const refreshToken = useMutation({
     mutationFn: (identity: string) => api.refreshKimiToken(identity),
@@ -70,7 +64,7 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   const login = useStartLogin(account.provider, account.name, setFlowId);
   const flowsQuery = useLoginFlowsQuery();
   const activeFlow = findActiveFlow(flowsQuery.data?.flows, account.provider, account.name);
-  const canReauthenticate = supportsFix(entry, "login") || REAUTHENTICATABLE_PROVIDERS.has(account.provider);
+  const method = reauthenticationMethod(account.provider);
   const hostRenewal = useMutation({
     mutationFn: () => api.refreshCredential(account.provider, account.name),
     onSuccess: (result) => {
@@ -82,7 +76,7 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   });
   const running = row?.renewal?.host?.running ?? false;
 
-  if (account.retired || (!entry && !row?.canRefreshHere && !(account.identity && REAUTHENTICATABLE_PROVIDERS.has(account.provider)))) return null;
+  if (account.retired || account.state === "gateway" || row?.renewal?.renewer === "pool") return null;
   const actions: { key: string; node: React.ReactNode }[] = [];
   if (entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh")) {
     actions.push({ key: "refresh", node: (
@@ -94,42 +88,20 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
     actions.push({ key: "resume-login", node: (
       <Button key="resume-login" variant="outline" size="sm" title="A sign-in for this account is already running. Open it to see the link and the code box, or to cancel it."
         onClick={() => setFlowId(activeFlow.flowId)}>Resume sign-in</Button>) });
-  } else if (!account.retired && canReauthenticate && (account.identity !== null || entry !== null)) {
-    if (account.provider === "gemini") {
-      actions.push({
-        key: "login-antigravity",
-        node: (
-          <Button key="login-antigravity" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate("antigravity")}>
-            Reauthenticate (Antigravity)
-          </Button>
-        ),
-      });
-      actions.push({
-        key: "login-ultra",
-        node: (
-          <Button key="login-ultra" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate("google-ai-plan")}>
-            Reauthenticate (Google AI Ultra)
-          </Button>
-        ),
-      });
-    } else {
-      actions.push({
-        key: "login",
-        node: (
-          <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate(undefined)}>
-            Reauthenticate
-          </Button>
-        ),
-      });
+  } else if (method === "gemini") {
+    for (const [route, label] of [["antigravity", "Antigravity"], ["google-ai-plan", "Google AI Ultra"]] as const) {
+      actions.push({ key: route, node: (
+        <Button key={route} variant="outline" size="sm" className="h-auto min-h-8 max-w-full whitespace-normal"
+          disabled={login.isPending} onClick={() => login.mutate(route)}>
+          Reauthenticate ({label})
+        </Button>) });
     }
-  }
-  // A key-based identity: Z.ai writes it into its crush.json, SubQ and Grok Build store it as an encrypted row of the gateway store.
-  const keyTool = entry && supportsFix(entry, "subq-key") ? "subq" : entry && supportsFix(entry, "grokbuild-key") ? "grokbuild" : entry && supportsFix(entry, "zai-key") ? "zai" : undefined;
-  if (keyTool) {
-    actions.push({ key: `${keyTool}-key`, node: <Button key={`${keyTool}-key`} variant="outline" size="sm" onClick={() => setKeyDialog(true)}>Set API key</Button> });
-  }
-  if (entry && supportsFix(entry, "bedrock-key")) {
-    actions.push({ key: "bedrock-key", node: <Button key="bedrock-key" variant="outline" size="sm" onClick={() => setBedrockDialog(true)}>Set Bedrock API key</Button> });
+  } else if (method) {
+    const loginFlow = method === "login";
+    actions.push({ key: method, node: (
+      <Button key={method} variant="outline" size="sm" disabled={login.isPending}
+        title={loginFlow ? undefined : method === "bedrock" ? "Set Bedrock API key and region" : "Set API key"}
+        onClick={() => loginFlow ? login.mutate(undefined) : setKeyDialog(true)}>Reauthenticate</Button>) });
   }
   for (const fix of entry?.fixable.filter((f) => !["refresh", "login", "zai-key", "subq-key", "bedrock-key", "grokbuild-key"].includes(f.toLowerCase())) ?? []) {
     actions.push({ key: fix, node: <Button key={fix} variant="outline" size="sm" disabled title="No automated fix in the console">{fix}</Button> });
@@ -143,12 +115,14 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   if (actions.length === 0) return null;
   return (
     <>
-      <div data-slot="login-actions" className={align === "end" ? "flex flex-wrap justify-end gap-1.5" : "flex flex-wrap justify-start gap-1.5"}>
+      <div data-slot="login-actions" className={align === "end" ? "ml-auto flex min-w-0 flex-wrap justify-end gap-1.5" : "flex flex-wrap justify-start gap-1.5"}>
         {actions.map((action) => action.node)}
       </div>
       {flowId ? <LoginFlowDialog flowId={flowId} onClose={() => { setFlowId(null); void qc.invalidateQueries({ queryKey: qk.loginFlows }); }} /> : null}
-      {bedrockDialog ? <BedrockKeyDialog identity={account.name} onClose={() => setBedrockDialog(false)} /> : null}
-      {keyDialog && keyTool ? <ApiKeyDialog tool={keyTool} identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
+      {keyDialog && method === "bedrock" ? <BedrockKeyDialog identity={account.name} onClose={() => setKeyDialog(false)} /> : null}
+      {keyDialog && (method === "zai" || method === "subq" || method === "grokbuild") ? (
+        <ApiKeyDialog tool={method} identity={account.name} onClose={() => setKeyDialog(false)} />
+      ) : null}
     </>
   );
 }

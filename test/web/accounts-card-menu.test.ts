@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
+import { reauthenticationMethod } from "../../apps/web/src/features/accounts/model.ts";
 import { visibleResetLines } from "../../apps/web/src/features/accounts/reset-lines.ts";
 import type { ManualResetInfo, ResetGrant, ToolLimitResult } from "../../apps/web/src/types/api.ts";
 
@@ -103,14 +104,22 @@ describe("Compact AccountCard reset credits and alerts", () => {
     expect(compactSource).not.toContain("lines.compact");
   });
 
-  test("compact AccountCard shows AccountWarnings, auth.error, and healthy API key actions", () => {
+  test("compact AccountCard shows AccountWarnings, auth.error and login actions regardless of status", () => {
     expect(accountCardSource).toContain("<AccountWarnings account={account.accountInfo} />");
     expect(accountCardSource).toContain('data-slot="auth-error"');
-    expect(accountCardSource).toContain('supportsFix(authEntry, "subq-key")');
-    expect(accountCardSource).toContain('supportsFix(authEntry, "zai-key")');
-    expect(accountCardSource).toContain('supportsFix(authEntry, "bedrock-key")');
-    expect(accountCardSource).toContain("account.attention || hasApiKeyAction");
-    expect(accountCardSource).not.toContain("<LoginActions account={account} primary />");
+    expect(accountCardSource).toContain('{compact ? <LoginActions account={account} align="end" /> : null}');
+  });
+
+  test("reauthentication uses the provider login or key dialog even without a status result", () => {
+    for (const provider of ["claude", "codex", "kimi", "grok", "pi", "opencode"]) {
+      expect(reauthenticationMethod(provider)).toBe("login");
+    }
+    for (const provider of ["gemini", "subq", "grokbuild", "bedrock", "zai"]) {
+      expect(reauthenticationMethod(provider)).toBe(provider);
+    }
+    for (const provider of ["localllm", "basalt", "unknown"]) {
+      expect(reauthenticationMethod(provider)).toBeNull();
+    }
   });
 
   test("renders no reset block when an account has no reset credits", () => {
