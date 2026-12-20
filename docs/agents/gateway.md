@@ -4040,3 +4040,9 @@ The 6 Dec design (a hold per model until Google's reset, probes every 5 minutes,
 while the console showed headroom. Tests: `test/gateway/gemini-no-markers.test.ts` (fake Google, fake usage source; a hand-made hold store is never read;
 real 429 passthrough; failover; reserve refusal snapshot; the relay contract; account-window reserve) with the rig in
 `test/gateway/helpers/gemini-rig.ts`. See "No Gemini hold, fresh reserve" above for the rules.
+
+### OpenCode web search (mo-kfir16)
+
+Every OpenCode T3 instance on a host gets the plugin `plugins/ais-websearch.js` from the T3 instance sync. A pod gets it from the ACP
+relay (`ais __acp_relay opencode`), which writes it into the pod identity folder. It routes the built-in `websearch` tool to DonSeTch, so no provider form shows. Design, call path and measurements:
+`docs/agents/opencode.md`, "Web search through DonSeTch".
