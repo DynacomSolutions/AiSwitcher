@@ -198,7 +198,7 @@ describe("relay install (pods)", () => {
     await writeFile(agent, "#!/bin/sh\nexit 0\n");
     await chmod(agent, 0o755);
     const folder = join(dir, "pod-identity");
-    const saved = { ...process.env };
+    const saved = process.env.OPENCODE_CONFIG_DIR;
     process.env.OPENCODE_CONFIG_DIR = folder;
     try {
       await runAcpRelayProcess(["kimi-code", `--fallback=${agent}`]);
@@ -206,7 +206,8 @@ describe("relay install (pods)", () => {
       await runAcpRelayProcess(["opencode", `--fallback=${agent}`]);
       expect(await readFile(opencodeWebsearchPluginPath(folder), "utf8")).toBe(OPENCODE_WEBSEARCH_PLUGIN_SOURCE);
     } finally {
-      process.env = saved;
+      if (saved === undefined) delete process.env.OPENCODE_CONFIG_DIR;
+      else process.env.OPENCODE_CONFIG_DIR = saved;
     }
   });
 });
