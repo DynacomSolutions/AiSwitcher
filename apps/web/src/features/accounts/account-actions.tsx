@@ -76,7 +76,7 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   });
   const running = row?.renewal?.host?.running ?? false;
 
-  if (account.retired || account.state === "gateway" || row?.renewal?.renewer === "pool") return null;
+  if (account.retired || account.state === "gateway" || row?.renewal?.renewer === "pool" || (!account.identity && !row)) return null;
   const actions: { key: string; node: React.ReactNode }[] = [];
   if (entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh")) {
     actions.push({ key: "refresh", node: (

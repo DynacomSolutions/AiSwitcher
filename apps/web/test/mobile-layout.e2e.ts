@@ -1123,13 +1123,13 @@ async function captureResetCard(width: number, height: number, provider: "claude
     }
     await page.eval(`(() => {
       const card = document.querySelector('${DETAIL} [data-slot=card]');
-      card?.querySelector('button[aria-label^="Use reset on"], button:not([aria-label])')?.click();
+      card?.querySelector('[data-slot="reset-credits"] button[aria-label^="Use reset on"]')?.click();
     })()`);
     await waitFor(`${provider} reset confirmation`, 5_000, () => page.eval<boolean>(`!!document.querySelector('[role=alertdialog]')`));
     const result = await page.eval<{ heading: string; headingStyle: string; actionClass: string; actions: number; expiryRows: number; confirmationOrder: string[]; confirmationActionClass: string }>(`(() => {
       const card = document.querySelector('${DETAIL} [data-slot=card]');
       const heading = [...(card?.querySelectorAll('*') ?? [])].find(el => el.classList.contains('font-medium') && el.textContent?.trim().startsWith('Reset credits'));
-      const action = card?.querySelector('button[aria-label^="Use reset on"], button:not([aria-label])');
+      const action = card?.querySelector('[data-slot="reset-credits"] button[aria-label^="Use reset on"]');
       const dialog = document.querySelector('[role=alertdialog]');
       return {
         heading: heading?.textContent?.trim() ?? '',
