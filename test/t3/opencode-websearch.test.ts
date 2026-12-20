@@ -70,11 +70,14 @@ describe("mapping and honesty", () => {
       throw new Error("stop");
     }) as never;
     await expect(runSearch("--help", { env, spawnFn })).rejects.toThrow("stop");
-    expect(seen[0]?.slice(-2)).toEqual(["--", "--help"]);
+    expect(seen[0]).toEqual(["search", "--json", "--", "--help"]);
+    const read = () => JSON.stringify({ servers: { donsetch: { type: "stdio", command: "donsetch", timeoutMs: 2500 } } });
+    await expect(runSearch("q", { env, spawnFn, read })).rejects.toThrow("stop");
+    expect(seen[1]).toEqual(["search", "--json", "--deadline-ms", "2500", "--", "q"]);
   });
-  test("a non-zero exit with no JSON is an error that carries the output", async () => {
+  test("malformed output stays out of the error log", async () => {
     const { env } = await fake("boom: no sources", 3);
-    await expect(runSearch("q", { env })).rejects.toThrow("exit 3): boom: no sources");
+    await expect(runSearch("q", { env })).rejects.toThrow(/^DonSeTch search failed .exit 3.: invalid result envelope$/);
   });
   test("a failed envelope from the binary is an error", async () => {
     const { env } = await fake(JSON.stringify({ ok: false, error: "deadline exceeded" }), 1);

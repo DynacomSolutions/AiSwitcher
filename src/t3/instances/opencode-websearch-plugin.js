@@ -19,8 +19,6 @@ export const AIS_WEBSEARCH_PLUGIN_VERSION = 1
 export const PROVIDER_ID = "ais-donsetch"
 export const PROVIDER_NAME = "AIS DonSeTch"
 const SERVER = "donsetch"
-const DEFAULT_TIMEOUT_MS = 60_000
-const MAX_OUTPUT = 4 * 1024 * 1024
 
 export function configPath(env = process.env) {
   return (env.AIS_MCP_GATEWAY_CONFIG || "").trim() || join(env.HOME || homedir(), ".ais", "config", "mcp-gateway.json")
@@ -35,7 +33,7 @@ export function donsetchCommand(env = process.env, read = (p) => readFileSync(p,
     entry = undefined
   }
   const command = entry?.type === "stdio" && typeof entry.command === "string" && entry.command.trim() ? entry.command : "donsetch"
-  return { command, timeoutMs: Number.isInteger(entry?.timeoutMs) && entry.timeoutMs > 0 ? entry.timeoutMs : DEFAULT_TIMEOUT_MS }
+  return { command, timeoutMs: Number.isInteger(entry?.timeoutMs) && entry.timeoutMs > 0 ? entry.timeoutMs : undefined }
 }
 
 /** Maps the `--json` envelope of `donsetch search` to the OpenCode result list. Throws on a failed envelope. */
@@ -73,14 +71,14 @@ export function runSearch(query, { signal, env = process.env, spawnFn = spawn, r
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(new Error("web search aborted"))
     // The query is after `--`, so a query that starts with `-` is not read as a flag.
-    const child = spawnFn(command, ["search", "--json", "--deadline-ms", String(timeoutMs), "--", query], { env, stdio: ["ignore", "pipe", "pipe"] })
+    // Use the gateway deadline when configured. Otherwise DonSeTch owns the search deadline.
+    const deadline = timeoutMs === undefined ? [] : ["--deadline-ms", String(timeoutMs)]
+    const child = spawnFn(command, ["search", "--json", ...deadline, "--", query], { env, stdio: ["ignore", "pipe", "ignore"] })
     let out = ""
-    let err = ""
     let done = false
     const finish = (fn, value) => {
       if (done) return
       done = true
-      clearTimeout(timer)
       signal?.removeEventListener("abort", onAbort)
       fn(value)
     }
@@ -88,17 +86,9 @@ export function runSearch(query, { signal, env = process.env, spawnFn = spawn, r
       child.kill("SIGTERM")
       finish(reject, new Error("web search aborted"))
     }
-    const timer = setTimeout(() => {
-      child.kill("SIGTERM")
-      finish(reject, new Error(`DonSeTch search timed out after ${timeoutMs} ms`))
-    }, timeoutMs + 5_000)
     signal?.addEventListener("abort", onAbort, { once: true })
-    child.stdout.on("data", (d) => {
-      if (out.length < MAX_OUTPUT) out += d
-    })
-    child.stderr.on("data", (d) => {
-      if (err.length < 4096) err += d
-    })
+    child.stdout.setEncoding("utf8")
+    child.stdout.on("data", (chunk) => { out += chunk })
     child.on("error", (e) => finish(reject, new Error(`could not start DonSeTch (${command}): ${e.message}`)))
     child.on("close", (code) => {
       let envelope
@@ -107,7 +97,7 @@ export function runSearch(query, { signal, env = process.env, spawnFn = spawn, r
       } catch {
         envelope = undefined
       }
-      if (envelope === undefined) return finish(reject, new Error(`DonSeTch search failed (exit ${code}): ${(err || out).trim().slice(0, 500) || "no output"}`))
+      if (envelope === undefined) return finish(reject, new Error(`DonSeTch search failed (exit ${code}): invalid result envelope`))
       try {
         finish(resolve, mapEnvelope(envelope))
       } catch (e) {
