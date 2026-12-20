@@ -930,7 +930,6 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
 
 // --- Native Interactions API (OpenCode, Gemini 4 models) ------------------------------------------------------------------------
 
-/** The check of a native `POST /interactions` body: one JSON object. The bytes themselves go upstream unchanged. */
 /**
  * The native body with `generation_config.thinking_summaries: "auto"` added when the client names no value. OpenCode sends no
  * thinking setting until the user picks an effort variant, and Google then returns thought parts with empty text. A value the
@@ -949,6 +948,7 @@ export function withThoughtSummaries(body: Uint8Array): Uint8Array {
   }
 }
 
+/** The check of a native `POST /interactions` body: one JSON object. The bytes themselves go upstream unchanged. */
 export function checkNativeInteractionsBody(body: Uint8Array | undefined): RequestRefusal | undefined {
   if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
   try {
