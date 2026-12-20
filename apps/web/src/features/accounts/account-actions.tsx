@@ -23,6 +23,10 @@ import { showTokenRefresh } from "@/lib/auth-list";
 import { findActiveFlow, startOrResumeLogin } from "@/lib/login-resume";
 import type { GeminiRoute, IdentityDto, ToolName } from "@/types/api";
 
+/** Providers with a real sign-in flow. This stays independent of the current
+ * auth probe so a healthy or temporarily unreadable login can be replaced. */
+const REAUTHENTICATABLE_PROVIDERS = new Set(["claude", "codex", "grok", "kimi", "gemini", "pi", "opencode"]);
+
 /** Starts a managed or terminal login for one account and reports what happened. */
 function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) => void) {
   const qc = useQueryClient();
@@ -43,8 +47,9 @@ function useStartLogin(tool: string, identity: string, onFlow: (flowId: string) 
 }
 
 /**
- * The login actions of one account: Log in, Refresh token, Set API key and the host renewal. They stay visible on the card
- * because a login that needs a fix needs an obvious button. A retired account offers none.
+ * The login actions of one account: Reauthenticate, Refresh token, Set API key
+ * and the host renewal. Reauthentication stays available while the identity is
+ * active, regardless of the current auth probe state. A retired account offers none.
  */
 export function LoginActions({ account, align = "start" }: { account: Account; align?: "start" | "end" }) {
   const qc = useQueryClient();
@@ -65,6 +70,7 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   const login = useStartLogin(account.provider, account.name, setFlowId);
   const flowsQuery = useLoginFlowsQuery();
   const activeFlow = findActiveFlow(flowsQuery.data?.flows, account.provider, account.name);
+  const canReauthenticate = supportsFix(entry, "login") || REAUTHENTICATABLE_PROVIDERS.has(account.provider);
   const hostRenewal = useMutation({
     mutationFn: () => api.refreshCredential(account.provider, account.name),
     onSuccess: (result) => {
@@ -76,7 +82,7 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
   });
   const running = row?.renewal?.host?.running ?? false;
 
-  if (account.retired || (!entry && !row?.canRefreshHere)) return null;
+  if (account.retired || (!entry && !row?.canRefreshHere && !(account.identity && REAUTHENTICATABLE_PROVIDERS.has(account.provider)))) return null;
   const actions: { key: string; node: React.ReactNode }[] = [];
   if (entry && row && showTokenRefresh(row) && supportsFix(entry, "refresh")) {
     actions.push({ key: "refresh", node: (
@@ -88,13 +94,13 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
     actions.push({ key: "resume-login", node: (
       <Button key="resume-login" variant="outline" size="sm" title="A sign-in for this account is already running. Open it to see the link and the code box, or to cancel it."
         onClick={() => setFlowId(activeFlow.flowId)}>Resume sign-in</Button>) });
-  } else if (entry && supportsFix(entry, "login")) {
+  } else if (!account.retired && canReauthenticate && (account.identity !== null || entry !== null)) {
     if (account.provider === "gemini") {
       actions.push({
         key: "login-antigravity",
         node: (
           <Button key="login-antigravity" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate("antigravity")}>
-            Sign in (Antigravity)
+            Reauthenticate (Antigravity)
           </Button>
         ),
       });
@@ -102,17 +108,16 @@ export function LoginActions({ account, align = "start" }: { account: Account; a
         key: "login-ultra",
         node: (
           <Button key="login-ultra" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate("google-ai-plan")}>
-            Sign in (Google AI Ultra)
+            Reauthenticate (Google AI Ultra)
           </Button>
         ),
       });
     } else {
-      const needsReauth = (entry.missingScopes?.length ?? 0) > 0 || Boolean(entry.needsReauthReason);
       actions.push({
         key: "login",
         node: (
           <Button key="login" variant="outline" size="sm" disabled={login.isPending} onClick={() => login.mutate(undefined)}>
-            {needsReauth ? "Reauthenticate" : "Log in"}
+            Reauthenticate
           </Button>
         ),
       });

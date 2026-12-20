@@ -525,6 +525,6 @@ export const api = {
 };
 
 /** Narrow helper for auth fix actions that only some entries support. */
-export function supportsFix(entry: AuthEntry, fix: string): boolean {
-  return entry.fixable.some((f) => f.toLowerCase() === fix);
+export function supportsFix(entry: AuthEntry | null | undefined, fix: string): boolean {
+  return entry?.fixable.some((f) => f.toLowerCase() === fix) ?? false;
 }
