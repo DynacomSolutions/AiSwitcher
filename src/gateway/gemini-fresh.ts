@@ -41,6 +41,14 @@ export function geminiFreshUsage(base: Pick<GatewayDeps, "usageFor" | "refreshUs
       let why: string | undefined;
       let reading: PoolUsage | undefined;
       try {
+        // A Google AI Ultra login has no gating window: its reading is the monthly allowance, shown for the account and never a reason to
+        // refuse. The reader starts OpenCode and needs seconds, so waiting for it here only slowed the request and logged `timeout`
+        // (159 times in 3 h for two members, 20 Dec 2026). The refresh runs in the background. Google's own 429 is the signal.
+        const cached = await base.usageFor("gemini", identity).catch(() => undefined);
+        if (cached?.geminiUltra !== undefined || cached?.quotaUnknown === true) {
+          if (base.refreshUsage) void base.refreshUsage("gemini", identity).catch(() => undefined);
+          return undefined;
+        }
         if (base.refreshUsage) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), GEMINI_FRESH_READ_MS); });

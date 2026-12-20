@@ -44,7 +44,7 @@ export interface GatewayMetrics {
   /** `app` is only given when the app exists (bounded); unknown apps are counted under "-". */
   authFailure(reason: "unknown-app" | "bad-token" | "auth-error", app?: string): void;
   /** A request refused by a policy of the gateway itself. */
-  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity"): void;
+  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void;
   /** `reason` is `quota`, `credential`, `overloaded` or `server_error`. */
   failover(app: string, reason: string): void;
   /** A pool session affinity decision for one request (affinity.ts), by app and provider. `outcome` is `hit` (the pinned member served), `new` (no pin yet), `repin` (another member served, so the pin moved) or `fail_open` (the lookup failed or ran out of time, the normal pick ran). */
@@ -390,7 +390,7 @@ export class PrometheusMetrics implements GatewayMetrics {
     this.rejections.inc({ app: app ?? "-", reason });
   }
 
-  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity"): void {
+  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void {
     this.rejections.inc({ app, reason });
   }
 

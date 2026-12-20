@@ -975,6 +975,35 @@ export function geminiQuotaExhausted(bytes: Uint8Array): boolean {
   return errorInfos(bytes).some((d) => d.reason === "QUOTA_EXHAUSTED");
 }
 
+/**
+ * Google's text for an exhausted plan allowance on the Google AI Ultra route: "You've reached your monthly Google AI Ultra allowance in
+ * third-party apps. Switch to a Gemini API key ... or wait for it to reset." Observed in T3 threads, 20 Dec 2026. The refusal carries no
+ * `QUOTA_EXHAUSTED` ErrorInfo and no `RetryInfo` (the `gemini_refusal` log line had no `google` details), so the text is the only mark.
+ * The pattern needs a sentence about a period allowance, never a per-minute rate text.
+ */
+const ALLOWANCE_TEXT = /\b(?:reached|exceeded|used(?: up)?|exhausted)\b[^.\n]*\b(?:monthly|weekly|daily|annual|period)\b[^.\n]*\ballowance\b/i;
+
+/** The message of a Google error body: `error.message` of an object or array-wrapped body, a top-level `message`, or the plain text of a body that is not JSON. */
+function geminiErrorMessage(bytes: Uint8Array): string | undefined {
+  const text = new TextDecoder().decode(bytes);
+  try {
+    const parsed: unknown = JSON.parse(text);
+    const root = Array.isArray(parsed) ? parsed[0] : parsed;
+    if (!isObj(root)) return undefined;
+    if (isObj(root.error) && typeof root.error.message === "string") return root.error.message;
+    if (typeof root.message === "string") return root.message;
+    return typeof root.error === "string" ? root.error : undefined;
+  } catch {
+    return text.trim() === "" ? undefined : text;
+  }
+}
+
+/** True when a 429 body says that the member's period allowance on the Google AI Ultra route is used up (not a burst limit). */
+export function geminiAllowanceExhausted(bytes: Uint8Array): boolean {
+  const message = geminiErrorMessage(bytes);
+  return message !== undefined && ALLOWANCE_TEXT.test(message);
+}
+
 export type GeminiResetSource = "quota_timestamp" | "quota_delay";
 
 /** Google can report the same reset as an absolute timestamp and a relative delay. Prefer the timestamp. */
@@ -1079,7 +1108,7 @@ export function classifyGeminiError(status: number, bytes: Uint8Array, nowMs: nu
   if (isGeminiSuspension(status, bytes) || isGeminiPlanIneligible(status, bytes)) return { kind: "suspended" };
   const retry = geminiRetryDelaySecs(bytes);
   if (status === 429) {
-    if (geminiQuotaExhausted(bytes) || geminiQuotaFailureExhausted(bytes)) {
+    if (geminiQuotaExhausted(bytes) || geminiQuotaFailureExhausted(bytes) || geminiAllowanceExhausted(bytes)) {
       const base = { kind: "quota" as const, ...(retry !== undefined ? { retryAfterSec: retry } : {}) };
       const reset = geminiQuotaReset(bytes, nowMs);
       if (reset) return { ...base, ...reset };

@@ -55,6 +55,28 @@ export class GeminiState {
     });
   }
 
+  /**
+   * The reset time (epoch ms) that the Ultra usage reader gave for a member whose plan allowance Google refused (per replica).
+   * It is an observation of Google's own time, never a hold: no request is refused from it. It only spares the next refusal a read
+   * of the slow reader. A time in the past is dropped.
+   */
+  private readonly allowanceResets = new Map<string, number>();
+
+  noteAllowanceReset(app: string, member: string, resetAtMs: number): void {
+    this.allowanceResets.set(JSON.stringify([app, member]), resetAtMs);
+  }
+
+  allowanceReset(app: string, member: string, nowMs: number): number | undefined {
+    const key = JSON.stringify([app, member]);
+    const at = this.allowanceResets.get(key);
+    if (at === undefined) return undefined;
+    if (at <= nowMs) {
+      this.allowanceResets.delete(key);
+      return undefined;
+    }
+    return at;
+  }
+
   noteQuotaReceipt(app: string, key: string, model: string, receipt: AgyQuotaReceipt, nowMs: number): void {
     this.quotaReceipts.set(JSON.stringify([app, key, model]), receipt, nowMs);
   }

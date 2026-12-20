@@ -36,13 +36,15 @@ import { listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
-import { classifyGeminiError, geminiErrorShape, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
+import { classifyGeminiError, geminiErrorShape, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiAllowanceExhausted, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
 import { GEMINI_INTERACTIONS_URL, GEMINI_INTERACTIONS_USER_AGENT, resolveUltraModel, type ContextOverflowFacts } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
 import { GEMINI_FRESH_READ_MS, geminiFreshUsage, isFreshReading } from "./gemini-fresh.ts";
-import { earliestReserveReset, geminiReserveRefusal, geminiReserveResetAt } from "./gemini-reserve-limit.ts";
+import { earliestReserveReset, geminiAllowanceRefusal, geminiReserveRefusal, geminiReserveResetAt } from "./gemini-reserve-limit.ts";
+import { ultraAllowanceReset } from "./gemini-allowance.ts";
+import { ULTRA_USAGE_REQUEST_MS } from "./opencode-ultra-usage.ts";
 import { AGY_QUOTA_HEADER, AGY_QUOTA_PATH, agyQuotaKey, agyQuotaModel } from "../shared/agy-quota.ts";
 import { geminiUaKind } from "./gemini-ua.ts";
 import { classifiedPath, collapseSlashes, chatgptCallerRoute, PIN_FORWARD, routeFor, serveRoute, sideDailyLimitFromEnv, type AccountOp, type ResetCreditsCache } from "./routes.ts";
@@ -712,6 +714,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     sharedHoldDeadlines = new Map();
     holds = new Map();
   }
+  /** The usage source as it is, before the request-path wrapper below (that wrapper drops a slow Ultra reading). */
+  const usageBase = deps;
   if (app.provider === "gemini") {
     // Owner rule (7 Dec 2026): a Gemini request is never refused from a marker, a stored or synced hold, or a cached usage reading.
     // The hold state of this request lives in maps that die with it: pool failover inside ONE request still skips a member that
@@ -2128,6 +2132,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * minute) and the pool serves the call from the next member. Both are quota answers for the failover: the next member gets the call.
    */
   const agyQuotaMembers = new Map<string, number | undefined>();
+  /** Members whose 429 said that the plan allowance of the Ultra route is used up (this request). */
+  const allowanceMembers = new Set<string>();
+  /**
+   * The answer when every member of the app refused with a used-up plan allowance: a usage limit with the reset time when the Ultra
+   * reader names one for every member, else the same limit with "reset time is unavailable". Never Google's raw text, never a guess.
+   * `undefined` when not every eligible member said so (Google's own first refusal then stands).
+   */
+  const allowanceAnswer = async (): Promise<Response | undefined> => {
+    if (allowanceMembers.size === 0) return undefined;
+    const members = await eligibleMembers(app, deps).catch(() => [] as string[]);
+    if (members.length === 0 || !members.every((name) => allowanceMembers.has(name))) return undefined;
+    const signal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
+    const resetAt = await ultraAllowanceReset({ app: app.name, members, state: geminiState, source: usageBase, now: () => deps.now().getTime(), readMs: ULTRA_USAGE_REQUEST_MS, signal }).catch(() => undefined);
+    log(JSON.stringify({ event: "gemini_allowance_refusal", app: app.name, ...(model !== undefined ? { model } : {}), members: members.length, ...(resetAt !== undefined ? { reset: new Date(resetAt).toISOString() } : { reset_known: false }) }));
+    deps.metrics.rejection(app.name, "allowance");
+    return geminiAllowanceRefusal(model, resetAt, deps.now().getTime());
+  };
   const geminiQuota = async (res: Response, name: string, signal?: AbortSignal): Promise<{ quota: boolean; res: Response }> => {
     const p = await peek(res, ERROR_PEEK_BYTES, signal);
     if (ctrl.signal.aborted) {
@@ -2142,7 +2163,16 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // Google's error code and Google's reset time when it gave one. This line is written for a REAL Google refusal only.
     const google = geminiRefusalLog(p.bytes, geminiCall.project, geminiCall.method);
     const googleReset = limit.kind === "quota" && limit.resetAtSec !== undefined ? new Date(limit.resetAtSec * 1000).toISOString() : undefined;
-    log(JSON.stringify({ event: "gemini_refusal", app: app.name, member: name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(googleReset ? { reset: googleReset } : {}), ...(google ? { google } : {}) }));
+    // `allowance` marks Google's used-up plan allowance of the Ultra route. `shape` is the error `status` and detail types of the body (no text).
+    const allowance = geminiCall.route === "google-ai-plan" && geminiAllowanceExhausted(p.bytes);
+    if (allowance) {
+      allowanceMembers.add(name);
+      if (limit.kind === "quota" && limit.resetAtSec !== undefined && limit.resetAtSec * 1000 > now) {
+        geminiState.noteAllowanceReset(app.name, name, limit.resetAtSec * 1000);
+      }
+    }
+    const shape = geminiErrorShape(p.bytes);
+    log(JSON.stringify({ event: "gemini_refusal", app: app.name, member: name, ...geminiLogFields(), http: 429, kind: limit.kind, ...(allowance ? { allowance: true } : {}), ...(googleReset ? { reset: googleReset } : {}), ...(google ? { google } : {}), shape: { ...(shape.status ? { status: shape.status } : {}), detailTypes: shape.detailTypes } }));
     // The label comes from the client, so only a model of the app's live pool list is a label; any other is "other".
     const listed = model === undefined ? undefined : await geminiState.liveModels(app.name, deps.now().getTime(), () => listAppModels(app, deps, AbortSignal.timeout(LIVE_MODELS_READ_MS)).then((l) => new Set(l.map((e) => e.id)))).catch(() => undefined);
     deps.metrics.geminiRefusal?.(app.name, model !== undefined && listed?.has(model) ? model : "other", limit.kind === "quota" ? "quota" : "rate");
@@ -3201,6 +3231,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         const g = geminiFirstRefusal;
         const nowDate = deps.now();
         const nowMs = nowDate.getTime();
+        const allowance = await allowanceAnswer();
+        if (allowance) {
+          record(identity, "rejected", 429, undefined, false, undefined, model, "provider_quota");
+          return allowance;
+        }
         let knownReset: number | undefined;
         if (agyKey && agyQuotaMembers.size > 0) {
           const members = await eligibleMembers(app, deps).catch(() => []);

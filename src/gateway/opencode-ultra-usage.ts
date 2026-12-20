@@ -18,7 +18,8 @@ import { bounded } from "./refresh-guard.ts";
 
 export const USAGE_OPENCODE_BIN = "/opt/ais/usage-opencode/bin/opencode";
 export const GEMINI_ULTRA_QUOTA_UNKNOWN = "OpenCode could not verify the monthly allowance for this Google AI Ultra login.";
-const REQUEST_MS = 9_000;
+export const ULTRA_USAGE_REQUEST_MS = 9_000;
+const REQUEST_MS = ULTRA_USAGE_REQUEST_MS;
 const MIN_TOKEN_LIFE_MS = 5 * 60_000 + REQUEST_MS;
 const LOOPBACK = "127.0.0.1";
 const ID = "ais-ultra-usage";
