@@ -22,10 +22,10 @@ import { auditGeminiEntry } from "./audit.ts";
 import { GEMINI_QUOTA_MARKER, GEMINI_QUOTA_SOURCE_ID, planQuotaSource, planQuotaSourceRemoval, quotaKeyHash, type GeminiQuotaSource } from "./quota-source.ts";
 import { SUBQ_TOKEN_FILE, subqOpencodeText } from "./subq.ts";
 import { LOCALLLM_TOKEN_FILE, localllmOpencodeText } from "./localllm.ts";
-import { localLlmContextLimit, localLlmModels, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
+import { localLlmContextLimit, localLlmOutputLimit } from "../../gateway/providers/localllm.ts";
 import { BASALT_TOKEN_FILE, basaltOpencodeText } from "./basalt.ts";
 import { fetchGeminiOpencodeModels, GEMINI_OPENCODE_TOKEN_FILE, geminiOpencodeModels, geminiOpencodeText } from "./gemini-opencode.ts";
-import { basaltContextLimit, basaltModels, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
+import { basaltContextLimit, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
 import { zcodeEnvironment, zcodeLauncherOf, zcodeLauncherText, zcodeProviderFileOf, zcodeProviderFileText } from "./zcode.ts";
 
 /**
@@ -652,6 +652,24 @@ const isLegacySubqEntry = (entry: unknown): boolean => {
   return cfg?.source === "registry" || cfg?.agentId !== undefined;
 };
 
+/** Fetches live OpenAI-compatible models from `GET <url>/models` when `c.o.fetch` is provided. */
+async function fetchOpenAiGatewayModels(c: Ctx, url: string, token: string): Promise<{ listed?: GatewayModel[]; note?: string }> {
+  if (!c.o.fetch) return {};
+  try {
+    const listed = await fetchGatewayModels(url, token, {}, { fetch: c.o.fetch, timeoutMs: 8000 });
+    return { listed };
+  } catch {
+    return { note: "model list unavailable from gateway (kept existing)" };
+  }
+}
+
+/** Resolves the model list for an OpenCode-backed OpenAI-compatible instance: explicit app allowlist if set, else the live gateway list. */
+function resolveOpencodeModels(appModels: readonly string[] | undefined, listed: readonly GatewayModel[] | undefined): readonly GatewayModel[] | undefined {
+  if (!appModels || appModels.length === 0) return listed;
+  const byId = new Map((listed ?? []).map((m) => [m.id, m]));
+  return appModels.map((id) => byId.get(id) ?? { id, input: [], reasoning: false, alwaysThinking: false, dynamicTools: false });
+}
+
 /**
  * SubQ (host and pod alike): a local OpenCode ACP entry (`source: "local"`, `commandArgs: ["acp"]`, no `agentId`) with a folder that holds
  * `opencode.json` (one `subq` provider on the gateway app URL) and the app token file. Using `source: "local"` prevents T3 Code from sharing
@@ -669,14 +687,16 @@ async function applyOpencodeSubq(c: Ctx, p: PlannedInstance, url: string, token:
     return { ...existing, driver: "acpRegistry", ...lead(existing, p), config: { ...rest, source: "local", commandPath: c.bin("opencode"), commandArgs: ["acp"] }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
   });
   const cfgPath = join(folder, "opencode.json");
-  const text = subqOpencodeText(await fileText(cfgPath), url);
+  const { listed, note } = await fetchOpenAiGatewayModels(c, url, token);
+  const models = resolveOpencodeModels(p.models, listed);
+  const text = subqOpencodeText(await fileText(cfgPath), url, models);
   if (!c.check) {
     await mkdir(folder, { recursive: true, mode: 0o700 });
     await chmod(folder, 0o700);
   }
   if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
   if (await putFile(join(folder, SUBQ_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
-  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(note && !p.models?.length ? { detail: note } : {}) };
 }
 
 /**
@@ -695,7 +715,9 @@ async function applyOpencodeLocalllm(c: Ctx, p: PlannedInstance, url: string, to
   });
   const cfgPath = join(folder, "opencode.json");
   const syncEnv = c.o.env ?? process.env;
-  const text = localllmOpencodeText(await fileText(cfgPath), url, localLlmModels(syncEnv), {
+  const { listed, note } = await fetchOpenAiGatewayModels(c, url, token);
+  const models = resolveOpencodeModels(p.models, listed);
+  const text = localllmOpencodeText(await fileText(cfgPath), url, models, {
     context: localLlmContextLimit(syncEnv),
     output: localLlmOutputLimit(syncEnv),
   });
@@ -705,7 +727,7 @@ async function applyOpencodeLocalllm(c: Ctx, p: PlannedInstance, url: string, to
   }
   if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
   if (await putFile(join(folder, LOCALLLM_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
-  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(note && !p.models?.length ? { detail: note } : {}) };
 }
 
 /**
@@ -724,7 +746,9 @@ async function applyOpencodeBasalt(c: Ctx, p: PlannedInstance, url: string, toke
   });
   const cfgPath = join(folder, "opencode.json");
   const syncEnv = c.o.env ?? process.env;
-  const text = basaltOpencodeText(await fileText(cfgPath), url, basaltModels(syncEnv), {
+  const { listed, note } = await fetchOpenAiGatewayModels(c, url, token);
+  const models = resolveOpencodeModels(p.models, listed);
+  const text = basaltOpencodeText(await fileText(cfgPath), url, models, {
     context: basaltContextLimit(syncEnv),
     output: basaltOutputLimit(syncEnv),
   });
@@ -734,7 +758,7 @@ async function applyOpencodeBasalt(c: Ctx, p: PlannedInstance, url: string, toke
   }
   if (await putFile(cfgPath, text, 0o600, c.check)) changed = true;
   if (await putFile(join(folder, BASALT_TOKEN_FILE), `${token}\n`, 0o600, c.check)) changed = true;
-  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
+  return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current", ...(note && !p.models?.length ? { detail: note } : {}) };
 }
 
 /**

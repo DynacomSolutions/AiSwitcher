@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
-import { SUBQ_MODELS, subqOpencodeText } from "../../src/t3/instances/subq.ts";
+import type { GatewayModel } from "../../src/identities/t3-gateway-models.ts";
+import { subqOpencodeText } from "../../src/t3/instances/subq.ts";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
 
 const app = (name: string, provider: string, target: GatewayApp["target"], state = "active", style = "openai"): GatewayApp => ({ name, provider, target, state, style });
@@ -13,6 +14,14 @@ const pin = (identity: string) => ({ kind: "pin", identity }) as const;
 const SUBQ_APPS: GatewayApp[] = [app("agents-subq", "subq", pool), app("t3-subq-dynacom", "subq", pin("dynacom"))];
 const ROOT = "https://gw.example.test/gateway";
 const TOKEN = ["aisg", "subqtoken1"].join("_");
+const gwModel = (id: string, displayName?: string): GatewayModel => ({ id, ...(displayName ? { displayName } : {}), input: [], reasoning: false, alwaysThinking: false, dynamicTools: false });
+const LIVE_SUBQ_DATA = [
+  { id: "subq-savant-1.4", display_name: "SubQ Savant 1.4" },
+  { id: "subq-savant-latest", display_name: "SubQ Savant (latest)" },
+  { id: "subq-snap-1.2", display_name: "SubQ Snap 1.2" },
+];
+const liveFetch = (data: readonly Record<string, unknown>[] = LIVE_SUBQ_DATA): typeof fetch =>
+  (async () => Response.json({ object: "list", data })) as unknown as typeof fetch;
 
 describe("plan: SubQ", () => {
   test("a pin app gives t3-subq-<identity> and a pool app gives t3-subq-pool, both on the opencode-subq kind", () => {
@@ -41,7 +50,7 @@ describe("sync: SubQ", () => {
   let tokenFile: string;
   const settingsPath = () => join(home, ".t3", "userdata", "settings.json");
   const settings = async () => JSON.parse(await readFile(settingsPath(), "utf8"));
-  const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => syncT3Instances({ apps: SUBQ_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, now: () => 1_700_000_000_000, ...extra });
+  const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) => syncT3Instances({ apps: SUBQ_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, fetch: liveFetch(), now: () => 1_700_000_000_000, ...extra });
   const folder = (id: string) => join(home, ".t3", "gateway", id);
 
   beforeEach(async () => {
@@ -73,8 +82,17 @@ describe("sync: SubQ", () => {
     expect(JSON.stringify(s)).not.toContain(TOKEN);
   });
 
-  test("the folder opencode.json targets the gateway app URL, lists the SubQ models and never sets a temperature", async () => {
-    await run();
+  test("the folder opencode.json targets the gateway app URL, lists live gateway models, prunes removed ones, and never sets a temperature", async () => {
+    const requested: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      requested.push(`${String(input)}|${new Headers(init?.headers).get("authorization")}`);
+      return Response.json({ object: "list", data: LIVE_SUBQ_DATA });
+    }) as unknown as typeof fetch;
+    await run({ fetch: mockFetch });
+    expect(requested).toEqual([
+      `${ROOT}/t3-subq-dynacom/models|Bearer ${TOKEN}`,
+      `${ROOT}/agents-subq/models|Bearer ${TOKEN}`,
+    ]);
     const text = await readFile(join(folder("t3-subq-dynacom"), "opencode.json"), "utf8");
     expect(text).not.toContain(TOKEN);
     const cfg = JSON.parse(text);
@@ -82,17 +100,40 @@ describe("sync: SubQ", () => {
     expect(p.npm).toBe("@ai-sdk/openai-compatible");
     expect(p.options.baseURL).toBe(`${ROOT}/t3-subq-dynacom`);
     expect(p.options.apiKey).toBe("{file:token}");
-    expect(Object.keys(p.models)).toEqual(["subq-savant-1.4", "subq-savant-latest", "subq-snap-1.2", "subq-snap-latest"]);
-    for (const m of SUBQ_MODELS) expect(p.models[m.id]).toEqual({ name: m.name, temperature: false });
-    expect(cfg.model).toBe("subq/subq-savant-latest");
+    expect(Object.keys(p.models)).toEqual(["subq-savant-1.4", "subq-savant-latest", "subq-snap-1.2"]);
+    expect(p.models["subq-savant-1.4"]).toEqual({ name: "SubQ Savant 1.4", temperature: false });
+    expect(p.models["subq-savant-latest"]).toEqual({ name: "SubQ Savant (latest)", temperature: false });
+    expect(p.models["subq-snap-1.2"]).toEqual({ name: "SubQ Snap 1.2", temperature: false });
+    expect(cfg.model).toBe("subq/subq-savant-1.4");
     expect(cfg.enabled_providers).toEqual(["subq"]);
-    const pool = JSON.parse(await readFile(join(folder("t3-subq-pool"), "opencode.json"), "utf8"));
-    expect(pool.provider.subq.options.baseURL).toBe(`${ROOT}/agents-subq`);
-    expect(pool.enabled_providers).toEqual(["subq"]);
+    const poolCfg = JSON.parse(await readFile(join(folder("t3-subq-pool"), "opencode.json"), "utf8"));
+    expect(poolCfg.provider.subq.options.baseURL).toBe(`${ROOT}/agents-subq`);
+    expect(poolCfg.enabled_providers).toEqual(["subq"]);
     // The token sits in a 0600 file of the instance folder, read through {file:token}.
     expect((await readFile(join(folder("t3-subq-dynacom"), "token"), "utf8")).trim()).toBe(TOKEN);
     expect((await stat(join(folder("t3-subq-dynacom"), "token"))).mode & 0o777).toBe(0o600);
     expect((await stat(join(folder("t3-subq-dynacom"), "opencode.json"))).mode & 0o777).toBe(0o600);
+
+    // A later live list removes retired models cleanly and updates stale default model.
+    await run({ fetch: liveFetch([{ id: "subq-savant-2.0", display_name: "SubQ Savant 2.0" }]) });
+    const pruned = JSON.parse(await readFile(join(folder("t3-subq-dynacom"), "opencode.json"), "utf8"));
+    expect(Object.keys(pruned.provider.subq.models)).toEqual(["subq-savant-2.0"]);
+    expect(pruned.model).toBe("subq/subq-savant-2.0");
+
+    // When the gateway fails, existing models stay and no static defaults are injected.
+    const failFetch = (async () => new Response("error", { status: 502 })) as unknown as typeof fetch;
+    await run({ fetch: failFetch });
+    const kept = JSON.parse(await readFile(join(folder("t3-subq-dynacom"), "opencode.json"), "utf8"));
+    expect(Object.keys(kept.provider.subq.models)).toEqual(["subq-savant-2.0"]);
+    expect(kept.model).toBe("subq/subq-savant-2.0");
+  });
+
+  test("when gateway is unreachable or returns empty on first sync, no static fallback models are injected", async () => {
+    const emptyFetch = (async () => Response.json({ object: "list", data: [] })) as unknown as typeof fetch;
+    await run({ fetch: emptyFetch });
+    const cfg = JSON.parse(await readFile(join(folder("t3-subq-pool"), "opencode.json"), "utf8"));
+    expect(cfg.provider.subq.models).toEqual({});
+    expect(cfg.model).toBeUndefined();
   });
 
   test("pod: the same entry with pod binaries, a token from the instance-token route, and nothing in settings", async () => {
@@ -211,11 +252,17 @@ describe("sync: SubQ", () => {
 });
 
 describe("subqOpencodeText", () => {
-  test("fresh opencode.json restricts enabled_providers to subq only", () => {
-    const cfg = JSON.parse(subqOpencodeText(undefined, `${ROOT}/a`));
+  test("fresh opencode.json restricts enabled_providers to subq only and uses live listed models with no static fallback", () => {
+    const empty = JSON.parse(subqOpencodeText(undefined, `${ROOT}/a`));
+    expect(empty.enabled_providers).toEqual(["subq"]);
+    expect(empty.provider.subq.models).toEqual({});
+    expect(empty.model).toBeUndefined();
+
+    const cfg = JSON.parse(subqOpencodeText(undefined, `${ROOT}/a`, [gwModel("subq-savant-latest", "SubQ Savant (latest)")]));
     expect(cfg.enabled_providers).toEqual(["subq"]);
     expect(cfg.model).toBe("subq/subq-savant-latest");
     expect(cfg.provider.subq.options.baseURL).toBe(`${ROOT}/a`);
+    expect(cfg.provider.subq.models).toEqual({ "subq-savant-latest": { name: "SubQ Savant (latest)", temperature: false } });
   });
 
   test("upgrades an existing v0.5.181 opencode.json without enabled_providers and keeps user keys", () => {
@@ -233,15 +280,30 @@ describe("subqOpencodeText", () => {
       },
       model: "subq/subq-savant-latest",
     });
-    const cfg = JSON.parse(subqOpencodeText(v05181, `${ROOT}/agents-subq`));
+    const cfg = JSON.parse(subqOpencodeText(v05181, `${ROOT}/agents-subq`, [gwModel("subq-savant-latest", "SubQ Savant (latest)")]));
     expect(cfg.enabled_providers).toEqual(["subq"]);
     expect(cfg.theme).toBe("mine");
     expect(cfg.model).toBe("subq/subq-savant-latest");
     expect(cfg.provider.subq.options.baseURL).toBe(`${ROOT}/agents-subq`);
   });
 
+  test("prunes removed models when listed is provided and preserves existing models when listed is undefined", () => {
+    const existing = JSON.stringify({
+      model: "subq/old-model",
+      provider: { subq: { models: { "old-model": { name: "Old", temperature: false }, "kept-model": { name: "Kept", customFlag: true, temperature: false } } } },
+    });
+    const offline = JSON.parse(subqOpencodeText(existing, `${ROOT}/a`));
+    expect(Object.keys(offline.provider.subq.models)).toEqual(["old-model", "kept-model"]);
+    expect(offline.model).toBe("subq/old-model");
+
+    const updated = JSON.parse(subqOpencodeText(existing, `${ROOT}/a`, [gwModel("kept-model", "Kept New")]));
+    expect(Object.keys(updated.provider.subq.models)).toEqual(["kept-model"]);
+    expect(updated.provider.subq.models["kept-model"]).toEqual({ name: "Kept New", customFlag: true, temperature: false });
+    expect(updated.model).toBe("subq/kept-model");
+  });
+
   test("keeps another provider and a chosen model, restricts enabled_providers, and refuses a non-object file", () => {
-    const text = subqOpencodeText(JSON.stringify({ model: "other/x", enabled_providers: ["opencode", "subq"], provider: { other: { name: "O" } } }), `${ROOT}/a`);
+    const text = subqOpencodeText(JSON.stringify({ model: "other/x", enabled_providers: ["opencode", "subq"], provider: { other: { name: "O" } } }), `${ROOT}/a`, [gwModel("subq-live")]);
     const cfg = JSON.parse(text);
     expect(cfg.model).toBe("other/x");
     expect(cfg.enabled_providers).toEqual(["subq"]);
