@@ -134,12 +134,13 @@ export function geminiOpencodeText(existing: string | undefined, gatewayUrl: str
   );
   own.provider = {
     ...providers,
-    [GEMINI_OPENCODE_PROVIDER_ID]: { ...mine, name: "Gemini (AIS Gateway)", options, models: { ...existingModels, ...entries } },
+    [GEMINI_OPENCODE_PROVIDER_ID]: { ...mine, name: "Gemini (AIS Gateway)", options, models: listed !== undefined ? entries : { ...existingModels, ...entries } },
   };
   own.enabled_providers = [GEMINI_OPENCODE_PROVIDER_ID];
   const prefix = `${GEMINI_OPENCODE_PROVIDER_ID}/`;
   const current = typeof own.model === "string" ? own.model : "";
   const stale = current.startsWith(prefix) && !models.includes(current.slice(prefix.length));
   if ((current === "" || stale) && models[0]) own.model = `${prefix}${models[0]}`;
+  else if (listed !== undefined && stale && !models[0]) delete own.model;
   return `${JSON.stringify(own, null, 2)}\n`;
 }

@@ -99,6 +99,25 @@ describe("opencode.json of a Gemini OpenCode instance", () => {
     expect(() => geminiOpencodeText("[]", ROOT, ["gemini-4-neon"])).toThrow(/not a JSON object/);
   });
 
+  test("prunes removed models cleanly when listed is provided", () => {
+    const own = JSON.stringify({
+      model: "google/gemini-old",
+      provider: {
+        google: {
+          models: {
+            "gemini-old": { name: "gemini-old" },
+            "gemini-4-neon": { name: "gemini-4-neon", customFlag: true },
+          },
+        },
+      },
+    });
+    const cfg = JSON.parse(geminiOpencodeText(own, ROOT, ["gemini-4-neon", "gemini-5-new"], [{ id: "gemini-4-neon" }, { id: "gemini-5-new" }]));
+    expect(Object.keys(cfg.provider.google.models)).toEqual(["gemini-4-neon", "gemini-5-new"]);
+    expect(cfg.provider.google.models["gemini-old"]).toBeUndefined();
+    expect(cfg.provider.google.models["gemini-4-neon"].customFlag).toBe(true);
+    expect(cfg.model).toBe("google/gemini-4-neon");
+  });
+
   test("geminiOpencodeModels normalises model IDs with no hardcoded fallback", () => {
     expect(geminiOpencodeModels(["models/gemini-4-neon", " gemini-4-neon ", ""])).toEqual(["gemini-4-neon"]);
     expect(geminiOpencodeModels(undefined)).toEqual([]);
@@ -257,6 +276,13 @@ describe("sync and audit: Gemini OpenCode", () => {
     const cfg2 = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
     expect(Object.keys(cfg2.provider.google.models)).toEqual(["gemini-4-neon", "gemini-5-live"]);
     expect(cfg2.model).toBe("google/gemini-4-neon");
+
+    // When a later live list drops a model, the removed model is pruned cleanly and stale default model updates.
+    const nextFetch = (async () => Response.json({ models: [{ name: "models/gemini-5-live" }] })) as unknown as typeof fetch;
+    await run([ULTRA_POOL], nextFetch);
+    const cfg3 = JSON.parse(await readFile(join(folder("t3-gemini-pool-opencode"), "opencode.json"), "utf8"));
+    expect(Object.keys(cfg3.provider.google.models)).toEqual(["gemini-5-live"]);
+    expect(cfg3.model).toBe("google/gemini-5-live");
   });
   test("sync writes each model's context and output limits from the gateway list, and omits what the list does not give", async () => {
     const listFetch = (async () =>

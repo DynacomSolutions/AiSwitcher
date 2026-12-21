@@ -473,9 +473,12 @@ function finish(e: Omit<ModelsCheckEntry, "mismatches">): ModelsCheckEntry {
   return { ...e, mismatches: bad + upstreamBad };
 }
 
+const ENTRY_PROVIDERS = GATEWAY_PROVIDERS.join("|");
+const ENTRY_ID_RE = new RegExp(`^(?:pool\\.(?:${ENTRY_PROVIDERS})|(?:${ENTRY_PROVIDERS})\\.[a-z0-9][a-z0-9-]*)$`);
+
 /** Whether `v` is an entry id of the shape this module makes. */
 export function isEntryId(v: string): boolean {
-  return /^(?:pool\.(?:claude|codex|kimi|grok|zai|opencode|gemini)|(?:claude|codex|kimi|grok|zai|opencode|gemini)\.[a-z0-9][a-z0-9-]*)$/.test(v);
+  return ENTRY_ID_RE.test(v);
 }
 
 /** A run that did not settle within the run limit. The admin route answers it with 504 and this text, not with a store fault. */

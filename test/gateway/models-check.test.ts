@@ -7,7 +7,7 @@ import { createModelsCheckCache, isEntryId, runModelsCheck, type ModelsCheckEntr
 import { listUrl } from "../../src/gateway/models-union.ts";
 import { CODEX_LIST_CLIENT_VERSION, codexListClientVersion } from "../../src/gateway/providers/codex.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
-import type { GatewayApp, GatewayProvider, UsageRow } from "../../src/gateway/types.ts";
+import { GATEWAY_PROVIDERS, type GatewayApp, type GatewayProvider, type UsageRow } from "../../src/gateway/types.ts";
 import { createApp } from "../../src/server/app.ts";
 
 const ADMIN = "admin-SYNTHETIC_FIXTURE";
@@ -224,8 +224,13 @@ describe("model list check", () => {
     expect(one.entries.map((e) => e.id)).toEqual(["pool.claude"]);
   });
 
-  test("entry ids have one shape and the cache runs a key once", async () => {
-    expect(["claude.alpha", "pool.zai", "kimi.a-b"].every(isEntryId)).toBe(true);
+  test("entry ids cover every GATEWAY_PROVIDERS entry and the cache runs a key once", async () => {
+    for (const p of GATEWAY_PROVIDERS) {
+      expect(isEntryId(`pool.${p}`)).toBe(true);
+      expect(isEntryId(`${p}.alpha`)).toBe(true);
+      expect(isEntryId(`${p}.a-b`)).toBe(true);
+    }
+    expect(["pool.subq", "pool.basalt", "pool.localllm", "subq.dynacom", "basalt.cluster", "localllm.cluster"].every(isEntryId)).toBe(true);
     expect(["alpha", "pool.nope", "claude.", "claude.A", "../x"].some(isEntryId)).toBe(false);
     let n = 0;
     let t = 0;

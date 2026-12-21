@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { GatewayModel } from "../../src/identities/t3-gateway-models.ts";
 import { auditT3Instances } from "../../src/t3/instances/audit.ts";
 import { basaltOpencodeText } from "../../src/t3/instances/basalt.ts";
 import { instanceIdsFor, instanceIdsForApp, isManagedInstanceId, parseInstanceId, planT3Instances, type GatewayApp } from "../../src/t3/instances/plan.ts";
@@ -13,6 +14,13 @@ const pin = (identity: string) => ({ kind: "pin", identity }) as const;
 const BASALT_APPS: GatewayApp[] = [app("agents-basalt", "basalt", pool), app("t3-basalt-cluster", "basalt", pin("cluster"))];
 const ROOT = "https://gw.example.test/gateway";
 const TOKEN = ["aisg", "basalttoken1"].join("_");
+const gwModel = (id: string, extra: Partial<GatewayModel> = {}): GatewayModel => ({ id, input: [], reasoning: true, alwaysThinking: false, dynamicTools: false, ...extra });
+const LIVE_BASALT_DATA = [
+  { id: "qwen4-35b-a3b-uncensored", display_name: "Uncensored Qwen4 35B", context_length: 65536, max_output_tokens: 8192, supports_image_in: true },
+  { id: "qwen4-35b-a3b-abliterated", display_name: "Abliterated Qwen4 35B", context_length: 65536, max_output_tokens: 8192, supports_image_in: true },
+];
+const liveFetch = (data: readonly Record<string, unknown>[] = LIVE_BASALT_DATA): typeof fetch =>
+  (async () => Response.json({ object: "list", data })) as unknown as typeof fetch;
 
 describe("plan: Basalt", () => {
   test("a pool app gives t3-basalt-pool and a pin app gives t3-basalt-<identity> on opencode-basalt", () => {
@@ -50,7 +58,7 @@ describe("sync and audit: Basalt", () => {
   const settingsPath = () => join(home, ".t3", "userdata", "settings.json");
   const settings = async () => JSON.parse(await readFile(settingsPath(), "utf8"));
   const run = (extra: Partial<Parameters<typeof syncT3Instances>[0]> = {}) =>
-    syncT3Instances({ apps: BASALT_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, now: () => 1_700_000_000_000, ...extra });
+    syncT3Instances({ apps: BASALT_APPS, home, env: {}, secretsPath: tokenFile, gatewayRoot: ROOT, fetch: liveFetch(), now: () => 1_700_000_000_000, ...extra });
   const folder = (id: string) => join(home, ".t3", "gateway", id);
 
   beforeEach(async () => {
@@ -84,8 +92,17 @@ describe("sync and audit: Basalt", () => {
     expect(JSON.stringify(s)).not.toContain(TOKEN);
   });
 
-  test("writes folder opencode.json targeting the gateway app URL with default and custom models", async () => {
-    await run();
+  test("writes folder opencode.json targeting the gateway app URL with live models, prunes removed models, and never injects static defaults", async () => {
+    const requested: string[] = [];
+    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      requested.push(`${String(input)}|${new Headers(init?.headers).get("authorization")}`);
+      return Response.json({ object: "list", data: LIVE_BASALT_DATA });
+    }) as unknown as typeof fetch;
+    await run({ fetch: mockFetch });
+    expect(requested).toEqual([
+      `${ROOT}/t3-basalt-cluster/models|Bearer ${TOKEN}`,
+      `${ROOT}/agents-basalt/models|Bearer ${TOKEN}`,
+    ]);
     const text = await readFile(join(folder("t3-basalt-pool"), "opencode.json"), "utf8");
     expect(text).not.toContain(TOKEN);
     const cfg = JSON.parse(text);
@@ -117,14 +134,16 @@ describe("sync and audit: Basalt", () => {
     expect((await readFile(join(folder("t3-basalt-pool"), "token"), "utf8")).trim()).toBe(TOKEN);
     expect((await stat(join(folder("t3-basalt-pool"), "token"))).mode & 0o777).toBe(0o600);
 
+    // Live model list replaces old models cleanly (pruning removed ones) and uses configured fallback limits when upstream omits them.
     await run({
       env: {
-        AIS_BASALT_MODELS: "qwen4-35b-a3b-abliterated=Qwen 4 Abliterated,custom-b=Custom B",
         AIS_BASALT_CTX_SIZE: "131072",
         AIS_BASALT_OUTPUT_LIMIT: "12288",
       },
+      fetch: liveFetch([{ id: "custom-b", display_name: "Custom B" }]),
     });
     const updated = JSON.parse(await readFile(join(folder("t3-basalt-pool"), "opencode.json"), "utf8"));
+    expect(Object.keys(updated.provider.basalt.models)).toEqual(["custom-b"]);
     expect(updated.provider.basalt.models["custom-b"]).toEqual({
       name: "Custom B",
       tool_call: true,
@@ -133,6 +152,22 @@ describe("sync and audit: Basalt", () => {
       modalities: { input: ["text"], output: ["text"] },
       limit: { context: 131072, output: 12288 },
     });
+    expect(updated.model).toBe("basalt/custom-b");
+
+    // When upstream fails, existing models stay and static defaults are not re-injected.
+    const failFetch = (async () => new Response("error", { status: 502 })) as unknown as typeof fetch;
+    await run({ fetch: failFetch });
+    const kept = JSON.parse(await readFile(join(folder("t3-basalt-pool"), "opencode.json"), "utf8"));
+    expect(Object.keys(kept.provider.basalt.models)).toEqual(["custom-b"]);
+    expect(kept.model).toBe("basalt/custom-b");
+  });
+
+  test("when gateway is unreachable or returns empty on first sync, no static fallback models are injected", async () => {
+    const emptyFetch = (async () => Response.json({ object: "list", data: [] })) as unknown as typeof fetch;
+    await run({ fetch: emptyFetch });
+    const cfg = JSON.parse(await readFile(join(folder("t3-basalt-pool"), "opencode.json"), "utf8"));
+    expect(cfg.provider.basalt.models).toEqual({});
+    expect(cfg.model).toBeUndefined();
   });
 
   test("audit passes synced instances and fails if baseURL bypasses the gateway", async () => {
@@ -151,8 +186,17 @@ describe("sync and audit: Basalt", () => {
 });
 
 describe("basaltOpencodeText", () => {
-  test("preserves other providers and chosen model, and refuses non-object JSON", () => {
-    const text = basaltOpencodeText(JSON.stringify({ model: "other/x", provider: { other: { name: "O" } } }), `${ROOT}/agents-basalt`);
+  const LIVE_MODELS: readonly GatewayModel[] = [
+    gwModel("qwen4-35b-a3b-uncensored", { displayName: "Uncensored Qwen4 35B", contextLength: 65536, maxOutput: 8192, input: ["image"] }),
+    gwModel("qwen4-35b-a3b-abliterated", { displayName: "Abliterated Qwen4 35B", contextLength: 65536, maxOutput: 8192, input: ["image"] }),
+  ];
+
+  test("preserves other providers and chosen model, injects no static models when listed is undefined, and refuses non-object JSON", () => {
+    const empty = JSON.parse(basaltOpencodeText(undefined, `${ROOT}/agents-basalt`));
+    expect(empty.provider.basalt.models).toEqual({});
+    expect(empty.model).toBeUndefined();
+
+    const text = basaltOpencodeText(JSON.stringify({ model: "other/x", provider: { other: { name: "O" } } }), `${ROOT}/agents-basalt`, LIVE_MODELS);
     const cfg = JSON.parse(text);
     expect(cfg.model).toBe("other/x");
     expect(cfg.provider.other).toEqual({ name: "O" });
@@ -177,12 +221,13 @@ describe("basaltOpencodeText", () => {
     expect(() => basaltOpencodeText("{bad", ROOT)).toThrow(/not valid JSON/);
   });
 
-  test("preserves existing model fields while updating limit and replaces stale basalt default model", () => {
+  test("prunes removed models, preserves existing fields on kept models, and replaces stale basalt default model", () => {
     const existing = JSON.stringify({
       model: "basalt/old-removed-model",
       provider: {
         basalt: {
           models: {
+            "old-removed-model": { name: "Removed" },
             "qwen4-35b-a3b-uncensored": {
               name: "Old Name",
               customFlag: true,
@@ -192,7 +237,8 @@ describe("basaltOpencodeText", () => {
         },
       },
     });
-    const cfg = JSON.parse(basaltOpencodeText(existing, `${ROOT}/agents-basalt`));
+    const cfg = JSON.parse(basaltOpencodeText(existing, `${ROOT}/agents-basalt`, LIVE_MODELS));
+    expect(Object.keys(cfg.provider.basalt.models)).toEqual(["qwen4-35b-a3b-uncensored", "qwen4-35b-a3b-abliterated"]);
     expect(cfg.model).toBe("basalt/qwen4-35b-a3b-uncensored");
     expect(cfg.provider.basalt.models["qwen4-35b-a3b-uncensored"]).toEqual({
       name: "Uncensored Qwen4 35B",
@@ -205,9 +251,9 @@ describe("basaltOpencodeText", () => {
     });
   });
 
-  test("keeps chosen basalt model when it is still present in modelsList", () => {
+  test("keeps chosen basalt model when it is still present in listed", () => {
     const existing = JSON.stringify({ model: "basalt/qwen4-35b-a3b-abliterated" });
-    const cfg = JSON.parse(basaltOpencodeText(existing, `${ROOT}/agents-basalt`));
+    const cfg = JSON.parse(basaltOpencodeText(existing, `${ROOT}/agents-basalt`, LIVE_MODELS));
     expect(cfg.model).toBe("basalt/qwen4-35b-a3b-abliterated");
   });
 });

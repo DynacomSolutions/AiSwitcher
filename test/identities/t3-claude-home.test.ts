@@ -116,6 +116,21 @@ test("composeT3ClaudeSettings forces CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=
   expect((restricted.env as Record<string, unknown>).CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY).toBe("1");
 });
 
+test("composeT3ClaudeSettings preserves CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS from own env and drift check allows it", async () => {
+  const out = composeT3ClaudeSettings(
+    { env: { CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS: "1000" } },
+    { env: { CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS: "5000" } },
+  );
+  expect((out.env as Record<string, unknown>).CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS).toBe("5000");
+
+  await run("claude-team-pool", { dir: source, noThirdParty: false });
+  const folder = join(home, ".t3", "gateway", "claude-team-pool");
+  const s = await read(join(folder, "settings.json"));
+  s.env.CLAUDE_CODE_GATEWAY_MODEL_DISCOVERY_TIMEOUT_MS = "5000";
+  await writeFile(join(folder, "settings.json"), JSON.stringify(s));
+  expect(await diffT3ClaudeHome(folder, source)).toEqual([]);
+});
+
 test("drift check flags missing or disabled CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", async () => {
   await run("claude-team-pool", { dir: source, noThirdParty: false });
   const folder = join(home, ".t3", "gateway", "claude-team-pool");
