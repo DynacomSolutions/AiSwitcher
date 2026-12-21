@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { estimateCost } from "../../src/gateway/usage.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import {
+  MODEL_PRICE_SOURCES,
   estimateChatModelTokenCost,
   normaliseChatModelId,
   setFetchedChatPriceLookup,
@@ -163,5 +164,22 @@ describe("gateway usage persistence for cache_write_1h_tokens", () => {
   test("migration 0084 adds cache_write_1h_tokens column with BIGINT NOT NULL DEFAULT 0", () => {
     const sql = readFileSync(new URL("../../src/gateway/migrations/0084_usage_cache_write_1h.sql", import.meta.url), "utf8");
     expect(sql).toContain("ALTER TABLE gateway_usage ADD COLUMN IF NOT EXISTS cache_write_1h_tokens BIGINT NOT NULL DEFAULT 0;");
+  });
+});
+
+describe("Claude 5.6 pricing and source attribution", () => {
+  test("prices claude-opus-5-6 and claude-sonnet-5-6 accurately and lists Anthropic as vendor", () => {
+    expect(estimateChatModelTokenCost("claude-opus-5-6", 100_000, 10_000, 50_000, 20_000)).toBeCloseTo(
+      (100_000 * 4 + 10_000 * 20 + 50_000 * 0.4 + 20_000 * 5) / 1e6,
+      10,
+    );
+    expect(estimateChatModelTokenCost("claude-sonnet-5-6", 100_000, 10_000, 50_000, 20_000)).toBeCloseTo(
+      (100_000 * 2 + 10_000 * 10 + 50_000 * 0.2 + 20_000 * 2.5) / 1e6,
+      10,
+    );
+    const opusSource = MODEL_PRICE_SOURCES.find((s) => s.model === "claude-opus-5-6");
+    const sonnetSource = MODEL_PRICE_SOURCES.find((s) => s.model === "claude-sonnet-5-6");
+    expect(opusSource).toEqual({ model: "claude-opus-5-6", vendor: "Anthropic", source: "https://www.anthropic.com/pricing", checked: "2026-12-22" });
+    expect(sonnetSource).toEqual({ model: "claude-sonnet-5-6", vendor: "Anthropic", source: "https://www.anthropic.com/pricing", checked: "2026-12-22" });
   });
 });

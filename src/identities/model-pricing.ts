@@ -254,6 +254,8 @@ const XAI_PAGE = "https://docs.grok.com/docs/models";
 /** [input, output, cache read, cache write] USD per 1M tokens. A cache write that the vendor does not publish bills as input. */
 type RateTuple = readonly [number, number, number, number];
 const VENDOR_PRICE_ROWS: ReadonlyArray<Omit<ModelPriceSource, "checked"> & { rates: RateTuple; checked?: string }> = [
+  { model: "claude-opus-5-6", vendor: "Anthropic", rates: [4, 20, 0.4, 5], source: "https://www.anthropic.com/pricing", checked: "2026-12-22" },
+  { model: "claude-sonnet-5-6", vendor: "Anthropic", rates: [2, 10, 0.2, 2.5], source: "https://www.anthropic.com/pricing", checked: "2026-12-22" },
   { model: "glm-5.4", vendor: "Z.ai", rates: [1.4, 4.4, 0.26, 1.4], source: "https://docs.z.ai/guides/overview/pricing" },
   { model: "glm-5.3", vendor: "Z.ai", rates: [1.4, 4.4, 0.26, 1.4], source: "https://docs.z.ai/guides/overview/pricing" },
   { model: "qwen4-max", vendor: "Alibaba (Qwen)", rates: [1.5, 4.5, 0.075, 1.875], source: "litellm dashscope/qwen4-max" },

@@ -26,6 +26,7 @@ export const GATEWAY_ENV_KEYS: readonly string[] = [
   "ANTHROPIC_DEFAULT_SONNET_MODEL",
   "ANTHROPIC_DEFAULT_HAIKU_MODEL",
   "CLAUDE_CODE_SUBAGENT_MODEL",
+  "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
   ...CLAUDE_PROXY_ENV_KEYS,
 ];
 
@@ -42,6 +43,8 @@ export const AUTH_SETTINGS_KEYS: readonly string[] = ["apiKeyHelper", "awsAuthRe
  * the third-party filter. CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC is not set: it also stops model listing and auth fetches.
  */
 export const TELEMETRY_OFF_ENV: Readonly<Record<string, string>> = { DISABLE_TELEMETRY: "1", DISABLE_ERROR_REPORTING: "1", DO_NOT_TRACK: "1" };
+/** Forced into every T3 Claude home so Claude Code queries AIS Gateway `GET /v1/models` on startup. */
+export const GATEWAY_MODEL_DISCOVERY_ENV: Readonly<Record<string, string>> = { CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1" };
 const isTelemetryOffKey = (key: string): boolean => Object.hasOwn(TELEMETRY_OFF_ENV, key);
 /** Telemetry opt-out keys of an env that are missing or have a wrong value. */
 export const missingTelemetryOff = (env: unknown): string[] => Object.entries(TELEMETRY_OFF_ENV).filter(([k, v]) => obj(env)?.[k] !== v).map(([k]) => k);
@@ -187,7 +190,7 @@ export function composeT3ClaudeSettings(source: Json, own: Json, opts: T3ClaudeC
     for (const key of ["enabledPlugins", "pluginConfigs", "extraKnownMarketplaces"]) if (key in out) out[key] = filterKeys(out[key], isThirdPartySender);
     if (out.statusLine !== undefined && sendsThirdParty(out.statusLine)) delete out.statusLine;
   }
-  out.env = { ...(out.env as Json), ...TELEMETRY_OFF_ENV };
+  out.env = { ...(out.env as Json), ...TELEMETRY_OFF_ENV, ...GATEWAY_MODEL_DISCOVERY_ENV };
   return out;
 }
 
@@ -317,6 +320,7 @@ function diffSettings(expected: Json, actual: Json, restricted: boolean, modelHo
       const actualEnv = obj(actual.env) ?? {};
       if (stable(strip(expected.env)) !== stable(strip(actual.env))) bad.push("env");
       else if (missingTelemetryOff(actualEnv).length > 0) bad.push("env");
+      else if (actualEnv.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY !== "1") bad.push("env");
       else if (restricted && Object.entries(actualEnv).some(([n, v]) => !isTelemetryOffKey(n) && (isThirdPartySender(n) || sendsThirdParty(v)))) bad.push("env");
       else if (restricted && "ANTHROPIC_BASE_URL" in actualEnv && !isAisGatewayUrl(actualEnv.ANTHROPIC_BASE_URL)) bad.push("env");
     } else if (k === "hooks") {
