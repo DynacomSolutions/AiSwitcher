@@ -22,7 +22,7 @@ import type { RunawayTracker } from "./runaway.ts";
 import { clientFamily, geminiBodyMetadata, geminiHeadMetadata, grokbuildSessionKeyFromHeaders, sessionKeyFromBodyTailWithSource, sessionKeyFromHeaders, systemProjectFromBody, systemProjectFromHead } from "./session-key.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
-import type { GatewayMetrics } from "./metrics.ts";
+import { type GatewayMetrics, isAbnormalStopReason } from "./metrics.ts";
 import { adapterFor } from "./providers/index.ts";
 import { GROKBUILD_SHARED_PREFIX } from "./providers/grokbuild.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
@@ -946,6 +946,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       }
       if (!inference) deps.metrics.metaRequest?.(app.name, app.provider, otelRouteKind === "model" ? "other" : otelRouteKind);
       deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
+      const abnormalStopReason = isAbnormalStopReason(meta?.stopReason) ? meta.stopReason : undefined;
+      if (abnormalStopReason) deps.metrics.stopReason?.({ provider: app.provider, reason: abnormalStopReason });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
       // A served model-route request must carry a tap result. "absent" says it never reached the tap, so a silent drop shows in the log and the metric.
@@ -962,7 +964,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         : httpStatus >= 400
           ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname }
           : {};
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(abnormalStopReason ? { stopReason: abnormalStopReason } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = !inference ? undefined : deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) {
