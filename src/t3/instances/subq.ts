@@ -3,6 +3,7 @@
 // no `agentId`) with a folder `opencode.json` whose one provider names the gateway app. The same entry runs on a host and in a pod.
 // It holds only the gateway app token, never a SubQ key.
 
+import { resolveModelDisplayLabel } from "../../identities/model-display-label.ts";
 import type { GatewayModel } from "../../identities/t3-gateway-models.ts";
 
 type Json = Record<string, unknown>;
@@ -54,7 +55,7 @@ export function subqOpencodeText(existing: string | undefined, gatewayUrl: strin
               m.id,
               {
                 ...prev,
-                name: m.displayName ?? prevName ?? m.id,
+                name: resolveModelDisplayLabel(m.id, m.displayName, prevName),
                 temperature: false,
                 ...(limit && Object.keys(limit).length > 0 ? { limit } : {}),
               },

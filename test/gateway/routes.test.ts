@@ -139,7 +139,7 @@ describe("model lists", () => {
     const res = await call("app", "/models?client_version=0.167.2", { method: "GET" });
     expect(seen).toHaveLength(1);
     expect(seen[0]!.headers.get("authorization")).toBe("Bearer tok-b");
-    expect(await res.json()).toEqual({ models: [{ slug: "m1", visibility: "list" }] });
+    expect(await res.json()).toEqual({ models: [{ slug: "m1", visibility: "list", display_name: "M1" }] });
     // The union path gives the list its own ETag, for a pin as for a pool.
     expect(res.headers.get("etag")).toMatch(/^W\/"[0-9a-f]{32}"$/);
   });
@@ -260,7 +260,15 @@ describe("pool model lists are the union of every member's list", () => {
         ? jsonRes({ data: [{ type: "model", id: "claude-x" }], has_more: false, first_id: "claude-x", last_id: "claude-x" })
         : jsonRes({ data: [{ type: "model", id: "claude-x" }, { type: "model", id: "claude-y" }], has_more: false, first_id: "claude-x", last_id: "claude-y" });
     const res = await call("cl", "/v1/models?limit=1000", { method: "GET" });
-    expect(await res.json()).toEqual({ data: [{ type: "model", id: "claude-x" }, { type: "model", id: "claude-y" }], has_more: false, first_id: "claude-x", last_id: "claude-y" });
+    expect(await res.json()).toEqual({
+      data: [
+        { type: "model", id: "claude-x", display_name: "Claude X" },
+        { type: "model", id: "claude-y", display_name: "Claude Y" },
+      ],
+      has_more: false,
+      first_id: "claude-x",
+      last_id: "claude-y",
+    });
   });
 
   for (const provider of ["kimi", "zai", "grok", "opencode"] as const) {
@@ -268,7 +276,13 @@ describe("pool model lists are the union of every member's list", () => {
       await addApp("o", provider, "openai");
       reply = (s) => jsonRes({ object: "list", data: memberOf(s) === "a" ? [{ id: "m1", object: "model" }] : [{ id: "m1", object: "model" }, { id: "m2", object: "model" }] });
       const res = await call("o", "/v1/models", { method: "GET" });
-      expect(await res.json()).toEqual({ object: "list", data: [{ id: "m1", object: "model" }, { id: "m2", object: "model" }] });
+      expect(await res.json()).toEqual({
+        object: "list",
+        data: [
+          { id: "m1", object: "model", display_name: "M1" },
+          { id: "m2", object: "model", display_name: "M2" },
+        ],
+      });
     });
   }
 
@@ -277,7 +291,7 @@ describe("pool model lists are the union of every member's list", () => {
     reply = (s) => (memberOf(s) === "a" ? jsonRes({ type: "error", error: { type: "not_found_error", message: "no" } }, 404) : jsonRes({ type: "model", id: "claude-y" }));
     const res = await call("cl", "/v1/models/claude-y", { method: "GET" });
     expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ type: "model", id: "claude-y" });
+    expect(await res.json()).toEqual({ type: "model", id: "claude-y", display_name: "Claude Y" });
     expect(seen.map(memberOf)).toEqual(["a", "b"]);
   });
 
@@ -379,7 +393,7 @@ describe("model lists never hit the reserve", () => {
     expect(((await list.json()) as { data: Array<{ id: string }> }).data.map((m) => m.id)).toEqual(["claude-x"]);
     const one = await call("cl", "/v1/models/claude-x", { method: "GET" });
     expect(one.status).toBe(200);
-    expect(await one.json()).toEqual({ type: "model", id: "claude-x" });
+    expect(await one.json()).toEqual({ type: "model", id: "claude-x", display_name: "Claude X" });
   });
 
   test("a pool with every member at its reserve still lists the union", async () => {

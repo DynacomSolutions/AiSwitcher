@@ -92,7 +92,7 @@ describe("Google AI Ultra Interactions API translator", () => {
         {
           name: "models/gemini-4-hydrogen",
           version: "ais-google-ai-plan",
-          displayName: "gemini-4-hydrogen",
+          displayName: "Gemini 4 Hydrogen",
           supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
         },
         {

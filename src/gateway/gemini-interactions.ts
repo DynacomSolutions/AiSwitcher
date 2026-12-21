@@ -1,3 +1,4 @@
+import { normaliseModelDisplayLabel } from "../identities/model-display-label.ts";
 import { GATEWAY_ERROR_HEADER } from "./errors.ts";
 import { refusedFamilies } from "./gemini-surface.ts";
 import {
@@ -85,7 +86,7 @@ export function mapModelsDevGoogleCatalog(body: unknown): { models: Json[] } | u
     models.push({
       name: `models/${id}`,
       version: "ais-google-ai-plan",
-      displayName: typeof entry.name === "string" && entry.name ? entry.name : id,
+      displayName: normaliseModelDisplayLabel(id, typeof entry.name === "string" ? entry.name : undefined),
       ...(typeof ctx === "number" ? { inputTokenLimit: ctx } : {}),
       ...(typeof out === "number" ? { outputTokenLimit: out } : {}),
       ...(levels.length > 0 ? { aisThinkingLevels: levels } : {}),
