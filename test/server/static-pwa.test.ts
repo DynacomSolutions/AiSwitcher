@@ -107,12 +107,14 @@ describe("apps/web PWA files", () => {
     expect(sizes).toContain("192x192");
     expect(sizes).toContain("512x512");
     expect(manifest.icons.some((icon) => icon.purpose === "maskable")).toBe(true);
+    expect(manifest.icons.some((icon) => icon.purpose === "monochrome")).toBe(true);
   });
 
   test("all public PWA assets return 200 OK without auth", async () => {
     for (const path of [
       "/manifest.webmanifest",
       "/sw.js",
+      "/badge-96.png",
       "/icon-192.png",
       "/icon-512.png",
       "/icon-maskable-512.png",
@@ -135,10 +137,15 @@ describe("apps/web PWA files", () => {
     const sw = readFileSync(join(web, "public", "sw.js"), "utf8");
     const badge = /badge: "\/([^"]+)"/.exec(sw)?.[1];
     expect(badge).toBeDefined();
+    expect(manifest.icons.some((icon) => icon.purpose === "monochrome" && icon.src === `/${badge}`)).toBe(true);
     const png = readFileSync(join(web, "public", badge!));
-    // PNG IHDR colour type 6 = RGBA; the opaque app icon would render as a solid circle.
+    // PNG IHDR colour type 6 = RGBA; the opaque app icon would render as a solid square/circle.
     expect(png.readUInt8(25)).toBe(6);
     expect(badge).not.toBe("icon-192.png");
+    const width = png.readUInt32BE(16);
+    const height = png.readUInt32BE(20);
+    expect(width).toBeGreaterThan(0);
+    expect(height).toBeGreaterThan(0);
   });
 
   test("service worker never caches or touches API requests", () => {
