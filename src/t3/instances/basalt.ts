@@ -4,6 +4,7 @@
 // a host and in a pod. It holds only the gateway app token, never a direct upstream URL.
 
 import { basaltContextLimit, basaltOutputLimit } from "../../gateway/providers/basalt.ts";
+import { resolveModelDisplayLabel } from "../../identities/model-display-label.ts";
 import type { GatewayModel } from "../../identities/t3-gateway-models.ts";
 
 type Json = Record<string, unknown>;
@@ -63,7 +64,7 @@ export function basaltOpencodeText(
               m.id,
               {
                 ...prev,
-                name: m.displayName ?? prevName ?? m.id,
+                name: resolveModelDisplayLabel(m.id, m.displayName, prevName),
                 tool_call: true,
                 reasoning: true,
                 attachment: multimodal,

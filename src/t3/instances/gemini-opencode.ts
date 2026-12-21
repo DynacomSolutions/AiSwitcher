@@ -5,6 +5,8 @@
 // public Gemini calls to the Interactions API (src/gateway/gemini-interactions.ts). The same entry runs on a host and in a pod.
 // It holds only the gateway app token (a `{file:token}` reference), never a Google token or a direct upstream URL.
 
+import { isRawModelLabel, resolveModelDisplayLabel } from "../../identities/model-display-label.ts";
+
 type Json = Record<string, unknown>;
 const obj = (v: unknown): Json | undefined => (typeof v === "object" && v !== null && !Array.isArray(v) ? (v as Json) : undefined);
 
@@ -22,9 +24,10 @@ export interface GeminiOpencodeLimits {
   outputTokenLimit?: number;
 }
 
-/** A model of the gateway list: its normalised ID, its limits and the thinking levels it names (`aisThinkingLevels`; absent when it names none). */
+/** A model of the gateway list: its normalised ID, display name, limits and the thinking levels it names (`aisThinkingLevels`; absent when it names none). */
 export interface GeminiOpencodeListedModel extends GeminiOpencodeLimits {
   id: string;
+  displayName?: string;
   thinkingLevels?: string[];
 }
 
@@ -61,12 +64,20 @@ export async function fetchGeminiOpencodeModels(
       const name = typeof e.name === "string" ? e.name : typeof e.id === "string" ? e.id : undefined;
       const id = name ? geminiOpencodeModels([name])[0] : undefined;
       if (!id || out.has(id)) continue;
+      const rawDisplayName =
+        typeof e.displayName === "string" && e.displayName.trim() !== ""
+          ? e.displayName.trim()
+          : typeof e.display_name === "string" && e.display_name.trim() !== ""
+            ? e.display_name.trim()
+            : undefined;
+      const displayName = rawDisplayName && !isRawModelLabel(rawDisplayName, id) ? rawDisplayName : undefined;
       const limit = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
       const inputTokenLimit = limit(e.inputTokenLimit);
       const outputTokenLimit = limit(e.outputTokenLimit);
       const thinkingLevels = Array.isArray(e.aisThinkingLevels) ? e.aisThinkingLevels.filter((l): l is string => typeof l === "string" && l !== "") : [];
       out.set(id, {
         id,
+        ...(displayName !== undefined ? { displayName } : {}),
         ...(inputTokenLimit !== undefined ? { inputTokenLimit } : {}),
         ...(outputTokenLimit !== undefined ? { outputTokenLimit } : {}),
         ...(thinkingLevels.length > 0 ? { thinkingLevels } : {}),
@@ -114,11 +125,12 @@ export function geminiOpencodeText(existing: string | undefined, gatewayUrl: str
           ? obj(prev?.limit)
           : { ...otherLimits, ...(known?.inputTokenLimit !== undefined ? { context: known.inputTokenLimit } : {}), ...(known?.outputTokenLimit !== undefined ? { output: known.outputTokenLimit } : {}) };
       const { limit: _prevLimit, ...prevRest } = prev ?? {};
+      const prevName = typeof prev?.name === "string" && prev.name !== "" ? prev.name : undefined;
       return [
         id,
         {
           ...prevRest,
-          name: id,
+          name: resolveModelDisplayLabel(id, known?.displayName, prevName),
           tool_call: true,
           reasoning: true,
           attachment: true,

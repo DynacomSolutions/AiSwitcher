@@ -106,6 +106,22 @@ test("transformKimiConfig: same content in other formatting is left untouched", 
   expect(transformKimiConfig(reformatted, "gateway", models)).toBe(reformatted);
 });
 
+test("transformKimiConfig: normalises missing or raw display_name while preserving human-readable labels", () => {
+  const before = kimiConfig(["k3", "k3-256k"]);
+  const models = parseGatewayModels({
+    data: [
+      { id: "k3" },
+      { id: "k3-256k", display_name: "k3-256k" },
+      { id: "claude-opus-5-6", display_name: "Claude Opus 5.6 (Custom)" },
+    ],
+  });
+  const after = transformKimiConfig(before, "gateway", models);
+  const parsed = parseToml(after) as Record<string, any>;
+  expect(parsed.models["k3"].display_name).toBe("K3");
+  expect(parsed.models["k3-256k"].display_name).toBe("K3 256K");
+  expect(parsed.models["claude-opus-5-6"].display_name).toBe("Claude Opus 5.6 (Custom)");
+});
+
 test("sync: kimi and opencode folders follow the gateway; mode kept; key never sent elsewhere", async () => {
   const { home: h, gw } = await home();
   await mkdir(join(gw, "t3-kimi-x"));
@@ -153,9 +169,9 @@ test("sync: kimi and opencode folders follow the gateway; mode kept; key never s
   const oc = JSON.parse(await readFile(ocFile, "utf8"));
   expect(oc.provider.gateway.models).toEqual({
     "stay-2": { name: "Stay Two", limit: { context: 5 } },
-    "new-3": { name: "new-3" },
-    "big-4": { name: "big-4", limit: { context: 1048576, output: 32768 } },
-    "cap-5": { name: "cap-5", limit: { context: 200000, output: 64000 } },
+    "new-3": { name: "New 3" },
+    "big-4": { name: "Big 4", limit: { context: 1048576, output: 32768 } },
+    "cap-5": { name: "Cap 5", limit: { context: 200000, output: 64000 } },
   });
   expect(oc.provider.gateway.options.apiKey).toBe("{file:./token}");
   expect(oc.permission).toEqual({ "*": "allow" });

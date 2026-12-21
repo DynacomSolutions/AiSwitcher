@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { normaliseModelDisplayLabel } from "../identities/model-display-label.ts";
 import { scanModel } from "./model-scan.ts";
 
 /**
@@ -807,7 +808,7 @@ export function googleError(status: number, message: string, reason?: string): {
 
 /** One entry of `fetchAvailableModels` in the public list shape. */
 function listEntry(id: string, info: Json, fieldProved = false, now: number = Date.now()): Json {
-  const name = typeof info.displayName === "string" && info.displayName ? info.displayName : id;
+  const name = normaliseModelDisplayLabel(id, typeof info.displayName === "string" ? info.displayName : undefined);
   return {
     name: `models/${id}`,
     version: "ais-antigravity",

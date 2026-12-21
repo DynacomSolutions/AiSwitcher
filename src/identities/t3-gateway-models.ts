@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { writeFileAtomic } from "./pool/fs.ts";
+import { isRawModelLabel, resolveModelDisplayLabel } from "./model-display-label.ts";
 import { t3Paths } from "./t3-anthropic-proxy.ts";
 
 /**
@@ -88,7 +89,8 @@ export function parseGatewayModels(body: unknown): GatewayModel[] {
     const reasoningObj = isObj(raw.reasoning) ? raw.reasoning : undefined;
     const thinkingType = str(raw.supports_thinking_type) ?? str(reasoningObj?.type);
     const tools = isObj(raw.tools) ? raw.tools : undefined;
-    const displayName = str(raw.display_name) ?? str(raw.name);
+    const rawDisplayName = str(raw.display_name) ?? str(raw.displayName) ?? str(raw.name);
+    const displayName = rawDisplayName && !isRawModelLabel(rawDisplayName, id) ? rawDisplayName.trim() : undefined;
     const contextLength = num(raw.context_length) ?? num(limit?.context) ?? num(raw.context_window);
     const maxOutput = num(limit?.output) ?? num(raw.max_output_tokens) ?? num(raw.max_completion_tokens);
     out.push({
@@ -170,7 +172,7 @@ export function transformKimiConfig(configText: string, provider: string, models
     table[m.id] = {
       provider,
       model: m.id,
-      display_name: m.displayName ?? str(old.display_name) ?? m.id,
+      display_name: resolveModelDisplayLabel(m.id, m.displayName, str(old.display_name)),
       ...(m.contextLength ?? prevContext ? { max_context_size: m.contextLength ?? prevContext } : {}),
       capabilities: kimiCapabilities(m),
       ...keep,
@@ -243,7 +245,7 @@ export function opencodeModelsMap(old: Json, models: GatewayModel[]): Json {
     const limit = m.contextLength
       ? { ...prevLimit, context: m.contextLength, output: Math.min(m.maxOutput ?? num(prevLimit.output) ?? DEFAULT_OUTPUT_LIMIT, m.contextLength) }
       : undefined;
-    out[m.id] = { ...prev, name: m.displayName ?? str(prev.name) ?? m.id, ...(limit ? { limit } : {}) };
+    out[m.id] = { ...prev, name: resolveModelDisplayLabel(m.id, m.displayName, str(prev.name)), ...(limit ? { limit } : {}) };
   }
   return out;
 }

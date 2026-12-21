@@ -81,10 +81,28 @@ describe("opencode.json of a Gemini OpenCode instance", () => {
     expect(cfg.provider.google.models["gemini-4-neon"].reasoning).toBe(true);
   });
 
-  test("fetchGeminiOpencodeModels reads aisThinkingLevels from the gateway model list", async () => {
+  test("fetchGeminiOpencodeModels reads aisThinkingLevels and displayName from the gateway model list", async () => {
     const mockFetch = (async () =>
-      Response.json({ models: [{ name: "models/gemini-4-neon", aisThinkingLevels: ["low", "high"] }, { name: "models/gemini-4-plain" }] })) as unknown as typeof fetch;
-    expect(await fetchGeminiOpencodeModels(ROOT, TOKEN, mockFetch)).toEqual([{ id: "gemini-4-neon", thinkingLevels: ["low", "high"] }, { id: "gemini-4-plain" }]);
+      Response.json({
+        models: [
+          { name: "models/gemini-4-neon", displayName: "Gemini 4 Neon", aisThinkingLevels: ["low", "high"] },
+          { name: "models/gemini-4-plain", displayName: "gemini-4-plain" },
+        ],
+      })) as unknown as typeof fetch;
+    expect(await fetchGeminiOpencodeModels(ROOT, TOKEN, mockFetch)).toEqual([
+      { id: "gemini-4-neon", displayName: "Gemini 4 Neon", thinkingLevels: ["low", "high"] },
+      { id: "gemini-4-plain" },
+    ]);
+    const cfg = JSON.parse(
+      geminiOpencodeText(
+        undefined,
+        ROOT,
+        ["gemini-4-neon", "gemini-4-plain"],
+        [{ id: "gemini-4-neon", displayName: "Gemini 4 Neon" }, { id: "gemini-4-plain" }],
+      ),
+    );
+    expect(cfg.provider.google.models["gemini-4-neon"].name).toBe("Gemini 4 Neon");
+    expect(cfg.provider.google.models["gemini-4-plain"].name).toBe("Gemini 4 Plain");
   });
 
   test("keeps the user's keys and model choice, preserves existing models when empty, and refuses a file that is not a JSON object", () => {

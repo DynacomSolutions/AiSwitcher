@@ -1,5 +1,6 @@
 import type { GatewayDeps } from "./app.ts";
 import { stripHopByHop, upstreamHeaders } from "./app.ts";
+import { resolveModelDisplayLabel } from "../identities/model-display-label.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { adapterFor } from "./providers/index.ts";
@@ -88,6 +89,37 @@ export function withoutAisQuota<T>(value: T): T {
   return out as T;
 }
 
+/**
+ * Ensures every model entry in a gateway list or single-model response carries a clean human-readable display label.
+ * - Gemini (`style === "gemini"` or entries named `models/<id>`): populates `displayName`.
+ * - All other providers (`claude`, `codex`, `grok`, `kimi`, `zai`, `opencode`, `subq`, `localllm`, `basalt`, `bedrock`, `grokbuild`): populates `display_name`.
+ * Already human-readable upstream labels are preserved; missing or raw-slug labels are normalised from the model ID.
+ */
+export function ensureModelEntryDisplayLabel(entry: unknown, style: ApiStyle): unknown {
+  if (!isObj(entry)) return entry;
+  const id = entryName(entry);
+  if (id === undefined) return entry;
+  const isGeminiEntry = style === "gemini" || (typeof entry.name === "string" && entry.name.startsWith("models/"));
+  const strOrUndef = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v : undefined);
+  const label = isGeminiEntry
+    ? resolveModelDisplayLabel(id, strOrUndef(entry.displayName), strOrUndef(entry.display_name))
+    : resolveModelDisplayLabel(id, strOrUndef(entry.display_name), strOrUndef(entry.displayName), strOrUndef(entry.name));
+  if (isGeminiEntry) {
+    if (entry.displayName === label) return entry;
+    return { ...entry, displayName: label };
+  }
+  if (entry.display_name === label) return entry;
+  return { ...entry, display_name: label };
+}
+
+/** Applies `ensureModelEntryDisplayLabel` to every entry in a model-list body (`data[]`, `models[]`, or `items[]`). */
+export function ensureModelListDisplayLabels<T>(body: T, style: ApiStyle): T {
+  const shape = listOf(body);
+  if (!isObj(body) || !shape) return body;
+  const entries = shape.entries.map((e) => ensureModelEntryDisplayLabel(e, style));
+  return { ...body, [shape.key]: entries } as T;
+}
+
 /** One list cache for each provider and gateway (keyed by store so per-request shallow copies of deps share it). */
 const listCaches = new WeakMap<object, Map<string, ModelsListCache>>();
 function listCacheOf(deps: GatewayDeps, provider: string): ModelsListCache {
@@ -164,12 +196,22 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
         // The provider answers with its whole list: the one model is cut from it.
         const entry = listOf(a.json)?.entries.find((e) => entryName(e) === input.modelId);
         await a.res.body?.cancel().catch(() => undefined);
-        if (entry !== undefined) return new Response(JSON.stringify(withoutAisQuota(entry)), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
+        if (entry !== undefined) return new Response(JSON.stringify(ensureModelEntryDisplayLabel(withoutAisQuota(entry), style)), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
         listed = true;
         continue;
       }
       if (a.res?.ok) {
         if (first) await first.body?.cancel().catch(() => undefined);
+        if (isObj(a.json) && entryName(a.json) !== undefined) {
+          const enriched = ensureModelEntryDisplayLabel(withoutAisQuota(a.json), style);
+          const headers = new Headers(a.res.headers);
+          headers.set(GATEWAY_UPSTREAM_HEADER, app.provider);
+          stripHopByHop(headers);
+          headers.delete("content-encoding");
+          headers.delete("content-length");
+          headers.set("content-type", "application/json");
+          return new Response(JSON.stringify(enriched), { status: a.res.status, statusText: a.res.statusText, headers });
+        }
         return passThrough(a.res, app.provider);
       }
       if (!first && a.res) first = a.res;
@@ -187,7 +229,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
     return first ? passThrough(first, app.provider) : (credentialFailure(style, answers) ?? providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable"));
   }
   for (const a of answers) if (!lists.includes(a)) await a.res?.body?.cancel().catch(() => undefined);
-  const merged = withoutAisQuota(mergeModelLists(lists.map((a) => a.json)));
+  const merged = ensureModelListDisplayLabels(withoutAisQuota(mergeModelLists(lists.map((a) => a.json))), style);
   if (input.onListed) {
     const shape = listOf(merged);
     if (shape) {
@@ -259,8 +301,9 @@ export async function listAppModels(app: GatewayApp, deps: GatewayDeps, signal: 
     const id = entryName(e);
     if (id === undefined || seen.has(id) || visibilityRank(e) === 0) continue;
     seen.add(id);
-    let name = id;
-    if (isObj(e)) for (const f of NAME_FIELDS) if (typeof e[f] === "string" && (e[f] as string).length > 0) { name = e[f] as string; break; }
+    const strVal = (v: unknown): string | undefined => (typeof v === "string" && v.trim() !== "" ? v : undefined);
+    const candidates = isObj(e) ? NAME_FIELDS.map((f) => strVal(e[f])) : [];
+    const name = resolveModelDisplayLabel(id, ...candidates);
     // Gemini lists give the token limits of a model: kept when present, so a caller can plan with them.
     const limit = (v: unknown): number | undefined => (typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : undefined);
     const inputTokenLimit = isObj(e) ? limit(e.inputTokenLimit) : undefined;
