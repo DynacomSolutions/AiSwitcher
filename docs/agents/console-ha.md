@@ -97,6 +97,8 @@ Count each HTTP method and route template once. Query strings, provider examples
 | `GET /api/transcripts/status` | Direct. Transcript index and shipper status. |
 | `GET /api/transcripts/sessions` | Direct. Transcript index. |
 | `GET /api/transcripts/transcript` | Direct. Transcript index and object store. |
+| `GET /api/transcripts/part` | Direct. Fail-closed principal gate, transcript index and object store. |
+| `GET /api/transcripts/raw` | Direct. Fail-closed principal gate, transcript index and streaming object store read. |
 | `GET /api/auth` | Change. Wrapped tools load local registries, credentials and account metadata. Use store metadata and gateway renewal state. Mark host-only logins unavailable separately. |
 | `GET /api/auth/refresh` | Change. Gateway renewal plus local scheduler reconciliation and pool lookup. Separate gateway results from any reported host status. |
 | `GET /api/auth/refresh-attempts` | Direct. Gateway admin read of recent non-secret OAuth refresh attempts with 8-character fingerprint prefixes. |
@@ -146,6 +148,8 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | `GET /api/transcripts/status` | Transcript archive index | Report shipper status. |
 | `GET /api/transcripts/sessions` | Transcript archive index | List archived sessions. |
 | `GET /api/transcripts/transcript` | Transcript archive index and object store | Read the requested generation and tail. |
+| `GET /api/transcripts/part` | Transcript archive index and object store | Enforce the fail-closed principal gate and return one decrypted JSONL part. |
+| `GET /api/transcripts/raw` | Transcript archive index and object store | Enforce the fail-closed principal gate and stream decrypted JSONL parts in offset order. |
 | `GET /api/auth` | Gateway registry, renewal and redacted account metadata | Report stored login state. Mark host login state unavailable. |
 | `GET /api/auth/refresh` | Gateway renewal and pool registry | Report gateway renewers and mark host scheduler status unavailable. |
 | `GET /api/auth/refresh-attempts` | Gateway admin refresh attempts log | Return recent non-secret OAuth refresh attempts with 8-character fingerprint prefixes. |

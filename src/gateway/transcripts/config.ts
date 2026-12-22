@@ -13,6 +13,27 @@ export interface ObjectStoreConfig {
 }
 
 export const DEFAULT_TRANSCRIPT_BUCKET = "ais-agent-transcripts";
+export const DEFAULT_TRANSCRIPT_AUTH_USER_HEADER = "x-auth-user";
+
+export interface TranscriptAuthConfig {
+  /** Request header carrying the authenticated principal for raw transcript decrypt routes. */
+  header: string;
+  /** Allowed principal values (trimmed, non-empty). Empty means fail closed (every request gets 404). */
+  allowedUsers: ReadonlySet<string>;
+}
+
+/** Reads the fail-closed principal gate settings for raw transcript decrypt routes. */
+export function transcriptAuthConfigFromEnv(env: Record<string, string | undefined>): TranscriptAuthConfig {
+  const header = env.AIS_TRANSCRIPT_AUTH_USER_HEADER?.trim() || DEFAULT_TRANSCRIPT_AUTH_USER_HEADER;
+  const raw = env.AIS_TRANSCRIPT_AUTH_ALLOWED_USERS ?? "";
+  const allowedUsers = new Set(
+    raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  );
+  return { header, allowedUsers };
+}
 
 export interface ShipperConfig {
   /** Read-only mount of the agent identity folders, set only by AIS_TRANSCRIPT_ROOT. */

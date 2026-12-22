@@ -425,6 +425,9 @@ for (const [path, upstream] of [
       nodes: async () => upstream === "node status index" ? fail(upstream) : [],
       sessions: async () => upstream === "session index" ? fail(upstream) : [archiveSession],
       session: async () => archiveSession,
+      sessionById: async () => archiveSession,
+      partByObjectKey: async () => undefined,
+      partByFileOffset: async () => undefined,
       find: async () => archiveSession,
       parts: async () => [{
         startOffset: 0, endOffset: 1, plainBytes: 1, objectBytes: 1, objectKey: "sample-part",

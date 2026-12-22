@@ -1498,9 +1498,9 @@ Every archive read has a 6 s deadline (12 s for a transcript): a store that does
 }
 ```
 
-`GET /api/transcripts/sessions?tool=&identity=&node=&days=30&limit=200`
+`GET /api/transcripts/sessions?tool=&identity=&node=&detectedProject=&days=30&limit=200`
 
-All filters are optional. `days` 1 to 3650 (default 30) keeps the sessions whose last event (else last ship) is in the window. `limit`
+All filters are optional. `detectedProject` matches `ais_transcript_file.detected_project` exactly. `days` 1 to 3650 (default 30) keeps the sessions whose last event (else last ship) is in the window. `limit`
 1 to 1000 (default 200). Newest first. One row for each node, tool, identity, project key and session id: the newest generation. Answers
 `503` when the archive is not configured.
 
@@ -1516,6 +1516,10 @@ All filters are optional. `days` 1 to 3650 (default 30) keeps the sessions whose
       "bytes": 123456, "parts": 3,
       "firstEventAt": "2026-11-30T02:00:00.000Z", "lastEventAt": "2026-11-30T03:09:00.000Z", "lastShippedAt": "2026-11-30T03:10:00.000Z",
       "divergedGenerations": 0,
+      "detectedProject": "example-org/example-repo", // null when not detected
+      "parentSessionId": null,                    // ais_session_file.parent_ref, else "<parent>" prefix of "<parent>/<agent>"
+      "title": "Fix parser",                      // from ais_session_file when present, else null
+      "model": "claude-opus-5-5",                 // from ais_session_file when present, else null
       "ledger": {                                  // null when the gateway ledger holds no served request for this session id
         "provider": "claude", "app": "pool-a", "activeIdentity": "work",
         "turns": 12, "tokens": 3456,
@@ -1546,7 +1550,27 @@ decrypts, and checks the plain length and hash before it decodes a line. A part 
 }
 ```
 
-Errors: `400` a required parameter is missing or not valid, `404` the session is not in the archive, `502` the object store did not answer, a part
+`GET /api/transcripts/part?objectKey=<key>` or `GET /api/transcripts/part?fileId=<id>&startOffset=<n>`
+
+Returns the decrypted plain JSONL bytes of one archived part with `Content-Type: application/x-ndjson; charset=utf-8` and
+`Cache-Control: private, no-store`. Enforces a fail-closed principal gate configured by `AIS_TRANSCRIPT_AUTH_USER_HEADER`
+(default `x-auth-user`) and `AIS_TRANSCRIPT_AUTH_ALLOWED_USERS` (comma-separated allowed principals). If `AIS_TRANSCRIPT_AUTH_ALLOWED_USERS`
+is unset or empty, or if the request header is missing or not in the allowed set, the route returns `404` (`{ "error": "not found" }`)
+with `Cache-Control: private, no-store`. Rejects non-JSONL formats (such as SQLite snapshots) with `400` (`{ "error": "not a jsonl transcript" }`).
+Enforces `MAX_PART_PLAIN_BYTES = 32 MiB`, `MAX_PART_STORED_BYTES = 34 MiB`, `ARCHIVE_STATEMENT_TIMEOUT_MS = 4 s`, SHA-256 verification,
+age decryption and gunzip.
+
+`GET /api/transcripts/raw?fileId=<id>` or `GET /api/transcripts/raw?node=<n>&tool=<t>&identity=<i>&project=<p>&session=<s>[&generation=<g>]`
+
+Streams the full decrypted plain JSONL transcript for one archived session generation with `Content-Type: application/x-ndjson; charset=utf-8`
+and `Cache-Control: private, no-store`. Enforces the same fail-closed principal gate as `/api/transcripts/part` (`404` when unauthorised).
+When `generation` is omitted, selects the highest generation for that session. Rejects non-JSONL files with `400`. Verifies part contiguity
+and full coverage up to `shipped_bytes` before streaming, then decrypts and streams one part at a time in `start_offset` order without
+buffering the whole session in memory and with no whole-session byte cap. Metadata queries are bounded by `ARCHIVE_STATEMENT_TIMEOUT_MS = 4 s`
+and the 6 s list deadline; once streaming begins, the 12 s buffered transcript deadline does not abort the stream. Each part still enforces
+`MAX_PART_PLAIN_BYTES = 32 MiB` and `MAX_PART_STORED_BYTES = 34 MiB`.
+
+Errors: `400` a required parameter is missing or not valid, or the target is not a JSONL transcript, `404` the principal is not allowed (raw decrypt routes) or the session/part is not in the archive, `502` the object store did not answer, a part
 object is missing or damaged, or a part failed its length or SHA-256 check (the answer never carries text), `503` the archive is not configured.
 
 ### Project attribution diagnostics and app default project

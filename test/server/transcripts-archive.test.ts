@@ -6,13 +6,15 @@ import { logStoreFailure, resetStoreFailureLog, scanFailureStatus } from "../../
 import { withDeadline } from "../../src/server/transcripts/routes.ts";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import { TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
-import { ArchiveReadError, TranscriptArchive, type ArchiveQuery, type ArchiveReadStore, type ArchiveSessionRow, type LedgerSession } from "../../src/server/transcripts/archive.ts";
+import { ArchiveReadError, deriveParentSessionId, isJsonlTranscriptFile, TranscriptArchive, type ArchivePartRow, type ArchiveQuery, type ArchiveReadStore, type ArchiveSessionRow, type LedgerSession } from "../../src/server/transcripts/archive.ts";
 import { AGE, CLAUDE_A, CODEX_C, MemoryIndex, MemoryStore, UUID_A, UUID_C, claudeLines, makeRoot, writeRel } from "../gateway/transcript-kit.ts";
 
 /** The reader over the in-memory index and store that the shipper wrote, so the two halves are tested together. */
 class FakeReadStore implements ArchiveReadStore {
   ledgerRows: LedgerSession[] = [];
   ledgerFails = false;
+  sessionMeta = new Map<string, { parentRef?: string | null; title?: string | null; model?: string | null }>();
+  detectedProjects = new Map<number, string | null>();
   constructor(private readonly index: MemoryIndex) {}
 
   async nodes() {
@@ -20,22 +22,29 @@ class FakeReadStore implements ArchiveReadStore {
   }
 
   private rows(): ArchiveSessionRow[] {
-    return this.index.files.map((f) => ({
-      fileId: f.id,
-      node: f.node,
-      tool: f.tool,
-      identity: f.identity,
-      projectKey: f.projectKey,
-      sessionId: f.sessionId,
-      generation: f.generation,
-      relPath: f.relPath,
-      shippedBytes: f.shippedBytes,
-      parts: this.index.parts.get(f.id)?.length ?? 0,
-      firstEventAtMs: f.firstEventAtMs,
-      lastEventAtMs: f.lastEventAtMs,
-      lastShippedAtMs: f.lastShippedAtMs,
-      divergedGenerations: this.index.files.filter((o) => o.node === f.node && o.tool === f.tool && o.identity === f.identity && o.sessionId === f.sessionId && o.generation < f.generation).length,
-    }));
+    return this.index.files.map((f) => {
+      const meta = this.sessionMeta.get(`${f.tool}|${f.sessionId}`);
+      return {
+        fileId: f.id,
+        node: f.node,
+        tool: f.tool,
+        identity: f.identity,
+        projectKey: f.projectKey,
+        sessionId: f.sessionId,
+        generation: f.generation,
+        relPath: f.relPath,
+        shippedBytes: f.shippedBytes,
+        parts: this.index.parts.get(f.id)?.length ?? 0,
+        firstEventAtMs: f.firstEventAtMs,
+        lastEventAtMs: f.lastEventAtMs,
+        lastShippedAtMs: f.lastShippedAtMs,
+        divergedGenerations: this.index.files.filter((o) => o.node === f.node && o.tool === f.tool && o.identity === f.identity && o.sessionId === f.sessionId && o.generation < f.generation).length,
+        detectedProject: this.detectedProjects.has(f.id) ? this.detectedProjects.get(f.id)! : (f.detectedProject ?? null),
+        parentSessionId: deriveParentSessionId(f.sessionId, meta?.parentRef ?? null),
+        title: meta?.title ?? null,
+        model: meta?.model ?? null,
+      };
+    });
   }
 
   async sessions(q: ArchiveQuery) {
@@ -46,7 +55,7 @@ class FakeReadStore implements ArchiveReadStore {
     }
     const sortTs = (r: ArchiveSessionRow): number | null => r.lastEventAtMs ?? r.lastShippedAtMs;
     const sorted = [...newest.values()]
-      .filter((r) => (!q.tool || r.tool === q.tool) && (!q.identity || r.identity === q.identity) && (!q.node || r.node === q.node))
+      .filter((r) => (!q.tool || r.tool === q.tool) && (!q.identity || r.identity === q.identity) && (!q.node || r.node === q.node) && (!q.detectedProject || r.detectedProject === q.detectedProject))
       .filter((r) => q.sinceMs === undefined || (sortTs(r) ?? 0) >= q.sinceMs)
       .sort((a, b) => {
         const ta = sortTs(a);
@@ -68,14 +77,36 @@ class FakeReadStore implements ArchiveReadStore {
     return afterCursor.slice(offset, offset + q.limit);
   }
 
-  async parts(fileId: number) {
-    return (this.index.parts.get(fileId) ?? []).map((p) => ({ startOffset: p.startOffset, endOffset: p.endOffset, plainBytes: p.plainBytes, sha256: p.sha256, storedSha256: p.storedSha256, encrypted: p.encrypted, objectBytes: p.objectBytes, objectKey: p.objectKey }));
+  async parts(fileId: number): Promise<ArchivePartRow[]> {
+    return (this.index.parts.get(fileId) ?? [])
+      .slice()
+      .sort((a, b) => a.startOffset - b.startOffset)
+      .map((p) => ({ startOffset: p.startOffset, endOffset: p.endOffset, plainBytes: p.plainBytes, sha256: p.sha256, storedSha256: p.storedSha256, encrypted: p.encrypted, objectBytes: p.objectBytes, objectKey: p.objectKey }));
   }
 
   async session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }) {
     return this.rows()
       .filter((r) => r.node === key.node && r.tool === key.tool && r.identity === key.identity && r.projectKey === key.projectKey && r.sessionId === key.sessionId && (key.generation === undefined || r.generation === key.generation))
       .sort((a, b) => b.generation - a.generation)[0];
+  }
+
+  async sessionById(fileId: number) {
+    return this.rows().find((r) => r.fileId === fileId);
+  }
+
+  async partByObjectKey(objectKey: string) {
+    for (const row of this.rows()) {
+      const found = (await this.parts(row.fileId)).find((p) => p.objectKey === objectKey);
+      if (found) return { file: row, part: found };
+    }
+    return undefined;
+  }
+
+  async partByFileOffset(fileId: number, startOffset: number) {
+    const row = await this.sessionById(fileId);
+    if (!row) return undefined;
+    const found = (await this.parts(fileId)).find((p) => p.startOffset === startOffset);
+    return found ? { file: row, part: found } : undefined;
   }
 
   async find(ref: { tool: string; identity: string; sessionId: string }) {
@@ -392,6 +423,276 @@ describe("GET /api/transcripts/*", () => {
     const res = await app.request(`/api/transcripts/transcript?node=node-a&tool=claude&identity=alpha&project=${encodeURIComponent("-srv-example-repo")}&id=${UUID_A}`, { headers });
     expect(res.status).toBe(502);
     expect(JSON.stringify(await res.json())).not.toContain("Prompt 0");
+  });
+
+  test("raw decrypt routes fail closed with 404 when allowedUsers is unset, header missing, or principal not allowed", async () => {
+    const body = claudeLines("a", 0, 6).join("\n") + "\n";
+    const a = await shipped({ [CLAUDE_A]: body });
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
+    const objectKey = a.index.parts.get(1)![0]!.objectKey;
+
+    // 1. allowedUsers unset (empty env) -> 404 with private, no-store
+    const closedApp = appWith({ transcripts: { archive, env: {} } });
+    for (const path of [`/api/transcripts/part?objectKey=${encodeURIComponent(objectKey)}`, "/api/transcripts/raw?fileId=1"]) {
+      const res = await closedApp.request(path, { headers: { ...headers, "x-auth-user": "user:alice" } });
+      expect(res.status).toBe(404);
+      expect(res.headers.get("cache-control")).toBe("private, no-store");
+      expect(await res.json()).toEqual({ error: "not found" });
+    }
+
+    // 2. allowedUsers configured via deps: missing header or non-allowed user -> 404
+    const gatedApp = appWith({ transcripts: { archive, authUserHeader: "x-auth-user", allowedUsers: ["user:alice"] } });
+    for (const path of [`/api/transcripts/part?objectKey=${encodeURIComponent(objectKey)}`, "/api/transcripts/raw?fileId=1"]) {
+      const missing = await gatedApp.request(path, { headers });
+      expect(missing.status).toBe(404);
+      expect(missing.headers.get("cache-control")).toBe("private, no-store");
+      expect(await missing.json()).toEqual({ error: "not found" });
+
+      const denied = await gatedApp.request(path, { headers: { ...headers, "x-auth-user": "user:bob" } });
+      expect(denied.status).toBe(404);
+      expect(denied.headers.get("cache-control")).toBe("private, no-store");
+      expect(await denied.json()).toEqual({ error: "not found" });
+    }
+
+    // 3. env-driven header name and allowed list works and trims whitespace
+    const envApp = appWith({
+      transcripts: {
+        archive,
+        env: { AIS_TRANSCRIPT_AUTH_USER_HEADER: "x-custom-principal", AIS_TRANSCRIPT_AUTH_ALLOWED_USERS: " user:alice , user:carol " },
+      },
+    });
+    const allowed = await envApp.request(`/api/transcripts/part?objectKey=${encodeURIComponent(objectKey)}`, {
+      headers: { ...headers, "x-custom-principal": " user:alice " },
+    });
+    expect(allowed.status).toBe(200);
+    expect(allowed.headers.get("content-type")).toBe("application/x-ndjson; charset=utf-8");
+    expect(allowed.headers.get("cache-control")).toBe("private, no-store");
+    expect(await allowed.text()).toBe(body);
+
+    // Existing console routes remain unaffected by the principal gate
+    expect((await closedApp.request("/api/transcripts/status", { headers })).status).toBe(200);
+    expect((await closedApp.request("/api/transcripts/sessions?all=1", { headers })).status).toBe(200);
+  });
+
+  test("GET /api/transcripts/part decrypts by objectKey or (fileId, startOffset) and rejects missing or SQLite parts", async () => {
+    const body = claudeLines("a", 0, 30).join("\n") + "\n";
+    const a = await shipped({ [CLAUDE_A]: body });
+    const parts = a.index.parts.get(1)!;
+    expect(parts.length).toBeGreaterThan(1);
+
+    // Add a synthetic SQLite file + part to the index to test 400 rejection
+    a.index.files.push({
+      id: 99,
+      node: "node-a",
+      tool: "opencode",
+      identity: "alpha",
+      projectKey: "_",
+      sessionId: "opencode.db",
+      generation: 0,
+      relPath: "opencode/alpha/data/opencode/opencode.db",
+      shippedBytes: 16,
+      headSha256: null,
+      headLen: 0,
+      tailSha256: null,
+      tailLen: 0,
+      firstEventAtMs: null,
+      lastEventAtMs: null,
+      lastShippedAtMs: Date.now(),
+      divergedAtMs: null,
+      diverged: null,
+      detectedProject: null,
+    });
+    const sqliteKey = "opencode/alpha/_/opencode.db/0-16.abcdef0123456789abcdef01.sqlite.gz.age";
+    a.index.parts.set(99, [{
+      startOffset: 0,
+      endOffset: 16,
+      plainBytes: 16,
+      objectBytes: 32,
+      lines: 0,
+      sha256: "0".repeat(64),
+      storedSha256: "1".repeat(64),
+      encrypted: true,
+      tailSha256: "0".repeat(64),
+      tailLen: 16,
+      objectKey: sqliteKey,
+      firstEventAtMs: null,
+      lastEventAtMs: null,
+    }]);
+
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
+    const app = appWith({ transcripts: { archive, allowedUsers: ["user:alice"] } });
+    const authHeaders = { ...headers, "x-auth-user": "user:alice" };
+
+    // Decrypt every part by objectKey and by (fileId, startOffset) and verify concatenation matches original
+    const byKeyChunks: string[] = [];
+    const byOffsetChunks: string[] = [];
+    for (const p of parts) {
+      const r1 = await app.request(`/api/transcripts/part?objectKey=${encodeURIComponent(p.objectKey)}`, { headers: authHeaders });
+      expect(r1.status).toBe(200);
+      expect(r1.headers.get("content-type")).toBe("application/x-ndjson; charset=utf-8");
+      expect(r1.headers.get("cache-control")).toBe("private, no-store");
+      byKeyChunks.push(await r1.text());
+
+      const r2 = await app.request(`/api/transcripts/part?fileId=1&startOffset=${p.startOffset}`, { headers: authHeaders });
+      expect(r2.status).toBe(200);
+      byOffsetChunks.push(await r2.text());
+    }
+    expect(byKeyChunks.join("")).toBe(body);
+    expect(byOffsetChunks.join("")).toBe(body);
+
+    // Not found -> 404
+    expect((await app.request("/api/transcripts/part?objectKey=missing-key.jsonl.gz.age", { headers: authHeaders })).status).toBe(404);
+    expect((await app.request("/api/transcripts/part?fileId=1&startOffset=999999", { headers: authHeaders })).status).toBe(404);
+
+    // SQLite rejection -> 400
+    const sq1 = await app.request(`/api/transcripts/part?objectKey=${encodeURIComponent(sqliteKey)}`, { headers: authHeaders });
+    expect(sq1.status).toBe(400);
+    expect(await sq1.json()).toEqual({ error: "not a jsonl transcript" });
+    const sq2 = await app.request("/api/transcripts/part?fileId=99&startOffset=0", { headers: authHeaders });
+    expect(sq2.status).toBe(400);
+    expect(await sq2.json()).toEqual({ error: "not a jsonl transcript" });
+
+    // Missing params -> 400
+    expect((await app.request("/api/transcripts/part", { headers: authHeaders })).status).toBe(400);
+    expect((await app.request("/api/transcripts/part?fileId=1", { headers: authHeaders })).status).toBe(400);
+    expect(isJsonlTranscriptFile("opencode/alpha/opencode.db")).toBe(false);
+    expect(isJsonlTranscriptFile(CLAUDE_A)).toBe(true);
+  });
+
+  test("GET /api/transcripts/raw streams multi-part highest generation in start_offset order without hitting metadata deadline", async () => {
+    const gen0Body = claudeLines("old", 0, 20).join("\n") + "\n";
+    const gen1Body = claudeLines("new", 0, 30).join("\n") + "\n";
+    const a = await shipped({ [CLAUDE_A]: gen0Body });
+    // Rewrite with different content to create generation 1 with multiple parts
+    await writeRel(a.dir, CLAUDE_A, gen1Body);
+    await a.shipper.scanOnce();
+    const gen1File = a.index.files.find((f) => f.generation === 1)!;
+    const gen1Parts = a.index.parts.get(gen1File.id)!;
+    expect(gen1Parts.length).toBeGreaterThan(1);
+
+    // Add a synthetic SQLite file to verify 400 rejection
+    a.index.files.push({
+      id: 100,
+      node: "node-a",
+      tool: "opencode",
+      identity: "alpha",
+      projectKey: "_",
+      sessionId: "opencode.db",
+      generation: 0,
+      relPath: "opencode/alpha/opencode.db",
+      shippedBytes: 16,
+      headSha256: null,
+      headLen: 0,
+      tailSha256: null,
+      tailLen: 0,
+      firstEventAtMs: null,
+      lastEventAtMs: null,
+      lastShippedAtMs: Date.now(),
+      divergedAtMs: null,
+      diverged: null,
+      detectedProject: null,
+    });
+
+    // Slow down S3 reads slightly so total stream time exceeds deadlineMs (120 ms), proving the stream is not aborted by metadata deadline
+    const realGet = a.store.get.bind(a.store);
+    const fetchedKeys: string[] = [];
+    a.store.get = async (key: string) => {
+      fetchedKeys.push(key);
+      await Bun.sleep(40);
+      return realGet(key);
+    };
+
+    const archive = new TranscriptArchive(new FakeReadStore(a.index), a.store, ARCHIVE_OPTS);
+    const app = appWith({ transcripts: { archive, allowedUsers: ["user:alice"], deadlineMs: 120 } });
+    const authHeaders = { ...headers, "x-auth-user": "user:alice" };
+
+    // 1. By session key without generation -> selects highest generation (gen 1)
+    const q = `node=node-a&tool=claude&identity=alpha&project=${encodeURIComponent("-srv-example-repo")}&session=${UUID_A}`;
+    const res1 = await app.request(`/api/transcripts/raw?${q}`, { headers: authHeaders });
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get("content-type")).toBe("application/x-ndjson; charset=utf-8");
+    expect(res1.headers.get("cache-control")).toBe("private, no-store");
+    expect(await res1.text()).toBe(gen1Body);
+    expect(fetchedKeys).toEqual(gen1Parts.map((p) => p.objectKey));
+
+    // 2. Explicit generation=0 -> returns generation 0
+    const res0 = await app.request(`/api/transcripts/raw?${q}&generation=0`, { headers: authHeaders });
+    expect(res0.status).toBe(200);
+    expect(await res0.text()).toBe(gen0Body);
+
+    // 3. By fileId -> returns that exact file generation
+    const resById = await app.request(`/api/transcripts/raw?fileId=${gen1File.id}`, { headers: authHeaders });
+    expect(resById.status).toBe(200);
+    expect(await resById.text()).toBe(gen1Body);
+
+    // 4. Not found -> 404
+    expect((await app.request("/api/transcripts/raw?fileId=9999", { headers: authHeaders })).status).toBe(404);
+    expect((await app.request(`/api/transcripts/raw?${q.replace(UUID_A, "missing")}`, { headers: authHeaders })).status).toBe(404);
+
+    // 5. SQLite rejection -> 400
+    const sq = await app.request("/api/transcripts/raw?fileId=100", { headers: authHeaders });
+    expect(sq.status).toBe(400);
+    expect(await sq.json()).toEqual({ error: "not a jsonl transcript" });
+  });
+
+  test("GET /api/transcripts/sessions returns detectedProject, parentSessionId, title, model and filters by detectedProject", async () => {
+    const subA = `claude/alpha.projects/-srv-example-repo/${UUID_A}/subagents/agent-ab12.jsonl`;
+    const a = await shipped({
+      [CLAUDE_A]: claudeLines("p", 0, 4).join("\n") + "\n",
+      [subA]: claudeLines("s1", 0, 2).join("\n") + "\n",
+      [CODEX_C]: claudeLines("c", 0, 3).join("\n") + "\n",
+    });
+    const read = new FakeReadStore(a.index);
+    const parentFile = a.index.files.find((f) => f.sessionId === UUID_A)!;
+    const subFile = a.index.files.find((f) => f.sessionId === `${UUID_A}/ab12`)!;
+    const codexFile = a.index.files.find((f) => f.sessionId === UUID_C)!;
+    read.detectedProjects.set(parentFile.id, "example-org/alpha-repo");
+    read.detectedProjects.set(subFile.id, "example-org/alpha-repo");
+    read.detectedProjects.set(codexFile.id, "example-org/beta-repo");
+    read.sessionMeta.set(`claude|${UUID_A}`, { parentRef: null, title: "Refactor parser", model: "claude-opus-5-5" });
+    read.sessionMeta.set(`codex|${UUID_C}`, { parentRef: "parent-root-1", title: "Fix tests", model: "gpt-6.2-sol" });
+
+    const app = appWith({ transcripts: { archive: new TranscriptArchive(read, a.store, ARCHIVE_OPTS) } });
+    const allRes = (await (await app.request("/api/transcripts/sessions?all=1", { headers })).json()) as {
+      sessions: {
+        sessionId: string;
+        detectedProject: string | null;
+        parentSessionId: string | null;
+        title: string | null;
+        model: string | null;
+      }[];
+    };
+    const parentDto = allRes.sessions.find((s) => s.sessionId === UUID_A)!;
+    const subDto = allRes.sessions.find((s) => s.sessionId === `${UUID_A}/ab12`)!;
+    const codexDto = allRes.sessions.find((s) => s.sessionId === UUID_C)!;
+
+    expect(parentDto).toMatchObject({
+      detectedProject: "example-org/alpha-repo",
+      parentSessionId: null,
+      title: "Refactor parser",
+      model: "claude-opus-5-5",
+    });
+    // Fallback to <parent>/<agent> prefix when ais_session_file has no row
+    expect(subDto).toMatchObject({
+      detectedProject: "example-org/alpha-repo",
+      parentSessionId: UUID_A,
+      title: null,
+      model: null,
+    });
+    // Explicit parent_ref from ais_session_file takes precedence
+    expect(codexDto).toMatchObject({
+      detectedProject: "example-org/beta-repo",
+      parentSessionId: "parent-root-1",
+      title: "Fix tests",
+      model: "gpt-6.2-sol",
+    });
+
+    // Filter by detectedProject
+    const filtered = (await (await app.request("/api/transcripts/sessions?all=1&detectedProject=example-org%2Fbeta-repo", { headers })).json()) as {
+      sessions: { sessionId: string; detectedProject: string | null }[];
+    };
+    expect(filtered.sessions).toHaveLength(1);
+    expect(filtered.sessions[0]!.sessionId).toBe(UUID_C);
   });
 });
 
