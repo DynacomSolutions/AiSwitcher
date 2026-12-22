@@ -382,6 +382,7 @@ describe("gateway proxy OTLP integration", () => {
         headers: {
           "content-type": "application/json",
           "x-api-key": tok.token,
+          "user-agent": "claude-cli/2.1.321",
           "x-custom-secret": "DO_NOT_EXPORT_HEADER",
           traceparent: `00-${incomingTraceId}-${incomingParentId}-01`,
         },
@@ -527,7 +528,7 @@ describe("gateway proxy OTLP integration", () => {
     const res = await gw.fetch(
       new Request(`http://gateway.test/${appCfg.name}/v1/messages`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-api-key": tok.token },
+        headers: { "content-type": "application/json", "x-api-key": tok.token, "user-agent": "claude-cli/2.1.321" },
         body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [{ role: "user", content: "hi" }] }),
       }),
     );
@@ -613,7 +614,7 @@ describe("gateway proxy OTLP integration", () => {
     const res = await gw.fetch(
       new Request(`http://gateway.test/${appCfg.name}/v1/messages`, {
         method: "POST",
-        headers: { "content-type": "application/json", "x-api-key": tok.token },
+        headers: { "content-type": "application/json", "x-api-key": tok.token, "user-agent": "claude-cli/2.1.321" },
         body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [{ role: "user", content: "hi" }] }),
       }),
     );

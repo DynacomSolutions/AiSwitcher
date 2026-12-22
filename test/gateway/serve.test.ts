@@ -391,7 +391,7 @@ describe("serve lifecycle", () => {
       const secure = tls.connect({ socket: sock, servername: "api.anthropic.com", ca: await Bun.file(join(tlsDir, "ca.crt")).text() });
       await new Promise<void>((r, j) => (secure.once("secureConnect", () => r()), secure.once("error", j)));
       const payload = req.body ?? "";
-      secure.write(`${req.method ?? "GET"} ${req.path ?? "/api/oauth/usage?cedar_ember=1&skip_spend=1"} HTTP/1.1\r\nhost: api.anthropic.com\r\nauthorization: Bearer ${bearer}\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(payload)}\r\nconnection: close\r\n\r\n${payload}`);
+      secure.write(`${req.method ?? "GET"} ${req.path ?? "/api/oauth/usage?cedar_ember=1&skip_spend=1"} HTTP/1.1\r\nhost: api.anthropic.com\r\nauthorization: Bearer ${bearer}\r\nuser-agent: claude-cli/2.1.321\r\ncontent-type: application/json\r\ncontent-length: ${Buffer.byteLength(payload)}\r\nconnection: close\r\n\r\n${payload}`);
       const raw = await new Promise<string>((r) => {
         let out = "";
         secure.on("data", (d: Buffer) => (out += d.toString()));
@@ -438,9 +438,9 @@ describe("serve lifecycle", () => {
       } as unknown as GatewayHooks["creds"],
     });
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
-    const ok = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const ok = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(ok.status).toBe(200);
-    const bad = await fetch(`${base(g)}/broken/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${t2.token}` }, body: "{}" });
+    const bad = await fetch(`${base(g)}/broken/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${t2.token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(bad.status).toBe(502);
     await waitFor(async () => (await (await fetch(`${base(g)}/metrics`)).text()).includes("ais_gateway_credential_unreadable_total"));
     const text = await (await fetch(`${base(g)}/metrics`)).text();
@@ -452,7 +452,7 @@ describe("serve lifecycle", () => {
     const a = await boot();
     const b = await boot();
     for (const g of [a, b]) await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
-    const call = (g: { port: number }) => fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const call = (g: { port: number }) => fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect((await call(a)).status).toBe(200);
     expect((await call(b)).status).toBe(200);
     const admin = (g: { adminPort: number }, path: string, init: RequestInit = {}) =>
@@ -508,7 +508,7 @@ describe("serve lifecycle", () => {
           if (buf.includes("\r\n\r\n")) wake();
         },
         open(s) {
-          s.write(`POST /web/v1/messages/slow HTTP/1.1\r\nHost: x\r\nauthorization: Bearer ${token}\r\ncontent-length: 2\r\n\r\n{}`);
+          s.write(`POST /web/v1/messages/slow HTTP/1.1\r\nHost: x\r\nauthorization: Bearer ${token}\r\nuser-agent: claude-cli/2.1.321\r\ncontent-length: 2\r\n\r\n{}`);
         },
       },
     });
@@ -533,7 +533,7 @@ describe("serve lifecycle", () => {
     store.listApps = broken;
     store.tokensFor = broken;
     store.appendUsage = broken;
-    const res = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const res = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(res.status).toBe(200);
     expect(await status(`${base(g)}/readyz`)).toBe(200);
   });
@@ -542,7 +542,7 @@ describe("serve lifecycle", () => {
     const token = await seed();
     const g = await boot({}, true);
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
-    const res = await fetch(`${base(g)}/web/v1/messages/stream`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const res = await fetch(`${base(g)}/web/v1/messages/stream`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(res.status).toBe(200);
     const reader = res.body!.getReader();
     const first = await reader.read();
@@ -556,7 +556,7 @@ describe("serve lifecycle", () => {
     // The settle phase ends after a short quiet. Then a new client request is refused with a retryable 503, and the
     // probes still answer (the listener stays open until the stream ends).
     await waitFor(async () => (await status(`${base(g)}/web/v1/messages`)) === 503);
-    const refused = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const refused = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(refused.status).toBe(503);
     expect(refused.headers.get("retry-after")).toBe("1");
     expect(refused.headers.get("connection")).toBe("close");
@@ -590,14 +590,14 @@ describe("drain phases", () => {
     const token = await seed();
     const g = await boot({ drain: { settleQuietMs: 400, settleMaxMs: 5_000 } }, true);
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
-    const stream = await fetch(`${base(g)}/web/v1/messages/stream`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const stream = await fetch(`${base(g)}/web/v1/messages/stream`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     await stream.body!.getReader().read();
 
     process.emit("SIGTERM");
     await Bun.sleep(50);
     // Readiness fails at once, but a request that still arrives is served: kube-proxy may still send it here.
     expect(await status(`${base(g)}/readyz`)).toBe(503);
-    const late = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const late = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(late.status).toBe(200);
     expect(late.headers.get("connection")).toBe("close");
     await late.text();
@@ -615,7 +615,7 @@ describe("drain phases", () => {
     const token = await seed();
     const g = await boot({ drain: { settleQuietMs: 20, settleMaxMs: 200, ceilingMs: 300, cutHoldMs: 600, pollMs: 20 } }, true);
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
-    const stream = await fetch(`${base(g)}/web/v1/messages/stream`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: "{}" });
+    const stream = await fetch(`${base(g)}/web/v1/messages/stream`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     await stream.body!.getReader().read();
     const t0 = Date.now();
     process.emit("SIGTERM");
@@ -650,7 +650,7 @@ describe("metrics", () => {
     const g = await boot();
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
     const secretBody = "PROMPT-SECRET-TEXT";
-    const ok = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify({ prompt: secretBody }) });
+    const ok = await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: JSON.stringify({ prompt: secretBody }) });
     expect(ok.status).toBe(200);
     await ok.text();
     await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${WRONG_TOKEN}` }, body: "{}" });
@@ -757,7 +757,7 @@ describe("rejection reasons", () => {
     await store.appendUsage([{ ts: new Date().toISOString(), app: "capped", provider: "claude", identity: "id1", inputTokens: 10, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false }]);
     const g = await boot({ now: () => new Date(), usageFor: async (_p, i) => (i === "id1" ? { status: "live", maxUtilization: 99, capturedAt: new Date().toISOString() } : undefined) });
     await waitFor(async () => (await status(`${base(g)}/readyz`)) === 200);
-    const post = (name: string, token: string, b: object) => fetch(`${base(g)}/${name}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(b) });
+    const post = (name: string, token: string, b: object) => fetch(`${base(g)}/${name}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" }, body: JSON.stringify(b) });
     expect((await post("modelled", tModel, { model: "other" })).status).toBe(403);
     expect((await post("capped", tCap, { model: "m" })).status).toBe(429);
     expect((await post("reserved", tRes, { model: "m" })).status).toBe(429);
@@ -936,7 +936,7 @@ describe("canonical identity names", () => {
       metrics: recoverOnSuccess(metrics, alerter),
     });
     alerter.raise("refresh-failed", "claude/id1", "x");
-    const res = await gw.request("http://gw.test/web/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}` }, body: "{}" });
+    const res = await gw.request("http://gw.test/web/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "user-agent": "claude-cli/2.1.321" }, body: "{}" });
     expect(res.status).toBe(200);
     await res.text();
     await ledger.flush();
@@ -1944,11 +1944,11 @@ describe("Codex reset credits", () => {
     };
     const a = await boot(shared);
     const b = await boot(shared);
-    const inventory = () => fetch(`${base(b)}/${pooled}/wham/rate-limit-reset-credits`, { headers: { authorization: `Bearer ${pooledToken.token}` } });
+    const inventory = () => fetch(`${base(b)}/${pooled}/wham/rate-limit-reset-credits`, { headers: { authorization: `Bearer ${pooledToken.token}`, "user-agent": "codex_cli_rs/0.167.0" } });
     expect(await (await inventory()).json()).toEqual({ available_count: 1 });
     const forward = fetch(`${base(a)}/${pinned}/wham/rate-limit-reset-credits/consume?fixture=1`, {
       method: "POST",
-      headers: { authorization: `Bearer ${pinnedToken.token}`, "content-type": "application/json", "x-fixture-request": "preserved" },
+      headers: { authorization: `Bearer ${pinnedToken.token}`, "content-type": "application/json", "user-agent": "codex_cli_rs/0.167.0", "x-fixture-request": "preserved" },
       body: forwardedBody,
     });
     try {
@@ -2342,7 +2342,7 @@ describe("automatic Codex reset integration", () => {
     });
     const call = () => fetch(`${base(g)}/${name}/v1/responses`, {
       method: "POST", body: '{"model":"fixture","stream":false}',
-      headers: { authorization: `Bearer ${t.token}` },
+      headers: { authorization: `Bearer ${t.token}`, "user-agent": "codex_cli_rs/0.167.0" },
     });
     return {
       g, token: t.token, auto, call, entered, releasePost, followerQuota, held, requests, readings, invalidations, lock,
@@ -2472,7 +2472,7 @@ describe("automatic Codex reset integration", () => {
       const gone = new AbortController();
       const second = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
         method: "POST", body: '{"model":"fixture","stream":false}',
-        headers: { authorization: `Bearer ${state.token}` }, signal: gone.signal,
+        headers: { authorization: `Bearer ${state.token}`, "user-agent": "codex_cli_rs/0.167.0" }, signal: gone.signal,
       });
       await followers.until(1);
       gone.abort();
@@ -2495,7 +2495,7 @@ describe("automatic Codex reset integration", () => {
     const leaderGone = new AbortController();
     const leader = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
       method: "POST", body: '{"model":"fixture","stream":false}',
-      headers: { authorization: `Bearer ${state.token}` }, signal: leaderGone.signal,
+      headers: { authorization: `Bearer ${state.token}`, "user-agent": "codex_cli_rs/0.167.0" }, signal: leaderGone.signal,
     });
     try {
       await state.entered.promise;
@@ -2527,7 +2527,7 @@ describe("automatic Codex reset integration", () => {
     const leaderGone = new AbortController();
     const leader = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
       method: "POST", body: '{"model":"fixture","stream":false}',
-      headers: { authorization: `Bearer ${state.token}` }, signal: leaderGone.signal,
+      headers: { authorization: `Bearer ${state.token}`, "user-agent": "codex_cli_rs/0.167.0" }, signal: leaderGone.signal,
     });
     try {
       await state.entered.promise;
@@ -2578,7 +2578,7 @@ describe("automatic Codex reset integration", () => {
     });
     const first = fetch(`${base(state.g)}/fixture-auto-codex/v1/responses`, {
       method: "POST", body: '{"model":"fixture","stream":false}',
-      headers: { authorization: `Bearer ${state.token}` }, signal: gone.signal,
+      headers: { authorization: `Bearer ${state.token}`, "user-agent": "codex_cli_rs/0.167.0" }, signal: gone.signal,
     });
     await expect(first).rejects.toThrow();
     await Bun.sleep(100);
@@ -2735,7 +2735,7 @@ describe("automatic Claude reset integration", () => {
     });
     const call = () => fetch(`${base(g)}/${name}/v1/messages`, {
       method: "POST", body: '{"model":"claude-fixture","max_tokens":1,"messages":[]}',
-      headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
     });
     const resetLog = async () => (await (await fetch(`http://127.0.0.1:${g.adminPort}/reset-log`, { headers: { authorization: `Bearer ${ADMIN}` } })).json()) as {
       rows: Array<Record<string, unknown>>; identities: string[];

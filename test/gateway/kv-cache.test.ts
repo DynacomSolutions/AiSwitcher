@@ -328,20 +328,27 @@ describe("gateway integration with HoardDB KV SWR cache", () => {
       kvCache: kv,
     };
 
+    const loaded = await podBState.liveModels("gem", NOW.getTime(), async () => {
+      listCalls += 1;
+      return new Set();
+    });
+    expect(loaded).toEqual(new Set(["gemini-4-neon-medium", "gemini-4-neon-high"]));
+    expect(kvFake.counts("GET")).toBe(1);
+
     const gw = createGatewayApp(deps);
-    const res = await gw.request("http://gw.test/gem/v1beta/models/gemini-4-neon:generateContent", {
+    const res = await gw.request("http://gw.test/gem/v1internal:generateContent", {
       method: "POST",
-      headers: { "x-goog-api-key": t.token, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)" },
       body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: "hi" }] }],
-        generationConfig: { thinkingConfig: { thinkingLevel: "MEDIUM" } },
+        project: "SYNTHETIC_FIXTURE-proj-old",
+        model: "gemini-4-neon-medium",
+        request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] },
       }),
     });
 
     expect(res.status).toBe(200);
     expect(forwardedModel).toBe("gemini-4-neon-medium");
     expect(listCalls).toBe(0);
-    expect(kvFake.counts("GET")).toBe(1);
     await ledger.close();
   });
 
@@ -393,13 +400,13 @@ describe("gateway integration with HoardDB KV SWR cache", () => {
     });
     const warmProfile = await podA.gw.request("http://gw.test/cl/api/oauth/profile", {
       method: "GET",
-      headers: { authorization: `Bearer ${podA.token}` },
+      headers: { authorization: `Bearer ${podA.token}`, "user-agent": "claude-cli/2.1.321" },
     });
     expect(warmProfile.status).toBe(200);
     expect(await warmProfile.json()).toEqual(profileBody);
     const warmOrg = await podA.gw.request("http://gw.test/cl/api/organizations/ignored-org/reset_rate_limits", {
       method: "POST",
-      headers: { authorization: `Bearer ${podA.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${podA.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
       body: JSON.stringify({ grant_id: "g1" }),
     });
     expect(warmOrg.status).toBe(200);
@@ -422,7 +429,7 @@ describe("gateway integration with HoardDB KV SWR cache", () => {
 
     const coldProfile = await podB.gw.request("http://gw.test/cl/api/oauth/profile", {
       method: "GET",
-      headers: { authorization: `Bearer ${podB.token}` },
+      headers: { authorization: `Bearer ${podB.token}`, "user-agent": "claude-cli/2.1.321" },
     });
     expect(coldProfile.status).toBe(200);
     expect(await coldProfile.json()).toEqual(profileBody);
@@ -430,7 +437,7 @@ describe("gateway integration with HoardDB KV SWR cache", () => {
 
     const coldOrg = await podB.gw.request("http://gw.test/cl/api/organizations/client-org/reset_rate_limits", {
       method: "POST",
-      headers: { authorization: `Bearer ${podB.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${podB.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
       body: JSON.stringify({ grant_id: "g2" }),
     });
     expect(coldOrg.status).toBe(200);

@@ -35,7 +35,9 @@ async function addApp(name: string, provider: GatewayProvider, style: ApiStyle, 
 }
 
 async function call(app: string, path: string, init: RequestInit = {}): Promise<Response> {
-  const res = await createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, ...(init.headers as Record<string, string>) } });
+  const row = await store.getApp(app);
+  const ua = row?.provider === "codex" ? "codex_cli_rs/0.167.0" : row?.provider === "gemini" ? "antigravity/cli/1.5.20" : "claude-cli/2.1.321";
+  const res = await createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, "user-agent": ua, ...(init.headers as Record<string, string>) } });
   const bytes = await res.arrayBuffer();
   return new Response(bytes, { status: res.status, headers: res.headers });
 }

@@ -1125,13 +1125,13 @@ describe("gemini limits: errors reach the client and the console, never silently
 
 describe("gemini wire: the client's envelope passes as it came (re-review follow-ups)", () => {
   test("the gateway adds, removes and rewrites nothing in the envelope: the client's keys, spacing and escapes stay; only the leading project changes", async () => {
-    const text = `{ "project" : "${CACHED}" , "requestId" : "agent/SYNTHETIC_FIXTURE/1/2/1" , "request" : { "contents" : [ { "parts" : [ { "text" : "caf\\u00e9 \\"q\\"" } ] } ] } , "model" : "models/gemini-synthetic-1" , "userAgent" : "client/9" , "requestType" : "agent" , "enabledCreditTypes" : ["GOOGLE_ONE_AI"] }`;
+    const text = `{ "project" : "${CACHED}" , "requestId" : "agent/SYNTHETIC_FIXTURE/1/2/1" , "request" : { "contents" : [ { "parts" : [ { "text" : "caf\\u00e9 \\"q\\"" } ] } ] } , "model" : "models/gemini-synthetic-1" , "userAgent" : "antigravity/9" , "requestType" : "agent" , "enabledCreditTypes" : ["GOOGLE_ONE_AI"] }`;
     const r = await rig(() => ok("hi"), { members: ["a"] });
-    const res = await r.gw.request("http://gw.test/gem/v1internal:generateContent", { method: "POST", body: text, headers: { authorization: `Bearer ${r.token}`, "content-type": "application/json", "user-agent": "client/9" } });
+    const res = await r.gw.request("http://gw.test/gem/v1internal:generateContent", { method: "POST", body: text, headers: { authorization: `Bearer ${r.token}`, "content-type": "application/json", "user-agent": "antigravity/9" } });
     expect(res.status).toBe(200);
     expect(r.calls).toHaveLength(1);
     expect(r.calls[0]!.body).toBe(text.replace(`"${CACHED}"`, `"${projectOf("a")}"`));
-    expect(r.calls[0]!.headers.get("user-agent")).toBe("client/9");
+    expect(r.calls[0]!.headers.get("user-agent")).toBe("antigravity/9");
   });
   test("a 403 blocks a member only on the ErrorInfo reason TOS_VIOLATION, never on body text that holds the word", () => {
     const echo = enc.encode(JSON.stringify({ error: { code: 403, status: "PERMISSION_DENIED", message: "the prompt said TOS_VIOLATION", details: [] } }));

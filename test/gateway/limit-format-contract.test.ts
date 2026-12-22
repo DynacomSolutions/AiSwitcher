@@ -296,10 +296,11 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
         createdAt: NOW_ISO,
       });
       const gw = createGatewayApp(makeDeps());
+      const cliUa = provider === "claude" ? "claude-cli/2.1.321" : provider === "codex" ? "codex_cli_rs/0.167.0" : provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
       const res = await gw.request(`http://gw.test/${appName}${spec.path}`, {
         method: "POST",
         body: spec.body,
-        headers: { authorization: `Bearer ${token}`, "content-type": spec.contentType, ...(spec.headers ?? {}) },
+        headers: { authorization: `Bearer ${token}`, "content-type": spec.contentType, ...(cliUa ? { "user-agent": cliUa } : {}), ...(spec.headers ?? {}) },
       });
       expect(seen).toEqual([]);
       assertGuaranteedLimitResponse(res, spec.style, await res.json(), NOW_MS, BUFFERED_RESET_MS);
@@ -324,10 +325,11 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
         createdAt: NOW_ISO,
       });
       const gw = createGatewayApp(makeDeps());
+      const cliUa = provider === "claude" ? "claude-cli/2.1.321" : provider === "codex" ? "codex_cli_rs/0.167.0" : provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
       const res = await gw.request(`http://gw.test/${appName}${spec.path}`, {
         method: "POST",
         body: spec.body,
-        headers: { authorization: `Bearer ${token}`, "content-type": spec.contentType, ...(spec.headers ?? {}) },
+        headers: { authorization: `Bearer ${token}`, "content-type": spec.contentType, ...(cliUa ? { "user-agent": cliUa } : {}), ...(spec.headers ?? {}) },
       });
       expect(seen.length).toBeGreaterThan(0);
       assertGuaranteedLimitResponse(res, spec.style, await res.json(), NOW_MS, BUFFERED_RESET_MS);

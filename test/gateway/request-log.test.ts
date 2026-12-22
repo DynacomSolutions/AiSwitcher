@@ -53,7 +53,7 @@ async function rig(provider: GatewayProvider, path: string): Promise<(init: Requ
     log: (line) => logs.push(line),
   } satisfies GatewayDeps;
   return async (init) => {
-    const res = await createGatewayApp(deps).request(`http://gw.test/${APP}${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" } });
+    const res = await createGatewayApp(deps).request(`http://gw.test/${APP}${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" } });
     return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
   };
 }

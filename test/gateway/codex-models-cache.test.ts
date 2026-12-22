@@ -28,7 +28,7 @@ async function addApp(name: string, identity: string): Promise<void> {
   tokens[name] = t.token;
 }
 const call = (app: string, path: string, init: RequestInit = {}) =>
-  createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}` } });
+  createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, "user-agent": "codex_cli_rs/0.167.0" } });
 const list = (app: string) => call(app, "/models?client_version=0.1.0");
 const listCalls = () => calls.filter((c) => c.path.endsWith("/models"));
 

@@ -475,7 +475,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     const agy = await makeTestGateway(routes, { kind: "pool", route: "antigravity" }, reply);
     const r1 = await agy.hono.request("/gemini-app/v1internal:streamGenerateContent?alt=sse", {
       method: "POST",
-      headers: { authorization: `Bearer ${agy.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${agy.token}`, "content-type": "application/json", "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)" },
       body: JSON.stringify({ project: "old", model: "gemini-4-neon", request: { contents: [{ role: "user", parts: [{ text: "hi" }] }] } }),
     });
     expect(r1.status).toBe(200);
@@ -486,7 +486,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     const ultra = await makeTestGateway(routes, { kind: "pool", route: "google-ai-plan" }, reply);
     const r2 = await ultra.hono.request("/gemini-app/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", {
       method: "POST",
-      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json" },
+      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json", "user-agent": "opencode/2.5.1" },
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
     });
     expect(r2.status).toBe(200);
@@ -497,7 +497,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     seen.length = 0;
     const r3 = await ultra.hono.request("/gemini-app/v1beta/models/gemini-4-neon:countTokens", {
       method: "POST",
-      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json" },
+      headers: { "x-goog-api-key": ultra.token, "content-type": "application/json", "user-agent": "opencode/2.5.1" },
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
     });
     expect(r3.status).toBe(501);
@@ -519,18 +519,18 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     // loadCodeAssist -> only ag-1
     const r1 = await hono.request("/gemini-app/v1internal:loadCodeAssist", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)" },
       body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
     });
     expect(r1.status).toBe(200);
     expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
 
-    // countTokens -> only ag-1
+    // v1internal:countTokens -> only ag-1
     seenAuth.length = 0;
-    const r2 = await hono.request("/gemini-app/v1beta/models/gemini-4-hydrogen:countTokens", {
+    const r2 = await hono.request("/gemini-app/v1internal:countTokens", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
-      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)" },
+      body: JSON.stringify({ request: { model: "models/gemini-4-hydrogen", contents: [{ role: "user", parts: [{ text: "hi" }] }] } }),
     });
     expect(r2.status).toBe(200);
     expect(seenAuth).toEqual(["Bearer tok-ag-1-SYNTHETIC_FIXTURE"]);
@@ -578,36 +578,35 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
       }) as unknown as typeof fetch,
     );
 
+    // v1internal on a google-ai-plan pin is refused as protocol switch (403 official_cli_required) with zero upstream calls.
     const refusedRpc = await hono.request("/gemini-app/v1internal:loadCodeAssist", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "opencode/2.5.1" },
       body: JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" } }),
     });
-    expect(refusedRpc.status).toBe(501);
+    expect(refusedRpc.status).toBe(403);
     expect(requests.length).toBe(0);
 
     const refusedCount = await hono.request("/gemini-app/v1beta/models/gemini-4-hydrogen:countTokens", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "opencode/2.5.1" },
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
     });
     expect(refusedCount.status).toBe(501);
     expect(requests.length).toBe(0);
 
-    const okGen = await hono.request("/gemini-app/v1internal:streamGenerateContent?alt=sse", {
+    const okGen = await hono.request("/gemini-app/v1beta/models/gemini-5-future-high:streamGenerateContent?alt=sse", {
       method: "POST",
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "opencode/2.5.1" },
       body: JSON.stringify({
-        project: "ignored",
-        model: "gemini-5-future-high",
-        request: { contents: [{ role: "user", parts: [{ text: "Hello Ultra" }] }] },
+        contents: [{ role: "user", parts: [{ text: "Hello Ultra" }] }],
       }),
     });
     expect(okGen.status).toBe(200);
     expect(requests.length).toBe(1);
     expect(requests[0]!.url).toBe(GEMINI_INTERACTIONS_URL);
     expect(requests[0]!.headers.get("authorization")).toBe("Bearer tok-ultra-1-SYNTHETIC_FIXTURE");
-    expect(requests[0]!.headers.get("user-agent")).toBe(GEMINI_INTERACTIONS_USER_AGENT);
+    expect(requests[0]!.headers.get("user-agent")).toBe("opencode/2.5.1");
     expect(requests[0]!.headers.get("dpop")).toBeNull();
     expect(requests[0]!.headers.get("x-goog-api-key")).toBeNull();
 

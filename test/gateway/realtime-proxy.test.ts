@@ -100,9 +100,18 @@ async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, o
   return g;
 }
 
+const defaultCliUaFor = (url: string): string | undefined => {
+  if (/\/cvoice/.test(url)) return "claude-cli/2.1.321 (external, cli)";
+  if (/\/voice/.test(url)) return "codex_cli_rs/0.167.0 (Linux)";
+  return undefined;
+};
+
 const open = (url: string, headers: Record<string, string>): Promise<WebSocket> =>
   new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { headers } as never);
+    const hasUa = Object.keys(headers).some((k) => k.toLowerCase() === "user-agent");
+    const defaultUa = hasUa ? undefined : defaultCliUaFor(url);
+    const merged = defaultUa ? { "user-agent": defaultUa, ...headers } : headers;
+    const ws = new WebSocket(url, { headers: merged } as never);
     ws.onopen = () => resolve(ws);
     ws.onerror = () => reject(new Error("ws error"));
   });
@@ -154,7 +163,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
     refuseUpstream = true;
     const token = { value: "" };
     const g = await boot(token);
-    const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } });
+    const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, "user-agent": "codex_cli_rs/0.167.0", authorization: `Bearer ${token.value}` } });
     expect(res.status).toBe(502);
   });
 
@@ -202,7 +211,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
     const token = { value: "" };
     const g = await boot(token, { dailyTokens: 100 });
     await store.appendUsage([{ ts: new Date().toISOString(), app: "voice", provider: "codex", identity: "id1", inputTokens: 80, outputTokens: 40, cacheReadTokens: 0, cacheWriteTokens: 0, status: "ok", httpStatus: 200, latencyMs: 1, streamed: false, routeKind: "model" } as never]);
-    const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } });
+    const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, "user-agent": "codex_cli_rs/0.167.0", authorization: `Bearer ${token.value}` } });
     expect(res.status).toBe(429);
     expect(upgrades).toHaveLength(0);
   });
@@ -223,7 +232,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
       const g = await boot(token);
       const ws = await open(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, { authorization: `Bearer ${token.value}` });
       ws.close();
-      const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } });
+      const res = await fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, "user-agent": "codex_cli_rs/0.167.0", authorization: `Bearer ${token.value}` } });
       expect(res.status).toBe(429);
       expect(upgrades).toHaveLength(1);
     } finally {
@@ -245,7 +254,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
     });
     const token = { value: "" };
     const g = await boot(token);
-    const pending = fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, authorization: `Bearer ${token.value}` } }).then((r) => r.status, () => 0);
+    const pending = fetch(`http://127.0.0.1:${g.port}/voice/v1/realtime`, { headers: { upgrade: "websocket", connection: "Upgrade", "sec-websocket-version": "13", "sec-websocket-key": WS_KEY, "user-agent": "codex_cli_rs/0.167.0", authorization: `Bearer ${token.value}` } }).then((r) => r.status, () => 0);
     const end = Date.now() + 3000;
     while (hits === 0 && Date.now() < end) await Bun.sleep(10);
     const stopping = g.stop();
@@ -300,7 +309,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
       ["realtime", token.value],
     ]) {
       const ws = await new Promise<WebSocket>((resolve, reject) => {
-        const sock = new WebSocket(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, offer);
+        const sock = new WebSocket(`ws://127.0.0.1:${g.port}/voice/v1/realtime`, { protocols: offer, headers: { "user-agent": "codex_cli_rs/0.167.0" } } as never);
         sock.onopen = () => resolve(sock);
         sock.onerror = () => reject(new Error("ws error"));
       });
@@ -503,6 +512,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
             "Connection: Upgrade",
             "Sec-WebSocket-Version: 13",
             `Sec-WebSocket-Key: ${WS_KEY}`,
+            "User-Agent: codex_cli_rs/0.167.0",
             ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
             "",
             "",
@@ -621,7 +631,7 @@ describe("ChatGPT realtime (voice) websocket through a codex app", () => {
 
     // 401 followed by refreshAfter401 throw -> exactly 2 realtime_handshake_failed entries (refresh + abort), not 3.
     const req401 = new Request("http://127.0.0.1/voice/v1/realtime", {
-      headers: { upgrade: "websocket", authorization: `Bearer ${token.value}` },
+      headers: { upgrade: "websocket", "user-agent": "codex_cli_rs/0.167.0", authorization: `Bearer ${token.value}` },
     });
     const fake401Ws = (): WebSocket => {
       const et = new EventTarget();
@@ -865,7 +875,7 @@ describe("Claude voice websockets", () => {
           "sec-websocket-key": WS_KEY,
           "sec-websocket-protocol": offered,
           "anthropic-beta": "custom-beta-1",
-          "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+          "user-agent": "claude-cli/2.1.321 (external, cli)",
         },
       });
       expect(res.status, label).toBe(101);
@@ -1086,7 +1096,7 @@ describe("Claude voice websockets", () => {
       headers: {
         upgrade: "websocket",
         authorization: `Bearer ${t.token}`,
-        "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+        "user-agent": "claude-cli/2.1.321 (external, cli)",
       },
     });
     const fake403Ws = (): WebSocket => {
@@ -1219,7 +1229,7 @@ describe("Claude voice websockets", () => {
     const g = await boot(token, { name: "cvoice-subproto", provider: "claude", style: "anthropic" });
     const offered = `claude-client-secret.${token.value}`;
     const ws = await new Promise<WebSocket>((resolve, reject) => {
-      const sock = new WebSocket(`ws://127.0.0.1:${g.port}/cvoice-subproto/api/ws/voice/webrtc`, [offered]);
+      const sock = new WebSocket(`ws://127.0.0.1:${g.port}/cvoice-subproto/api/ws/voice/webrtc`, { protocols: [offered], headers: { "user-agent": "claude-cli/2.1.321 (external, cli)" } } as never);
       sock.onopen = () => resolve(sock);
       sock.onerror = () => reject(new Error("ws error"));
     });
@@ -1251,7 +1261,7 @@ describe("Claude voice websockets", () => {
     expect(out["sec-fetch-mode"]).toBeUndefined();
     expect(out["anthropic-version"]).toBe("2023-06-01");
     expect(out["x-app"]).toBe("cli");
-    expect(out["user-agent"]).toMatch(/^claude-cli\//);
+    expect(out["user-agent"]).toBeUndefined();
   });
 
   test("probeClaude403Detail ignores 404 non-upgrade responses and only returns 403/401 details", async () => {
@@ -1408,7 +1418,7 @@ describe("Claude voice websockets", () => {
     const tokAgentChat = generateToken();
     await store.addToken({ app: appAgentChat.name, prefix: tokAgentChat.prefix, hash: tokAgentChat.hash, createdAt: appAgentChat.createdAt });
     const reqAgentChat = new Request(`http://127.0.0.1/cvoice-agent-chat/api/ws/voice/webrtc/app/organizations/${orgUuid}/agent_chat?voice=mellow`, {
-      headers: { upgrade: "websocket", authorization: `Bearer ${tokAgentChat.token}` },
+      headers: { upgrade: "websocket", "user-agent": "claude-cli/2.1.321 (external, cli)", authorization: `Bearer ${tokAgentChat.token}` },
     });
     const prepAgentChat = await prepareRealtime(
       reqAgentChat,
@@ -1465,7 +1475,7 @@ describe("Claude voice websockets", () => {
     const tokFail = generateToken();
     await store.addToken({ app: appRecord.name, prefix: tokFail.prefix, hash: tokFail.hash, createdAt: appRecord.createdAt });
     const reqFallback = new Request("http://127.0.0.1/cvoice-org-fail/api/ws/voice/webrtc?voice=buttery", {
-      headers: { upgrade: "websocket", authorization: `Bearer ${tokFail.token}` },
+      headers: { upgrade: "websocket", "user-agent": "claude-cli/2.1.321 (external, cli)", authorization: `Bearer ${tokFail.token}` },
     });
     const prep = await prepareRealtime(
       reqFallback,
@@ -1538,7 +1548,7 @@ describe("Claude voice websockets", () => {
     };
 
     const ttsReq = new Request(`http://127.0.0.1/cvoice-tts/api/ws/text_to_speech/text_stream${ttsQuery}`, {
-      headers: { upgrade: "websocket", authorization: `Bearer ${tok.token}` },
+      headers: { upgrade: "websocket", "user-agent": "claude-cli/2.1.321 (external, cli)", authorization: `Bearer ${tok.token}` },
     });
     const ttsPrep = await prepareRealtime(ttsReq, deps, () => undefined, { connect });
     expect(ttsPrep.kind).toBe("upgrade");
@@ -1568,7 +1578,7 @@ describe("Claude voice websockets", () => {
     // STT also prefers user:voice-scoped pool members and logs claude:stt.
     dialed.length = 0;
     const sttReq = new Request("http://127.0.0.1/cvoice-tts/api/ws/speech_to_text/voice_stream?encoding=linear16", {
-      headers: { upgrade: "websocket", authorization: `Bearer ${tok.token}` },
+      headers: { upgrade: "websocket", "user-agent": "claude-cli/2.1.321 (external, cli)", authorization: `Bearer ${tok.token}` },
     });
     const sttPrep = await prepareRealtime(sttReq, deps, () => undefined, { connect });
     expect(sttPrep.kind).toBe("upgrade");
@@ -1715,7 +1725,7 @@ describe("early upstream frame buffering before relayOpen", () => {
     const tok = generateToken();
     await store.addToken({ app: appRecord.name, prefix: tok.prefix, hash: tok.hash, createdAt: appRecord.createdAt });
     const req = new Request("http://127.0.0.1/cvoice-early/api/ws/voice/webrtc/organizations/org-1234", {
-      headers: { upgrade: "websocket", authorization: `Bearer ${tok.token}` },
+      headers: { upgrade: "websocket", "user-agent": "claude-cli/2.1.321 (external, cli)", authorization: `Bearer ${tok.token}` },
     });
     const prep = await prepareRealtime(
       req,

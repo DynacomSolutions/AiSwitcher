@@ -126,13 +126,13 @@ describe("admin GET /usage/models", () => {
     };
     const gw = createGatewayApp(deps);
     // 1. Model-route refusal with no model in body (daily_cap hit).
-    const capRes = await gw.fetch(new Request("http://gw/cap-app/v1/messages", { method: "POST", headers: { authorization: `Bearer ${tCap.token}`, "content-type": "application/json" }, body: "{}" }));
+    const capRes = await gw.fetch(new Request("http://gw/cap-app/v1/messages", { method: "POST", headers: { authorization: `Bearer ${tCap.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" }, body: "{}" }));
     expect(capRes.status).toBe(429);
     // 2. GET /v1/models probe on probe-app.
-    const modelsRes = await gw.fetch(new Request("http://gw/probe-app/v1/models", { method: "GET", headers: { authorization: `Bearer ${tProbe.token}` } }));
+    const modelsRes = await gw.fetch(new Request("http://gw/probe-app/v1/models", { method: "GET", headers: { authorization: `Bearer ${tProbe.token}`, "user-agent": "claude-cli/2.1.321" } }));
     expect(modelsRes.status).toBe(200);
     // 3. Account/usage probe on probe-app.
-    const accountRes = await gw.fetch(new Request("http://gw/probe-app/api/oauth/usage", { method: "GET", headers: { authorization: `Bearer ${tProbe.token}` } }));
+    const accountRes = await gw.fetch(new Request("http://gw/probe-app/api/oauth/usage", { method: "GET", headers: { authorization: `Bearer ${tProbe.token}`, "user-agent": "claude-cli/2.1.321" } }));
     expect(accountRes.status).toBe(200);
     await ledger.flush();
     await ledger.close();

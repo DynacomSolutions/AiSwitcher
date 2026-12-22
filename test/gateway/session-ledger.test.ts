@@ -316,7 +316,7 @@ describe("the proxy writes the session key to the ledger", () => {
       metrics: noopMetrics,
       log: () => {},
     };
-    const res = await createGatewayApp(deps).fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...headers }, body: JSON.stringify(body) }));
+    const res = await createGatewayApp(deps).fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321", ...headers }, body: JSON.stringify(body) }));
     await res.arrayBuffer();
     await ledger.flush();
     upstream.stop(true);

@@ -138,11 +138,20 @@ const rows = async (): Promise<UsageRow[]> => {
   return store.written;
 };
 
-const callRaw = (path: string, token: string | undefined, init: RequestInit = {}) =>
-  createGatewayApp(deps).request(`http://gw.test${path}`, {
+const callRaw = async (path: string, token: string | undefined, init: RequestInit = {}) => {
+  const appName = path.split("/").filter(Boolean)[0] ?? "";
+  let row: GatewayApp | undefined;
+  try {
+    row = appName ? await store.getApp(appName) : undefined;
+  } catch {
+    row = undefined;
+  }
+  const ua = row?.provider === "codex" ? "codex_cli_rs/0.167.0" : row?.provider === "gemini" ? "antigravity/cli/1.5.20" : "claude-cli/2.1.321";
+  return createGatewayApp(deps).request(`http://gw.test${path}`, {
     ...init,
-    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(init.headers as Record<string, string>) },
+    headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "user-agent": ua, ...(init.headers as Record<string, string>) },
   });
+};
 
 /** Like callRaw but drains the body, as a real client does (the ledger row is written when the body ends). */
 async function call(path: string, token: string | undefined, init: RequestInit = {}): Promise<Response> {
@@ -547,7 +556,7 @@ describe("failover and refresh", () => {
     let clock = NOW.getTime();
     deps.now = () => new Date(clock);
     const gw = createGatewayApp(deps);
-    const call = (path: string, token: string, init: RequestInit) => (async () => { const r = await gw.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${token}` } }); return new Response(await r.arrayBuffer(), { status: r.status }); })();
+    const call = (path: string, token: string, init: RequestInit) => (async () => { const r = await gw.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" } }); return new Response(await r.arrayBuffer(), { status: r.status }); })();
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
     usage.a = live(10);
     usage.b = live(20);
@@ -572,7 +581,7 @@ describe("failover and refresh", () => {
     deps.now = () => new Date(clock.ms);
     deps.sleep = async (ms) => { clock.ms += ms; };
     const gw = createGatewayApp(deps);
-    const call = async () => { const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } }); return new Response(await r.arrayBuffer(), { status: r.status }); };
+    const call = async () => { const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } }); return new Response(await r.arrayBuffer(), { status: r.status }); };
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
     usage.a = live(10);
     usage.b = members === "pair" ? live(20) : undefined;
@@ -639,7 +648,7 @@ describe("failover and refresh", () => {
     const t = await addApp(baseApp({ name: "pool2", target: { kind: "pool" } }));
     const callModel = async (model: string) => {
       current = model;
-      const r = await gw.request("http://gw.test/pool2/v1/messages", { method: "POST", body: JSON.stringify({ model, max_tokens: 1, messages: [] }), headers: { authorization: `Bearer ${t}` } });
+      const r = await gw.request("http://gw.test/pool2/v1/messages", { method: "POST", body: JSON.stringify({ model, max_tokens: 1, messages: [] }), headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     let current = "";
@@ -678,7 +687,7 @@ describe("failover and refresh", () => {
     const t = await addApp(baseApp({ name: "pool3", target: { kind: "pool" } }));
     const big = (model: string) => JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "x".repeat(33 * 1024 * 1024) }] });
     const callBody = async (body: string) => {
-      const r = await gw.request("http://gw.test/pool3/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${t}`, "content-length": String(body.length) } });
+      const r = await gw.request("http://gw.test/pool3/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${t}`, "content-length": String(body.length), "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
@@ -729,7 +738,7 @@ describe("failover and refresh", () => {
     const t = await addApp(baseApp({ name: "pool4", target: { kind: "pool" } }));
     const send = async (model: string) => {
       const body = JSON.stringify({ model, max_tokens: 1, messages: [{ role: "user", content: "x".repeat(9 * 1024 * 1024) }] });
-      const r = await gw.request("http://gw.test/pool4/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${t}`, "content-length": String(body.length) } });
+      const r = await gw.request("http://gw.test/pool4/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${t}`, "content-length": String(body.length), "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     handler = () => new Response(anthropicJson, { headers: { "content-type": "application/json" } });
@@ -751,7 +760,7 @@ describe("failover and refresh", () => {
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool5", target: { kind: "pool" } }));
     const send = async (model: string) => {
-      const r = await gw.request("http://gw.test/pool5/v1/messages", { method: "POST", body: JSON.stringify({ model, max_tokens: 1, messages: [] }), headers: { authorization: `Bearer ${t}` } });
+      const r = await gw.request("http://gw.test/pool5/v1/messages", { method: "POST", body: JSON.stringify({ model, max_tokens: 1, messages: [] }), headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
@@ -804,7 +813,7 @@ describe("failover and refresh", () => {
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "poolp", target: { kind: "pool" } }));
     const send = async () => {
-      const r = await gw.request("http://gw.test/poolp/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+      const r = await gw.request("http://gw.test/poolp/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
@@ -834,7 +843,7 @@ describe("failover and refresh", () => {
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "poolq", target: { kind: "pool" } }));
     const send = async () => {
-      const r = await gw.request("http://gw.test/poolq/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+      const r = await gw.request("http://gw.test/poolq/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
@@ -856,7 +865,7 @@ describe("failover and refresh", () => {
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "poolm", target: { kind: "pool" } }));
     const send = async (model: string) => {
-      const r = await gw.request("http://gw.test/poolm/v1/messages", { method: "POST", body: JSON.stringify({ model, max_tokens: 1, messages: [] }), headers: { authorization: `Bearer ${t}` } });
+      const r = await gw.request("http://gw.test/poolm/v1/messages", { method: "POST", body: JSON.stringify({ model, max_tokens: 1, messages: [] }), headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status });
     };
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
@@ -893,7 +902,7 @@ describe("failover and refresh", () => {
     deps.now = () => new Date(clock.ms);
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "cx", provider: "codex", style: "openai", target: { kind: "pool" } }));
-    const call = async () => { const r = await gw.request("http://gw.test/cx/v1/responses", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } }); return new Response(await r.arrayBuffer(), { status: r.status }); };
+    const call = async () => { const r = await gw.request("http://gw.test/cx/v1/responses", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "codex_cli_rs/0.167.0" } }); return new Response(await r.arrayBuffer(), { status: r.status }); };
     usage.a = live(10);
     usage.b = live(20);
     let aLimited = true;
@@ -951,7 +960,7 @@ describe("failover and refresh", () => {
     deps.sleep = async (ms) => { clock.ms += ms; };
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" }, reservePercent: 100 }));
-    const call = async () => { const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } }); return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers }); };
+    const call = async () => { const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } }); return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers }); };
     return { clock, call, who: () => seen.map((x) => x.headers.get("authorization")) };
   };
 
@@ -1049,7 +1058,7 @@ describe("failover and refresh", () => {
     deps.poolMembers = async () => members;
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
-    const call = async () => { const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } }); return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers }); };
+    const call = async () => { const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } }); return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers }); };
     members.forEach((m, i) => (usage[m] = live(10 * (i + 1))));
     handler = (_req, s) => (handlerFor ? handlerFor(s.headers.get("authorization")!.slice("Bearer tok-".length)) : new Response(anthropicJson, { headers: { "content-type": "application/json" } }));
     return { clock, sig, gets, call, who: () => seen.map((x) => x.headers.get("authorization")) };
@@ -1118,7 +1127,7 @@ describe("failover and refresh", () => {
     const get = deps.creds.get.bind(deps.creds);
     deps.creds = { ...deps.creds, get: async (p: GatewayApp["provider"], id: string) => { if (id === "a") throw new GatewayCredentialError("login-dead", p, id); return get(p, id); } } as GatewayDeps["creds"];
     const gw = createGatewayApp(deps);
-    const r = await gw.request("http://gw.test/pinned/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+    const r = await gw.request("http://gw.test/pinned/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
     expect(r.status).toBe(502);
     expect(seen.length).toBe(0);
   });
@@ -1395,7 +1404,7 @@ describe("client abort", () => {
     const res = await fetch(`http://127.0.0.1:${gw.port}/pin/v1/messages`, {
       method: "POST",
       body: "{}",
-      headers: { authorization: `Bearer ${t}` },
+      headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" },
       signal: ac.signal,
     });
     const reader = res.body!.getReader();
@@ -2180,7 +2189,7 @@ describe("automatic Codex pool reset proxy", () => {
     deps.autoReset = recovery({ enabled: async () => enabled, recover });
     const gateway = createGatewayApp(deps);
     return async (init: RequestInit = {}, path = "/auto/v1/responses") => gateway.request(`http://gw.test${path}`, {
-      method: "POST", body, headers: { authorization: `Bearer ${token}` }, ...init,
+      method: "POST", body, ...init, headers: { authorization: `Bearer ${token}`, "user-agent": "codex_cli_rs/0.167.0", ...(init.headers as Record<string, string>) },
     });
   }
 
@@ -2626,7 +2635,7 @@ describe("automatic Codex pool reset proxy", () => {
     usage.a = aged(fullWeek(), 600_000);
     usage.b = aged(fullWeek(), 600_000);
     handler = () => refusal();
-    const response = await gateway.request("http://gw.test/auto/v1/responses", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const response = await gateway.request("http://gw.test/auto/v1/responses", { method: "POST", body, headers: { authorization: `Bearer ${token}`, "user-agent": "codex_cli_rs/0.167.0" } });
     expect(response.status).toBe(429);
     expect(response.headers.get("x-ais-gateway-upstream")).toBeNull();
     await response.arrayBuffer();
@@ -2880,7 +2889,7 @@ describe("automatic Codex pool reset proxy", () => {
     const firstReplica = makeReplica();
     const secondReplica = makeReplica();
     const infer = (gateway: ReturnType<typeof makeReplica>) => gateway.request("http://gw.test/auto/v1/responses", {
-      method: "POST", body, headers: { authorization: `Bearer ${token}` },
+      method: "POST", body, headers: { authorization: `Bearer ${token}`, "user-agent": "codex_cli_rs/0.167.0" },
     });
     const first = infer(firstReplica);
     try {
@@ -3296,7 +3305,7 @@ describe("automatic Claude pool reset proxy", () => {
       return exhausted("7d_oi");
     };
     const gateway = createGatewayApp(deps);
-    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" } });
     const followers = watchFollowers();
     try {
       const leader = call();
@@ -3341,7 +3350,7 @@ describe("automatic Claude pool reset proxy", () => {
     handler = () => seen.length === 1 ? exhausted() : new Response("{}", { status: 503 });
     // One gateway for both requests: the probe state lives in it.
     const gateway = createGatewayApp(deps);
-    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" } });
     const leader = await call();
     // The leader gets the pool's own answer, not the replay's 503 and not the member's raw 429.
     expect(leader.status).toBe(429);
@@ -3369,7 +3378,7 @@ describe("automatic Claude pool reset proxy", () => {
     const rateLimit = () => new Response('{"type":"error","error":{"type":"rate_limit_error","message":"Number of request tokens has exceeded your per-minute rate limit"}}', { status: 429, headers: { "content-type": "application/json", "retry-after": "1" } });
     handler = () => seen.length === 1 ? exhausted() : rateLimit();
     const gateway = createGatewayApp(deps);
-    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" } });
     await (await call()).arrayBuffer();
     expect(recoveries).toBe(1);
     expect(seen).toHaveLength(2);
@@ -3389,7 +3398,7 @@ describe("automatic Claude pool reset proxy", () => {
     usage.b = full();
     handler = () => exhausted();
     const gateway = createGatewayApp(deps);
-    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}` } });
+    const call = () => gateway.request("http://gw.test/cpool/v1/messages", { method: "POST", body, headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" } });
     await (await call()).arrayBuffer();
     expect(recoveries).toBe(1);
     expect(seen).toHaveLength(2);
@@ -3538,7 +3547,7 @@ describe("short-hold answers of a pool (no custom hold text, no fabricated usage
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool", target: { kind: "pool" } }));
     const run = async () => {
-      const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+      const r = await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
       return new Response(await r.arrayBuffer(), { status: r.status, headers: r.headers });
     };
     return { clock, run, who: () => seen.map((x) => x.headers.get("authorization")) };
@@ -3607,7 +3616,7 @@ describe("short-hold answers of a pool (no custom hold text, no fabricated usage
       const gw = createGatewayApp(deps);
       const t = await addApp(baseApp({ name: "pool", provider, style: "openai", target: { kind: "pool" } }));
       handler = () => new Response(body, { status: 429, headers: { "content-type": "application/json", "retry-after": "7", "x-vendor": "kept" } });
-      const res = await gw.request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}` } });
+      const res = await gw.request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, ...(provider === "codex" ? { "user-agent": "codex_cli_rs/0.167.0" } : {}) } });
       expect(res.status).toBe(429);
       expect(await res.text()).toBe(body);
       expect(res.headers.get("retry-after")).toBe("7");
