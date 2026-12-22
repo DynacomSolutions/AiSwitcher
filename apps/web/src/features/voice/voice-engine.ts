@@ -64,7 +64,6 @@ import {
   INSTRUCTION_REFRESH_INTERVAL_TURNS,
   isAlreadyHasActiveResponseError,
   isBenignCancelRaceError,
-  joinTranscriptChunks,
   MAX_AGENT_HOPS,
   MAX_BOT_TO_BOT_TURNS,
   MUTED_SPEECH_DISMISS_SILENCE_MS,
@@ -78,7 +77,6 @@ import {
   THINKING_WATCHDOG_MS,
   truncateTranscriptAtSpokenPosition,
   USER_TURN_DISPATCH_DELAY_MS,
-  VOICE_ROOM_TOOLS,
   type AddresseeRouteResult,
   type AgentConnectionSnapshot,
   type AgentToolboxId,
@@ -107,8 +105,6 @@ export {
   USER_TURN_DISPATCH_DELAY_MS,
 };
 
-// 20ms of 16kHz PCM16 silence (320 samples = 640 zero bytes) for idle Gemini Live keepalive.
-const SILENT_PCM16_20MS_BASE64 = float32ToPcm16Base64(new Float32Array(320));
 const GROK_ANSWER_LATEST_ONLY_INSTRUCTIONS =
   "Answer ONLY the latest user message above. Do NOT repeat or continue your previous reply.";
 const GROK_NO_MORE_TOOLS_INSTRUCTIONS =
@@ -533,7 +529,6 @@ export class VoiceRoomEngine {
   private activeUserTurnFinalAgents = new Set<string>();
   private roundUserTranscript: string | null = null;
   private thinkingTimeoutMs: number;
-  private geminiKeepaliveMs: number;
   private claudeKeepaliveMs: number;
   private claudeConfigureFallbackMs: number;
   private reconnectBaseDelayMs: number;
@@ -580,7 +575,6 @@ export class VoiceRoomEngine {
     this.callbacks = callbacks;
     this.apiClient = apiClient;
     this.thinkingTimeoutMs = options?.thinkingTimeoutMs ?? THINKING_WATCHDOG_MS;
-    this.geminiKeepaliveMs = options?.geminiKeepaliveMs ?? GEMINI_KEEPALIVE_INTERVAL_MS;
     this.claudeKeepaliveMs = options?.claudeKeepaliveMs ?? CLAUDE_KEEPALIVE_INTERVAL_MS;
     this.claudeConfigureFallbackMs = options?.claudeConfigureFallbackMs ?? CLAUDE_CONFIGURE_FALLBACK_MS;
     this.reconnectBaseDelayMs =
@@ -4959,79 +4953,14 @@ export class VoiceRoomEngine {
 
   private async connectGrokWebSocket(
     session: AgentSession,
-    remoteSession: VoiceSessionInfo,
-    opts: VoiceAgentConnectOptions,
+    _remoteSession: VoiceSessionInfo,
+    _opts: VoiceAgentConnectOptions,
     gen: number,
   ): Promise<void> {
     if (session.closed || gen !== session.connectGen) return;
-    if (!remoteSession.token) {
-      throw new Error("Grok voice session did not include an authentication token");
-    }
-    const wsUrl = assertSecureUrl(remoteSession.url, "Grok Realtime WebSocket");
-    const ws = new WebSocket(wsUrl, ["realtime", `xai-client-secret.${remoteSession.token}`]);
-    session.ws = ws;
-
-    ws.onopen = () => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      this.sendWire(
-        session,
-        buildGrokSessionUpdate({
-          voice: normalizeVoiceForProvider("grok", remoteSession.voice),
-          instructions: opts.instructions,
-          turnDetection: this.effectiveTurnDetectionForSession(session),
-          includeAudioFormat: true,
-          includeTools: true,
-        }),
-      );
-      session.setupComplete = true;
-      session.reconnectAttempts = 0;
-      session.lastSyncedSeq = this.roomTurnSeq;
-      session.pcmRate = 24_000;
-      session.onPcmChunk = (audio) => {
-        if (!session.closed && gen === session.connectGen && session.ws === ws && ws.readyState === WebSocket.OPEN) {
-          this.sendWire(session, { type: "input_audio_buffer.append", audio });
-        }
-      };
-      session.state = "listening";
-      this.clearConnectingStatus(session);
-      this.syncTurnDetectionForAllSessions();
-      this.syncTrackEnabled();
-      this.emitSnapshot();
-    };
-
-    ws.onmessage = (event) => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      if (typeof event.data !== "string") return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(event.data) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      this.handleRealtimeJsonEvent(session, msg, (payload) => {
-        if (!session.closed && gen === session.connectGen && session.ws === ws && ws.readyState === WebSocket.OPEN) {
-          this.sendWire(session, payload);
-        }
-      });
-    };
-
-    ws.onerror = () => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      if (session.setupComplete || session.reconnectAttempts > 0) {
-        this.scheduleSessionReconnect(session, gen, "Grok Realtime WebSocket connection failed");
-      } else {
-        this.handleAgentDrop(session, "Grok Realtime WebSocket connection failed");
-      }
-    };
-
-    ws.onclose = () => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      if (session.setupComplete || session.reconnectAttempts > 0) {
-        this.scheduleSessionReconnect(session, gen, "Grok Realtime WebSocket closed");
-      } else {
-        this.handleAgentDrop(session);
-      }
-    };
+    throw new Error(
+      "Grok voice WebSocket over OAuth pools is disabled: direct non-CLI OAuth voice requests are not permitted.",
+    );
   }
 
   private async connectPersonaPlexWebSocket(
@@ -5183,30 +5112,6 @@ export class VoiceRoomEngine {
       window.clearTimeout(session.reconnectTimer);
       session.reconnectTimer = null;
     }
-  }
-
-  private startGeminiKeepalive(session: AgentSession, ws: WebSocket, gen: number): void {
-    if (session.geminiKeepaliveTimer !== null) {
-      window.clearInterval(session.geminiKeepaliveTimer);
-      session.geminiKeepaliveTimer = null;
-    }
-    if (this.geminiKeepaliveMs <= 0) return;
-    session.geminiKeepaliveTimer = window.setInterval(() => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) {
-        if (session.geminiKeepaliveTimer !== null) {
-          window.clearInterval(session.geminiKeepaliveTimer);
-          session.geminiKeepaliveTimer = null;
-        }
-        return;
-      }
-      if (!session.setupComplete || ws.readyState !== WebSocket.OPEN) return;
-      if (Date.now() - session.lastWsSendAt < Math.max(0, this.geminiKeepaliveMs - 1_000)) return;
-      this.sendWire(session, {
-        realtimeInput: {
-          mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data: SILENT_PCM16_20MS_BASE64 }],
-        },
-      });
-    }, this.geminiKeepaliveMs);
   }
 
   private cleanupSessionTransportForReconnect(session: AgentSession): void {
@@ -5418,352 +5323,14 @@ export class VoiceRoomEngine {
 
   private async connectGeminiWebSocket(
     session: AgentSession,
-    remoteSession: VoiceSessionInfo,
-    opts: VoiceAgentConnectOptions,
+    _remoteSession: VoiceSessionInfo,
+    _opts: VoiceAgentConnectOptions,
     gen: number,
   ): Promise<void> {
     if (session.closed || gen !== session.connectGen) return;
-    if (!remoteSession.token) {
-      throw new Error("Gemini voice session did not include an authentication token");
-    }
-    const wsUrl = assertSecureUrl(remoteSession.url, "Gemini Live WebSocket");
-
-    const ws = new WebSocket(wsUrl, ["gemini-live", `gemini-api-key.${remoteSession.token}`]);
-    session.ws = ws;
-    session.lastWsSendAt = Date.now();
-
-    ws.onopen = () => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      this.sendWire(session, {
-        setup: {
-          model: remoteSession.model,
-          agentName: opts.agent.name,
-          generationConfig: {
-            responseModalities: ["AUDIO"],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: normalizeVoiceForProvider("gemini", remoteSession.voice) },
-              },
-            },
-          },
-          systemInstruction: {
-            parts: [{ text: opts.instructions }],
-          },
-          inputAudioTranscription: {},
-          outputAudioTranscription: {},
-          tools: [{ functionDeclarations: [...VOICE_ROOM_TOOLS] }],
-        },
-      });
-      // Stay in "connecting" (or "reconnecting") until upstream confirms setupComplete.
-      session.state = session.reconnectAttempts > 0 ? "reconnecting" : "connecting";
-      this.emitSnapshot();
-    };
-
-    ws.onmessage = async (event) => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      const text = typeof event.data === "string" ? event.data : await (event.data as Blob).text().catch(() => "");
-      if (!text || session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      let msg: Record<string, unknown>;
-      try {
-        msg = JSON.parse(text) as Record<string, unknown>;
-      } catch {
-        return;
-      }
-      this.debug.frame("in", msg, { agent: session.agent.id, provider: session.agent.provider });
-      if (msg.error !== undefined) {
-        const errObj = msg.error as { message?: unknown; code?: unknown; status?: unknown } | undefined;
-        if (isBenignCancelRaceError(errObj?.code ?? errObj?.status, errObj?.message)) {
-          if (isAlreadyHasActiveResponseError(errObj?.code ?? errObj?.status, errObj?.message)) {
-            session.hasActiveResponse = true;
-            this.debugCount("createsRejected");
-          } else {
-            session.hasActiveResponse = false;
-            this.exitThinking(session);
-          }
-          return;
-        }
-        const errText = typeof errObj?.message === "string" ? errObj.message : "Gemini Live returned an error";
-        this.handleAgentDrop(session, errText);
-        return;
-      }
-      if (msg.setupComplete !== undefined && !session.setupComplete) {
-        session.setupComplete = true;
-        session.reconnectAttempts = 0;
-        session.lastSyncedSeq = this.roomTurnSeq;
-        session.pcmRate = 16_000;
-        session.onPcmChunk = (data) => {
-          if (!session.closed && gen === session.connectGen && session.ws === ws && ws.readyState === WebSocket.OPEN) {
-            this.sendWire(session, {
-              realtimeInput: {
-                mediaChunks: [{ mimeType: "audio/pcm;rate=16000", data }],
-              },
-            });
-          }
-        };
-        session.state = "listening";
-        this.clearConnectingStatus(session);
-        this.startGeminiKeepalive(session, ws, gen);
-        this.syncTurnDetectionForAllSessions();
-        this.syncTrackEnabled();
-        this.emitSnapshot();
-      }
-      const serverContent = msg.serverContent as Record<string, unknown> | undefined;
-      if (serverContent) {
-        const anotherAgentHoldsFloor =
-          this.speakingAgentId !== null && this.speakingAgentId !== session.agent.id;
-        const ear = this.getAuthoritativeEarSession();
-        const isAuthoritativeEar = Boolean(ear && ear.agent.id === session.agent.id);
-        // While a barge-in drains the old model turn, its output is stale. The provider marks the
-        // end of that turn with `interrupted` or `turnComplete`.
-        const discarding = session.discardUntilBoundary;
-        const isBoundaryFrame = serverContent.interrupted === true || Boolean(serverContent.turnComplete);
-
-        if (serverContent.interrupted === true) {
-          const isSpeakingOrBusy =
-            !anotherAgentHoldsFloor &&
-            !discarding &&
-            (this.speakingAgentId === session.agent.id ||
-              session.state === "speaking" ||
-              session.state === "thinking" ||
-              session.activeSources.size > 0 ||
-              session.pendingToolCalls > 0);
-          if (isSpeakingOrBusy) {
-            this.handleAgentBargeIn(session, { serverConfirmed: true, providerBoundary: true });
-          } else if (!discarding) {
-            session.hasActiveResponse = false;
-            this.exitThinking(session);
-            session.assistantDraft = "";
-            if (session.suppressedTurn && !anotherAgentHoldsFloor) {
-              session.suppressedTurn = false;
-              if (session.outputGain) session.outputGain.gain.value = 1;
-            }
-          }
-        }
-        const modelTurn = serverContent.modelTurn as { parts?: Array<Record<string, unknown>> } | undefined;
-        if (Array.isArray(modelTurn?.parts) && discarding) {
-          this.debugCount("droppedChunks");
-        } else if (Array.isArray(modelTurn?.parts)) {
-          if (anotherAgentHoldsFloor || session.suppressedTurn || this.userSpeaking) {
-            session.suppressedTurn = true;
-            if (session.outputGain) session.outputGain.gain.value = 0;
-          } else {
-            session.hasActiveResponse = true;
-            for (const part of modelTurn.parts) {
-              const inline = part.inlineData as { mimeType?: string; data?: string } | undefined;
-              if (inline?.data && inline.mimeType?.startsWith("audio/pcm")) {
-                this.playPcm16Chunk(session, inline.data, 24_000);
-              }
-              if (typeof part.text === "string" && part.text.trim() && !session.suppressedTurn) {
-                this.noteOutputChunk(session);
-                session.assistantDraft += part.text;
-                this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
-              }
-            }
-          }
-        }
-        const outputTranscript = (serverContent.outputTranscription as { text?: string } | undefined)?.text;
-        if (typeof outputTranscript === "string" && outputTranscript.trim() && discarding) {
-          this.debugCount("droppedChunks");
-        } else if (
-          typeof outputTranscript === "string" &&
-          outputTranscript.trim() &&
-          !session.suppressedTurn &&
-          !anotherAgentHoldsFloor &&
-          !this.userSpeaking
-        ) {
-          this.noteOutputChunk(session);
-          session.assistantDraft += outputTranscript;
-          this.callbacks.onAssistantTranscript(session.agent.id, session.assistantDraft, false);
-        }
-        const inputTranscription = serverContent.inputTranscription as
-          | { text?: string; finished?: boolean }
-          | undefined;
-        const inputTranscript = inputTranscription?.text;
-        const inputFinished = inputTranscription?.finished === true;
-        if (typeof inputTranscript === "string" && inputTranscript.trim()) {
-          if (!anotherAgentHoldsFloor || isAuthoritativeEar) {
-            // A new utterance after a final one needs its own turn, or its text is ignored as a late interim.
-            if (this.activeUserTurnHasFinal && this.activeUserTurnFinalAgents.has(session.agent.id)) {
-              this.beginUserTurn();
-            }
-            if (anotherAgentHoldsFloor && isAuthoritativeEar) {
-              this.bargeInForUserTurn(session);
-            } else if (
-              session.state === "speaking" ||
-              session.state === "thinking" ||
-              session.activeSources.size > 0 ||
-              session.pendingToolCalls > 0
-            ) {
-              this.handleAgentBargeIn(session, { serverConfirmed: true });
-            } else {
-              session.suppressedTurn = false;
-              if (session.outputGain) {
-                session.outputGain.gain.value = 1;
-              }
-            }
-            const chunk = inputTranscript.trim();
-            if (
-              session.userTranscriptDraft &&
-              chunk.toLowerCase().startsWith(session.userTranscriptDraft.toLowerCase())
-            ) {
-              session.userTranscriptDraft = chunk;
-            } else {
-              session.userTranscriptDraft = joinTranscriptChunks(session.userTranscriptDraft, chunk);
-            }
-            const userText = session.userTranscriptDraft;
-            if (inputFinished) session.userTranscriptDraft = "";
-            this.handleUserTranscript(userText, { isFinal: inputFinished, agentId: session.agent.id });
-          }
-        }
-        if (discarding && isBoundaryFrame) {
-          // Boundary of the old turn: resume normal handling and send any trigger that waited for it.
-          session.hasActiveResponse = false;
-          session.assistantDraft = "";
-          this.endGeminiDiscard(session, serverContent.interrupted === true ? "interrupted" : "turnComplete");
-        } else if (serverContent.turnComplete) {
-          session.hasActiveResponse = false;
-          this.clearThinkingTimer(session);
-          this.debugCount("turnsCompleted");
-          const finalText = session.assistantDraft.trim();
-          session.assistantDraft = "";
-          if (finalText && !session.suppressedTurn && !anotherAgentHoldsFloor) {
-            this.onAgentTranscriptFinal(session, finalText);
-          } else if (session.pendingFinalTranscript && !session.suppressedTurn && !anotherAgentHoldsFloor) {
-            const hasQueuedPcm = Boolean(
-              this.audioCtx && session.nextPlayTime > this.audioCtx.currentTime + 0.08,
-            );
-            if (!hasQueuedPcm && !session.webrtcSpeaking) {
-              this.finishAgentSpeaking(session);
-            }
-          } else if (session.state === "speaking" && !session.suppressedTurn && !anotherAgentHoldsFloor) {
-            // Audio-only turn completed generation; advance queue when local playback finishes.
-            session.pendingAudioOnlyAdvance = true;
-            const hasQueuedPcm = Boolean(
-              this.audioCtx && session.nextPlayTime > this.audioCtx.currentTime + 0.08,
-            );
-            if (!hasQueuedPcm && session.activeSources.size === 0) {
-              this.finishAgentSpeaking(session);
-            }
-          } else if (
-            (session.state === "thinking" || this.speakingAgentId === session.agent.id) &&
-            !anotherAgentHoldsFloor
-          ) {
-            this.resetToolState(session, false);
-            this.spokenInCurrentRound.add(session.agent.id);
-            this.exitThinking(session);
-            if (this.roomMode === "round-table" && !this.userSpeaking) {
-              this.scheduleNextSpeakerAfterTurn(session.agent.id);
-            }
-          } else {
-            // Nothing matched (suppressed, or another agent holds the floor). Never leave a stale
-            // thinking state or watchdog behind.
-            this.exitThinking(session);
-          }
-          if (session.suppressedTurn && !anotherAgentHoldsFloor) {
-            session.suppressedTurn = false;
-            if (session.outputGain) session.outputGain.gain.value = 1;
-          }
-        }
-      }
-
-      const toolCall = msg.toolCall as
-        | { functionCalls?: Array<{ id?: string; name?: string; args?: Record<string, unknown> }> }
-        | undefined;
-      if (Array.isArray(toolCall?.functionCalls)) {
-        for (const call of toolCall.functionCalls) {
-          if (!call.name) continue;
-          const toolTurnGen = session.toolTurnGen;
-          session.pendingToolCalls += 1;
-          let completed = false;
-          const sendToolReply = (response: Record<string, unknown>) => {
-            if (completed) return;
-            completed = true;
-            const stale =
-              session.closed ||
-              gen !== session.connectGen ||
-              session.toolTurnGen !== toolTurnGen;
-            if (!stale) {
-              session.pendingToolCalls = Math.max(0, session.pendingToolCalls - 1);
-            }
-            if (stale || session.ws !== ws || ws.readyState !== WebSocket.OPEN) {
-              if (call.name === "request_interjection" && response.granted === true) {
-                this.exitThinking(session);
-              }
-              return;
-            }
-            if (call.name === "request_interjection" && response.granted !== true) {
-              session.suppressedTurn = true;
-              if (session.outputGain) session.outputGain.gain.value = 0;
-            }
-            try {
-              this.sendWire(session, {
-                toolResponse: {
-                  functionResponses: [
-                    {
-                      id: call.id,
-                      name: call.name,
-                      response,
-                    },
-                  ],
-                },
-              });
-            } catch {
-              if (this.speakingAgentId === session.agent.id) {
-                this.releaseFloor(session.agent.id);
-                this.clearThinkingTimer(session);
-                if (!session.closed && (session.state === "thinking" || session.state === "speaking")) {
-                  session.state = "listening";
-                }
-                this.syncTrackEnabled();
-                this.emitSnapshot();
-              }
-            }
-          };
-          const callArgs = call.args ?? {};
-          const budget = this.checkToolCallBudget(session, call.name, callArgs);
-          if (budget.blocked) {
-            sendToolReply(budget.result);
-            continue;
-          }
-          this.executeVoiceTool(session, call.name, callArgs, toolTurnGen)
-            .then((res) => sendToolReply(res))
-            .catch((err) => {
-              const detail = err instanceof Error ? err.message : `Failed to run ${call.name}`;
-              sendToolReply({ ok: false, detail });
-            });
-        }
-      }
-    };
-
-    ws.onerror = () => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      // Wait for onclose when possible so close reason is preserved; if already closed, handle now.
-      if (ws.readyState === WebSocket.CLOSED) {
-        if (session.setupComplete || session.reconnectAttempts > 0) {
-          this.scheduleSessionReconnect(session, gen, "Gemini Live WebSocket connection failed");
-        } else {
-          this.handleAgentDrop(session, "Gemini Live WebSocket connection failed");
-        }
-      }
-    };
-
-    ws.onclose = (ev) => {
-      if (session.closed || gen !== session.connectGen || session.ws !== ws) return;
-      const reason = typeof ev?.reason === "string" ? ev.reason.trim() : "";
-      const code = typeof ev?.code === "number" ? ev.code : 0;
-      if (!session.setupComplete && session.reconnectAttempts === 0) {
-        const detail = reason
-          ? `Gemini Live setup failed: ${reason}${code ? ` (code ${code})` : ""}`
-          : `Gemini Live closed before setup completed${code ? ` (code ${code})` : ""}`;
-        this.handleAgentDrop(session, detail);
-        return;
-      }
-      if (code && code !== 1000 && code !== 1001 && reason) {
-        this.scheduleSessionReconnect(session, gen, `Gemini Live closed: ${reason} (code ${code})`);
-        return;
-      }
-      this.scheduleSessionReconnect(session, gen);
-    };
+    throw new Error(
+      "Gemini Live voice WebSocket over OAuth pools is disabled: direct non-CLI OAuth voice requests are not permitted.",
+    );
   }
 
   private async connectCodexWebRtc(

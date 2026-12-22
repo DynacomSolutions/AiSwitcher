@@ -6,13 +6,13 @@
 #
 #   test/gateway-e2e/run-in-cluster.sh <script> [app]
 #
-#   <script>  claude | codex | kimi | grok | zai | opencode | claude-long-stream
-#   [app]     gateway app name, default e2e-<script> (claude-long-stream uses e2e-claude)
+#   <script>  claude | codex | grok | zai | opencode
+#   [app]     gateway app name, default e2e-<script>
 #
 # The app's Secret ais-gateway-<app> must exist in the namespace (ais gateway app add
 # creates it). The pod gets AIS_GATEWAY_TOKEN from it; AIS_GATEWAY_URL is replaced by
 # the in-cluster Service URL. Environment: AIS_E2E_NAMESPACE (default ais-gateway-e2e),
-# AIS_E2E_IMAGE (default oven/bun:1.3), AIS_E2E_MODEL (optional model override), AIS_E2E_READ_DELAY_MS (claude-long-stream: ms to wait per event, default 60),
+# AIS_E2E_IMAGE (default oven/bun:1.3), AIS_E2E_MODEL (optional model override),
 # AIS_E2E_GATEWAY_SERVICE (default http://ais-gateway.dev.svc.cluster.local:47130).
 set -euo pipefail
 
@@ -21,7 +21,7 @@ here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 [[ -f "$here/$script.ts" ]] || { echo "no such script: $script" >&2; exit 2; }
 
-default_app="e2e-${script%-long-stream}"
+default_app="e2e-${script}"
 app="${2:-$default_app}"
 ns="${AIS_E2E_NAMESPACE:-ais-gateway-e2e}"
 image="${AIS_E2E_IMAGE:-oven/bun:1.3}"

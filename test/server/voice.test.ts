@@ -84,7 +84,7 @@ describe("voice console API", () => {
     expect(body.providers.find((p) => p.id === "personaplex")?.voices).toHaveLength(18);
   });
 
-  test("POST /api/voice/session enforces X-AIS-Console: 1 and issues short-lived tokens for all 3 providers", async () => {
+  test("POST /api/voice/session enforces X-AIS-Console: 1, fails closed on OAuth providers, and issues tokens for personaplex", async () => {
     const mintedFor: string[] = [];
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
@@ -94,8 +94,8 @@ describe("voice console API", () => {
             { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
             { name: "ais-voice-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
             { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
-            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
-            { name: "revoked-grok", provider: "grok", target: { kind: "pool" }, state: "revoked" },
+            { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" },
           ],
         });
       }
@@ -121,50 +121,36 @@ describe("voice console API", () => {
     const csrfRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json" }),
-      body: JSON.stringify({ provider: "grok" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
     expect(csrfRes.status).toBe(403);
 
-    // Grok Realtime WebSocket session
-    const grokRes = await app.request("/api/voice/session", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "grok", voice: "Rex" }),
-    });
-    expect(grokRes.status).toBe(200);
-    const grokBody = (await grokRes.json()) as { session: Record<string, string> };
-    expect(grokBody.session.transport).toBe("websocket");
-    expect(grokBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
-    expect(grokBody.session.voice).toBe("Rex");
-    expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-grok`);
-    expect(grokBody.session.token).not.toBe(ADMIN_TOKEN);
+    // OAuth-pool voice providers fail closed with 403 and mint zero tokens
+    for (const provider of ["grok", "gemini", "codex", "claude"] as const) {
+      const res = await app.request("/api/voice/session", {
+        method: "POST",
+        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
+        body: JSON.stringify({ provider }),
+      });
+      expect(res.status).toBe(403);
+      const errBody = (await res.json()) as { error: string };
+      expect(errBody.error).toContain("disabled");
+    }
+    expect(mintedFor).toEqual([]);
 
-    // Gemini Live WebSocket session (defaults to models/antigravity-voice)
-    const geminiRes = await app.request("/api/voice/session", {
+    // PersonaPlex (local basalt) continues to mint short-lived tokens
+    const ppRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "gemini" }),
+      body: JSON.stringify({ provider: "personaplex", voice: "NATF2" }),
     });
-    expect(geminiRes.status).toBe(200);
-    const geminiBody = (await geminiRes.json()) as { session: Record<string, string> };
-    expect(geminiBody.session.transport).toBe("websocket");
-    expect(geminiBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-gemini/v1beta/live");
-    expect(geminiBody.session.model).toBe("models/antigravity-voice");
-
-    // Codex Realtime WebRTC session (no token minted; /api/voice/codex/offer authenticates server-side)
-    const codexRes = await app.request("/api/voice/session", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "codex", model: "gpt-realtime-1.5", voice: "coral" }),
-    });
-    expect(codexRes.status).toBe(200);
-    const codexBody = (await codexRes.json()) as { session: Record<string, string | undefined> };
-    expect(codexBody.session.transport).toBe("webrtc");
-    expect(codexBody.session.url).toBe("https://gw.example.com/gateway/ais-voice-codex/realtime/calls");
-    expect(codexBody.session.voicesUrl).toBe("https://gw.example.com/gateway/ais-voice-codex/settings/voices");
-    expect(codexBody.session.voice).toBe("coral");
-    expect(codexBody.session.token).toBeUndefined();
-    expect(mintedFor).toEqual(["ais-voice-grok", "ais-voice-gemini"]);
+    expect(ppRes.status).toBe(200);
+    const ppBody = (await ppRes.json()) as { session: Record<string, string> };
+    expect(ppBody.session.transport).toBe("personaplex-ws");
+    expect(ppBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
+    expect(ppBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-personaplex`);
+    expect(ppBody.session.token).not.toBe(ADMIN_TOKEN);
+    expect(mintedFor).toEqual(["ais-voice-personaplex"]);
   });
 
   test("T3 environment, thread list, thread detail, and thread send endpoints sync cleanly", async () => {
@@ -383,34 +369,12 @@ describe("voice console API", () => {
     ]);
   });
 
-  test("Codex voices and WebRTC offer endpoints proxy through gateway with JSON call payload", async () => {
-    let offerRequest: { url: string; contentType: string | null; body: unknown } | undefined;
-    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  test("Codex voices returns defaults without gateway fetch and WebRTC offer fails closed with 403", async () => {
+    const fetchUrls: string[] = [];
+    const mockFetch = (async (input: string | URL | Request) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "https://admin.example.com/apps") {
-        return Response.json({
-          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
-        });
-      }
-      if (url === "https://admin.example.com/apps/ais-voice-codex/instance-token" && init?.method === "POST") {
-        return Response.json({ token: INSTANCE_TOKEN });
-      }
-      if (url === "https://gw.example.com/gateway/ais-voice-codex/settings/voices") {
-        return Response.json({ voices: [{ id: "marin" }, { id: "cedar" }] });
-      }
-      if (url === "https://gw.example.com/gateway/ais-voice-codex/realtime/calls" && init?.method === "POST") {
-        const headers = new Headers(init.headers);
-        offerRequest = {
-          url,
-          contentType: headers.get("content-type"),
-          body: JSON.parse(String(init.body ?? "{}")),
-        };
-        return new Response("v=0\r\no=- 1 1 IN IP4 127.0.0.1\r\n", {
-          status: 201,
-          headers: { "content-type": "application/sdp" },
-        });
-      }
-      return new Response("not found", { status: 404 });
+      fetchUrls.push(url);
+      return new Response("unexpected", { status: 500 });
     }) as typeof fetch;
 
     const app = makeApp({
@@ -423,26 +387,18 @@ describe("voice console API", () => {
     const voicesRes = await app.request("/api/voice/codex/voices", { headers: authedHeaders() });
     expect(voicesRes.status).toBe(200);
     const voicesBody = (await voicesRes.json()) as { voices: string[]; source: string };
-    expect(voicesBody).toEqual({ voices: ["marin", "cedar"], source: "gateway" });
+    expect(voicesBody.source).toBe("default");
+    expect(voicesBody.voices).toContain("alloy");
 
     const offerRes = await app.request("/api/voice/codex/offer", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
       body: JSON.stringify({ sdp: "v=0\r\n", model: "gpt-realtime-1.5", voice: "marin" }),
     });
-    expect(offerRes.status).toBe(200);
-    const offerBody = (await offerRes.json()) as { sdp: string; app: string; voice: string };
-    expect(offerBody.sdp).toContain("v=0");
-    expect(offerBody.app).toBe("ais-voice-codex");
-    expect(offerBody.voice).toBe("marin");
-    expect(offerRequest).toEqual({
-      url: "https://gw.example.com/gateway/ais-voice-codex/realtime/calls",
-      contentType: "application/json",
-      body: {
-        sdp: "v=0\r\n",
-        session: { type: "realtime", model: "gpt-realtime-1.5" },
-      },
-    });
+    expect(offerRes.status).toBe(403);
+    const offerErr = (await offerRes.json()) as { error: string };
+    expect(offerErr.error).toContain("disabled");
+    expect(fetchUrls).toEqual([]);
   });
 
   test("validates voice identifiers and sanitizes configured and upstream URLs", async () => {
@@ -486,7 +442,7 @@ describe("voice console API", () => {
         await app.request("/api/voice/session", {
           method: "POST",
           headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-          body: JSON.stringify({ provider: "grok", voice: "Eve\nX-Bad: 1" }),
+          body: JSON.stringify({ provider: "personaplex", voice: "NATF2\nX-Bad: 1" }),
         })
       ).status,
     ).toBe(400);
@@ -495,35 +451,25 @@ describe("voice console API", () => {
         await app.request("/api/voice/session", {
           method: "POST",
           headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-          body: JSON.stringify({ provider: "gemini", model: "models/../evil" }),
+          body: JSON.stringify({ provider: "personaplex", model: "models/../evil" }),
         })
       ).status,
     ).toBe(400);
   });
 
-  test("POST /api/voice/session derives public /gateway URL for cluster-internal proxy while server calls keep proxy URL", async () => {
-    const serverFetchUrls: string[] = [];
+  test("POST /api/voice/session derives public /gateway URL for cluster-internal proxy", async () => {
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      serverFetchUrls.push(url);
       if (url === "https://admin.example.com/apps") {
         return Response.json({
           apps: [
-            { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
-            { name: "ais-voice-gemini", provider: "gemini", target: { kind: "pool" }, state: "active" },
-            { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" },
           ],
         });
       }
       const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
       if (mintMatch && init?.method === "POST") {
         return Response.json({ token: `${INSTANCE_TOKEN}-${mintMatch[1]}` });
-      }
-      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/settings/voices") {
-        return Response.json({ voices: ["marin"] });
-      }
-      if (url === "http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/realtime/calls" && init?.method === "POST") {
-        return new Response("v=0\r\n", { status: 201, headers: { "content-type": "application/sdp" } });
       }
       return new Response("not found", { status: 404 });
     }) as typeof fetch;
@@ -538,7 +484,7 @@ describe("voice console API", () => {
       new Set(["console.example.com"]),
     );
 
-    const grokRes = await app.request("https://console.example.com/api/voice/session", {
+    const ppRes = await app.request("https://console.example.com/api/voice/session", {
       method: "POST",
       headers: {
         Host: "console.example.com",
@@ -546,15 +492,15 @@ describe("voice console API", () => {
         "Content-Type": "application/json",
         "X-AIS-Console": "1",
       },
-      body: JSON.stringify({ provider: "grok" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
-    expect(grokRes.status).toBe(200);
-    const grokBody = (await grokRes.json()) as { session: { url: string } };
-    expect(grokBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-grok/xai/v1/realtime");
-    expect(grokBody.session.url).not.toContain("svc.cluster.local");
+    expect(ppRes.status).toBe(200);
+    const ppBody = (await ppRes.json()) as { session: { url: string } };
+    expect(ppBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
+    expect(ppBody.session.url).not.toContain("svc.cluster.local");
 
     // Reverse proxy terminating TLS and forwarding plain HTTP with X-Forwarded-Proto: https
-    const geminiRes = await app.request("http://console.example.com/api/voice/session", {
+    const fwdRes = await app.request("http://console.example.com/api/voice/session", {
       method: "POST",
       headers: {
         Host: "console.example.com",
@@ -563,49 +509,11 @@ describe("voice console API", () => {
         "Content-Type": "application/json",
         "X-AIS-Console": "1",
       },
-      body: JSON.stringify({ provider: "gemini" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
-    expect(geminiRes.status).toBe(200);
-    const geminiBody = (await geminiRes.json()) as { session: { url: string } };
-    expect(geminiBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-gemini/v1beta/live");
-
-    // WebRTC metadata also uses the browser-reachable HTTPS origin
-    const codexRes = await app.request("https://console.example.com/api/voice/session", {
-      method: "POST",
-      headers: {
-        Host: "console.example.com",
-        Authorization: `Bearer ${CONSOLE_TOKEN}`,
-        "Content-Type": "application/json",
-        "X-AIS-Console": "1",
-      },
-      body: JSON.stringify({ provider: "codex" }),
-    });
-    expect(codexRes.status).toBe(200);
-    const codexBody = (await codexRes.json()) as { session: { url: string; voicesUrl?: string } };
-    expect(codexBody.session.url).toBe("https://console.example.com/gateway/ais-voice-codex/realtime/calls");
-    expect(codexBody.session.voicesUrl).toBe("https://console.example.com/gateway/ais-voice-codex/settings/voices");
-
-    // Server-to-gateway HTTP calls still use the internal proxy URL
-    const voicesRes = await app.request("https://console.example.com/api/voice/codex/voices", {
-      headers: {
-        Host: "console.example.com",
-        Authorization: `Bearer ${CONSOLE_TOKEN}`,
-      },
-    });
-    expect(voicesRes.status).toBe(200);
-    const offerRes = await app.request("https://console.example.com/api/voice/codex/offer", {
-      method: "POST",
-      headers: {
-        Host: "console.example.com",
-        Authorization: `Bearer ${CONSOLE_TOKEN}`,
-        "Content-Type": "application/json",
-        "X-AIS-Console": "1",
-      },
-      body: JSON.stringify({ sdp: "v=0\r\n" }),
-    });
-    expect(offerRes.status).toBe(200);
-    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/settings/voices");
-    expect(serverFetchUrls).toContain("http://ais-gateway.dev.svc.cluster.local:47130/ais-voice-codex/realtime/calls");
+    expect(fwdRes.status).toBe(200);
+    const fwdBody = (await fwdRes.json()) as { session: { url: string } };
+    expect(fwdBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
   });
 
   test("POST /api/voice/session prefers AIS_GATEWAY_PUBLIC_URL over proxy URL and request host", async () => {
@@ -614,12 +522,11 @@ describe("voice console API", () => {
       if (url === "https://admin.example.com/apps") {
         return Response.json({
           apps: [
-            { name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
-            { name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" },
+            { name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" },
           ],
         });
       }
-      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-personaplex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
       return new Response("not found", { status: 404 });
@@ -636,7 +543,7 @@ describe("voice console API", () => {
       new Set(["console.example.com"]),
     );
 
-    const grokRes = await app.request("https://console.example.com/api/voice/session", {
+    const ppRes = await app.request("https://console.example.com/api/voice/session", {
       method: "POST",
       headers: {
         Host: "console.example.com",
@@ -644,26 +551,11 @@ describe("voice console API", () => {
         "Content-Type": "application/json",
         "X-AIS-Console": "1",
       },
-      body: JSON.stringify({ provider: "grok" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
-    expect(grokRes.status).toBe(200);
-    const grokBody = (await grokRes.json()) as { session: { url: string } };
-    expect(grokBody.session.url).toBe("wss://public-gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
-
-    const codexRes = await app.request("https://console.example.com/api/voice/session", {
-      method: "POST",
-      headers: {
-        Host: "console.example.com",
-        Authorization: `Bearer ${CONSOLE_TOKEN}`,
-        "Content-Type": "application/json",
-        "X-AIS-Console": "1",
-      },
-      body: JSON.stringify({ provider: "codex" }),
-    });
-    expect(codexRes.status).toBe(200);
-    const codexBody = (await codexRes.json()) as { session: { url: string; voicesUrl?: string } };
-    expect(codexBody.session.url).toBe("https://public-gw.example.com/gateway/ais-voice-codex/realtime/calls");
-    expect(codexBody.session.voicesUrl).toBe("https://public-gw.example.com/gateway/ais-voice-codex/settings/voices");
+    expect(ppRes.status).toBe(200);
+    const ppBody = (await ppRes.json()) as { session: { url: string } };
+    expect(ppBody.session.url).toBe("wss://public-gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
   });
 
   test("POST /api/voice/session preserves direct localhost proxy URLs in local dev", async () => {
@@ -671,10 +563,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-personaplex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
       return new Response("not found", { status: 404 });
@@ -690,11 +582,11 @@ describe("voice console API", () => {
     const res = await app.request("http://127.0.0.1:47291/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "grok" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
     expect(res.status).toBe(200);
     const body = (await res.json()) as { session: { url: string } };
-    expect(body.session.url).toBe("ws://127.0.0.1:47130/ais-voice-grok/xai/v1/realtime");
+    expect(body.session.url).toBe("ws://127.0.0.1:47130/ais-voice-personaplex/personaplex/api/chat");
   });
 
   test("POST /api/voice/session ignores invalid X-Forwarded-Proto values", async () => {
@@ -702,10 +594,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-personaplex/instance-token" && init?.method === "POST") {
         return Response.json({ token: INSTANCE_TOKEN });
       }
       return new Response("not found", { status: 404 });
@@ -731,11 +623,11 @@ describe("voice console API", () => {
           "Content-Type": "application/json",
           "X-AIS-Console": "1",
         },
-        body: JSON.stringify({ provider: "grok" }),
+        body: JSON.stringify({ provider: "personaplex" }),
       });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { session: { url: string } };
-      expect(body.session.url).toBe("ws://console.example.com/gateway/ais-voice-grok/xai/v1/realtime");
+      expect(body.session.url).toBe("ws://console.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
     }
   });
 
@@ -745,10 +637,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-personaplex/instance-token" && init?.method === "POST") {
         mintCalls++;
         return Response.json({ token: INSTANCE_TOKEN });
       }
@@ -785,11 +677,11 @@ describe("voice console API", () => {
           "Content-Type": "application/json",
           "X-AIS-Console": "1",
         },
-        body: JSON.stringify({ provider: "grok" }),
+        body: JSON.stringify({ provider: "personaplex" }),
       });
       expect(fallbackRes.status).toBe(200);
       const fallbackBody = (await fallbackRes.json()) as { session: { url: string } };
-      expect(fallbackBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-grok/xai/v1/realtime");
+      expect(fallbackBody.session.url).toBe("wss://console.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
 
       // Without a proxy URL, invalid AIS_GATEWAY_PUBLIC_URL leaves no gateway base and fails closed with 503.
       const appNoProxy = makeApp(
@@ -810,7 +702,7 @@ describe("voice console API", () => {
           "Content-Type": "application/json",
           "X-AIS-Console": "1",
         },
-        body: JSON.stringify({ provider: "grok" }),
+        body: JSON.stringify({ provider: "personaplex" }),
       });
       expect(noProxyRes.status).toBe(503);
     }
@@ -839,7 +731,7 @@ describe("voice console API", () => {
           "Content-Type": "application/json",
           "X-AIS-Console": "1",
         },
-        body: JSON.stringify({ provider: "grok" }),
+        body: JSON.stringify({ provider: "personaplex" }),
       });
       expect(res.status).toBe(503);
     }
@@ -852,10 +744,10 @@ describe("voice console API", () => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         return Response.json({
-          apps: [{ name: "ais-voice-grok", provider: "grok", target: { kind: "pool" }, state: "active" }],
+          apps: [{ name: "ais-voice-personaplex", provider: "basalt", target: { kind: "pool" }, state: "active" }],
         });
       }
-      if (url === "https://admin.example.com/apps/ais-voice-grok/instance-token" && init?.method === "POST") {
+      if (url === "https://admin.example.com/apps/ais-voice-personaplex/instance-token" && init?.method === "POST") {
         mintCalls++;
         return Response.json({ token: INSTANCE_TOKEN });
       }
@@ -895,7 +787,7 @@ describe("voice console API", () => {
           Host: badHost,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ provider: "grok" }),
+        body: JSON.stringify({ provider: "personaplex" }),
       });
       expect(res.status).toBe(503);
     }
@@ -919,7 +811,7 @@ describe("voice console API", () => {
         "Content-Type": "application/json",
         "X-AIS-Console": "1",
       },
-      body: JSON.stringify({ provider: "grok" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
     expect(guardedRes.status).toBe(503);
     expect(mintCalls).toBe(0);
@@ -933,11 +825,11 @@ describe("voice console API", () => {
           Host: injectedHost,
           "Content-Type": "application/json",
         },
-        body: JSON.stringify({ provider: "grok" }),
+        body: JSON.stringify({ provider: "personaplex" }),
       });
       expect(res.status).toBe(200);
       const body = (await res.json()) as { session: { url: string } };
-      expect(body.session.url).toBe("wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
+      expect(body.session.url).toBe("wss://gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
       expect(body.session.url).not.toContain("evil.example.com");
     }
   });
@@ -2175,52 +2067,14 @@ describe("voice console API", () => {
         },
       });
 
-      // Session minting for Claude (pool default)
+      // Session minting for Claude over OAuth pools fails closed with 403 and mints zero tokens
       const sessionRes = await app.request("/api/voice/session", {
         method: "POST",
         headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
         body: JSON.stringify({ provider: "claude" }),
       });
-      expect(sessionRes.status).toBe(200);
-      const sessionBody = (await sessionRes.json()) as {
-        session: {
-          provider: string;
-          transport: string;
-          model: string;
-          voice: string;
-          app: string;
-          url: string;
-          ttsUrl?: string;
-          turnUrl?: string;
-          token?: string;
-        };
-      };
-      expect(sessionBody.session.provider).toBe("claude");
-      expect(sessionBody.session.transport).toBe("claude-stream");
-      expect(sessionBody.session.model).toBe("claude-voice");
-      expect(sessionBody.session.voice).toBe("buttery");
-      expect(sessionBody.session.app).toBe("ais-voice-claude");
-      expect(sessionBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/speech_to_text/voice_stream");
-      expect(sessionBody.session.ttsUrl).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/text_to_speech/text_stream");
-      expect(sessionBody.session.turnUrl).toBe("/api/voice/claude/turn");
-      expect(sessionBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-claude`);
-
-      // Legacy caller-supplied app override is ignored and locked to ais-voice-claude
-      const pinnedRes = await app.request("/api/voice/session", {
-        method: "POST",
-        headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-        body: JSON.stringify({ provider: "claude", app: "claude-personal", model: "claude-sonnet-5-5" }),
-      });
-      expect(pinnedRes.status).toBe(200);
-      const pinnedBody = (await pinnedRes.json()) as {
-        session: { app: string; model: string; url: string; ttsUrl?: string; turnUrl?: string };
-      };
-      expect(pinnedBody.session.app).toBe("ais-voice-claude");
-      expect(pinnedBody.session.model).toBe("claude-sonnet-5-5");
-      expect(pinnedBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/speech_to_text/voice_stream");
-      expect(pinnedBody.session.ttsUrl).toBe("wss://gw.example.com/gateway/ais-voice-claude/api/ws/text_to_speech/text_stream");
-      expect(pinnedBody.session.turnUrl).toBe("/api/voice/claude/turn");
-      expect(mintedFor).toEqual(["ais-voice-claude", "ais-voice-claude"]);
+      expect(sessionRes.status).toBe(403);
+      expect(mintedFor).toEqual([]);
 
       // Preview returns audio/wav with disk caching (legacy "default" normalises to "buttery")
       const previewRes = await app.request("/api/voice/preview?provider=claude&voice=default", {
@@ -2422,16 +2276,16 @@ describe("voice console API", () => {
     ]);
   });
 
-  test("POST /api/voice/session auto-creates missing dedicated voice apps via PUT If-None-Match: *, ignores legacy app overrides, and rejects revoked apps", async () => {
+  test("POST /api/voice/session auto-creates missing dedicated personaplex app via PUT If-None-Match: *, ignores legacy app overrides, and rejects revoked apps", async () => {
     const putCalls: Array<{ url: string; ifNoneMatch: string | null; body: Record<string, unknown> }> = [];
     const mintedFor: string[] = [];
+    let putMode: "create" | "exists" | "revoked" = "create";
     const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url === "https://admin.example.com/apps") {
         // Dedicated apps are absent; only unrelated apps exist.
         return Response.json({
           apps: [
-            { name: "agents-grok", provider: "grok", target: { kind: "pool" }, state: "active" },
             { name: "agents-basalt", provider: "basalt", target: { kind: "pool" }, state: "active" },
           ],
         });
@@ -2445,15 +2299,13 @@ describe("voice console API", () => {
           ifNoneMatch: headers.get("if-none-match"),
           body: JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>,
         });
-        if (appName === "ais-voice-grok") {
+        if (putMode === "create") {
           return Response.json({ name: appName, state: "active" }, { status: 201 });
         }
-        if (appName === "ais-voice-personaplex") {
+        if (putMode === "exists") {
           return Response.json({ error: `app "${appName}" already exists` }, { status: 409 });
         }
-        if (appName === "ais-voice-gemini") {
-          return Response.json({ error: `app "${appName}" is revoked` }, { status: 409 });
-        }
+        return Response.json({ error: `app "${appName}" is revoked` }, { status: 409 });
       }
       const mintMatch = /^https:\/\/admin\.example\.com\/apps\/([^/]+)\/instance-token$/.exec(url);
       if (mintMatch && init?.method === "POST") {
@@ -2471,116 +2323,56 @@ describe("voice console API", () => {
       fetch: mockFetch,
     });
 
-    // 1. Auto-creates ais-voice-grok (201) and ignores legacy app override "agents-grok"
-    const grokRes = await app.request("/api/voice/session", {
+    // 1. Auto-creates ais-voice-personaplex (201) and ignores legacy app override "agents-basalt"
+    const ppCreateRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "grok", app: "agents-grok" }),
+      body: JSON.stringify({ provider: "personaplex", app: "agents-basalt" }),
     });
-    expect(grokRes.status).toBe(200);
-    const grokBody = (await grokRes.json()) as { session: { app: string; url: string; token: string } };
-    expect(grokBody.session.app).toBe("ais-voice-grok");
-    expect(grokBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-grok/xai/v1/realtime");
-    expect(grokBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-grok`);
+    expect(ppCreateRes.status).toBe(200);
+    const ppCreateBody = (await ppCreateRes.json()) as { session: { app: string; url: string; token: string } };
+    expect(ppCreateBody.session.app).toBe("ais-voice-personaplex");
+    expect(ppCreateBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
+    expect(ppCreateBody.session.token).toBe(`${INSTANCE_TOKEN}-ais-voice-personaplex`);
     expect(putCalls[0]).toEqual({
-      url: "https://admin.example.com/apps/ais-voice-grok",
+      url: "https://admin.example.com/apps/ais-voice-personaplex",
       ifNoneMatch: "*",
       body: {
         owner: "ais-voice",
         namespace: "agents",
-        provider: "grok",
+        provider: "basalt",
         style: "openai",
         target: { kind: "pool" },
         consumer: "ais-voice",
       },
     });
 
-    // 2. Treats 409 "already exists" on ais-voice-personaplex (basalt) as success
-    const ppRes = await app.request("/api/voice/session", {
+    // 2. Treats 409 "already exists" on ais-voice-personaplex as success
+    putMode = "exists";
+    const ppExistsRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "personaplex", app: "agents-basalt" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
-    expect(ppRes.status).toBe(200);
-    const ppBody = (await ppRes.json()) as { session: { app: string; url: string } };
-    expect(ppBody.session.app).toBe("ais-voice-personaplex");
-    expect(ppBody.session.url).toBe("wss://gw.example.com/gateway/ais-voice-personaplex/personaplex/api/chat");
-    expect(putCalls[1]?.body.provider).toBe("basalt");
+    expect(ppExistsRes.status).toBe(200);
 
     // 3. Rejects revoked dedicated app with 409
-    const geminiRes = await app.request("/api/voice/session", {
+    putMode = "revoked";
+    const ppRevokedRes = await app.request("/api/voice/session", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ provider: "gemini" }),
+      body: JSON.stringify({ provider: "personaplex" }),
     });
-    expect(geminiRes.status).toBe(409);
-    expect(mintedFor).toEqual(["ais-voice-grok", "ais-voice-personaplex"]);
+    expect(ppRevokedRes.status).toBe(409);
+    expect(mintedFor).toEqual(["ais-voice-personaplex", "ais-voice-personaplex"]);
   });
 
-  test("POST /api/voice/claude/turn streams Anthropic SSE text deltas, maps claude-voice, validates payloads, and handles upstream errors", async () => {
-    const upstreamRequests: Array<{
-      url: string;
-      headers: Record<string, string>;
-      body: Record<string, unknown>;
-    }> = [];
-    let nextUpstreamMode: "stream" | "error-500" = "stream";
-
-    const mockFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+  test("POST /api/voice/claude/turn fails closed with 403 and sends zero upstream or spoofed Claude Code requests", async () => {
+    const upstreamUrls: string[] = [];
+    const mockFetch = (async (input: string | URL | Request) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "https://admin.example.com/apps") {
-        return Response.json({
-          apps: [
-            { name: "ais-voice-claude", provider: "claude", target: { kind: "pool" }, state: "active" },
-          ],
-        });
-      }
-      if (url === "https://admin.example.com/apps/ais-voice-claude/instance-token" && init?.method === "POST") {
-        return Response.json({ token: `${INSTANCE_TOKEN}-ais-voice-claude`, expiresAt: "2026-12-31T00:00:00Z" });
-      }
-      if (url === "https://gw.example.com/gateway/ais-voice-claude/v1/messages?beta=true" && init?.method === "POST") {
-        const headers: Record<string, string> = {};
-        if (init.headers) {
-          for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
-            headers[k.toLowerCase()] = v;
-          }
-        }
-        const parsedBody = JSON.parse(String(init.body ?? "{}")) as Record<string, unknown>;
-        upstreamRequests.push({ url, headers, body: parsedBody });
-
-        if (nextUpstreamMode === "error-500") {
-          return new Response(
-            JSON.stringify({
-              error: {
-                type: "api_error",
-                message: `Upstream failed while authenticating Bearer ${INSTANCE_TOKEN}-ais-voice-claude`,
-              },
-            }),
-            { status: 500, headers: { "content-type": "application/json" } },
-          );
-        }
-
-        const ssePayload = [
-          `event: message_start\ndata: {"type":"message_start","message":{"id":"msg_1"}}\n\n`,
-          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello "}}\n\n`,
-          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}\n\n`,
-          `event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"from Claude!"}}\n\n`,
-          `event: message_stop\ndata: {"type":"message_stop"}\n\n`,
-        ];
-        const encoder = new TextEncoder();
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            for (const chunk of ssePayload) {
-              controller.enqueue(encoder.encode(chunk));
-            }
-            controller.close();
-          },
-        });
-        return new Response(stream, {
-          status: 200,
-          headers: { "content-type": "text/event-stream; charset=utf-8" },
-        });
-      }
-      return new Response("not found", { status: 404 });
+      upstreamUrls.push(url);
+      return new Response("unexpected", { status: 500 });
     }) as typeof fetch;
 
     const app = makeApp({
@@ -2590,8 +2382,7 @@ describe("voice console API", () => {
       fetch: mockFetch,
     });
 
-    // 1. Streams normalized SSE deltas + done, mapping "claude-voice" -> "claude-sonnet-5-5"
-    const okRes = await app.request("/api/voice/claude/turn", {
+    const res = await app.request("/api/voice/claude/turn", {
       method: "POST",
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
       body: JSON.stringify({
@@ -2600,84 +2391,9 @@ describe("voice console API", () => {
         messages: [{ role: "user", content: "Say hello" }],
       }),
     });
-    expect(okRes.status).toBe(200);
-    expect(okRes.headers.get("content-type")).toContain("text/event-stream");
-    expect(okRes.headers.get("cache-control")).toBe("no-store");
-    const sseText = await okRes.text();
-    expect(sseText).toContain(`event: delta\ndata: {"text":"Hello "}\n\n`);
-    expect(sseText).toContain(`event: delta\ndata: {"text":"from Claude!"}\n\n`);
-    expect(sseText).toContain(`event: done\ndata: {}\n\n`);
-    expect(sseText).not.toContain("input_json_delta");
-
-    expect(upstreamRequests).toHaveLength(1);
-    expect(upstreamRequests[0]?.url.endsWith("/v1/messages?beta=true")).toBe(true);
-    expect(upstreamRequests[0]?.headers.authorization).toBe(`Bearer ${INSTANCE_TOKEN}-ais-voice-claude`);
-    expect(upstreamRequests[0]?.headers["anthropic-version"]).toBe("2023-06-01");
-    expect(upstreamRequests[0]?.headers["anthropic-beta"]).toBe("claude-code-20250219,oauth-2025-04-20");
-    expect(upstreamRequests[0]?.headers["user-agent"]).toBe("claude-cli/2.1.100 (external, cli)");
-    expect(upstreamRequests[0]?.headers["x-app"]).toBe("cli");
-    expect(upstreamRequests[0]?.body).toEqual({
-      model: "claude-sonnet-5-5",
-      max_tokens: 1024,
-      stream: true,
-      system: [
-        { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
-        { type: "text", text: "Be concise." },
-      ],
-      messages: [{ role: "user", content: "Say hello" }],
-    });
-
-    // 2. Empty model also defaults to "claude-sonnet-5-5"; explicit model passes through
-    const explicitRes = await app.request("/api/voice/claude/turn", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({
-        model: "claude-opus-5-5",
-        messages: [{ role: "user", content: "Hi" }],
-      }),
-    });
-    expect(explicitRes.status).toBe(200);
-    await explicitRes.text();
-    expect(upstreamRequests[1]?.url.endsWith("/v1/messages?beta=true")).toBe(true);
-    expect(upstreamRequests[1]?.body.model).toBe("claude-opus-5-5");
-    expect(upstreamRequests[1]?.body.system).toEqual([
-      { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
-    ]);
-
-    // 3. Rejects invalid payloads with 400
-    const emptyMsgsRes = await app.request("/api/voice/claude/turn", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ messages: [] }),
-    });
-    expect(emptyMsgsRes.status).toBe(400);
-
-    const badRoleRes = await app.request("/api/voice/claude/turn", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ messages: [{ role: "system", content: "nope" }] }),
-    });
-    expect(badRoleRes.status).toBe(400);
-
-    const emptyContentRes = await app.request("/api/voice/claude/turn", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({ messages: [{ role: "user", content: "   " }] }),
-    });
-    expect(emptyContentRes.status).toBe(400);
-
-    // 4. Returns 502 on upstream non-2xx without leaking bearer tokens
-    nextUpstreamMode = "error-500";
-    const errRes = await app.request("/api/voice/claude/turn", {
-      method: "POST",
-      headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
-      body: JSON.stringify({
-        messages: [{ role: "user", content: "Trigger upstream failure" }],
-      }),
-    });
-    expect(errRes.status).toBe(502);
-    const errBody = await errRes.text();
-    expect(errBody).toContain("500");
-    expect(errBody).not.toContain(INSTANCE_TOKEN);
+    expect(res.status).toBe(403);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toContain("disabled");
+    expect(upstreamUrls).toEqual([]);
   });
 });
