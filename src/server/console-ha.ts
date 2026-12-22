@@ -186,6 +186,8 @@ export const CONSOLE_HA_READ_ROUTES = [
   "/api/transcripts/status",
   "/api/transcripts/sessions",
   "/api/transcripts/transcript",
+  "/api/transcripts/part",
+  "/api/transcripts/raw",
   "/api/auth",
   "/api/auth/refresh",
   "/api/auth/refresh-attempts",

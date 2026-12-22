@@ -6,6 +6,7 @@ import { clampTextWithFlag, DEFAULT_TAIL_TURNS, MAX_TAIL_TURNS } from "../../cli
 import type { SessionTool, TranscriptDto } from "../../cli/sessions/types.ts";
 import { aggregateSessionProviders, type AggregatedSessionProviders, type ProviderSessionSummary } from "../../gateway/session-usage.ts";
 import type { Identity } from "../../identities/types.ts";
+import { classifyTranscript, isSqliteTranscript } from "../../gateway/transcripts/classify.ts";
 import { readNodeStates, type NodeStateRow } from "../../gateway/transcripts/index-store.ts";
 import type { ObjectStore } from "../../gateway/transcripts/object-store.ts";
 import { MAX_PART_PLAIN_BYTES, MAX_PART_STORED_BYTES, openPart, SealError } from "../../gateway/transcripts/seal.ts";
@@ -31,6 +32,41 @@ export interface ArchiveSessionRow {
   lastShippedAtMs: number | null;
   /** Older generations of this session that a rewrite replaced. */
   divergedGenerations: number;
+  /** Detected org/repo project label persisted on `ais_transcript_file`, if any. */
+  detectedProject?: string | null;
+  /** Parent session id from `ais_session_file.parent_ref` or `<parent>/<agent>` prefix. */
+  parentSessionId?: string | null;
+  /** Session title from `ais_session_file`, if available. */
+  title?: string | null;
+  /** Primary model name from `ais_session_file`, if available. */
+  model?: string | null;
+}
+
+/** True when a transcript file/part is plain JSONL (not a SQLite snapshot or other binary format). */
+export function isJsonlTranscriptFile(relPath: string, objectKey?: string): boolean {
+  if (objectKey) {
+    const lowerKey = objectKey.toLowerCase();
+    if (lowerKey.endsWith(".sqlite.gz.age") || lowerKey.endsWith(".sqlite.gz")) return false;
+  }
+  const classified = classifyTranscript(relPath);
+  if (classified && isSqliteTranscript(classified)) return false;
+  const lowerRel = relPath.toLowerCase();
+  if (lowerRel.endsWith(".db") || lowerRel.endsWith(".sqlite") || lowerRel.endsWith(".sqlite3") || lowerRel.endsWith(".vscdb")) return false;
+  if (lowerRel.endsWith(".jsonl")) return true;
+  if (objectKey) {
+    const lowerKey = objectKey.toLowerCase();
+    if (lowerKey.endsWith(".jsonl.gz.age") || lowerKey.endsWith(".jsonl.gz")) return true;
+  }
+  return false;
+}
+
+/** Resolves the parent session id from `ais_session_file.parent_ref`, falling back to `<parent>/<agent>` prefix. */
+export function deriveParentSessionId(sessionId: string, parentRef: string | null | undefined): string | null {
+  const trimmed = parentRef?.trim();
+  if (trimmed) return trimmed;
+  const slash = sessionId.indexOf("/");
+  if (slash > 0) return sessionId.slice(0, slash);
+  return null;
 }
 
 export interface ArchivePartRow {
@@ -86,6 +122,7 @@ export interface ArchiveQuery {
   tool?: string;
   identity?: string;
   node?: string;
+  detectedProject?: string;
   sinceMs?: number;
   limit: number;
   offset?: number;
@@ -100,6 +137,12 @@ export interface ArchiveReadStore {
   parts(fileId: number): Promise<ArchivePartRow[]>;
   /** One session row by its key, newest generation unless `generation` is set. */
   session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }): Promise<ArchiveSessionRow | undefined>;
+  /** One session row by its `ais_transcript_file.id`. */
+  sessionById(fileId: number): Promise<ArchiveSessionRow | undefined>;
+  /** One part row and its parent file row by `ais_transcript_part.object_key`. */
+  partByObjectKey(objectKey: string): Promise<{ file: ArchiveSessionRow; part: ArchivePartRow } | undefined>;
+  /** One part row and its parent file row by `(file_id, start_offset)`. */
+  partByFileOffset(fileId: number, startOffset: number): Promise<{ file: ArchiveSessionRow; part: ArchivePartRow } | undefined>;
   /** The newest copy of one session by tool, identity and session id, over every node and project (the console deep link has no node). */
   find(ref: { tool: string; identity: string; sessionId: string }): Promise<ArchiveSessionRow | undefined>;
   /** Ledger totals by client session id. Reads `gateway_usage` (a missing ledger gives an empty answer). */
@@ -108,29 +151,57 @@ export interface ArchiveReadStore {
 
 type Row = Record<string, unknown>;
 const num = (v: unknown): number => Number(v);
+const strOrNull = (v: unknown): string | null => (v === null || v === undefined ? null : String(v));
 const msOrNull = (v: unknown): number | null => (v === null || v === undefined ? null : new Date(v as string | Date).getTime());
 
+const SESSION_META_JOIN = `LEFT JOIN LATERAL (
+    SELECT sf.parent_ref, sf.title, sf.model
+      FROM ais_session_file sf
+     WHERE sf.kind = f.tool AND sf.session_ref = f.session_id
+     ORDER BY sf.generation DESC, sf.committed_bytes DESC, sf.updated_at DESC NULLS LAST, sf.id DESC
+     LIMIT 1
+  ) sf ON true`;
+
 const SESSION_SELECT = `f.id, f.node, f.tool, f.identity, f.project_key, f.session_id, f.generation, f.rel_path, f.shipped_bytes,
-  f.first_event_at, f.last_event_at, f.last_shipped_at,
+  f.first_event_at, f.last_event_at, f.last_shipped_at, f.detected_project,
+  sf.parent_ref, sf.title, sf.model,
   (SELECT count(*) FROM ais_transcript_part p WHERE p.file_id = f.id) AS parts,
   (SELECT count(*) FROM ais_transcript_file o WHERE o.node = f.node AND o.tool = f.tool AND o.identity = f.identity
      AND o.project_key = f.project_key AND o.session_id = f.session_id AND o.generation < f.generation) AS diverged_generations`;
 
-const sessionRow = (r: Row): ArchiveSessionRow => ({
-  fileId: num(r.id),
-  node: String(r.node),
-  tool: String(r.tool),
-  identity: String(r.identity),
-  projectKey: String(r.project_key),
-  sessionId: String(r.session_id),
-  generation: num(r.generation),
-  relPath: String(r.rel_path),
-  shippedBytes: num(r.shipped_bytes),
-  parts: num(r.parts),
-  firstEventAtMs: msOrNull(r.first_event_at),
-  lastEventAtMs: msOrNull(r.last_event_at),
-  lastShippedAtMs: msOrNull(r.last_shipped_at),
-  divergedGenerations: num(r.diverged_generations),
+const sessionRow = (r: Row): ArchiveSessionRow => {
+  const sessionId = String(r.session_id);
+  return {
+    fileId: num(r.id),
+    node: String(r.node),
+    tool: String(r.tool),
+    identity: String(r.identity),
+    projectKey: String(r.project_key),
+    sessionId,
+    generation: num(r.generation),
+    relPath: String(r.rel_path),
+    shippedBytes: num(r.shipped_bytes),
+    parts: num(r.parts),
+    firstEventAtMs: msOrNull(r.first_event_at),
+    lastEventAtMs: msOrNull(r.last_event_at),
+    lastShippedAtMs: msOrNull(r.last_shipped_at),
+    divergedGenerations: num(r.diverged_generations),
+    detectedProject: strOrNull(r.detected_project),
+    parentSessionId: deriveParentSessionId(sessionId, strOrNull(r.parent_ref)),
+    title: strOrNull(r.title),
+    model: strOrNull(r.model),
+  };
+};
+
+const partRow = (r: Row): ArchivePartRow => ({
+  startOffset: num(r.start_offset),
+  endOffset: num(r.end_offset),
+  plainBytes: num(r.plain_bytes),
+  objectBytes: num(r.object_bytes),
+  sha256: String(r.sha256),
+  storedSha256: r.stored_sha256 === null || r.stored_sha256 === undefined ? null : String(r.stored_sha256),
+  encrypted: r.encrypted === true,
+  objectKey: String(r.object_key),
 });
 
 /** The longest one console read may run in Postgres. A pod route must answer in seconds, never wait on a slow query. */
@@ -162,7 +233,9 @@ export class PgArchiveReadStore implements ArchiveReadStore {
                 WHERE shipped_bytes > 0
                   AND ($1::text IS NULL OR tool = $1) AND ($2::text IS NULL OR identity = $2) AND ($3::text IS NULL OR node = $3)
                 ORDER BY node, tool, identity, project_key, session_id, generation DESC) f
+         ${SESSION_META_JOIN}
         WHERE ($4::double precision IS NULL OR COALESCE(f.last_event_at, f.last_shipped_at) >= to_timestamp($4::double precision / 1000))
+          AND ($9::text IS NULL OR f.detected_project = $9)
           AND ($6::integer IS NULL
                OR ($5::double precision IS NULL AND COALESCE(f.last_event_at, f.last_shipped_at) IS NULL AND f.id < $6)
                OR ($5::double precision IS NOT NULL AND (
@@ -172,7 +245,7 @@ export class PgArchiveReadStore implements ArchiveReadStore {
                   )))
         ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.id DESC
         LIMIT $7 OFFSET $8`,
-      [q.tool ?? null, q.identity ?? null, q.node ?? null, q.sinceMs ?? null, cursorTsMs, cursorFileId, q.limit, offset],
+      [q.tool ?? null, q.identity ?? null, q.node ?? null, q.sinceMs ?? null, cursorTsMs, cursorFileId, q.limit, offset, q.detectedProject ?? null],
     ))) as Row[];
     return rows.map(sessionRow);
   }
@@ -180,6 +253,7 @@ export class PgArchiveReadStore implements ArchiveReadStore {
   async find(ref: { tool: string; identity: string; sessionId: string }): Promise<ArchiveSessionRow | undefined> {
     const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT ${SESSION_SELECT} FROM ais_transcript_file f
+         ${SESSION_META_JOIN}
         WHERE f.tool = $1 AND f.identity = $2 AND f.session_id = $3 AND f.shipped_bytes > 0
         ORDER BY COALESCE(f.last_event_at, f.last_shipped_at) DESC NULLS LAST, f.generation DESC, f.id DESC LIMIT 1`,
       [ref.tool, ref.identity, ref.sessionId],
@@ -189,18 +263,58 @@ export class PgArchiveReadStore implements ArchiveReadStore {
 
   async parts(fileId: number): Promise<ArchivePartRow[]> {
     const rows = (await this.bounded((sql) => sql.unsafe(`SELECT start_offset, end_offset, plain_bytes, object_bytes, sha256, stored_sha256, encrypted, object_key FROM ais_transcript_part WHERE file_id = $1 ORDER BY start_offset`, [fileId]))) as Row[];
-    return rows.map((r) => ({ startOffset: num(r.start_offset), endOffset: num(r.end_offset), plainBytes: num(r.plain_bytes), objectBytes: num(r.object_bytes), sha256: String(r.sha256), storedSha256: r.stored_sha256 === null || r.stored_sha256 === undefined ? null : String(r.stored_sha256), encrypted: r.encrypted === true, objectKey: String(r.object_key) }));
+    return rows.map(partRow);
   }
 
   async session(key: { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number }): Promise<ArchiveSessionRow | undefined> {
     const rows = (await this.bounded((sql) => sql.unsafe(
       `SELECT ${SESSION_SELECT} FROM ais_transcript_file f
+         ${SESSION_META_JOIN}
         WHERE f.node = $1 AND f.tool = $2 AND f.identity = $3 AND f.project_key = $4 AND f.session_id = $5
           AND ($6::integer IS NULL OR f.generation = $6)
         ORDER BY f.generation DESC LIMIT 1`,
       [key.node, key.tool, key.identity, key.projectKey, key.sessionId, key.generation ?? null],
     ))) as Row[];
     return rows[0] ? sessionRow(rows[0]) : undefined;
+  }
+
+  async sessionById(fileId: number): Promise<ArchiveSessionRow | undefined> {
+    const rows = (await this.bounded((sql) => sql.unsafe(
+      `SELECT ${SESSION_SELECT} FROM ais_transcript_file f
+         ${SESSION_META_JOIN}
+        WHERE f.id = $1
+        LIMIT 1`,
+      [fileId],
+    ))) as Row[];
+    return rows[0] ? sessionRow(rows[0]) : undefined;
+  }
+
+  async partByObjectKey(objectKey: string): Promise<{ file: ArchiveSessionRow; part: ArchivePartRow } | undefined> {
+    const rows = (await this.bounded((sql) => sql.unsafe(
+      `SELECT p.start_offset, p.end_offset, p.plain_bytes, p.object_bytes, p.sha256, p.stored_sha256, p.encrypted, p.object_key,
+              ${SESSION_SELECT}
+         FROM ais_transcript_part p
+         JOIN ais_transcript_file f ON f.id = p.file_id
+         ${SESSION_META_JOIN}
+        WHERE p.object_key = $1
+        LIMIT 1`,
+      [objectKey],
+    ))) as Row[];
+    return rows[0] ? { file: sessionRow(rows[0]), part: partRow(rows[0]) } : undefined;
+  }
+
+  async partByFileOffset(fileId: number, startOffset: number): Promise<{ file: ArchiveSessionRow; part: ArchivePartRow } | undefined> {
+    const rows = (await this.bounded((sql) => sql.unsafe(
+      `SELECT p.start_offset, p.end_offset, p.plain_bytes, p.object_bytes, p.sha256, p.stored_sha256, p.encrypted, p.object_key,
+              ${SESSION_SELECT}
+         FROM ais_transcript_part p
+         JOIN ais_transcript_file f ON f.id = p.file_id
+         ${SESSION_META_JOIN}
+        WHERE p.file_id = $1 AND p.start_offset = $2
+        LIMIT 1`,
+      [fileId, startOffset],
+    ))) as Row[];
+    return rows[0] ? { file: sessionRow(rows[0]), part: partRow(rows[0]) } : undefined;
   }
 
   async ledger(sessionKeys: string[], sinceMs: number): Promise<LedgerSession[]> {
@@ -246,6 +360,13 @@ export class ArchiveReadError extends Error {
   }
 }
 
+export class ArchiveFormatError extends Error {
+  constructor(message = "not a jsonl transcript") {
+    super(message);
+    this.name = "ArchiveFormatError";
+  }
+}
+
 export interface NodeProgressDto {
   node: string;
   filesTotal: number;
@@ -280,6 +401,10 @@ export interface ArchiveSessionDto {
   lastShippedAt: string | null;
   /** Older generations that a rewrite replaced (the file shrank or changed before the shipped offset). */
   divergedGenerations: number;
+  detectedProject: string | null;
+  parentSessionId: string | null;
+  title: string | null;
+  model: string | null;
   ledger: ArchiveLedgerDto | null;
 }
 
@@ -377,6 +502,10 @@ export class TranscriptArchive {
       lastEventAt: iso(r.lastEventAtMs),
       lastShippedAt: iso(r.lastShippedAtMs),
       divergedGenerations: r.divergedGenerations,
+      detectedProject: r.detectedProject ?? null,
+      parentSessionId: deriveParentSessionId(r.sessionId, r.parentSessionId),
+      title: r.title ?? null,
+      model: r.model ?? null,
       ledger: l,
     };
   }
@@ -398,6 +527,108 @@ export class TranscriptArchive {
       },
       opts,
     );
+  }
+
+  /** Fetches one part from the object store, verifies its caps, hashes, decrypts and gunzips it. */
+  private async fetchAndOpenPart(p: ArchivePartRow, signal?: AbortSignal): Promise<Uint8Array> {
+    if (p.plainBytes > MAX_PART_PLAIN_BYTES || p.objectBytes > MAX_PART_STORED_BYTES) {
+      throw new ArchiveReadError("integrity", `a part is over the read limit (${p.startOffset}-${p.endOffset})`);
+    }
+    signal?.throwIfAborted();
+    let stored: Uint8Array | undefined;
+    try {
+      stored = await this.objects.get(p.objectKey, { ...(signal ? { signal } : {}) });
+      signal?.throwIfAborted();
+    } catch {
+      throw new ArchiveReadError("store", "the object store did not answer");
+    }
+    if (!stored) throw new ArchiveReadError("missing", `a part object is missing (${p.startOffset}-${p.endOffset})`);
+    try {
+      return await openPart(stored, p, this.opts.ageIdentity);
+    } catch (err) {
+      const kind = err instanceof SealError ? err.kind : "integrity";
+      const what = kind === "decrypt" ? "could not be decrypted" : kind === "too_large" ? "is over the read limit" : "failed its checksum";
+      throw new ArchiveReadError("integrity", `a part ${what} (${p.startOffset}-${p.endOffset})`);
+    }
+  }
+
+  /** Decrypts and returns the raw plain JSONL bytes of one archived part. */
+  async rawPart(
+    lookup: { objectKey: string } | { fileId: number; startOffset: number },
+    opts: { signal?: AbortSignal } = {},
+  ): Promise<Uint8Array | undefined> {
+    const found = "objectKey" in lookup
+      ? await this.store.partByObjectKey(lookup.objectKey)
+      : await this.store.partByFileOffset(lookup.fileId, lookup.startOffset);
+    if (!found) return undefined;
+    if (!isJsonlTranscriptFile(found.file.relPath, found.part.objectKey)) {
+      throw new ArchiveFormatError("not a jsonl transcript");
+    }
+    return this.fetchAndOpenPart(found.part, opts.signal);
+  }
+
+  /**
+   * Validates the metadata and parts of one archived JSONL session and returns a `ReadableStream` that fetches, decrypts
+   * and enqueues one part at a time in `start_offset` order without buffering the whole session in memory.
+   */
+  async rawStream(
+    lookup: { fileId: number } | { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number },
+    opts: { streamSignal?: AbortSignal } = {},
+  ): Promise<ReadableStream<Uint8Array> | undefined> {
+    const row = "fileId" in lookup ? await this.store.sessionById(lookup.fileId) : await this.store.session(lookup);
+    if (!row) return undefined;
+    if (!isJsonlTranscriptFile(row.relPath)) {
+      throw new ArchiveFormatError("not a jsonl transcript");
+    }
+    const all = await this.store.parts(row.fileId);
+    if (all.length === 0) return undefined;
+    let at = 0;
+    for (const p of all) {
+      if (p.startOffset !== at) throw new ArchiveReadError("integrity", "the index has a gap in the parts of this session");
+      at = p.endOffset;
+      if (!isJsonlTranscriptFile(row.relPath, p.objectKey)) throw new ArchiveFormatError("not a jsonl transcript");
+      if (p.plainBytes > MAX_PART_PLAIN_BYTES || p.objectBytes > MAX_PART_STORED_BYTES) {
+        throw new ArchiveReadError("integrity", `a part is over the read limit (${p.startOffset}-${p.endOffset})`);
+      }
+    }
+    if (at !== row.shippedBytes) throw new ArchiveReadError("integrity", "the parts do not reach the shipped size");
+
+    const streamAbort = new AbortController();
+    const onExternalAbort = (): void => streamAbort.abort();
+    if (opts.streamSignal) {
+      if (opts.streamSignal.aborted) streamAbort.abort();
+      else opts.streamSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    const cleanup = (): void => {
+      if (opts.streamSignal) opts.streamSignal.removeEventListener("abort", onExternalAbort);
+    };
+
+    let index = 0;
+    return new ReadableStream<Uint8Array>({
+      pull: async (controller) => {
+        if (index >= all.length) {
+          cleanup();
+          controller.close();
+          return;
+        }
+        const p = all[index++]!;
+        try {
+          const plain = await this.fetchAndOpenPart(p, streamAbort.signal);
+          controller.enqueue(plain);
+          if (index >= all.length) {
+            cleanup();
+            controller.close();
+          }
+        } catch (err) {
+          cleanup();
+          controller.error(err);
+        }
+      },
+      cancel: () => {
+        cleanup();
+        streamAbort.abort();
+      },
+    });
   }
 
   /**
@@ -430,23 +661,7 @@ export class TranscriptArchive {
     }
     const texts: string[] = [];
     for (const p of chosen) {
-      opts.signal?.throwIfAborted();
-      let stored: Uint8Array | undefined;
-      try {
-        stored = await this.objects.get(p.objectKey, { ...(opts.signal ? { signal: opts.signal } : {}) });
-        opts.signal?.throwIfAborted();
-      } catch {
-        throw new ArchiveReadError("store", "the object store did not answer");
-      }
-      if (!stored) throw new ArchiveReadError("missing", `a part object is missing (${p.startOffset}-${p.endOffset})`);
-      let plain: Uint8Array;
-      try {
-        plain = await openPart(stored, p, this.opts.ageIdentity);
-      } catch (err) {
-        const kind = err instanceof SealError ? err.kind : "integrity";
-        const what = kind === "decrypt" ? "could not be decrypted" : kind === "too_large" ? "is over the read limit" : "failed its checksum";
-        throw new ArchiveReadError("integrity", `a part ${what} (${p.startOffset}-${p.endOffset})`);
-      }
+      const plain = await this.fetchAndOpenPart(p, opts.signal);
       texts.push(new TextDecoder().decode(plain));
     }
     const windowStart = chosen[0]!.startOffset;

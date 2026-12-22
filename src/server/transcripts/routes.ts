@@ -3,10 +3,10 @@ import { SQL } from "bun";
 import { databaseMetrics } from "../../gateway/pg-db-metrics.ts";
 import { createRouteGuard, instrumentSql } from "../../gateway/pg-instrument.ts";
 import { applicationName, dbFeaturesFromEnv, GATEWAY_SESSION_URL_ENV, sessionUrlFromEnv, workloadFromEnv } from "../../gateway/pg-routes.ts";
-import { missingReaderSettings, readerConfigFromEnv } from "../../gateway/transcripts/config.ts";
+import { missingReaderSettings, readerConfigFromEnv, transcriptAuthConfigFromEnv } from "../../gateway/transcripts/config.ts";
 import { S3ObjectStore } from "../../gateway/transcripts/object-store.ts";
 import { HttpError } from "../types.ts";
-import { ArchiveReadError, decodeArchiveCursor, PgArchiveReadStore, TranscriptArchive } from "./archive.ts";
+import { ArchiveFormatError, ArchiveReadError, decodeArchiveCursor, PgArchiveReadStore, TranscriptArchive } from "./archive.ts";
 
 /**
  * Routes of the transcript archive (docs/API.md, "Transcript archive"). They read the Postgres index and the object store,
@@ -19,9 +19,14 @@ export interface TranscriptRoutesDeps {
   env?: Record<string, string | undefined>;
   /** Test seam: the read deadline in ms for every route (default 6 s for lists, 12 s for a transcript). */
   deadlineMs?: number;
+  /** Test seam: header name carrying the authenticated principal for raw transcript decrypt routes. */
+  authUserHeader?: string;
+  /** Test seam: allowed principal values for raw transcript decrypt routes (empty fails closed with 404). */
+  allowedUsers?: readonly string[];
 }
 
 const SAFE = /^[^\u0000-\u001f\u007f]{1,256}$/;
+const SAFE_OBJECT_KEY = /^[^\u0000-\u001f\u007f]{1,1024}$/;
 
 let shared: { key: string; archive: TranscriptArchive } | undefined;
 
@@ -118,11 +123,36 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
       return await withDeadline((signal) => fn(signal), deps.deadlineMs ?? deadlineMs, "the transcript archive");
     } catch (err) {
       if (err instanceof HttpError) throw err;
+      if (err instanceof ArchiveFormatError) throw new HttpError(400, err.message);
       if (err instanceof ArchiveReadError) throw new HttpError(502, err.message);
       throw new HttpError(502, "the transcript archive could not be read");
     }
   };
   const noStore = { "cache-control": "no-store" };
+  const privateNoStore = { "cache-control": "private, no-store" };
+  const rawNdjsonHeaders = {
+    "content-type": "application/x-ndjson; charset=utf-8",
+    "cache-control": "private, no-store",
+  };
+
+  /** Fail-closed principal gate for raw transcript decrypt routes. */
+  const principalAllowed = (c: { req: { header(name: string): string | undefined } }): boolean => {
+    const fromEnv = transcriptAuthConfigFromEnv(env());
+    const header = deps.authUserHeader?.trim() || fromEnv.header;
+    const allowedUsers = deps.allowedUsers !== undefined
+      ? new Set(deps.allowedUsers.map((u) => u.trim()).filter((u) => u.length > 0))
+      : fromEnv.allowedUsers;
+    if (allowedUsers.size === 0) return false;
+    const principal = c.req.header(header)?.trim();
+    return !!principal && allowedUsers.has(principal);
+  };
+
+  const strictIntParam = (raw: string | undefined, name: string, min: number): number => {
+    if (raw === undefined || !/^\d+$/.test(raw.trim())) throw new HttpError(400, `${name} is not valid`);
+    const n = Number(raw.trim());
+    if (!Number.isSafeInteger(n) || n < min) throw new HttpError(400, `${name} is not valid`);
+    return n;
+  };
 
   app.get("/api/transcripts/status", async (c) => {
     const a = get();
@@ -139,6 +169,7 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
     const tool = textParam(c, "tool");
     const identity = textParam(c, "identity");
     const node = textParam(c, "node");
+    const detectedProject = textParam(c, "detectedProject");
     const cursorRaw = textParam(c, "cursor");
     const cursor = cursorRaw ? decodeArchiveCursor(cursorRaw) : undefined;
     if (cursorRaw && !cursor) throw new HttpError(400, "cursor is not valid");
@@ -150,6 +181,7 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
         ...(tool ? { tool } : {}),
         ...(identity ? { identity } : {}),
         ...(node ? { node } : {}),
+        ...(detectedProject ? { detectedProject } : {}),
         ...(!allFlag ? { sinceMs: Date.now() - days * 86_400_000 } : {}),
         limit: intParam(c, "limit", 200, 1, 1000),
         ...(offset !== undefined ? { offset } : {}),
@@ -157,6 +189,62 @@ export function registerTranscriptRoutes(app: Hono, deps: TranscriptRoutesDeps =
       }),
     );
     return c.json({ enabled: true, days: allFlag ? null : days, ...out, generatedAt: new Date().toISOString() }, 200, noStore);
+  });
+
+  app.get("/api/transcripts/part", async (c) => {
+    if (!principalAllowed(c)) return c.json({ error: "not found" }, 404, privateNoStore);
+    c.header("cache-control", "private, no-store");
+    const a = need();
+    const objectKeyRaw = c.req.query("objectKey")?.trim();
+    const fileIdRaw = c.req.query("fileId");
+    const startOffsetRaw = c.req.query("startOffset");
+    let lookup: { objectKey: string } | { fileId: number; startOffset: number };
+    if (objectKeyRaw) {
+      if (!SAFE_OBJECT_KEY.test(objectKeyRaw)) throw new HttpError(400, "objectKey is not valid");
+      lookup = { objectKey: objectKeyRaw };
+    } else if (fileIdRaw !== undefined || startOffsetRaw !== undefined) {
+      lookup = {
+        fileId: strictIntParam(fileIdRaw, "fileId", 1),
+        startOffset: strictIntParam(startOffsetRaw, "startOffset", 0),
+      };
+    } else {
+      throw new HttpError(400, "objectKey or fileId and startOffset are required");
+    }
+    const plain = await wrap((signal) => a.rawPart(lookup, { signal }), ARCHIVE_TRANSCRIPT_DEADLINE_MS);
+    if (!plain) throw new HttpError(404, "transcript part not found");
+    return new Response(Buffer.from(plain.buffer, plain.byteOffset, plain.byteLength), {
+      status: 200,
+      headers: rawNdjsonHeaders,
+    });
+  });
+
+  app.get("/api/transcripts/raw", async (c) => {
+    if (!principalAllowed(c)) return c.json({ error: "not found" }, 404, privateNoStore);
+    c.header("cache-control", "private, no-store");
+    const a = need();
+    const fileIdRaw = c.req.query("fileId");
+    let lookup: { fileId: number } | { node: string; tool: string; identity: string; projectKey: string; sessionId: string; generation?: number };
+    if (fileIdRaw !== undefined) {
+      lookup = { fileId: strictIntParam(fileIdRaw, "fileId", 1) };
+    } else {
+      const generationRaw = c.req.query("generation");
+      const generation = generationRaw === undefined ? undefined : strictIntParam(generationRaw, "generation", 0);
+      lookup = {
+        node: textParam(c, "node", true)!,
+        tool: textParam(c, "tool", true)!,
+        identity: textParam(c, "identity", true)!,
+        projectKey: textParam(c, "project", true)!,
+        sessionId: textParam(c, "session", true)!,
+        ...(generation !== undefined ? { generation } : {}),
+      };
+    }
+    // Bound only the metadata lookup and validation with the short list deadline; do not abort the streaming body after start.
+    const stream = await wrap(() => a.rawStream(lookup, { streamSignal: c.req.raw.signal }), ARCHIVE_LIST_DEADLINE_MS);
+    if (!stream) throw new HttpError(404, "session not found in the archive");
+    return new Response(stream, {
+      status: 200,
+      headers: rawNdjsonHeaders,
+    });
   });
 
   app.get("/api/transcripts/transcript", async (c) => {

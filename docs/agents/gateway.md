@@ -3838,10 +3838,19 @@ Shipper settings (set in `.cluster`, not here):
 ### Console read (`src/server/transcripts/`)
 
 The console reads the archive through the index and the object store, never from a local folder. Routes: `GET /api/transcripts/status`,
-`/sessions` and `/transcript` (wire contract in `docs/API.md`, "Transcript archive"). The Sessions page shows the archive panel
+`/sessions`, `/transcript`, `/part` and `/raw` (wire contract in `docs/API.md`, "Transcript archive"). The Sessions page shows the archive panel
 (`apps/web/src/components/transcript-archive.tsx`): per node "import x of y files" until `import_complete_at` is set, then the
 sessions of every node, past and live, joined with the gateway ledger (`gateway_usage` by `session_key`; cost is an ESTIMATE).
+`GET /api/transcripts/sessions` also exposes `detectedProject`, `parentSessionId` (from `ais_session_file.parent_ref` via `LEFT JOIN LATERAL ... LIMIT 1`, falling back to the `<parent>` prefix of `<parent>/<agent>`), `title` and `model`, and supports `?detectedProject=`.
 
+- Raw decrypt routes (`GET /api/transcripts/part`, `GET /api/transcripts/raw`): both routes enforce a fail-closed principal gate via
+  `AIS_TRANSCRIPT_AUTH_USER_HEADER` (default `x-auth-user`) and `AIS_TRANSCRIPT_AUTH_ALLOWED_USERS` (comma-separated allowed principals).
+  When `AIS_TRANSCRIPT_AUTH_ALLOWED_USERS` is empty, or the request header is absent or not in the allowed set, the route immediately returns
+  `404` (`{ error: "not found" }`, `Cache-Control: private, no-store`). Both routes reject non-JSONL formats (such as SQLite snapshots) with `400`.
+  `/part` decrypts one part (`?objectKey=` or `?fileId=&startOffset=`). `/raw` streams all contiguous parts of one file generation
+  (`?fileId=` or `?node=&tool=&identity=&project=&session=[&generation=]`) one part at a time via `ReadableStream<Uint8Array>`, with no
+  whole-session byte cap. Metadata queries are bounded by `ARCHIVE_STATEMENT_TIMEOUT_MS` (4 s), while the streaming body is not aborted by the
+  12 s buffered DTO deadline. Per-part limits remain `MAX_PART_PLAIN_BYTES` (32 MiB) and `MAX_PART_STORED_BYTES` (34 MiB).
 - Settings: `AIS_TRANSCRIPT_DATABASE_URL` (else `AIS_GATEWAY_DATABASE_URL`), `AIS_TRANSCRIPT_STORE_URL`, `AIS_TRANSCRIPT_BUCKET`,
   `AIS_TRANSCRIPT_REGION`, the read key `AIS_TRANSCRIPT_READ_ACCESS_KEY_ID` and `AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY`, and the age identity
   `AIS_TRANSCRIPT_AGE_IDENTITY` (else `AIS_SESSIONS_AGE_IDENTITY`, which the console already holds for the session store: it is the same key
@@ -3851,7 +3860,7 @@ sessions of every node, past and live, joined with the gateway ledger (`gateway_
   is fetched), the `stored_sha256` of the fetched bytes, age decrypt, gunzip with an output limit of the row's plain size, then plain length and
   `sha256`. A part stored before encryption (`encrypted` false) is gzip only and still reads.
 - Suggested database role for `.cluster` (a separate Postgres user for the console archive read, in `AIS_TRANSCRIPT_DATABASE_URL`):
-  `GRANT SELECT ON ais_transcript_file, ais_transcript_part, ais_transcript_node TO <role>;` and the ledger join, which needs
+  `GRANT SELECT ON ais_transcript_file, ais_transcript_part, ais_transcript_node, ais_session_file TO <role>;` and the ledger join, which needs
   `GRANT SELECT (session_key, provider, app, identity, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, est_cost_usd, ts, status) ON gateway_usage TO <role>;`.
   No `INSERT`, `UPDATE` or `DELETE`. Give the object store read key `GetObject` only on the bucket. `AIS_TRANSCRIPT_READ_WINDOW_BYTES` (4 MiB, at most 16 MiB) is the tail window of a transcript.
 - A transcript read takes the last parts that fill the window, fetches each, decrypts and gunzips it and checks its length and SHA-256 against the index
