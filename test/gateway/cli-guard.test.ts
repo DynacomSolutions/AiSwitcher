@@ -46,29 +46,18 @@ describe("provider auth-model classification", () => {
 });
 
 describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
-  test("claude accepts claude-cli/ and rejects raw HTTP, missing UA, and other CLIs", () => {
+  test("claude accepts claude-cli/, claude-code/, and T3 Code/ and rejects raw HTTP, missing UA, and other CLIs", () => {
     expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: "claude-cli/2.1.321 (external, cli)" })).toEqual({ ok: true });
+    expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: "claude-code/2.1.321" })).toEqual({ ok: true });
+    expect(validateOAuthCliRequest({ provider: "claude", method: "GET", rest: "/api/oauth/profile", userAgent: "T3 Code/0.178.0" })).toEqual({ ok: true });
+    expect(validateOAuthCliRequest({ provider: "claude", method: "GET", rest: "/api/oauth/usage", userAgent: "T3 Code/0.178.0" })).toEqual({ ok: true });
     expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: undefined })).toEqual({ ok: false, reason: "missing_user_agent", message: expect.any(String) });
-    for (const ua of ["node", "undici", "curl/8.5.0", "python-requests/2.31.0", "Mozilla/5.0"]) {
+    for (const ua of ["node", "undici", "curl/8.5.0", "python-requests/2.31.0", "Mozilla/5.0", "Bun/1.2.0"]) {
       expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: ua })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
     }
-    for (const ua of ["codex_cli_rs/0.167.0", "T3 Code/0.178.0", "codex_sdk_ts/0.178.0", "antigravity/cli/1.5.20", "opencode/2.5.1", "grok-shell/1.0.79", "kimi-code-cli/0.26.0"]) {
+    for (const ua of ["codex_cli_rs/0.167.0", "codex_sdk_ts/0.178.0", "antigravity/cli/1.5.20", "opencode/2.5.1", "grok-shell/1.0.79", "kimi-code-cli/0.26.0"]) {
       expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: ua })).toMatchObject({ ok: false, reason: "client_mismatch" });
     }
-  });
-
-  test("read-only OAuth profile and usage metadata GET routes pass without requiring a CLI User-Agent while inference stays guarded", () => {
-    for (const ua of ["T3 Code/0.178.0", "Bun/1.2.0", "undici", undefined]) {
-      expect(validateOAuthCliRequest({ provider: "claude", method: "GET", rest: "/api/oauth/profile", userAgent: ua })).toEqual({ ok: true });
-      expect(validateOAuthCliRequest({ provider: "claude", method: "GET", rest: "/api/oauth/usage", userAgent: ua })).toEqual({ ok: true });
-      expect(validateOAuthCliRequest({ provider: "codex", method: "GET", rest: "/wham/usage", userAgent: ua })).toEqual({ ok: true });
-      expect(validateOAuthCliRequest({ provider: "codex", method: "GET", rest: "/backend-api/wham/usage", userAgent: ua })).toEqual({ ok: true });
-      expect(validateOAuthCliRequest({ provider: "kimi", method: "GET", rest: "/v1/usages", userAgent: ua })).toEqual({ ok: true });
-      expect(validateOAuthCliRequest({ provider: "grok", method: "GET", rest: "/v1/billing", userAgent: ua })).toEqual({ ok: true });
-    }
-    // Non-GET or inference routes remain strictly guarded
-    expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/api/oauth/profile", userAgent: "Bun/1.2.0" })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
-    expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: "Bun/1.2.0" })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
   });
 
   test("codex accepts codex_cli_rs/, codex_exec/, codex_sdk_ts/, and T3 Code/ and rejects raw HTTP, missing UA, and other CLIs", () => {
@@ -516,7 +505,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     }
   });
 
-  test("gateway-internal meta routes (/ais/app) and read-only Claude OAuth profile/usage GETs remain accessible without a CLI User-Agent while POST /v1/messages stays blocked", async () => {
+  test("gateway-internal meta routes (/ais/app) and T3 Code Claude profile/usage reads pass while raw HTTP POST /v1/messages stays blocked", async () => {
     const h = await harness();
     const res = await h.app.fetch(new Request("http://gw.test/agents-claude/ais/app", {
       method: "GET",
@@ -526,7 +515,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
 
     const profileRes = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/profile", {
       method: "GET",
-      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0" },
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "T3 Code/0.178.0" },
     }));
     expect(profileRes.status).toBe(200);
 

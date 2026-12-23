@@ -25,12 +25,12 @@ export type CliGuardVerdict =
   | { ok: true }
   | { ok: false; reason: BlockedNonCliReason; message: string };
 
-const CLAUDE_CLI_UA = /^claude-cli\/\S+/i;
+const CLAUDE_CLI_UA = /^(?:claude-cli|claude-code|T3 Code)\/\S+/i;
 const CODEX_CLI_UA = /^(?:codex_cli_rs|codex_exec|codex_sdk_ts|T3 Code)\/\S+/i;
 const ANTIGRAVITY_CLI_UA = /^antigravity\/\S+/i;
 const OPENCODE_CLI_UA = /^opencode\/\S+/i;
-const GROK_CLI_UA = /^(?:grok-shell|grok-build|grok-cli|grok)\/\S+/i;
-const KIMI_CLI_UA = /^(?:kimi-code-cli|kimi-code|kimi-cli|kimicli|kimi)\/\S+/i;
+const GROK_CLI_UA = /^(?:grok-shell|grok-build|grok-cli|grok|T3 Code)\/\S+/i;
+const KIMI_CLI_UA = /^(?:kimi-code-cli|kimi-code|kimi-cli|kimicli|kimi|T3 Code)\/\S+/i;
 
 const ANY_OFFICIAL_CLI_UA = [
   CLAUDE_CLI_UA,
@@ -47,27 +47,6 @@ function isGuardedOAuthProvider(provider: GatewayProvider): provider is CliGuard
 
 function isAnyOfficialCliUserAgent(ua: string): boolean {
   return ANY_OFFICIAL_CLI_UA.some((re) => re.test(ua));
-}
-
-/**
- * Read-only OAuth account profile and plan-usage metadata endpoints called by T3/AIS UI and monitors.
- * These are non-inference GET endpoints and do not require an interactive CLI User-Agent.
- */
-function isReadOnlyOAuthMetaPath(provider: CliGuardedOAuthProvider, method: string, rest: string): boolean {
-  if (method.toUpperCase() !== "GET") return false;
-  const path = rest.replace(/\/+$/, "") || "/";
-  switch (provider) {
-    case "claude":
-      return path === "/api/oauth/profile" || path === "/api/oauth/usage";
-    case "codex":
-      return /^(?:\/backend-api)?(?:\/api\/codex|\/wham)\/(?:usage|rate-limit-reset-credits|accounts\/check(?:\/[^/]+)?)$/.test(path);
-    case "kimi":
-      return path === "/v1/usages" || path === "/usages";
-    case "grok":
-      return path === "/v1/billing" || path === "/billing";
-    case "gemini":
-      return false;
-  }
 }
 
 function checkUserAgent(
@@ -115,16 +94,15 @@ export interface ValidateOAuthCliInput {
  */
 export function validateOAuthCliRequest(input: ValidateOAuthCliInput): CliGuardVerdict {
   if (!isGuardedOAuthProvider(input.provider)) return { ok: true };
-  if (isReadOnlyOAuthMetaPath(input.provider, input.method, input.rest)) return { ok: true };
   switch (input.provider) {
     case "claude":
-      return checkUserAgent(input.userAgent, CLAUDE_CLI_UA, "Claude Code (claude-cli/)");
+      return checkUserAgent(input.userAgent, CLAUDE_CLI_UA, "Claude Code (claude-cli/, claude-code/, T3 Code/)");
     case "codex":
       return checkUserAgent(input.userAgent, CODEX_CLI_UA, "Codex (codex_cli_rs/, codex_exec/, codex_sdk_ts/, T3 Code/)");
     case "grok":
-      return checkUserAgent(input.userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/)");
+      return checkUserAgent(input.userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/, T3 Code/)");
     case "kimi":
-      return checkUserAgent(input.userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/)");
+      return checkUserAgent(input.userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/, T3 Code/)");
     case "gemini": {
       const isPost = input.method.toUpperCase() === "POST";
       const isPublicV1Beta = isPost && parsePublicCall(input.rest) !== undefined;
@@ -168,14 +146,14 @@ export function validateOAuthRealtimeRequest(
   if (!isGuardedOAuthProvider(provider)) return { ok: true };
   switch (provider) {
     case "claude":
-      return checkUserAgent(userAgent, CLAUDE_CLI_UA, "Claude Code (claude-cli/)");
+      return checkUserAgent(userAgent, CLAUDE_CLI_UA, "Claude Code (claude-cli/, claude-code/, T3 Code/)");
     case "codex":
       return checkUserAgent(userAgent, CODEX_CLI_UA, "Codex (codex_cli_rs/, codex_exec/, codex_sdk_ts/, T3 Code/)");
     case "gemini":
       return checkUserAgent(userAgent, ANTIGRAVITY_CLI_UA, "Antigravity (antigravity/)");
     case "grok":
-      return checkUserAgent(userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/)");
+      return checkUserAgent(userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/, T3 Code/)");
     case "kimi":
-      return checkUserAgent(userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/)");
+      return checkUserAgent(userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/, T3 Code/)");
   }
 }
