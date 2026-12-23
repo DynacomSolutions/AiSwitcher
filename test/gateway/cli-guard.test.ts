@@ -3,11 +3,10 @@ import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import {
   BLOCKED_NON_CLI_REASONS,
   CLI_GUARDED_OAUTH_PROVIDERS,
-  PRODUCT_APP_OWNER,
   validateOAuthCliRequest,
   validateOAuthRealtimeRequest,
-  validateRegisteredOAuthApp,
 } from "../../src/gateway/cli-guard.ts";
+import { PRODUCT_APP_OWNER } from "../../src/server/gateway-product-apps.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics, type GatewayMetrics } from "../../src/gateway/metrics.ts";
 import { claudeAdapter } from "../../src/gateway/providers/claude.ts";
@@ -46,54 +45,6 @@ describe("provider auth-model classification", () => {
   });
 });
 
-describe("registered app-first enforcement (validateRegisteredOAuthApp)", () => {
-  test("allows authorized CLI/agent/T3/voice apps and blocks product/non-CLI apps regardless of User-Agent", () => {
-    const allowedApps: Array<Pick<GatewayApp, "name" | "owner" | "namespace" | "provider" | "target" | "consumer">> = [
-      { name: "agents-claude", owner: "ais-console", namespace: "agents", provider: "claude", target: { kind: "pool" }, consumer: "agents" },
-      { name: "agents-codex", owner: "ais-console", namespace: "agents", provider: "codex", target: { kind: "pool" }, consumer: "agents" },
-      { name: "agents-gemini", owner: "ais-console", namespace: "agents", provider: "gemini", target: { kind: "pool", route: "antigravity" }, consumer: "agents" },
-      { name: "agents-gemini-opencode", owner: "ais-console", namespace: "agents", provider: "gemini", target: { kind: "pool", route: "google-ai-plan" }, consumer: "agents" },
-      { name: "t3-gemini-pool", owner: "ais-console", namespace: "agents", provider: "gemini", target: { kind: "pool", route: "antigravity" }, consumer: "t3" },
-      { name: "t3-codex-alice", owner: "ais-console", namespace: "dev", provider: "codex", target: { kind: "pin", identity: "alice" }, consumer: "t3" },
-      { name: "ais-voice-claude", owner: "ais-voice", namespace: "agents", provider: "claude", target: { kind: "pool" }, consumer: "ais-voice" },
-    ];
-    for (const app of allowedApps) {
-      expect(validateRegisteredOAuthApp(app)).toEqual({ ok: true });
-    }
-
-    const blockedApps: Array<Pick<GatewayApp, "name" | "owner" | "namespace" | "provider" | "target" | "consumer">> = [
-      // Product app created via POST /api/gateway/apps/product (lives in namespace "agents" with PRODUCT_APP_OWNER)
-      { name: "specmark-claude", owner: PRODUCT_APP_OWNER, namespace: "agents", provider: "claude", target: { kind: "pool" }, consumer: "specmark" },
-      { name: "fringefinance-codex", owner: PRODUCT_APP_OWNER, namespace: "agents", provider: "codex", target: { kind: "pool" }, consumer: "fringefinance" },
-      // Product app in a non-CLI namespace
-      { name: "waltai-claude", owner: "ops", namespace: "product", provider: "claude", target: { kind: "pool" }, consumer: "waltai" },
-      { name: "specmark-codex", owner: "ops", namespace: "specmark", provider: "codex", target: { kind: "pin", identity: "x1" }, consumer: "specmark" },
-      // Manually created product pool app placed inside "agents" namespace
-      { name: "waltai-claude", owner: "ops", namespace: "agents", provider: "claude", target: { kind: "pool" }, consumer: "waltai" },
-    ];
-    for (const app of blockedApps) {
-      expect(validateRegisteredOAuthApp(app)).toMatchObject({ ok: false, reason: "disallowed_app" });
-      // Even with a forged official CLI User-Agent, HTTP and realtime guards block with disallowed_app
-      expect(
-        validateOAuthCliRequest({
-          provider: app.provider,
-          method: "POST",
-          rest: app.provider === "claude" ? "/v1/messages" : "/v1/responses",
-          userAgent: app.provider === "claude" ? "claude-cli/2.1.100 (external, cli)" : "codex_cli_rs/0.178.0",
-          app,
-        }),
-      ).toMatchObject({ ok: false, reason: "disallowed_app" });
-      expect(
-        validateOAuthRealtimeRequest(
-          app.provider,
-          app.provider === "claude" ? "claude-cli/2.1.100 (external, cli)" : "codex_cli_rs/0.178.0",
-          app,
-        ),
-      ).toMatchObject({ ok: false, reason: "disallowed_app" });
-    }
-  });
-});
-
 describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
   test("claude accepts claude-cli/ and rejects raw HTTP, missing UA, and other CLIs", () => {
     expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: "claude-cli/2.1.321 (external, cli)" })).toEqual({ ok: true });
@@ -104,6 +55,20 @@ describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
     for (const ua of ["codex_cli_rs/0.167.0", "T3 Code/0.178.0", "codex_sdk_ts/0.178.0", "antigravity/cli/1.5.20", "opencode/2.5.1", "grok-shell/1.0.79", "kimi-code-cli/0.26.0"]) {
       expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: ua })).toMatchObject({ ok: false, reason: "client_mismatch" });
     }
+  });
+
+  test("read-only OAuth profile and usage metadata GET routes pass without requiring a CLI User-Agent while inference stays guarded", () => {
+    for (const ua of ["T3 Code/0.178.0", "Bun/1.2.0", "undici", undefined]) {
+      expect(validateOAuthCliRequest({ provider: "claude", method: "GET", rest: "/api/oauth/profile", userAgent: ua })).toEqual({ ok: true });
+      expect(validateOAuthCliRequest({ provider: "claude", method: "GET", rest: "/api/oauth/usage", userAgent: ua })).toEqual({ ok: true });
+      expect(validateOAuthCliRequest({ provider: "codex", method: "GET", rest: "/wham/usage", userAgent: ua })).toEqual({ ok: true });
+      expect(validateOAuthCliRequest({ provider: "codex", method: "GET", rest: "/backend-api/wham/usage", userAgent: ua })).toEqual({ ok: true });
+      expect(validateOAuthCliRequest({ provider: "kimi", method: "GET", rest: "/v1/usages", userAgent: ua })).toEqual({ ok: true });
+      expect(validateOAuthCliRequest({ provider: "grok", method: "GET", rest: "/v1/billing", userAgent: ua })).toEqual({ ok: true });
+    }
+    // Non-GET or inference routes remain strictly guarded
+    expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/api/oauth/profile", userAgent: "Bun/1.2.0" })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
+    expect(validateOAuthCliRequest({ provider: "claude", method: "POST", rest: "/v1/messages", userAgent: "Bun/1.2.0" })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
   });
 
   test("codex accepts codex_cli_rs/, codex_exec/, codex_sdk_ts/, and T3 Code/ and rejects raw HTTP, missing UA, and other CLIs", () => {
@@ -268,10 +233,10 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     const ultraTok = await addApp("agents-gemini-opencode", "gemini", "gemini", { kind: "pool", route: "google-ai-plan" });
     const grokTok = await addApp("agents-grok", "grok", "openai", { kind: "pin", identity: "g1" });
     const kimiTok = await addApp("agents-kimi", "kimi", "openai", { kind: "pin", identity: "k1" });
-    const zaiTok = await addApp("specmark-zai", "zai", "anthropic", { kind: "pool" }, { owner: PRODUCT_APP_OWNER, namespace: "product", consumer: "specmark" });
-    const productClaudeTok = await addApp("specmark-claude", "claude", "anthropic", { kind: "pool" }, { owner: PRODUCT_APP_OWNER, namespace: "agents", consumer: "specmark" });
-    const productCodexNsTok = await addApp("fringefinance-codex", "codex", "openai", { kind: "pool" }, { owner: "ops", namespace: "product", consumer: "fringefinance" });
-    const productPoolClaudeTok = await addApp("waltai-claude", "claude", "anthropic", { kind: "pool" }, { owner: "ops", namespace: "agents", consumer: "waltai" });
+    const zaiTok = await addApp("demo-zai", "zai", "anthropic", { kind: "pool" }, { owner: PRODUCT_APP_OWNER, namespace: "app-ns", consumer: "demo" });
+    const productClaudeTok = await addApp("demo-claude", "claude", "anthropic", { kind: "pool" }, { owner: PRODUCT_APP_OWNER, namespace: "app-ns", consumer: "demo" });
+    const productCodexNsTok = await addApp("demo-codex", "codex", "openai", { kind: "pool" }, { owner: "ops", namespace: "app-ns", consumer: "demo" });
+    const productGeminiTok = await addApp("demo-gemini", "gemini", "gemini", { kind: "pool", route: "antigravity" }, { owner: PRODUCT_APP_OWNER, namespace: "app-ns", consumer: "demo" });
 
     const deps: GatewayDeps = {
       store,
@@ -314,7 +279,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
         zaiTok,
         productClaudeTok,
         productCodexNsTok,
-        productPoolClaudeTok,
+        productGeminiTok,
       },
     };
   }
@@ -386,7 +351,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
 
   test("API-key providers remain open to product apps and non-CLI callers", async () => {
     const h = await harness();
-    const res = await h.app.fetch(new Request("http://gw.test/specmark-zai/v1/messages", {
+    const res = await h.app.fetch(new Request("http://gw.test/demo-zai/v1/messages", {
       method: "POST",
       headers: { authorization: `Bearer ${h.tokens.zaiTok}`, "user-agent": "undici", "content-type": "application/json" },
       body: JSON.stringify({ model: "glm-5", messages: [] }),
@@ -395,41 +360,80 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     expect(h.upstreamCalls.length).toBe(1);
   });
 
-  test("product/non-CLI apps are rejected with 403 disallowed_app even with forged CLI User-Agents", async () => {
+  test("apps in any namespace or with product owner PASS with genuine official CLI/SDK User-Agents and FAIL CLOSED on raw HTTP or protocol switching", async () => {
     const h = await harness();
 
-    // 1. Product app with PRODUCT_APP_OWNER in agents namespace forging claude-cli UA
-    const r1 = await h.app.fetch(new Request("http://gw.test/specmark-claude/v1/messages", {
+    // 1. Product-owned app in custom namespace calling Claude via official claude-cli/ passes
+    const okClaude = await h.app.fetch(new Request("http://gw.test/demo-claude/v1/messages", {
       method: "POST",
       headers: { authorization: `Bearer ${h.tokens.productClaudeTok}`, "user-agent": "claude-cli/2.1.100 (external, cli)", "content-type": "application/json" },
-      body: "{}",
+      body: JSON.stringify({ model: "claude-sonnet-5-5", messages: [] }),
     }));
-    expect(r1.status).toBe(403);
-    expect(r1.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
-    expect(((await r1.json()) as { error: { code: string } }).error.code).toBe("official_cli_required");
+    expect(okClaude.status).toBe(200);
 
-    // 2. Product app in product namespace forging codex_sdk_ts UA
-    const r2 = await h.app.fetch(new Request("http://gw.test/fringefinance-codex/v1/responses", {
+    // 2. Custom-namespace app calling Codex via codex_exec/ and codex_sdk_ts/ passes
+    const okCodexExec = await h.app.fetch(new Request("http://gw.test/demo-codex/v1/responses", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.productCodexNsTok}`, "user-agent": "codex_exec/0.178.0", "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-5.4", input: "hi" }),
+    }));
+    expect(okCodexExec.status).toBe(200);
+
+    const okCodexSdk = await h.app.fetch(new Request("http://gw.test/demo-codex/v1/responses", {
       method: "POST",
       headers: { authorization: `Bearer ${h.tokens.productCodexNsTok}`, "user-agent": "codex_sdk_ts/0.178.0", "content-type": "application/json" },
-      body: "{}",
+      body: JSON.stringify({ model: "gpt-5.4", input: "hi" }),
     }));
-    expect(r2.status).toBe(403);
-    expect(r2.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+    expect(okCodexSdk.status).toBe(200);
 
-    // 3. Manually registered product pool app in agents namespace forging claude-cli UA
-    const r3 = await h.app.fetch(new Request("http://gw.test/waltai-claude/v1/messages", {
+    // 3. Product-owned app in custom namespace calling Gemini Antigravity via antigravity/ on v1internal passes
+    const okGemini = await h.app.fetch(new Request("http://gw.test/demo-gemini/v1internal:generateContent", {
       method: "POST",
-      headers: { authorization: `Bearer ${h.tokens.productPoolClaudeTok}`, "user-agent": "claude-cli/2.1.100", "content-type": "application/json" },
+      headers: { authorization: `Bearer ${h.tokens.productGeminiTok}`, "user-agent": "antigravity/1.6.0", "content-type": "application/json" },
+      body: JSON.stringify({ project: "client-proj", model: "gemini-2.5-pro", request: { contents: [] } }),
+    }));
+    expect(okGemini.status).toBe(200);
+    expect(h.upstreamCalls.length).toBe(4);
+
+    // 4. Same custom-namespace / product-owned apps FAIL CLOSED on raw HTTP, empty UA, mismatch, and protocol switching
+    const badRaw = await h.app.fetch(new Request("http://gw.test/demo-claude/v1/messages", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.productClaudeTok}`, "user-agent": "undici", "content-type": "application/json" },
       body: "{}",
     }));
-    expect(r3.status).toBe(403);
-    expect(r3.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+    expect(badRaw.status).toBe(403);
+    expect(badRaw.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
 
-    expect(h.upstreamCalls.length).toBe(0);
+    const badEmpty = await h.app.fetch(new Request("http://gw.test/demo-codex/v1/responses", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.productCodexNsTok}`, "content-type": "application/json" },
+      body: "{}",
+    }));
+    expect(badEmpty.status).toBe(403);
+    expect(badEmpty.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+
+    const badMismatch = await h.app.fetch(new Request("http://gw.test/demo-codex/v1/responses", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.productCodexNsTok}`, "user-agent": "claude-cli/2.1.100", "content-type": "application/json" },
+      body: "{}",
+    }));
+    expect(badMismatch.status).toBe(403);
+    expect(badMismatch.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+
+    const badProto = await h.app.fetch(new Request("http://gw.test/demo-gemini/v1beta/models/gemini-2.5-pro:generateContent", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.productGeminiTok}`, "user-agent": "antigravity/1.6.0", "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
+    }));
+    expect(badProto.status).toBe(403);
+    expect(badProto.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+
+    expect(h.upstreamCalls.length).toBe(4);
     const rendered = h.metrics.render();
-    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="claude",reason="disallowed_app"} 2');
-    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="codex",reason="disallowed_app"} 1');
+    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="claude",reason="non_cli_user_agent"} 1');
+    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="codex",reason="missing_user_agent"} 1');
+    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="codex",reason="client_mismatch"} 1');
+    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="gemini",reason="protocol_switch"} 1');
   });
 
   test("raw HTTP, missing UA, client-mismatch, and v1beta->v1internal fail closed with 403 BEFORE fetch and increment ais_gateway_blocked_non_cli_total", async () => {
@@ -512,12 +516,32 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     }
   });
 
-  test("gateway-internal meta routes (/ais/app) remain accessible without a CLI User-Agent", async () => {
+  test("gateway-internal meta routes (/ais/app) and read-only Claude OAuth profile/usage GETs remain accessible without a CLI User-Agent while POST /v1/messages stays blocked", async () => {
     const h = await harness();
     const res = await h.app.fetch(new Request("http://gw.test/agents-claude/ais/app", {
       method: "GET",
       headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "curl/8.5.0" },
     }));
     expect(res.status).toBe(200);
+
+    const profileRes = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/profile", {
+      method: "GET",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0" },
+    }));
+    expect(profileRes.status).toBe(200);
+
+    const usageRes = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/usage", {
+      method: "GET",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "T3 Code/0.178.0" },
+    }));
+    expect(usageRes.status).toBe(200);
+
+    const blockedMsg = await h.app.fetch(new Request("http://gw.test/agents-claude/v1/messages", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0", "content-type": "application/json" },
+      body: "{}",
+    }));
+    expect(blockedMsg.status).toBe(403);
+    expect(blockedMsg.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
   });
 });

@@ -550,7 +550,7 @@ export async function prepareRealtime(
       deps.metrics.authFailure("bad-token", app.name);
       return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
     }
-    const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"), app);
+    const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"));
     if (!cliVerdict.ok) {
       deps.metrics.blockedNonCli?.(app.provider, cliVerdict.reason);
       log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity: "-", kind: "meta", status: "rejected", http: 403, reason: `official_cli_required:${cliVerdict.reason}`, method: "GET", path: url.pathname }));
@@ -606,7 +606,7 @@ export async function prepareRealtime(
     deps.metrics.authFailure("bad-token", app.name);
     return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
   }
-  const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"), app);
+  const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"));
   if (!cliVerdict.ok) {
     deps.metrics.blockedNonCli?.(app.provider, cliVerdict.reason);
     log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity: "-", kind: "meta", status: "rejected", http: 403, reason: `official_cli_required:${cliVerdict.reason}`, method: "GET", path: url.pathname }));

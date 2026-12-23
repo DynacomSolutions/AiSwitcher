@@ -1,16 +1,14 @@
 import { parseCodeAssistPath, parseInteractionsPath, parsePublicCall } from "./gemini-wire.ts";
-import { appConsumer, type GatewayApp, type GatewayProvider, type GeminiPoolRoute } from "./types.ts";
+import type { GatewayProvider, GeminiPoolRoute } from "./types.ts";
 
 /**
  * Bounded refusal reasons for `ais_gateway_blocked_non_cli_total{provider,reason}`.
- * - `disallowed_app`: registered gateway app is a product/non-CLI app not permitted on OAuth subscription routes (checked before User-Agent).
  * - `missing_user_agent`: request omitted `User-Agent` or sent an empty value.
- * - `non_cli_user_agent`: caller sent a non-CLI `User-Agent` (`node`, `undici`, `curl`, SDK, browser, etc.).
+ * - `non_cli_user_agent`: caller sent a non-CLI `User-Agent` (`node`, `undici`, `curl`, raw HTTP, browser, etc.).
  * - `client_mismatch`: caller presented an official CLI `User-Agent` belonging to a different provider or route.
  * - `protocol_switch`: caller attempted protocol translation on an OAuth pool (e.g. `v1beta` -> `v1internal` wrapping).
  */
 export const BLOCKED_NON_CLI_REASONS = [
-  "disallowed_app",
   "missing_user_agent",
   "non_cli_user_agent",
   "client_mismatch",
@@ -19,21 +17,9 @@ export const BLOCKED_NON_CLI_REASONS = [
 
 export type BlockedNonCliReason = (typeof BLOCKED_NON_CLI_REASONS)[number];
 
-/** OAuth subscription providers whose live proxied routes require an authorized CLI app and official CLI client signature. */
+/** OAuth subscription providers whose live proxied routes require an official CLI/SDK client signature. */
 export const CLI_GUARDED_OAUTH_PROVIDERS = ["claude", "codex", "gemini", "grok", "kimi"] as const;
 export type CliGuardedOAuthProvider = (typeof CLI_GUARDED_OAUTH_PROVIDERS)[number];
-
-/** Product-app owner marker set by `POST /api/gateway/apps/product`. */
-export const PRODUCT_APP_OWNER = "ais-console-product";
-
-/** Namespaces reserved for authorized CLI, T3, and host agent apps. */
-export const AUTHORIZED_CLI_NAMESPACES = new Set(["agents", "dev", "t3", "ais", "cli", "host"]);
-
-/** App consumers (groups) authorized to call OAuth-backed CLI pools. */
-export const AUTHORIZED_CLI_CONSUMERS = new Set(["agents", "t3", "ais", "ais-voice"]);
-
-/** Registered gateway app metadata evaluated BEFORE inspecting spoofable request headers (`User-Agent`). */
-export type CliGuardApp = Pick<GatewayApp, "name" | "owner" | "namespace" | "target" | "consumer" | "provider">;
 
 export type CliGuardVerdict =
   | { ok: true }
@@ -63,52 +49,25 @@ function isAnyOfficialCliUserAgent(ua: string): boolean {
   return ANY_OFFICIAL_CLI_UA.some((re) => re.test(ua));
 }
 
-function isAuthorizedCliNamespace(namespace: string, env: Record<string, string | undefined> = process.env): boolean {
-  const ns = namespace.trim().toLowerCase();
-  if (!ns) return false;
-  if (AUTHORIZED_CLI_NAMESPACES.has(ns)) return true;
-  for (const key of ["AIS_GATEWAY_POOL_APPS_NAMESPACE", "AIS_GATEWAY_APPS_NAMESPACE"] as const) {
-    const configured = env[key]?.trim().toLowerCase();
-    if (configured && ns === configured) return true;
-  }
-  return false;
-}
-
-function isAuthorizedCliPoolApp(app: CliGuardApp): boolean {
-  const consumer = appConsumer(app).trim().toLowerCase();
-  if (AUTHORIZED_CLI_CONSUMERS.has(consumer)) return true;
-  const name = app.name.trim().toLowerCase();
-  return name.startsWith("agents-") || name.startsWith("t3-") || name.startsWith("ais-");
-}
-
 /**
- * Evaluates whether a registered gateway app is permitted to call an OAuth-backed CLI route/pool.
- * Runs BEFORE inspecting spoofable request headers (`User-Agent`), so product/non-CLI apps cannot
- * bypass the guard by forging an official CLI `User-Agent`.
+ * Read-only OAuth account profile and plan-usage metadata endpoints called by T3/AIS UI and monitors.
+ * These are non-inference GET endpoints and do not require an interactive CLI User-Agent.
  */
-export function validateRegisteredOAuthApp(app: CliGuardApp): CliGuardVerdict {
-  if (app.owner.trim().toLowerCase() === PRODUCT_APP_OWNER) {
-    return {
-      ok: false,
-      reason: "disallowed_app",
-      message: `registered product app "${app.name}" is not permitted on OAuth subscription routes; use an API-key or self-hosted provider`,
-    };
+function isReadOnlyOAuthMetaPath(provider: CliGuardedOAuthProvider, method: string, rest: string): boolean {
+  if (method.toUpperCase() !== "GET") return false;
+  const path = rest.replace(/\/+$/, "") || "/";
+  switch (provider) {
+    case "claude":
+      return path === "/api/oauth/profile" || path === "/api/oauth/usage";
+    case "codex":
+      return /^(?:\/backend-api)?(?:\/api\/codex|\/wham)\/(?:usage|rate-limit-reset-credits|accounts\/check(?:\/[^/]+)?)$/.test(path);
+    case "kimi":
+      return path === "/v1/usages" || path === "/usages";
+    case "grok":
+      return path === "/v1/billing" || path === "/billing";
+    case "gemini":
+      return false;
   }
-  if (!isAuthorizedCliNamespace(app.namespace)) {
-    return {
-      ok: false,
-      reason: "disallowed_app",
-      message: `registered app "${app.name}" in namespace "${app.namespace}" is not permitted on OAuth subscription routes; use an API-key or self-hosted provider`,
-    };
-  }
-  if (app.target.kind === "pool" && !isAuthorizedCliPoolApp(app)) {
-    return {
-      ok: false,
-      reason: "disallowed_app",
-      message: `registered pool app "${app.name}" is not an authorized CLI/agent app on OAuth subscription routes; use an API-key or self-hosted provider`,
-    };
-  }
-  return { ok: true };
 }
 
 function checkUserAgent(
@@ -146,23 +105,17 @@ export interface ValidateOAuthCliInput {
   userAgent: string | null | undefined;
   /** Resolved Gemini route for the target pool or pinned identity (`"antigravity"` or `"google-ai-plan"`). */
   geminiRoute?: GeminiPoolRoute | undefined;
-  /** Registered gateway app metadata; evaluated before trusting `User-Agent`. */
-  app?: CliGuardApp | undefined;
 }
 
 /**
- * Validates that a live proxied request on an OAuth-backed provider route comes from an authorized CLI/agent app
- * and a genuine official CLI, and does not attempt protocol switching (`v1beta` -> `v1internal` OAuth wrapping
- * or `v1internal` -> Ultra).
+ * Validates that a live proxied request on an OAuth-backed provider route comes from a genuine official CLI/SDK,
+ * and does not attempt protocol switching (`v1beta` -> `v1internal` OAuth wrapping or `v1internal` -> Ultra).
  *
  * Non-OAuth providers (API-key and self-hosted) always pass.
  */
 export function validateOAuthCliRequest(input: ValidateOAuthCliInput): CliGuardVerdict {
   if (!isGuardedOAuthProvider(input.provider)) return { ok: true };
-  if (input.app) {
-    const appVerdict = validateRegisteredOAuthApp(input.app);
-    if (!appVerdict.ok) return appVerdict;
-  }
+  if (isReadOnlyOAuthMetaPath(input.provider, input.method, input.rest)) return { ok: true };
   switch (input.provider) {
     case "claude":
       return checkUserAgent(input.userAgent, CLAUDE_CLI_UA, "Claude Code (claude-cli/)");
@@ -206,19 +159,13 @@ export function validateOAuthCliRequest(input: ValidateOAuthCliInput): CliGuardV
 }
 
 /**
- * Validates that a realtime WebSocket upgrade on an OAuth-backed provider route comes from an authorized CLI/agent app
- * and a genuine official CLI.
+ * Validates that a realtime WebSocket upgrade on an OAuth-backed provider route comes from a genuine official CLI/SDK.
  */
 export function validateOAuthRealtimeRequest(
   provider: GatewayProvider,
   userAgent: string | null | undefined,
-  app?: CliGuardApp | undefined,
 ): CliGuardVerdict {
   if (!isGuardedOAuthProvider(provider)) return { ok: true };
-  if (app) {
-    const appVerdict = validateRegisteredOAuthApp(app);
-    if (!appVerdict.ok) return appVerdict;
-  }
   switch (provider) {
     case "claude":
       return checkUserAgent(userAgent, CLAUDE_CLI_UA, "Claude Code (claude-cli/)");

@@ -1,14 +1,12 @@
 import { describe, expect, test, spyOn } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
 import { ensureProductApp, parseProductAppRequest, productRouteToken, productRouteTokenWarning } from "../../src/server/gateway-product-apps.ts";
-import { GATEWAY_PROVIDERS, isOAuthSubscriptionProvider } from "../../src/gateway/types.ts";
+import { GATEWAY_PROVIDERS } from "../../src/gateway/types.ts";
 import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "../../src/server/gateway-ensure.ts";
 import { consoleHaConfig, consoleHaRoute } from "../../src/server/console-ha.ts";
 
 const ADMIN = { url: "http://admin.example.test", token: "admin-token-SYNTHETIC_FIXTURE" };
 const STYLES: Record<string, string> = { claude: "anthropic", codex: "openai", gemini: "gemini", grok: "openai", kimi: "anthropic", opencode: "openai", subq: "openai", zai: "anthropic", bedrock: "anthropic", grokbuild: "cursor", localllm: "openai", basalt: "openai" };
-const NON_OAUTH_PROVIDERS = Object.keys(STYLES).filter((p) => !isOAuthSubscriptionProvider(p as (typeof GATEWAY_PROVIDERS)[number]));
-const OAUTH_PROVIDERS = Object.keys(STYLES).filter((p) => isOAuthSubscriptionProvider(p as (typeof GATEWAY_PROVIDERS)[number]));
 
 interface Stored { name: string; [k: string]: unknown }
 
@@ -54,44 +52,31 @@ const call = (f: ReturnType<typeof fakeAdmin>, product: string, provider: string
   ensureProductApp({ product, provider, rotate }, { admin: ADMIN, fetch: f.doFetch, log: (l) => logs.push(l), now: () => f.control.now });
 
 describe("product pool apps", () => {
-  test("creates ergon apps for API-key and self-hosted providers with the agents-* wiring, one token each, and no token in logs or console output", async () => {
+  test("creates ergon apps for every provider (including OAuth-subscription pools) with the agents-* wiring, one token each, and no token in logs or console output", async () => {
     const f = fakeAdmin();
     const logs: string[] = [];
     const err = spyOn(console, "error").mockImplementation(() => {});
     const out = spyOn(console, "log").mockImplementation(() => {});
     try {
+      const providers = Object.keys(STYLES);
       const tokens: string[] = [];
-      for (const p of NON_OAUTH_PROVIDERS) {
+      for (const p of providers) {
         const r = await call(f, "ergon", p, false, logs);
         expect(r).toMatchObject({ app: `ergon-${p}`, state: "created", style: STYLES[p], target: { kind: "pool" }, consumer: "ergon" });
         tokens.push(r.token!);
         expect(f.apps.get(`ergon-${p}`)).toMatchObject({ provider: p, style: STYLES[p], target: { kind: "pool" }, namespace: "ns1", owner: "ais-console-product", consumer: "ergon" });
       }
-      expect(new Set(tokens).size).toBe(NON_OAUTH_PROVIDERS.length);
-      expect(f.minted.length).toBe(NON_OAUTH_PROVIDERS.length);
+      expect(new Set(tokens).size).toBe(providers.length);
+      expect(f.minted.length).toBe(providers.length);
       const seen = JSON.stringify([logs, err.mock.calls, out.mock.calls]);
       for (const t of tokens) expect(seen).not.toContain(t);
-      expect(logs.length).toBe(NON_OAUTH_PROVIDERS.length);
+      expect(logs.length).toBe(providers.length);
       expect(logs[0]).toContain("product=ergon");
       expect(logs[0]).toContain("result=created");
     } finally {
       err.mockRestore();
       out.mockRestore();
     }
-  });
-
-  test("refuses OAuth-subscription providers with 403 oauth_pool_cli_only and makes no admin calls", async () => {
-    const f = fakeAdmin();
-    const app = routeApp(f);
-    for (const p of OAUTH_PROVIDERS) {
-      await expect(call(f, "ergon", p)).rejects.toMatchObject({ status: 403, code: "oauth_pool_cli_only" });
-      const res = await app.request("/api/gateway/apps/product", { method: "POST", headers: bearer, body: JSON.stringify({ product: "ergon", provider: p }) });
-      expect(res.status).toBe(403);
-      const json = (await res.json()) as { code?: string };
-      expect(json.code).toBe("oauth_pool_cli_only");
-    }
-    expect(f.calls.length).toBe(0);
-    expect(f.minted.length).toBe(0);
   });
 
   test("a second call mints nothing and says existed; the shared agents app is untouched", async () => {
