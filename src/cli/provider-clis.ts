@@ -50,7 +50,8 @@ const zcodeBuild = ZCODE_RELEASE_BUILDS["linux-x64"]!;
 export const PROVIDER_CLIS: Record<GatewayProvider, readonly ProviderCli[]> = {
   claude: [{ binary: "claude", upgradeTool: "claude", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@anthropic-ai/claude-code" }, podArgs: { version: "CLAUDE_CODE_VERSION" } }],
   codex: [{ binary: "codex", upgradeTool: "codex", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@openai/codex" }, podArgs: { version: "CODEX_VERSION" } }],
-  kimi: [{ binary: "kimi", upgradeTool: "kimi", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@moonshot-ai/kimi-code" }, podArgs: { version: "KIMI_CODE_VERSION" } }],
+  // Kimi CLI was retired from cluster pod images (.cluster mo-gtpa6q).
+  kimi: [],
   grok: [{ binary: "grok", upgradeTool: "grok", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "xai-stable-channel" }, podArgs: { version: "GROK_VERSION" } }],
   opencode: [{ binary: "opencode", upgradeTool: "opencode", roles: ["wrapper", "t3"], pin: { kind: "latest", source: "npm:@opencode/cli" }, podArgs: { version: "OPENCODE_VERSION" } }],
   zai: [
@@ -122,6 +123,7 @@ export interface CliPinsFile {
 export function buildPins(registry: Readonly<Record<string, readonly ProviderCli[]>> = PROVIDER_CLIS): CliPinsFile {
   const providers: CliPinsFile["providers"] = {};
   for (const [provider, clis] of Object.entries(registry)) {
+    if (clis.length === 0) continue;
     providers[provider] = clis.map((c) => ({ binary: c.binary, roles: [...c.roles], pin: c.pin, podArgs: c.podArgs }));
   }
   return { schema: 1, providers };
