@@ -299,6 +299,11 @@ export const geminiAdapter: ProviderAdapter = {
    */
   prepare: ({ cred, method, rest, search, body, publicModel, headers }) => {
     const isUltra = cred.geminiRoute === "google-ai-plan";
+    const callerUa = headers?.get("user-agent")?.trim();
+    const interactionsHeaders: Record<string, string> = {
+      "content-type": "application/json",
+      ...(callerUa ? { "user-agent": callerUa } : {}),
+    };
     if (parseInteractionsPath(rest)) {
       // The native Interactions API call of OpenCode (Gemini 4 models): the body is Google's own and goes on as it is, except that
       // thought summaries are asked for when the client names no value (OpenCode names none until an effort variant is chosen).
@@ -306,7 +311,7 @@ export const geminiAdapter: ProviderAdapter = {
       if (!isUltra) return { refuse: { status: 501, message: "the Interactions API is served by Google AI Ultra logins only", slug: "unsupported_interactions_route" } };
       const refused = checkNativeInteractionsBody(body);
       if (refused) return refused;
-      return { url: GEMINI_INTERACTIONS_URL, body: withThoughtSummaries(body as Uint8Array), ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT } };
+      return { url: GEMINI_INTERACTIONS_URL, body: withThoughtSummaries(body as Uint8Array), ownHeaders: interactionsHeaders };
     }
     const pub = parsePublicCall(rest);
     if (pub) {
@@ -321,22 +326,16 @@ export const geminiAdapter: ProviderAdapter = {
         return {
           url: GEMINI_INTERACTIONS_URL,
           body: translated.body,
-          ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT },
+          ownHeaders: interactionsHeaders,
         };
       }
-      if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
-      if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
-      const wrapped = pub.method === "countTokens" ? wrapCountTokens(publicModel ?? pub.model, body) : wrapGenerate(publicModel ?? pub.model, cred.projectId, body);
-      if (wrapped.kind === "stored_resource") {
-        const f = refusedFamilies().find((x) => x.family === wrapped.family);
-        const reason = wrapped.slug === UNOWNED_FILE_SLUG ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : wrapped.slug === FILE_SCAN_LIMIT_SLUG ? "The request is nested too deeply to check for file references, so it is refused." : (f?.reason ?? "");
-        return { refuse: { status: 403, message: reason, slug: wrapped.slug ?? f?.slug ?? "stored_resource", family: wrapped.family } };
-      }
-      if (wrapped.kind !== "ok") return { refuse: { status: 400, message: "the request body is not one JSON object", slug: "body_invalid" } };
-      // The URL is built here, never from the client's: its query (a key, a page size) never goes upstream, and a stream is always SSE.
-      const url = `${GEMINI_DAILY_BASE}/v1internal:${pub.method}${pub.method === "streamGenerateContent" ? "?alt=sse" : ""}`;
-      // Own headers only: the client's SDK headers (x-goog-api-client, x-goog-user-project, ...) never go to Code Assist.
-      return { url, body: wrapped.body, ownHeaders: { "content-type": "application/json", "user-agent": geminiUserAgent("generation") } };
+      return {
+        refuse: {
+          status: 403,
+          message: "protocol switching (v1beta to v1internal) is blocked on OAuth pools; use the official Antigravity CLI on v1internal",
+          slug: "official_cli_required",
+        },
+      };
     }
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;
@@ -344,16 +343,12 @@ export const geminiAdapter: ProviderAdapter = {
     const encoding = headers?.get("content-encoding")?.trim().toLowerCase();
     if (encoding && encoding !== "identity") return { refuse: { status: 415, message: "the request body must not use a content encoding", slug: "unsupported_content_encoding" } };
     if (isUltra) {
-      if (!call.model || call.method === "countTokens") {
-        return { refuse: { status: 501, message: `Google AI Ultra accounts do not support ${call.method}`, slug: "unsupported_ultra_operation" } };
-      }
-      if (!body || body.length === 0) return { refuse: { status: 400, message: "the request body is empty", slug: "body_empty" } };
-      const translated = translateToInteractionsRequest(body, { isCodeAssist: true });
-      if (translated.kind === "refuse") return { refuse: translated.refuse };
       return {
-        url: GEMINI_INTERACTIONS_URL,
-        body: translated.body,
-        ownHeaders: { "content-type": "application/json", "user-agent": GEMINI_INTERACTIONS_USER_AGENT },
+        refuse: {
+          status: 403,
+          message: "protocol switching (v1internal to Google AI Ultra Interactions) is blocked on OAuth pools; use OpenCode on v1beta",
+          slug: "official_cli_required",
+        },
       };
     }
     // On Code Assist only a file reference to a stored resource (`files/...`, `cachedContents/...`, `gs://`) is refused; every other body passes as on main.
@@ -390,13 +385,13 @@ export const geminiAdapter: ProviderAdapter = {
     const fault = (): RequestRefusal | undefined => (stopped ? streamRefusal(stopped) : undefined);
     if (pub) {
       if (method.toUpperCase() !== "POST") return undefined;
-      if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
-      // A count-tokens call builds a new body from parsed fields: it cannot stream.
-      if (pub.method === "countTokens") return { refuse: { status: 413, message: "request too large for this provider", slug: "body_too_large" } };
-      // The envelope `model` follows the request: the thinking level that picks the listed level id is in the body (see gemini-stream.ts).
-      const head = generateEnvelopeStart(cred.projectId, newRequestId());
-      const url = `${GEMINI_DAILY_BASE}/v1internal:${pub.method}${pub.method === "streamGenerateContent" ? "?alt=sse" : ""}`;
-      return { url, body: rewriteGeminiBody(body, { mode: "public", project: cred.projectId, head, model: { base: publicModel ?? pub.model, ...(known ? { known } : {}) }, ...(onModel ? { onModel } : {}), fail }), fault, ownHeaders: { "content-type": "application/json", "user-agent": geminiUserAgent("generation") } };
+      return {
+        refuse: {
+          status: 403,
+          message: "protocol switching (v1beta to v1internal) is blocked on OAuth pools; use the official Antigravity CLI on v1internal",
+          slug: "official_cli_required",
+        },
+      };
     }
     const call = parseCodeAssistPath(rest);
     if (!call || method.toUpperCase() !== "POST") return undefined;

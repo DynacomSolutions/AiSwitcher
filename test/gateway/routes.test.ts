@@ -83,7 +83,9 @@ afterEach(async () => {
 });
 
 async function call(app: string, path: string, init: RequestInit = {}): Promise<Response> {
-  const res = await createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, ...(init.headers as Record<string, string>) } });
+  const row = await store.getApp(app);
+  const ua = row?.provider === "codex" ? "codex_cli_rs/0.167.0" : row?.provider === "gemini" ? "antigravity/cli/1.5.20" : "claude-cli/2.1.321";
+  const res = await createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, "user-agent": ua, ...(init.headers as Record<string, string>) } });
   const bytes = await res.arrayBuffer();
   return new Response(bytes, { status: res.status, headers: res.headers });
 }
@@ -809,7 +811,7 @@ describe("claude account paths", () => {
     deps.now = () => new Date(t);
     await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
     const gw = createGatewayApp(deps); // one gateway: the cache lives in it
-    const call = async (app: string, p: string, init: RequestInit = {}): Promise<Response> => await gw.request(`http://gw.test/${app}${p}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}` } });
+    const call = async (app: string, p: string, init: RequestInit = {}): Promise<Response> => await gw.request(`http://gw.test/${app}${p}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, "user-agent": "claude-cli/2.1.321" } });
     const body = { seven_day: { utilization: 70 }, cedar_ember: { eligible: true, grants: [{ id: "grant-a", resets_left: 2 }] } };
     let limited = false;
     reply = () => (limited ? new Response("{}", { status: 429, headers: { "retry-after": "60" } }) : Response.json(body));
@@ -902,7 +904,7 @@ describe("claude account paths", () => {
       deps.now = () => new Date(t);
       await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
       const gw = createGatewayApp(deps);
-      const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+      const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}`, "user-agent": "claude-cli/2.1.321" } });
       let seq = 0;
       reply = () => Response.json({ account: { uuid: `acct-${++seq}` }, organization: { uuid: "org-a" } });
       const first = await req();
@@ -938,7 +940,7 @@ describe("claude account paths", () => {
         return Response.json(body);
       }) as unknown as typeof fetch;
       const gw = createGatewayApp(deps);
-      const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+      const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}`, "user-agent": "claude-cli/2.1.321" } });
       const pending = Array.from({ length: 6 }, () => req());
       await Promise.resolve();
       release();
@@ -964,7 +966,7 @@ describe("claude account paths", () => {
           return new Response("{}", { status: Number(failure) });
         }) as unknown as typeof fetch;
         const gw = createGatewayApp(deps);
-        const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+        const req = () => gw.request("http://gw.test/cl/api/oauth/profile", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}`, "user-agent": "claude-cli/2.1.321" } });
         expect(await (await req()).json()).toEqual(body);
         expect(calls).toBe(1);
         fail = true;
@@ -994,7 +996,7 @@ describe("claude account paths", () => {
         return Response.json(body);
       }) as unknown as typeof fetch;
       const gw = createGatewayApp(deps);
-      const req = () => gw.request("http://gw.test/cl/api/oauth/usage?cedar_ember=1", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}` } });
+      const req = () => gw.request("http://gw.test/cl/api/oauth/usage?cedar_ember=1", { method: "GET", headers: { authorization: `Bearer ${tokens["cl"]}`, "user-agent": "claude-cli/2.1.321" } });
       const pending = Array.from({ length: 6 }, () => req());
       await Promise.resolve();
       release();
@@ -1242,7 +1244,7 @@ describe("daily limits", () => {
     let t = NOW.getTime();
     deps.now = () => new Date(t);
     const app = createGatewayApp(deps);
-    const get = async () => (await app.request("http://gw.test/cl/api/oauth/usage", { headers: { authorization: `Bearer ${tokens["cl"]}` } })).status;
+    const get = async () => (await app.request("http://gw.test/cl/api/oauth/usage", { headers: { authorization: `Bearer ${tokens["cl"]}`, "user-agent": "claude-cli/2.1.321" } })).status;
     expect([await get(), await get(), await get()]).toEqual([200, 200, 429]);
     t += 24 * 3_600_000;
     expect(await get()).toBe(200);
@@ -1355,7 +1357,7 @@ describe("daily limits", () => {
     };
     reply = (request) => Response.json({ available_count: request.headers.get("authorization") === "Bearer tok-b" ? 1 - version : 1 });
     const gw = createGatewayApp(deps);
-    const get = async () => (await gw.request("http://gw.test/c/wham/rate-limit-reset-credits", { headers: { authorization: `Bearer ${tokens.c}` } })).json();
+    const get = async () => (await gw.request("http://gw.test/c/wham/rate-limit-reset-credits", { headers: { authorization: `Bearer ${tokens.c}`, "user-agent": "codex_cli_rs/0.167.0" } })).json();
     expect(await get()).toEqual({ available_count: 2 });
     expect(await get()).toEqual({ available_count: 2 });
     expect(seen).toHaveLength(2);
@@ -1382,7 +1384,7 @@ describe("daily limits", () => {
       return Response.json({ available_count: count });
     };
     const gw = createGatewayApp(deps);
-    const get = () => gw.request("http://gw.test/c/wham/rate-limit-reset-credits", { headers: { authorization: `Bearer ${tokens.c}` } });
+    const get = () => gw.request("http://gw.test/c/wham/rate-limit-reset-credits", { headers: { authorization: `Bearer ${tokens.c}`, "user-agent": "codex_cli_rs/0.167.0" } });
     const first = await get();
     if (changes === 1) {
       expect(first.status).toBe(200);

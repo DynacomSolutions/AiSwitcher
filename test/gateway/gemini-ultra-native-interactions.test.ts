@@ -66,7 +66,7 @@ async function rig(routes: Record<string, "antigravity" | "google-ai-plan">, rou
   /** The calls to the Interactions endpoint only (the gateway also reads the model catalogue for its own checks). */
   const interactionCalls = () => calls.filter((c) => c.url === GEMINI_INTERACTIONS_URL);
   const post = (path: string, body = NATIVE_BODY) =>
-    hono.request(`/gem${path}`, { method: "POST", headers: { "x-goog-api-key": t.token, "content-type": "application/json" }, body });
+    hono.request(`/gem${path}`, { method: "POST", headers: { "x-goog-api-key": t.token, "content-type": "application/json", "user-agent": "opencode/2.5.1" }, body });
   const rows = async () => {
     await ledger.flush();
     return store.written;
@@ -142,7 +142,7 @@ describe("native Interactions API on a google-ai-plan app (OpenCode, Gemini 4 mo
   test("an antigravity-route app does not serve /interactions and makes no upstream call", async () => {
     const r = await rig({ "ag-1": "antigravity" }, "antigravity", () => sse(NATIVE_FRAMES));
     const res = await r.post("/v1beta/interactions");
-    expect([404, 501]).toContain(res.status);
+    expect([403, 404, 501]).toContain(res.status);
     expect(r.all).toEqual([]);
   });
 

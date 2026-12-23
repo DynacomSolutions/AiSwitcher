@@ -220,8 +220,11 @@ async function boot(
 }
 
 function openWs(url: string, headers: Record<string, string>, protocols?: string[]): Promise<WebSocket> {
+  const merged = Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")
+    ? headers
+    : { "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)", ...headers };
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, { headers, ...(protocols ? { protocols } : {}) } as never);
+    const ws = new WebSocket(url, { headers: merged, ...(protocols ? { protocols } : {}) } as never);
     ws.onopen = () => resolve(ws);
     ws.onerror = () => reject(new Error("ws error"));
   });
@@ -499,6 +502,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
               "Connection: Upgrade",
               "Sec-WebSocket-Version: 13",
               `Sec-WebSocket-Key: ${WS_KEY}`,
+              "User-Agent: antigravity/cli/1.5.20 (SYNTHETIC)",
               `Sec-WebSocket-Protocol: ${protoHeader}`,
               "",
               "",
@@ -2161,7 +2165,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
           authorization: `Bearer ${tok.value}`,
           "x-session-id": "sess-gemini-live-1",
           "x-ais-project": "DynacomSolutions/AiSwitcher",
-          "user-agent": "t3-code/1.0",
+          "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)",
         },
       } as never);
 
@@ -2207,7 +2211,7 @@ describe("Gemini Live WebSocket-to-gRPC (HTTP/2) bridge", () => {
         httpStatus: 200,
         streamed: true,
         sessionKey: "sess-gemini-live-1",
-        client: "t3-code",
+        client: "antigravity",
         project: "dynacomsolutions/aiswitcher",
         stopReason: "turn_complete",
         routeKind: "model",

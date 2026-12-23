@@ -193,7 +193,7 @@ describe("gateway inflight request tracking (mo-frnft9)", () => {
     // 1. Meta call (GET /v1/models) must NOT create an in-flight row.
     const metaRes = await gw.fetch(new Request("http://gw.test/agents-claude/v1/models", {
       method: "GET",
-      headers: { authorization: `Bearer ${tok.token}` },
+      headers: { authorization: `Bearer ${tok.token}`, "user-agent": "claude-cli/2.1.321" },
     }));
     expect(metaRes.status).toBe(200);
     expect(await proxyStore.listInflight(new Date(0))).toEqual([]);
@@ -201,7 +201,7 @@ describe("gateway inflight request tracking (mo-frnft9)", () => {
     // 2. Streaming model call registers in-flight immediately while open, heartbeats, and clears on stream end.
     const resPromise = gw.fetch(new Request("http://gw.test/agents-claude/v1/messages", {
       method: "POST",
-      headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json", "x-claude-code-session-id": "sess-live-stream-synthetic" },
+      headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321", "x-claude-code-session-id": "sess-live-stream-synthetic" },
       body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }),
     }));
     await streamOpenedPromise;
@@ -239,7 +239,7 @@ describe("gateway inflight request tracking (mo-frnft9)", () => {
     });
     const okRes = await gwFailOpen.fetch(new Request("http://gw.test/agents-claude/v1/messages", {
       method: "POST",
-      headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
       body: JSON.stringify({ model: "claude-sonnet-4-5", messages: [{ role: "user", content: "hi" }] }),
     }));
     expect(okRes.status).toBe(200);

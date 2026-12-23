@@ -131,9 +131,9 @@ async function rig(opts: { budget: number; holdMs: number }) {
   };
   const app = createGatewayApp(deps);
   const post = async (payload: string, signal?: AbortSignal): Promise<Response> =>
-    app.fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" }, body: payload, ...(signal ? { signal } : {}) }));
+    app.fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" }, body: payload, ...(signal ? { signal } : {}) }));
   const postRaw = async (payload: ReadableStream | undefined, method = "POST"): Promise<Response> =>
-    app.fetch(new Request("http://gw/a/v1/messages", { method, headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" }, ...(payload ? { body: payload, duplex: "half" } : {}) } as RequestInit));
+    app.fetch(new Request("http://gw/a/v1/messages", { method, headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" }, ...(payload ? { body: payload, duplex: "half" } : {}) } as RequestInit));
   return { post, postRaw, peak: () => peakLive, waits, waiting, rows, stop: () => upstream.stop(true) };
 }
 

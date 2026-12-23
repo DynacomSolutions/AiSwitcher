@@ -198,7 +198,7 @@ describe("a streamed pool request never lands on a dead login", () => {
     const r = await gw.request("http://gw.test/codex-pool/v1/responses", {
       method: "POST",
       body,
-      headers: { authorization: `Bearer ${t}`, "content-length": String(body.length), "content-type": "application/json" },
+      headers: { authorization: `Bearer ${t}`, "content-length": String(body.length), "content-type": "application/json", "user-agent": "codex_cli_rs/0.167.0" },
     });
     expect(r.status).toBe(502);
     expect(r.headers.get("x-ais-gateway")).toBe("1");

@@ -178,7 +178,7 @@ describe("runaway through the proxy", () => {
       for (let i = 0; i < 8; i++) {
         const res = await gw.request("http://gw.test/loop/v1/messages", {
           method: "POST",
-          headers: { authorization: `Bearer ${tok.token}`, "x-claude-code-session-id": SESSION, "content-type": "application/json" },
+          headers: { authorization: `Bearer ${tok.token}`, "x-claude-code-session-id": SESSION, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
           body: JSON.stringify({ model: "claude-sonnet-4-5", max_tokens: 1, messages: [{ role: "user", content: "CANARY_PROMPT_TEXT" }] }),
         });
         await res.arrayBuffer();

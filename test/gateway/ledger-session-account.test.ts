@@ -110,9 +110,10 @@ async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ 
     },
     sleep: async () => {},
   } as unknown as GatewayDeps;
+  const cliUa = c.provider === "claude" ? "claude-cli/2.1.321" : c.provider === "codex" ? "codex_cli_rs/0.167.0" : c.provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${c.path}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...c.headers },
+    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...(cliUa ? { "user-agent": cliUa } : {}), ...c.headers },
     body: c.rawBody ?? JSON.stringify(c.body),
   });
   await res.arrayBuffer();

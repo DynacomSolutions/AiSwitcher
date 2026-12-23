@@ -728,9 +728,10 @@ function harness(spec: Spec, opts: HarnessOptions) {
       tick += 6_000;
       const r = spec.request(id);
       const before = store.written.length;
+      const cliUa = spec.provider === "claude" ? "claude-cli/2.1.321" : spec.provider === "codex" ? "codex_cli_rs/0.167.0" : spec.provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
       const res = await gateway.request(`http://gw.test/${app.name}${spec.path}`, {
         method: "POST",
-        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...r.headers },
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...(cliUa ? { "user-agent": cliUa } : {}), ...r.headers },
         body: JSON.stringify(r.body),
       });
       await res.arrayBuffer();

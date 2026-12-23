@@ -1,12 +1,14 @@
 import { describe, expect, test, spyOn } from "bun:test";
 import { createApp } from "../../src/server/app.ts";
 import { ensureProductApp, parseProductAppRequest, productRouteToken, productRouteTokenWarning } from "../../src/server/gateway-product-apps.ts";
-import { GATEWAY_PROVIDERS } from "../../src/gateway/types.ts";
+import { GATEWAY_PROVIDERS, isOAuthSubscriptionProvider } from "../../src/gateway/types.ts";
 import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "../../src/server/gateway-ensure.ts";
 import { consoleHaConfig, consoleHaRoute } from "../../src/server/console-ha.ts";
 
 const ADMIN = { url: "http://admin.example.test", token: "admin-token-SYNTHETIC_FIXTURE" };
-const STYLES: Record<string, string> = { claude: "anthropic", codex: "openai", gemini: "gemini", grok: "openai", opencode: "openai", subq: "openai", zai: "anthropic" };
+const STYLES: Record<string, string> = { claude: "anthropic", codex: "openai", gemini: "gemini", grok: "openai", kimi: "anthropic", opencode: "openai", subq: "openai", zai: "anthropic", bedrock: "anthropic", grokbuild: "cursor", localllm: "openai", basalt: "openai" };
+const NON_OAUTH_PROVIDERS = Object.keys(STYLES).filter((p) => !isOAuthSubscriptionProvider(p as (typeof GATEWAY_PROVIDERS)[number]));
+const OAUTH_PROVIDERS = Object.keys(STYLES).filter((p) => isOAuthSubscriptionProvider(p as (typeof GATEWAY_PROVIDERS)[number]));
 
 interface Stored { name: string; [k: string]: unknown }
 
@@ -52,24 +54,24 @@ const call = (f: ReturnType<typeof fakeAdmin>, product: string, provider: string
   ensureProductApp({ product, provider, rotate }, { admin: ADMIN, fetch: f.doFetch, log: (l) => logs.push(l), now: () => f.control.now });
 
 describe("product pool apps", () => {
-  test("creates the seven ergon apps with the agents-* wiring, one token each, and no token in logs or console output", async () => {
+  test("creates ergon apps for API-key and self-hosted providers with the agents-* wiring, one token each, and no token in logs or console output", async () => {
     const f = fakeAdmin();
     const logs: string[] = [];
     const err = spyOn(console, "error").mockImplementation(() => {});
     const out = spyOn(console, "log").mockImplementation(() => {});
     try {
       const tokens: string[] = [];
-      for (const p of Object.keys(STYLES)) {
+      for (const p of NON_OAUTH_PROVIDERS) {
         const r = await call(f, "ergon", p, false, logs);
         expect(r).toMatchObject({ app: `ergon-${p}`, state: "created", style: STYLES[p], target: { kind: "pool" }, consumer: "ergon" });
         tokens.push(r.token!);
         expect(f.apps.get(`ergon-${p}`)).toMatchObject({ provider: p, style: STYLES[p], target: { kind: "pool" }, namespace: "ns1", owner: "ais-console-product", consumer: "ergon" });
       }
-      expect(new Set(tokens).size).toBe(7);
-      expect(f.minted.length).toBe(7);
+      expect(new Set(tokens).size).toBe(NON_OAUTH_PROVIDERS.length);
+      expect(f.minted.length).toBe(NON_OAUTH_PROVIDERS.length);
       const seen = JSON.stringify([logs, err.mock.calls, out.mock.calls]);
       for (const t of tokens) expect(seen).not.toContain(t);
-      expect(logs.length).toBe(7);
+      expect(logs.length).toBe(NON_OAUTH_PROVIDERS.length);
       expect(logs[0]).toContain("product=ergon");
       expect(logs[0]).toContain("result=created");
     } finally {
@@ -78,11 +80,25 @@ describe("product pool apps", () => {
     }
   });
 
+  test("refuses OAuth-subscription providers with 403 oauth_pool_cli_only and makes no admin calls", async () => {
+    const f = fakeAdmin();
+    const app = routeApp(f);
+    for (const p of OAUTH_PROVIDERS) {
+      await expect(call(f, "ergon", p)).rejects.toMatchObject({ status: 403, code: "oauth_pool_cli_only" });
+      const res = await app.request("/api/gateway/apps/product", { method: "POST", headers: bearer, body: JSON.stringify({ product: "ergon", provider: p }) });
+      expect(res.status).toBe(403);
+      const json = (await res.json()) as { code?: string };
+      expect(json.code).toBe("oauth_pool_cli_only");
+    }
+    expect(f.calls.length).toBe(0);
+    expect(f.minted.length).toBe(0);
+  });
+
   test("a second call mints nothing and says existed; the shared agents app is untouched", async () => {
     const f = fakeAdmin();
-    await call(f, "ergon", "claude");
+    await call(f, "ergon", "zai");
     const before = f.minted.length;
-    const r = await call(f, "ergon", "claude");
+    const r = await call(f, "ergon", "zai");
     expect(r.state).toBe("existed");
     expect(r.token).toBeUndefined();
     expect(f.minted.length).toBe(before);
@@ -91,25 +107,25 @@ describe("product pool apps", () => {
 
   test("rotate mints one new token for the product app only", async () => {
     const f = fakeAdmin();
-    const first = await call(f, "ergon", "codex");
-    const r = await call(f, "ergon", "codex", true);
+    const first = await call(f, "ergon", "opencode");
+    const r = await call(f, "ergon", "opencode", true);
     expect(r.state).toBe("rotated");
     expect(r.token).toBeTruthy();
     expect(r.token).not.toBe(first.token);
     const posts = f.calls.filter((c) => c.method === "POST").map((c) => c.path);
-    expect(posts).toEqual(["/apps/ergon-codex/tokens", "/apps/ergon-codex/tokens"]);
+    expect(posts).toEqual(["/apps/ergon-opencode/tokens", "/apps/ergon-opencode/tokens"]);
   });
 
   test("agents-* and t3-* names cannot be formed or touched", async () => {
     const f = fakeAdmin();
-    for (const product of ["agents", "t3", "t3-claude", "agents-x"]) expect(() => parseProductAppRequest({ product, provider: "claude", rotate: true })).toThrow();
+    for (const product of ["agents", "t3", "t3-claude", "agents-x"]) expect(() => parseProductAppRequest({ product, provider: "zai", rotate: true })).toThrow();
     expect(f.calls.length).toBe(0);
   });
 
   test("a same-named app with other wiring is refused and left unchanged", async () => {
     const f = fakeAdmin();
-    f.apps.set("ergon-claude", { name: "ergon-claude", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "bob" }, state: "active" });
-    await expect(call(f, "ergon", "claude", true)).rejects.toMatchObject({ status: 409 });
+    f.apps.set("ergon-zai", { name: "ergon-zai", provider: "zai", style: "anthropic", target: { kind: "pin", identity: "bob" }, state: "active" });
+    await expect(call(f, "ergon", "zai", true)).rejects.toMatchObject({ status: 409 });
     expect(f.minted.length).toBe(0);
   });
 
@@ -155,21 +171,21 @@ describe("product pool apps: review fixes", () => {
 
   test("B1: the product app copies models, dailyTokens and reservePercent from agents-<provider>", async () => {
     const f = fakeAdmin();
-    Object.assign(f.apps.get("agents-claude")!, { models: ["claude-sonnet-x"], dailyTokens: 1000, reservePercent: 40 });
-    await call(f, "ergon", "claude");
-    expect(f.apps.get("ergon-claude")).toMatchObject({ models: ["claude-sonnet-x"], dailyTokens: 1000, reservePercent: 40, namespace: "ns1" });
+    Object.assign(f.apps.get("agents-zai")!, { models: ["glm-5"], dailyTokens: 1000, reservePercent: 40 });
+    await call(f, "ergon", "zai");
+    expect(f.apps.get("ergon-zai")).toMatchObject({ models: ["glm-5"], dailyTokens: 1000, reservePercent: 40, namespace: "ns1" });
     // A provider without limits gets none (no invented cap).
-    await call(f, "ergon", "codex");
-    expect(f.apps.get("ergon-codex")).not.toHaveProperty("models");
-    expect(f.apps.get("ergon-codex")).not.toHaveProperty("dailyTokens");
+    await call(f, "ergon", "opencode");
+    expect(f.apps.get("ergon-opencode")).not.toHaveProperty("models");
+    expect(f.apps.get("ergon-opencode")).not.toHaveProperty("dailyTokens");
   });
 
-  test("B2: a foreign foo-claude pool app is never rotated, and an app in another namespace is refused", async () => {
+  test("B2: a foreign foo-zai pool app is never rotated, and an app in another namespace is refused", async () => {
     const f = fakeAdmin();
-    f.apps.set("foo-claude", { name: "foo-claude", owner: "someone", namespace: "ns1", provider: "claude", style: "anthropic", target: { kind: "pool" }, consumer: "foo", state: "active", tokens: [{ prefix: "gw_x", createdAt: "2026-11-01T00:00:00.000Z" }] });
-    await expect(call(f, "foo", "claude", true)).rejects.toMatchObject({ status: 409 });
-    f.apps.set("ergon-codex", { name: "ergon-codex", owner: "ais-console-product", namespace: "elsewhere", provider: "codex", style: "openai", target: { kind: "pool" }, consumer: "ergon", state: "active", tokens: [] });
-    await expect(call(f, "ergon", "codex", true)).rejects.toMatchObject({ status: 409 });
+    f.apps.set("foo-zai", { name: "foo-zai", owner: "someone", namespace: "ns1", provider: "zai", style: "anthropic", target: { kind: "pool" }, consumer: "foo", state: "active", tokens: [{ prefix: "gw_x", createdAt: "2026-11-01T00:00:00.000Z" }] });
+    await expect(call(f, "foo", "zai", true)).rejects.toMatchObject({ status: 409 });
+    f.apps.set("ergon-opencode", { name: "ergon-opencode", owner: "ais-console-product", namespace: "elsewhere", provider: "opencode", style: "openai", target: { kind: "pool" }, consumer: "ergon", state: "active", tokens: [] });
+    await expect(call(f, "ergon", "opencode", true)).rejects.toMatchObject({ status: 409 });
     expect(f.minted.length).toBe(0);
     expect(f.calls.some((c) => c.method === "POST")).toBe(false);
   });
@@ -178,10 +194,10 @@ describe("product pool apps: review fixes", () => {
     const f = fakeAdmin();
     const app = routeApp(f);
     const { authorization: _a, ...noBearer } = bearer;
-    const res = await post(app, { product: "ergon", provider: "claude" }, noBearer);
+    const res = await post(app, { product: "ergon", provider: "zai" }, noBearer);
     expect(res.status).toBe(401);
     expect(f.calls.length).toBe(0);
-    expect((await post(app, { product: "ergon", provider: "claude" }, { ...bearer, authorization: "Bearer gw_app_SYNTHETIC_FIXTURE" })).status).toBe(401);
+    expect((await post(app, { product: "ergon", provider: "zai" }, { ...bearer, authorization: "Bearer gw_app_SYNTHETIC_FIXTURE" })).status).toBe(401);
   });
 
   test("B3: the portable (HA) console needs the HA bearer: none or an app token gives 401, the HA bearer 200", async () => {
@@ -189,10 +205,10 @@ describe("product pool apps: review fixes", () => {
     const ha = { token: "h".repeat(40), storeSettings: () => ({ url: "http://store.example.test", token: "s", key: Buffer.alloc(32) }) } as never;
     const app = createApp({ ...baseDeps, ha, peerAddress: "127.0.0.1", peerPort: 50000, peerUid: () => process.getuid?.(), gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });
     const { authorization: _a, ...noBearer } = bearer;
-    expect((await post(app as never, { product: "ergon", provider: "claude" }, noBearer)).status).toBe(401);
-    expect((await post(app as never, { product: "ergon", provider: "claude" }, { ...bearer, authorization: "Bearer gw_app_SYNTHETIC_FIXTURE" })).status).toBe(401);
+    expect((await post(app as never, { product: "ergon", provider: "zai" }, noBearer)).status).toBe(401);
+    expect((await post(app as never, { product: "ergon", provider: "zai" }, { ...bearer, authorization: "Bearer gw_app_SYNTHETIC_FIXTURE" })).status).toBe(401);
     expect(f.calls.length).toBe(0);
-    const ok = await post(app as never, { product: "ergon", provider: "claude" }, { ...bearer, authorization: `Bearer ${"h".repeat(40)}` });
+    const ok = await post(app as never, { product: "ergon", provider: "zai" }, { ...bearer, authorization: `Bearer ${"h".repeat(40)}` });
     expect(ok.status).toBe(200);
   });
 
@@ -202,42 +218,42 @@ describe("product pool apps: review fixes", () => {
     const saved = process.env.AIS_CONSOLE_PRODUCT_APPS;
     try {
       delete process.env.AIS_CONSOLE_PRODUCT_APPS;
-      expect((await post(mk() as never, { product: "ergon", provider: "claude" })).status).toBe(403);
+      expect((await post(mk() as never, { product: "ergon", provider: "zai" })).status).toBe(403);
       process.env.AIS_CONSOLE_PRODUCT_APPS = " , ";
-      expect((await post(mk() as never, { product: "ergon", provider: "claude" })).status).toBe(403);
+      expect((await post(mk() as never, { product: "ergon", provider: "zai" })).status).toBe(403);
       process.env.AIS_CONSOLE_PRODUCT_APPS = "ergon, other";
-      expect((await post(mk() as never, { product: "ergon", provider: "claude" })).status).toBe(200);
-      expect((await post(mk() as never, { product: "nope", provider: "claude" })).status).toBe(403);
+      expect((await post(mk() as never, { product: "ergon", provider: "zai" })).status).toBe(200);
+      expect((await post(mk() as never, { product: "nope", provider: "zai" })).status).toBe(403);
     } finally {
       if (saved === undefined) delete process.env.AIS_CONSOLE_PRODUCT_APPS;
       else process.env.AIS_CONSOLE_PRODUCT_APPS = saved;
     }
-    expect(f.apps.has("nope-claude")).toBe(false);
+    expect(f.apps.has("nope-zai")).toBe(false);
   });
 
   test("S2: a gateway 409 keeps its status and a 400 keeps its status", async () => {
     const f = fakeAdmin();
-    f.apps.get("agents-claude")!.state = "revoked";
-    await expect(call(f, "ergon", "claude")).rejects.toMatchObject({ status: 409 });
+    f.apps.get("agents-zai")!.state = "revoked";
+    await expect(call(f, "ergon", "zai")).rejects.toMatchObject({ status: 409 });
     const f2 = fakeAdmin();
     const real = f2.doFetch;
     const bad = (async (input: unknown, init?: RequestInit) => (init?.method === "PUT" ? Response.json({ error: "style is required" }, { status: 400 }) : real(input as never, init))) as unknown as typeof fetch;
-    await expect(ensureProductApp({ product: "ergon", provider: "claude", rotate: false }, { admin: ADMIN, fetch: bad, log: () => {} })).rejects.toMatchObject({ status: 400 });
+    await expect(ensureProductApp({ product: "ergon", provider: "zai", rotate: false }, { admin: ADMIN, fetch: bad, log: () => {} })).rejects.toMatchObject({ status: 400 });
   });
 
   test("S3: a mint that fails after the create recovers on the next call, once", async () => {
     const f = fakeAdmin();
     f.control.failMint = true;
-    await expect(call(f, "ergon", "claude")).rejects.toBeDefined();
-    expect(f.apps.has("ergon-claude")).toBe(true);
+    await expect(call(f, "ergon", "zai")).rejects.toBeDefined();
+    expect(f.apps.has("ergon-zai")).toBe(true);
     f.control.failMint = false;
     // Inside the grace a retry waits; after it the retry recovers.
-    await expect(call(f, "ergon", "claude")).rejects.toMatchObject({ status: 409 });
+    await expect(call(f, "ergon", "zai")).rejects.toMatchObject({ status: 409 });
     f.control.now += EMPTY_APP_GRACE_MS + 1;
-    const r = await call(f, "ergon", "claude");
+    const r = await call(f, "ergon", "zai");
     expect(r.state).toBe("recovered");
     expect(r.token).toBeTruthy();
-    const again = await call(f, "ergon", "claude");
+    const again = await call(f, "ergon", "zai");
     expect(again.state).toBe("existed");
     expect(again.token).toBeUndefined();
     expect(f.minted.length).toBe(1);
@@ -246,7 +262,7 @@ describe("product pool apps: review fixes", () => {
   test("N1: three parallel first calls mint exactly one token", async () => {
     const f = fakeAdmin();
     f.control.mintDelayMs = 20;
-    const results = await Promise.allSettled([call(f, "ergon", "claude"), call(f, "ergon", "claude"), call(f, "ergon", "claude")]);
+    const results = await Promise.allSettled([call(f, "ergon", "zai"), call(f, "ergon", "zai"), call(f, "ergon", "zai")]);
     expect(f.minted.length).toBe(1);
     expect(results.filter((r) => r.status === "fulfilled" && r.value.state === "created").length).toBe(1);
     expect(results.filter((r) => r.status === "rejected").every((r) => (r as PromiseRejectedResult).reason.status === 409)).toBe(true);
@@ -254,19 +270,19 @@ describe("product pool apps: review fixes", () => {
 
   test("Q2: a product app survives the ensurer's namespace move to the pool namespace", async () => {
     const f = fakeAdmin();
-    await call(f, "ergon", "codex");
-    f.apps.get("ergon-codex")!.namespace = poolAppsNamespace();
+    await call(f, "ergon", "opencode");
+    f.apps.get("ergon-opencode")!.namespace = poolAppsNamespace();
     f.control.now += EMPTY_APP_GRACE_MS + 1;
-    const r = await call(f, "ergon", "codex", true);
+    const r = await call(f, "ergon", "opencode", true);
     expect(r.state).toBe("rotated");
   });
 
   test("the route response carries the new state and the token only once", async () => {
     const f = fakeAdmin();
     const app = routeApp(f);
-    const first = await json(await post(app, { product: "ergon", provider: "gemini" }));
+    const first = await json(await post(app, { product: "ergon", provider: "subq" }));
     expect(first.state).toBe("created");
-    const second = await json(await post(app, { product: "ergon", provider: "gemini" }));
+    const second = await json(await post(app, { product: "ergon", provider: "subq" }));
     expect(second.state).toBe("existed");
     expect(second).not.toHaveProperty("token");
   });
@@ -287,7 +303,7 @@ describe("product pool apps: route-scoped credential", () => {
   const ADMIN_TOKEN = "admin-route-token-SYNTHETIC_FIXTURE-0123456789";
   const DEDICATED = "dedicated-route-token-SYNTHETIC_FIXTURE-0123456789";
   const hdr = (auth?: string) => ({ Host: "127.0.0.1:47129", "X-AIS-Console": "1", "content-type": "application/json", ...(auth ? { authorization: `Bearer ${auth}` } : {}) });
-  const body = JSON.stringify({ product: "ergon", provider: "claude" });
+  const body = JSON.stringify({ product: "ergon", provider: "zai" });
   // A remote peer: no loopback shortcut can help, only a bearer.
   const appWith = (f: ReturnType<typeof fakeAdmin>, token: string | undefined) =>
     createApp({ ...baseDeps, peerAddress: "192.0.2.9", peerPort: 50000, peerUid: () => undefined, productRouteToken: async () => token, gatewayProductApp: (r) => ensureProductApp(r, { admin: ADMIN, fetch: f.doFetch, log: () => {} }), productApps: () => new Set(["ergon"]) });

@@ -133,7 +133,7 @@ async function rig(members: string[], readings: Record<string, PoolUsage | undef
   };
   const hono = createGatewayApp(deps);
   const body = JSON.stringify({ model: "gemini-4-neon", input: [{ type: "user_input", content: [{ type: "text", text: "hi" }] }], stream: true, store: false });
-  const call = () => hono.request("/gem/v1beta/interactions", { method: "POST", headers: { "x-goog-api-key": t.token, "content-type": "application/json" }, body });
+  const call = () => hono.request("/gem/v1beta/interactions", { method: "POST", headers: { "x-goog-api-key": t.token, "content-type": "application/json", "user-agent": "opencode/2.5.1" }, body });
   return { call, logs, upstream: () => upstream };
 }
 

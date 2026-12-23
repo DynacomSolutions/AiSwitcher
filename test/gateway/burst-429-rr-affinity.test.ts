@@ -89,6 +89,7 @@ describe("Codex burst 429 failover and round-robin session affinity (mo-u0mrm8)"
         headers: {
           authorization: `Bearer ${token.token}`,
           "content-type": "application/json",
+          "user-agent": "codex_cli_rs/0.167.0",
           "session-id": sessionId,
         },
         body: JSON.stringify({ model: "gpt-6.2-sol", input: [] }),
@@ -176,6 +177,7 @@ describe("Codex burst 429 failover and round-robin session affinity (mo-u0mrm8)"
       headers: {
         authorization: `Bearer ${token.token}`,
         "content-type": "application/json",
+        "user-agent": "codex_cli_rs/0.167.0",
         "session-id": "SYNTHETIC_FIXTURE-codex-wait",
       },
       body: JSON.stringify({ model: "gpt-6.2-sol", input: [] }),
@@ -233,6 +235,7 @@ describe("Codex burst 429 failover and round-robin session affinity (mo-u0mrm8)"
         headers: {
           authorization: `Bearer ${token.token}`,
           "content-type": "application/json",
+          "user-agent": "codex_cli_rs/0.167.0",
         },
         body: JSON.stringify({ model: "gpt-6.2-sol", input: [], prompt_cache_key: sessionId }),
       });

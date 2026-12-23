@@ -62,7 +62,7 @@ async function rig(upstream: Array<() => Response>, cat: unknown = catalog({ con
     log: (line) => logs.push(line),
   };
   const hono = createGatewayApp(deps);
-  const headers = (session: string) => ({ "x-goog-api-key": t.token, "content-type": "application/json", "x-opencode-session-id": session });
+  const headers = (session: string) => ({ "x-goog-api-key": t.token, "content-type": "application/json", "x-opencode-session-id": session, "user-agent": "opencode/2.5.1" });
   const native = (session = "ses_synthetic_a") => hono.request("/gem/v1beta/interactions", { method: "POST", headers: headers(session), body: NATIVE });
   const translated = (session = "ses_synthetic_a") => hono.request("/gem/v1beta/models/gemini-4-neon:generateContent", { method: "POST", headers: headers(session), body: PUBLIC });
   return { native, translated, logs, store };

@@ -563,7 +563,7 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
     state,
     logs,
     call: async (path, init = {}) => {
-      const res = await gw.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, ...(init.headers as Record<string, string>) } });
+      const res = await gw.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, "user-agent": CLIENT_UA, ...(init.headers as Record<string, string>) } });
       return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
     },
     rows: async () => {
@@ -1491,9 +1491,9 @@ describe("gateway: Gemini pass-through forwards a client call once", () => {
 
   test("a call that is answered 200 is forwarded once with the client's own string", async () => {
     const r = await rig(() => json(JSON.stringify({ response: { summary: "SYNTHETIC_FIXTURE-ok" } })), PIN);
-    const res = await post(r, SUMMARY, "SYNTHETIC_FIXTURE-client/9.9 (other)");
+    const res = await post(r, SUMMARY, "antigravity/SYNTHETIC_FIXTURE-9.9 (other)");
     expect(res.status).toBe(200);
-    expect(r.calls.map(uaOf)).toEqual(["SYNTHETIC_FIXTURE-client/9.9 (other)"]);
+    expect(r.calls.map(uaOf)).toEqual(["antigravity/SYNTHETIC_FIXTURE-9.9 (other)"]);
   });
 
   test("a quota summary 429 relays the response and logs only reviewed codes and numeric quota data", async () => {

@@ -46,12 +46,12 @@ function build(style: ApiStyle, status: number, text: string, reason: string): R
   const type = typeFor(style, status);
   const body =
     style === "anthropic"
-      ? { type: "error", error: { type, message: text } }
+      ? { type: "error", error: { type, message: text, ...(reason === "official_cli_required" ? { code: reason } : {}) } }
       : style === "gemini"
-        ? { error: { code: status, message: text, status: googleStatus(status) } }
+        ? { error: { code: status, message: text, status: googleStatus(status), ...(reason === "official_cli_required" ? { reason } : {}) } }
         : style === "cursor"
           ? { code: cursorCode(status), message: text }
-          : { error: { message: text, type, param: null, code: status === 401 ? "invalid_api_key" : null } };
+          : { error: { message: text, type, param: null, code: status === 401 ? "invalid_api_key" : reason === "official_cli_required" ? reason : null } };
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: reason } });
 }
 

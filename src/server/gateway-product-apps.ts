@@ -1,6 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { mintedToken } from "../cli/gateway/apps.ts";
-import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
+import { GATEWAY_PROVIDERS, isOAuthSubscriptionProvider, type GatewayProvider } from "../gateway/types.ts";
 import { POOL_CONSUMER } from "../t3/instances/plan.ts";
 import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "./gateway-ensure.ts";
 import { adminError, adminFor, gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
@@ -116,6 +116,13 @@ function hasNoUsableToken(app: Record<string, unknown>, now: number): boolean {
 }
 
 export async function ensureProductApp(req: ProductAppRequest, deps: ProductAppDeps = {}): Promise<ProductAppResult> {
+  if ((GATEWAY_PROVIDERS as readonly string[]).includes(req.provider) && isOAuthSubscriptionProvider(req.provider as GatewayProvider)) {
+    throw new HttpError(
+      403,
+      `provider "${req.provider}" uses OAuth subscription pools and is restricted to official CLI clients; product apps may only use API-key or self-hosted providers`,
+      "oauth_pool_cli_only",
+    );
+  }
   const log = deps.log ?? ((line: string) => console.error(line));
   const admin = await adminFor(deps);
   const app = `${req.product}-${req.provider}`;
