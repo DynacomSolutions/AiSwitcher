@@ -414,7 +414,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     const appRow: GatewayApp = {
       name: "gemini-app",
       owner: "o",
-      namespace: "ns",
+      namespace: "agents", consumer: "agents",
       provider: "gemini",
       style: "gemini",
       target,

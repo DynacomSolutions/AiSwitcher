@@ -14,7 +14,7 @@ import type { GatewayApp } from "../../src/gateway/types.ts";
 const NOW = new Date("2026-11-24T10:00:00.000Z");
 const live = (u: number): PoolUsage => ({ status: "live", maxUtilization: u, capturedAt: NOW.toISOString() });
 const pool: GatewayApp = {
-  name: "pool", owner: "o", namespace: "n", provider: "opencode", style: "openai",
+  name: "pool", owner: "o", namespace: "agents", consumer: "agents", provider: "opencode", style: "openai",
   target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z",
 };
 

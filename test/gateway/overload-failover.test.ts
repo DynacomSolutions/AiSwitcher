@@ -16,7 +16,7 @@ const T0 = new Date("2026-11-25T00:00:00.000Z");
 const HOURS = 3_600_000;
 const enc = new TextEncoder();
 const mk = (name: string, target: GatewayApp["target"]): GatewayApp => ({
-  name, owner: "o", namespace: "n", provider: "claude", style: "anthropic", target, state: "active", createdAt: "2026-11-01T00:00:00.000Z",
+  name, owner: "o", namespace: "agents", consumer: "agents", provider: "claude", style: "anthropic", target, state: "active", createdAt: "2026-11-01T00:00:00.000Z",
 });
 const live = (u: number): PoolUsage => ({ status: "live", maxUtilization: u, capturedAt: T0.toISOString() });
 const weekly = (u: number, resetMs: number): PoolUsage => ({
@@ -370,7 +370,7 @@ describe("pool failover on overload and server errors before content", () => {
     handler = (m) => (m === "a" ? overloaded(529, "req_a") : new Response('{"ok":true}', { headers: { "content-type": "application/json" } }));
     const appName = path.split("/")[1]!;
     const res = await createGatewayApp(deps).request(`http://gw.test${path}`, {
-      method: "POST", body: JSON.stringify({ model: "m", stream: false }), headers: { authorization: `Bearer ${tokens[appName]}`, "content-type": "application/json", "user-agent": "codex_cli_rs/0.167.0" },
+      method: "POST", body: JSON.stringify({ model: "m", stream: false }), headers: { authorization: `Bearer ${tokens[appName]}`, "content-type": "application/json", "user-agent": appName === "km" ? "kimi-code-cli/0.26.0" : "codex_cli_rs/0.167.0" },
     });
     expect(res.status).toBe(529);
     expect(await res.text()).toBe(OVERLOAD_BODY("req_a"));

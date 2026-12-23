@@ -432,7 +432,7 @@ describe("PoolAffinity store", () => {
 
 describe("pickIdentity with a preferred member", () => {
   const pool = (over: Partial<GatewayApp> = {}): GatewayApp => ({
-    name: "a", owner: "o", namespace: "n", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over,
+    name: "a", owner: "o", namespace: "agents", consumer: "agents", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over,
   });
   const depsFor = (readings: Record<string, PoolUsage | undefined>, loggedOut: string[] = []) => ({
     usageFor: async (_p: string, id: string) => readings[id],
@@ -683,7 +683,7 @@ function harness(spec: Spec, opts: HarnessOptions) {
   const outcomes: Array<{ app: string; provider: string; outcome: string }> = [];
   const metrics: GatewayMetrics = { ...noopMetrics, affinity: (app, provider, outcome) => void outcomes.push({ app, provider, outcome }) };
   const affinity = new PoolAffinity(config(opts.flags ?? []), opts.kv, () => opts.clock?.t ?? NOW.getTime());
-  const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "ns", provider: spec.provider, style: spec.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(opts.reserve ? { reservePercent: opts.reserve } : {}) };
+  const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "agents", consumer: "agents", provider: spec.provider, style: spec.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(opts.reserve ? { reservePercent: opts.reserve } : {}) };
   const t = generateToken();
   let ready: Promise<void> | undefined;
   /** Each request starts 6 s later: past the 5 s memo of a fresh Gemini reading, so the next request reads the changed usage. */
@@ -728,7 +728,18 @@ function harness(spec: Spec, opts: HarnessOptions) {
       tick += 6_000;
       const r = spec.request(id);
       const before = store.written.length;
-      const cliUa = spec.provider === "claude" ? "claude-cli/2.1.321" : spec.provider === "codex" ? "codex_cli_rs/0.167.0" : spec.provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
+      const cliUa =
+        spec.provider === "claude"
+          ? "claude-cli/2.1.321"
+          : spec.provider === "codex"
+            ? "codex_cli_rs/0.167.0"
+            : spec.provider === "gemini"
+              ? "antigravity/cli/1.5.20"
+              : spec.provider === "grok"
+                ? "grok-shell/1.0.79"
+                : spec.provider === "kimi"
+                  ? "kimi-code-cli/0.26.0"
+                  : undefined;
       const res = await gateway.request(`http://gw.test/${app.name}${spec.path}`, {
         method: "POST",
         headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...(cliUa ? { "user-agent": cliUa } : {}), ...r.headers },

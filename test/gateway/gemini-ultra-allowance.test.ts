@@ -106,7 +106,7 @@ describe("geminiFreshUsage and an Ultra login", () => {
 
 async function rig(members: string[], readings: Record<string, PoolUsage | undefined>, refreshed: Record<string, PoolUsage | undefined> = {}, answer: () => Response = () => new Response(JSON.stringify(ALLOWANCE), { status: 429, headers: { "content-type": "application/json" } })) {
   const store = new MemoryGatewayStore();
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool", route: "google-ai-plan" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool", route: "google-ai-plan" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" };
   await store.putApp(app);
   const t = generateToken();
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: "2026-12-01T00:00:00.000Z" });

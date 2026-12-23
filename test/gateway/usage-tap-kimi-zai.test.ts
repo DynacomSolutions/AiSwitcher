@@ -21,7 +21,7 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
   };
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const t = generateToken();
-  const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "ns", provider, style, target: { kind: "pin", identity: "alice" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "agents", consumer: "agents", provider, style, target: { kind: "pin", identity: "alice" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
   const taps: Parameters<NonNullable<GatewayMetrics["usageTap"]>>[0][] = [];
@@ -49,7 +49,7 @@ async function run(provider: GatewayProvider, style: ApiStyle, path: string, ans
   } as unknown as GatewayDeps;
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${path}`, {
     method: opts.method ?? "POST",
-    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "x-session-id": SESSION_KEY },
+    headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "x-session-id": SESSION_KEY, ...(provider === "kimi" ? { "user-agent": "kimi-code-cli/0.26.0" } : {}) },
     ...(opts.method !== "GET" ? { body: opts.reqBody ?? JSON.stringify({ model: requestModel, messages: [], max_tokens: 1, stream: true }) } : {}),
   });
   let responseBody: string | undefined;
@@ -221,13 +221,13 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
       metrics: { ...noopMetrics, usageTap: (result) => void taps.push(result.result) },
       log: (line) => logs.push(JSON.parse(line)),
     });
-    const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "ns", provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "alice" }, state: "active", createdAt: NOW.toISOString() };
+    const app: GatewayApp = { name: "tap-app", owner: "o", namespace: "agents", provider: "kimi", style: "anthropic", target: { kind: "pin", identity: "alice" }, state: "active", createdAt: NOW.toISOString() };
     const addApp = async (name: string) => {
       await store.putApp({ ...app, name });
       const token = generateToken();
       await store.addToken({ app: name, prefix: token.prefix, hash: token.hash, createdAt: NOW.toISOString() });
       return async () => {
-        const res = await gateway.request(`http://gw.test/${name}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json" }, body: "{}" });
+        const res = await gateway.request(`http://gw.test/${name}/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${token.token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" }, body: "{}" });
         expect(res.status).toBe(200);
         await res.arrayBuffer();
       };

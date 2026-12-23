@@ -405,7 +405,7 @@ test("a panel that is already attached when the chat start first works gets the 
 
 test("stop() flushes the ledger while a chat turn still runs", async () => {
   const token = await pair();
-  await store.putApp({ name: "web", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+  await store.putApp({ name: "web", owner: "o", namespace: "agents", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
   const t = generateToken();
   await store.addToken({ app: "web", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-01T00:00:00.000Z" });
   let turnEnded = false;

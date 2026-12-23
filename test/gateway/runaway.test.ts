@@ -154,7 +154,7 @@ describe("runaway through the proxy", () => {
       metrics.sections.push(() => runaway.render(["claude"]));
       const logs: string[] = [];
       const now = new Date("2026-11-28T10:00:00.000Z");
-      const app: GatewayApp = { name: "loop", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" }, state: "active", createdAt: now.toISOString() };
+      const app: GatewayApp = { name: "loop", owner: "o", namespace: "agents", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" }, state: "active", createdAt: now.toISOString() };
       await store.putApp(app);
       const tok = generateToken();
       await store.addToken({ app: app.name, prefix: tok.prefix, hash: tok.hash, createdAt: now.toISOString() });

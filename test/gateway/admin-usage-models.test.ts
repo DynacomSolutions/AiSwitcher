@@ -101,9 +101,9 @@ describe("admin GET /usage/models", () => {
     const ledger = new LedgerBuffer(proxyStore, { max: 100, flushMs: 3_600_000 });
     const tCap = generateToken();
     const tProbe = generateToken();
-    await proxyStore.putApp({ name: "cap-app", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "alice" }, dailyTokens: 10, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+    await proxyStore.putApp({ name: "cap-app", owner: "o", namespace: "agents", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "alice" }, dailyTokens: 10, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
     await proxyStore.addToken({ app: "cap-app", prefix: tCap.prefix, hash: tCap.hash, createdAt: now.toISOString() });
-    await proxyStore.putApp({ name: "probe-app", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "bob" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+    await proxyStore.putApp({ name: "probe-app", owner: "o", namespace: "agents", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "bob" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
     await proxyStore.addToken({ app: "probe-app", prefix: tProbe.prefix, hash: tProbe.hash, createdAt: now.toISOString() });
     // Prior usage outside the 10-min agent window exhausts cap-app's daily token cap.
     await proxyStore.appendUsage([

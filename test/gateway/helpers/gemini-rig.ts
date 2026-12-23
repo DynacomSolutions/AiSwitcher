@@ -89,7 +89,7 @@ export async function rig(answer: (call: Call, who: string) => Response | Promis
   const store = new CapturingStore();
   r.store = store;
   r.ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
   await store.putApp(app);
   const t = generateToken();
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: new Date(T0).toISOString() });

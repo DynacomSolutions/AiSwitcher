@@ -20,7 +20,7 @@ const BEFORE_RESET = Date.parse("2026-12-07T14:59:50.000Z");
 const poolApp: GatewayApp = {
   name: "claude-pool",
   owner: "o",
-  namespace: "n",
+  namespace: "agents", consumer: "agents",
   provider: "claude",
   style: "anthropic",
   target: { kind: "pool" },

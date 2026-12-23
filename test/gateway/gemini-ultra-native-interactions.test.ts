@@ -35,7 +35,7 @@ const NATIVE_BODY = JSON.stringify({
 
 async function rig(routes: Record<string, "antigravity" | "google-ai-plan">, route: "antigravity" | "google-ai-plan", answer: (who: string, url: string) => Response) {
   const store = new CapturingStore();
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool", route }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool", route }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" };
   await store.putApp(app);
   const t = generateToken();
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: "2026-12-01T00:00:00.000Z" });

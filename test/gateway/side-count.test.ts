@@ -61,7 +61,7 @@ describe("the gateway prunes its fallback across days", () => {
     };
     const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
     const t = generateToken();
-    await store.putApp({ name: "k", owner: "o", namespace: "ns", provider: "kimi", style: "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+    await store.putApp({ name: "k", owner: "o", namespace: "agents", consumer: "agents", provider: "kimi", style: "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
     await store.addToken({ app: "k", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-01T00:00:00.000Z" });
     let now = new Date("2026-11-02T10:00:00.000Z").getTime();
     const deps = {
@@ -78,7 +78,7 @@ describe("the gateway prunes its fallback across days", () => {
       sideDailyLimit: 2,
     } satisfies GatewayDeps;
     const app = createGatewayApp(deps);
-    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}` } })).status;
+    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}`, "user-agent": "kimi-code-cli/0.26.0" } })).status;
     expect([await hit(), await hit(), await hit()]).toEqual([200, 200, 429]);
     now += 24 * 3_600_000;
     expect([await hit(), await hit(), await hit()]).toEqual([200, 200, 429]);
@@ -127,7 +127,7 @@ describe("a client that disconnects while waiting for a count slot", () => {
     const store = new MemoryGatewayStore();
     const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
     const t = generateToken();
-    await store.putApp({ name: "k", owner: "o", namespace: "ns", provider: "kimi", style: "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+    await store.putApp({ name: "k", owner: "o", namespace: "agents", consumer: "agents", provider: "kimi", style: "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
     await store.addToken({ app: "k", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-01T00:00:00.000Z" });
     let bumps = 0;
     let release!: () => void;
@@ -152,7 +152,7 @@ describe("a client that disconnects while waiting for a count slot", () => {
       sideCountTimeoutMs: 5_000,
     } satisfies GatewayDeps;
     const app = createGatewayApp(deps);
-    const send = (signal?: AbortSignal): Promise<Response> => Promise.resolve(app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}` }, ...(signal ? { signal } : {}) }));
+    const send = (signal?: AbortSignal): Promise<Response> => Promise.resolve(app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}`, "user-agent": "kimi-code-cli/0.26.0" }, ...(signal ? { signal } : {}) }));
     const holders = Array.from({ length: 4 }, () => send()); // fill the four slots
     await Bun.sleep(30);
     expect(bumps).toBe(4);
@@ -171,7 +171,7 @@ describe("a client that disconnects while waiting for a count slot", () => {
     const store = new MemoryGatewayStore();
     const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
     const t = generateToken();
-    await store.putApp({ name: "k", owner: "o", namespace: "ns", provider: "kimi", style: "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+    await store.putApp({ name: "k", owner: "o", namespace: "agents", consumer: "agents", provider: "kimi", style: "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
     await store.addToken({ app: "k", prefix: t.prefix, hash: t.hash, createdAt: "2026-11-01T00:00:00.000Z" });
     const ctrlW = new AbortController();
     const resolvers: Array<(n: number) => void> = [];
@@ -201,7 +201,7 @@ describe("a client that disconnects while waiting for a count slot", () => {
       sideCountTimeoutMs: 100,
     } satisfies GatewayDeps;
     const app = createGatewayApp(deps);
-    const send = (signal?: AbortSignal): Promise<Response> => Promise.resolve(app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}` }, ...(signal ? { signal } : {}) }));
+    const send = (signal?: AbortSignal): Promise<Response> => Promise.resolve(app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}`, "user-agent": "kimi-code-cli/0.26.0" }, ...(signal ? { signal } : {}) }));
     const holders = Array.from({ length: 4 }, () => send());
     await Bun.sleep(30);
     expect(bumps).toBe(4);

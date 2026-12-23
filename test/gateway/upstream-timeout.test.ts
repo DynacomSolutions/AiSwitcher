@@ -15,7 +15,7 @@ const enc = new TextEncoder();
 const app: GatewayApp = {
   name: "pin",
   owner: "o",
-  namespace: "ns",
+  namespace: "agents",
   provider: "claude",
   style: "anthropic",
   target: { kind: "pin", identity: "id1" },

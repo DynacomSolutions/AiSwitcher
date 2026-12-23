@@ -163,7 +163,7 @@ if (!url && process.env.CI && !optOut) {
 
       // An app pinned to the account, and a browser binding plus agent token.
       const store = new PgGatewayStore(url);
-      await store.putApp({ name: "ha-app", owner: "test", namespace: "test", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "acct1" }, state: "active", createdAt: new Date().toISOString() });
+      await store.putApp({ name: "ha-app", owner: "test", namespace: "agents", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "acct1" }, state: "active", createdAt: new Date().toISOString() });
       const appToken = generateToken();
       await store.addToken({ app: "ha-app", prefix: appToken.prefix, hash: appToken.hash, createdAt: new Date().toISOString() });
       await store.putBrowserBinding({ name: "ha-mac", target: { kind: "identity", identity: "acct1" }, profileLabel: "Test", state: "active", createdAt: new Date().toISOString() });

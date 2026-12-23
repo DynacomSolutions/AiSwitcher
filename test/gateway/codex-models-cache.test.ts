@@ -22,7 +22,7 @@ const models = (...slugs: string[]) => Response.json({ models: slugs.map((slug, 
 const limited = () => new Response(JSON.stringify({ error: { message: "Rate limit exceeded" } }), { status: 429, headers: { "content-type": "application/json" } });
 
 async function addApp(name: string, identity: string): Promise<void> {
-  await store.putApp({ name, owner: "o", namespace: "ns", provider: "codex", style: "openai", target: { kind: "pin", identity }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+  await store.putApp({ name, owner: "o", namespace: "agents", provider: "codex", style: "openai", target: { kind: "pin", identity }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
   const t = generateToken();
   await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: new Date(clock).toISOString() });
   tokens[name] = t.token;

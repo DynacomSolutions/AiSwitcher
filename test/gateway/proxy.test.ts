@@ -38,7 +38,7 @@ function baseApp(over: Partial<GatewayApp>): GatewayApp {
   return {
     name: "pin",
     owner: "o",
-    namespace: "ns",
+    namespace: "agents", consumer: "agents",
     provider: "claude",
     style: "anthropic",
     target: { kind: "pin", identity: "id1" },
@@ -146,7 +146,16 @@ const callRaw = async (path: string, token: string | undefined, init: RequestIni
   } catch {
     row = undefined;
   }
-  const ua = row?.provider === "codex" ? "codex_cli_rs/0.167.0" : row?.provider === "gemini" ? "antigravity/cli/1.5.20" : "claude-cli/2.1.321";
+  const ua =
+    row?.provider === "codex"
+      ? "codex_cli_rs/0.167.0"
+      : row?.provider === "gemini"
+        ? "antigravity/cli/1.5.20"
+        : row?.provider === "grok"
+          ? "grok-shell/1.0.79"
+          : row?.provider === "kimi"
+            ? "kimi-code-cli/0.26.0"
+            : "claude-cli/2.1.321";
   return createGatewayApp(deps).request(`http://gw.test${path}`, {
     ...init,
     headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), "user-agent": ua, ...(init.headers as Record<string, string>) },
@@ -3616,7 +3625,7 @@ describe("short-hold answers of a pool (no custom hold text, no fabricated usage
       const gw = createGatewayApp(deps);
       const t = await addApp(baseApp({ name: "pool", provider, style: "openai", target: { kind: "pool" } }));
       handler = () => new Response(body, { status: 429, headers: { "content-type": "application/json", "retry-after": "7", "x-vendor": "kept" } });
-      const res = await gw.request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, ...(provider === "codex" ? { "user-agent": "codex_cli_rs/0.167.0" } : {}) } });
+      const res = await gw.request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, ...(provider === "codex" ? { "user-agent": "codex_cli_rs/0.167.0" } : provider === "kimi" ? { "user-agent": "kimi-code-cli/0.26.0" } : {}) } });
       expect(res.status).toBe(429);
       expect(await res.text()).toBe(body);
       expect(res.headers.get("retry-after")).toBe("7");

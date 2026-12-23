@@ -303,7 +303,7 @@ describe("the proxy writes the session key to the ledger", () => {
     const store = new MemoryGatewayStore();
     const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
     const t = generateToken();
-    await store.putApp({ name: "a", owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+    await store.putApp({ name: "a", owner: "o", namespace: "agents", consumer: "agents", provider: "claude", style: "anthropic", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
     await store.addToken({ app: "a", prefix: t.prefix, hash: t.hash, createdAt: new Date().toISOString() });
     const deps: GatewayDeps = {
       store,

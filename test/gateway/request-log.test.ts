@@ -21,7 +21,7 @@ let ledger: LedgerBuffer;
 let logs: string[];
 let reply: () => Response;
 
-const app = (provider: GatewayProvider): GatewayApp => ({ name: APP, owner: "o", namespace: "ns", provider, style: provider === "claude" ? "anthropic" : "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
+const app = (provider: GatewayProvider): GatewayApp => ({ name: APP, owner: "o", namespace: "agents", consumer: "agents", provider, style: provider === "claude" ? "anthropic" : "openai", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" });
 const json = (body: unknown, status = 200): Response => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 const lastLine = (): Record<string, unknown> => logs.map((l) => JSON.parse(l) as Record<string, unknown>).filter((l) => l.event === "request").at(-1)!;
 
@@ -53,7 +53,8 @@ async function rig(provider: GatewayProvider, path: string): Promise<(init: Requ
     log: (line) => logs.push(line),
   } satisfies GatewayDeps;
   return async (init) => {
-    const res = await createGatewayApp(deps).request(`http://gw.test/${APP}${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" } });
+    const ua = provider === "grok" ? "grok-shell/1.0.79" : "claude-cli/2.1.321";
+    const res = await createGatewayApp(deps).request(`http://gw.test/${APP}${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": ua } });
     return new Response(await res.arrayBuffer(), { status: res.status, headers: res.headers });
   };
 }

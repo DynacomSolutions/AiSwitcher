@@ -72,7 +72,7 @@ let gateway: ReturnType<typeof createGatewayApp>;
 const app = (over: Partial<GatewayApp> = {}): GatewayApp => ({
   name: "k",
   owner: "o",
-  namespace: "ns",
+  namespace: "agents", consumer: "agents",
   provider: "kimi",
   style: "anthropic",
   target: { kind: "pin", identity: "id1" },
@@ -124,7 +124,7 @@ afterEach(async () => {
 });
 
 async function call(path: string, init: RequestInit = {}, on = gateway): Promise<{ status: number; headers: Headers; text: string }> {
-  const res = await on.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${token}`, ...(init.headers as Record<string, string>) } });
+  const res = await on.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${token}`, "user-agent": "kimi-code-cli/0.26.0", ...(init.headers as Record<string, string>) } });
   return { status: res.status, headers: res.headers, text: await res.text() };
 }
 
