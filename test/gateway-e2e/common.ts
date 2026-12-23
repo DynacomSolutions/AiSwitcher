@@ -30,3 +30,45 @@ export function fail(provider: string, e: unknown): never {
   console.error(JSON.stringify({ provider, failed: true, status: err.status ?? null, body: body.slice(0, 600) }));
   process.exit(1);
 }
+
+/**
+ * Verifies that an OAuth-backed gateway app fails closed with HTTP 403 when called
+ * directly via raw HTTP without spoofing first-party CLI headers or prompts.
+ */
+export async function verifyFailClosed403(
+  provider: string,
+  path: string,
+  payload: Record<string, unknown>,
+  authHeader: "bearer" | "x-api-key" = "bearer",
+): Promise<void> {
+  const { baseURL, apiKey } = gatewayEnv();
+  const url = `${baseURL.replace(/\/+$/, "")}${path}`;
+  const headers: Record<string, string> = {
+    "content-type": "application/json",
+    ...(authHeader === "x-api-key" ? { "x-api-key": apiKey } : { authorization: `Bearer ${apiKey}` }),
+  };
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: "POST",
+      headers,
+      body: JSON.stringify(payload),
+    });
+  } catch (e) {
+    fail(provider, e);
+  }
+  const rawBody = (await response.text().catch(() => "")).replaceAll(apiKey, "[redacted]").slice(0, 600);
+  if (response.status !== 403) {
+    console.error(
+      JSON.stringify({
+        provider,
+        failed: true,
+        expectedStatus: 403,
+        status: response.status,
+        body: rawBody,
+      }),
+    );
+    process.exit(1);
+  }
+  console.log(JSON.stringify({ provider, failClosed: true, status: response.status }));
+}

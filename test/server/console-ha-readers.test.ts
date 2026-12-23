@@ -813,11 +813,19 @@ test("HA Console admits voice read and write routes", async () => {
   const sessionRes = await server.request("/api/voice/session", {
     method: "POST",
     headers: { ...headers, "content-type": "application/json", "X-AIS-Console": "1" },
-    body: JSON.stringify({ provider: "grok" }),
+    body: JSON.stringify({ provider: "personaplex" }),
   });
   // Admitted by HA router; reaches the voice handler which reports 503 when unconfigured
   expect(sessionRes.status).toBe(503);
   expect(await sessionRes.json()).toEqual({ error: "gateway admin or proxy URL is not configured for voice sessions" });
+
+  // OAuth-pool voice providers fail closed with 403 even before gateway config is checked
+  const oauthSessionRes = await server.request("/api/voice/session", {
+    method: "POST",
+    headers: { ...headers, "content-type": "application/json", "X-AIS-Console": "1" },
+    body: JSON.stringify({ provider: "grok" }),
+  });
+  expect(oauthSessionRes.status).toBe(403);
 
   // When gateway is configured in HA mode, /api/voice/config only exposes dedicated ais-voice-<provider> apps.
   const configuredServer = app({

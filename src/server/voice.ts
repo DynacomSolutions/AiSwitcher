@@ -316,6 +316,20 @@ export function filterVoicesForProvider(provider: VoiceProviderId, voices: reado
   return out;
 }
 
+const OAUTH_VOICE_PROVIDERS: ReadonlySet<VoiceProviderId> = new Set([
+  "grok",
+  "gemini",
+  "codex",
+  "claude",
+]);
+
+function rejectDisabledOAuthVoice(label: string): never {
+  throw new HttpError(
+    403,
+    `${label} over OAuth pools is disabled: direct non-CLI OAuth voice requests are not permitted`,
+  );
+}
+
 const DEFAULT_TIMEOUT_MS = 15_000;
 const MAX_T3_MESSAGE_CHARS = 16_000;
 const MAX_T3_TITLE_CHARS = 240;
@@ -966,53 +980,7 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
 
   app.get("/api/voice/codex/voices", async (c) => {
     const spec = VOICE_PROVIDER_MAP.get("codex")!;
-    const [admin, proxyUrl] = await Promise.all([
-      (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
-      resolveProxyUrl(deps),
-    ]);
-    if (!admin || !proxyUrl) {
-      return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
-    }
-    const chosen = await resolveDedicatedVoiceApp(admin, "codex", fetchImpl).catch(() => undefined);
-    if (!chosen) {
-      return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
-    }
-    try {
-      const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
-      const response = await fetchImpl(`${proxyUrl}/${encodeURIComponent(chosen.name)}/settings/voices`, {
-        headers: { authorization: `Bearer ${token}` },
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-      if (!response.ok) {
-        return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
-      }
-      const data = (await response.json().catch(() => undefined)) as
-        | { voices?: unknown }
-        | unknown[]
-        | undefined;
-      const list = Array.isArray(data) ? data : Array.isArray(data?.voices) ? data.voices : [];
-      const rawVoices = list
-        .map((entry) => {
-          if (typeof entry === "string") return entry.trim();
-          if (entry && typeof entry === "object") {
-            const rec = entry as Record<string, unknown>;
-            if (typeof rec.voice === "string") return rec.voice.trim();
-            if (typeof rec.id === "string") return rec.id.trim();
-            if (typeof rec.name === "string") return rec.name.trim();
-          }
-          return "";
-        })
-        .filter((v): v is string => v.length > 0);
-      const voices = filterVoicesForProvider("codex", rawVoices);
-      return c.json(
-        { voices: voices.length > 0 ? voices : [...spec.voices], source: voices.length > 0 ? "gateway" : "default" },
-        200,
-        noStore,
-      );
-    } catch {
-      return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
-    }
+    return c.json({ voices: [...spec.voices], source: "default" }, 200, noStore);
   });
 
   app.post("/api/voice/session", async (c) => {
@@ -1021,6 +989,9 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
       throw new HttpError(400, '"provider" must be one of: grok, gemini, codex, claude, personaplex');
     }
     const spec = VOICE_PROVIDER_MAP.get(body.provider)!;
+    if (OAUTH_VOICE_PROVIDERS.has(spec.id)) {
+      rejectDisabledOAuthVoice(`${spec.label} voice sessions`);
+    }
     const model =
       typeof body.model === "string" && body.model.trim().length > 0
         ? validateModelName(body.model)
@@ -1080,305 +1051,12 @@ export function registerVoiceRoutes(app: Hono, deps: VoiceRoutesDeps = {}): void
     return c.json({ session }, 200, noStore);
   });
 
-  app.post("/api/voice/claude/turn", async (c) => {
-    const raw = await c.req.json().catch(() => undefined);
-    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-      throw new HttpError(400, "request body must be a JSON object");
-    }
-    const body = raw as Record<string, unknown>;
-    if (!Array.isArray(body.messages) || body.messages.length === 0) {
-      throw new HttpError(400, '"messages" must be a non-empty array');
-    }
-    const messages: Array<{ role: "user" | "assistant"; content: string }> = [];
-    for (const item of body.messages) {
-      if (!item || typeof item !== "object" || Array.isArray(item)) {
-        throw new HttpError(400, 'each message must be an object with "role" and "content"');
-      }
-      const rec = item as Record<string, unknown>;
-      if (rec.role !== "user" && rec.role !== "assistant") {
-        throw new HttpError(400, 'message "role" must be "user" or "assistant"');
-      }
-      if (typeof rec.content !== "string" || rec.content.trim().length === 0) {
-        throw new HttpError(400, 'message "content" must be a non-empty string');
-      }
-      messages.push({ role: rec.role, content: rec.content });
-    }
-
-    let system: string | undefined;
-    if (body.system !== undefined && body.system !== null) {
-      if (typeof body.system !== "string") {
-        throw new HttpError(400, '"system" must be a string');
-      }
-      const trimmedSystem = body.system.trim();
-      if (trimmedSystem.length > 0) {
-        system = trimmedSystem;
-      }
-    }
-
-    let resolvedModel = "claude-sonnet-5-5";
-    if (body.model !== undefined && body.model !== null) {
-      if (typeof body.model !== "string") {
-        throw new HttpError(400, "invalid model");
-      }
-      const trimmedModel = body.model.trim();
-      if (trimmedModel.length > 0 && trimmedModel !== "claude-voice") {
-        resolvedModel = validateModelName(trimmedModel);
-      }
-    }
-
-    const [admin, proxyUrl] = await Promise.all([
-      (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
-      resolveProxyUrl(deps),
-    ]);
-    if (!admin || !proxyUrl) {
-      throw new HttpError(503, "gateway admin or proxy URL is not configured for voice sessions");
-    }
-
-    const chosen = await resolveDedicatedVoiceApp(admin, "claude", fetchImpl);
-    const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
-    const messagesUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}/v1/messages?beta=true`;
-    const systemBlocks: Array<{ type: "text"; text: string }> = [
-      { type: "text", text: "You are Claude Code, Anthropic's official CLI for Claude." },
-      ...(system ? [{ type: "text" as const, text: system }] : []),
-    ];
-
-    let upstream: Response;
-    try {
-      upstream = await fetchImpl(messagesUrl, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-          "anthropic-version": "2023-06-01",
-          "anthropic-beta": "claude-code-20250219,oauth-2025-04-20",
-          "user-agent": "claude-cli/2.1.100 (external, cli)",
-          "x-app": "cli",
-        },
-        body: JSON.stringify({
-          model: resolvedModel,
-          max_tokens: 1024,
-          stream: true,
-          system: systemBlocks,
-          messages,
-        }),
-        signal: c.req.raw.signal,
-        redirect: "error",
-      });
-    } catch (err) {
-      if (c.req.raw.signal.aborted) {
-        throw new HttpError(499, "voice turn aborted");
-      }
-      const detail = err instanceof Error && err.message.trim() ? `: ${err.message.trim().slice(0, 160)}` : "";
-      throw new HttpError(502, `gateway Claude messages endpoint unreachable${detail}`);
-    }
-
-    if (!upstream.ok) {
-      const rawErr = await upstream.text().catch(() => "");
-      let detail = "";
-      try {
-        const parsed = JSON.parse(rawErr) as { error?: { message?: unknown } | string; message?: unknown };
-        const msg =
-          typeof parsed?.error === "object" && parsed.error && typeof parsed.error.message === "string"
-            ? parsed.error.message
-            : typeof parsed?.error === "string"
-              ? parsed.error
-              : typeof parsed?.message === "string"
-                ? parsed.message
-                : "";
-        detail = msg
-          .replaceAll(token, "[redacted]")
-          .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
-          .trim()
-          .slice(0, 200);
-      } catch {
-        detail = "";
-      }
-      throw new HttpError(
-        502,
-        detail
-          ? `gateway Claude turn failed (${upstream.status}): ${detail}`
-          : `gateway Claude turn failed (${upstream.status})`,
-      );
-    }
-
-    const upstreamBody = upstream.body;
-    if (!upstreamBody) {
-      throw new HttpError(502, "gateway Claude turn returned an empty response stream");
-    }
-
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    const sseFrame = (event: string, data: Record<string, unknown>): Uint8Array =>
-      encoder.encode(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
-
-    const stream = new ReadableStream<Uint8Array>({
-      async start(controller) {
-        const reader = upstreamBody.getReader();
-        let buffer = "";
-        let finished = false;
-        let errored = false;
-
-        const emitEventBlock = (block: string): void => {
-          const lines = block.split(/\r?\n/);
-          const dataLines: string[] = [];
-          for (const line of lines) {
-            if (line.startsWith("data:")) {
-              dataLines.push(line.slice(5).trimStart());
-            }
-          }
-          if (dataLines.length === 0) return;
-          const payloadStr = dataLines.join("\n").trim();
-          if (!payloadStr || payloadStr === "[DONE]") return;
-          let parsed: Record<string, unknown>;
-          try {
-            const val = JSON.parse(payloadStr) as unknown;
-            if (!val || typeof val !== "object" || Array.isArray(val)) return;
-            parsed = val as Record<string, unknown>;
-          } catch {
-            return;
-          }
-          const type = typeof parsed.type === "string" ? parsed.type : "";
-          if (type === "content_block_delta") {
-            const delta = parsed.delta as Record<string, unknown> | undefined;
-            if (delta && delta.type === "text_delta" && typeof delta.text === "string" && delta.text.length > 0) {
-              controller.enqueue(sseFrame("delta", { text: delta.text }));
-            }
-          } else if (type === "error") {
-            const errObj = parsed.error as Record<string, unknown> | undefined;
-            const message =
-              typeof errObj?.message === "string" && errObj.message.trim()
-                ? errObj.message.trim().slice(0, 240)
-                : typeof parsed.message === "string" && parsed.message.trim()
-                  ? parsed.message.trim().slice(0, 240)
-                  : "Claude stream error";
-            errored = true;
-            controller.enqueue(sseFrame("error", { message }));
-          } else if (type === "message_stop") {
-            finished = true;
-          }
-        };
-
-        try {
-          while (true) {
-            const { value, done } = await reader.read();
-            if (done) break;
-            if (value) {
-              buffer += decoder.decode(value, { stream: true });
-              let sepIdx = buffer.search(/\r?\n\r?\n/);
-              while (sepIdx !== -1) {
-                const block = buffer.slice(0, sepIdx);
-                const match = /\r?\n\r?\n/.exec(buffer.slice(sepIdx));
-                buffer = buffer.slice(sepIdx + (match ? match[0].length : 2));
-                emitEventBlock(block);
-                if (errored) break;
-                sepIdx = buffer.search(/\r?\n\r?\n/);
-              }
-              if (errored) break;
-            }
-          }
-          buffer += decoder.decode();
-          if (!errored && buffer.trim().length > 0) {
-            emitEventBlock(buffer);
-          }
-          if (!errored) {
-            controller.enqueue(sseFrame("done", {}));
-            finished = true;
-          }
-        } catch (err) {
-          if (!c.req.raw.signal.aborted && !finished && !errored) {
-            const message =
-              err instanceof Error && err.message.trim()
-                ? err.message.trim().slice(0, 240)
-                : "Claude stream interrupted";
-            try {
-              controller.enqueue(sseFrame("error", { message }));
-            } catch {
-              // stream already closed
-            }
-          }
-        } finally {
-          try {
-            reader.releaseLock();
-          } catch {
-            // ignore
-          }
-          try {
-            controller.close();
-          } catch {
-            // ignore
-          }
-        }
-      },
-      async cancel() {
-        try {
-          await upstreamBody.cancel();
-        } catch {
-          // ignore
-        }
-      },
-    });
-
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        "content-type": "text/event-stream; charset=utf-8",
-        "cache-control": "no-store",
-      },
-    });
+  app.post("/api/voice/claude/turn", async () => {
+    rejectDisabledOAuthVoice("Claude voice completion");
   });
 
-  app.post("/api/voice/codex/offer", async (c) => {
-    const body = (await c.req.json().catch(() => ({}))) as Record<string, unknown>;
-    const sdp = typeof body.sdp === "string" ? body.sdp : "";
-    if (!sdp.trim()) throw new HttpError(400, '"sdp" is required');
-    const spec = VOICE_PROVIDER_MAP.get("codex")!;
-    const model =
-      typeof body.model === "string" && body.model.trim()
-        ? validateModelName(body.model)
-        : spec.defaultModel;
-    const voice = normalizeVoiceForProvider(
-      "codex",
-      typeof body.voice === "string" && body.voice.trim()
-        ? validateSafeIdentifier(body.voice, "voice")
-        : spec.defaultVoice,
-    );
-    const [admin, proxyUrl] = await Promise.all([
-      (deps.adminConfig ?? gatewayAdminConfig)({ secretsPath: deps.secretsPath }),
-      resolveProxyUrl(deps),
-    ]);
-    if (!admin || !proxyUrl) {
-      throw new HttpError(503, "gateway admin or proxy URL is not configured for voice sessions");
-    }
-    // Legacy caller-supplied `body.app` overrides are silently ignored: voice calls always use the dedicated app.
-    const chosen = await resolveDedicatedVoiceApp(admin, "codex", fetchImpl);
-    const { token } = await mintInstanceToken(admin, chosen.name, fetchImpl);
-    const callUrl = `${proxyUrl}/${encodeURIComponent(chosen.name)}${spec.pathSuffix}`;
-    let response: Response;
-    try {
-      response = await fetchImpl(callUrl, {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          sdp,
-          session: {
-            type: "realtime",
-            model,
-          },
-        }),
-        signal: AbortSignal.timeout(DEFAULT_TIMEOUT_MS),
-        redirect: "error",
-      });
-    } catch {
-      throw new HttpError(502, "gateway realtime call endpoint unreachable");
-    }
-    const answerSdp = await response.text().catch(() => "");
-    if ((response.status !== 200 && response.status !== 201) || !answerSdp.trim()) {
-      throw new HttpError(502, `gateway realtime call failed (${response.status})`);
-    }
-    return c.json({ sdp: answerSdp, app: chosen.name, model, voice }, 200, noStore);
+  app.post("/api/voice/codex/offer", async () => {
+    rejectDisabledOAuthVoice("Codex voice WebRTC");
   });
 
   let agentsStore: VoiceAgentsStore | undefined;

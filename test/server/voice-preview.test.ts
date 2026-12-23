@@ -335,16 +335,14 @@ describe("Voice catalogs and legacy normalisation", () => {
     expect(body.voices).not.toContain("ember");
   });
 
-  test("POST /api/voice/session normalises legacy 'ember' voice to 'alloy'", async () => {
-    const mockFetch = (async (input: string | URL | Request) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url === "https://admin.example.com/apps") {
-        return Response.json({
-          apps: [{ name: "ais-voice-codex", provider: "codex", target: { kind: "pool" }, state: "active" }],
-        });
-      }
-      return new Response("not found", { status: 404 });
-    }) as typeof fetch;
+  test("POST /api/voice/session fails closed for OAuth codex while normalizeVoiceForProvider still maps legacy 'ember' to 'alloy'", async () => {
+    expect(normalizeVoiceForProvider("codex", "ember")).toBe("alloy");
+
+    let upstreamCalls = 0;
+    const mockFetch = (async () => {
+      upstreamCalls += 1;
+      return new Response("unexpected", { status: 500 });
+    }) as unknown as typeof fetch;
 
     const app = makeApp({
       adminConfig: async () => ({ url: "https://admin.example.com", token: ADMIN_TOKEN }),
@@ -357,9 +355,8 @@ describe("Voice catalogs and legacy normalisation", () => {
       headers: authedHeaders({ "Content-Type": "application/json", "X-AIS-Console": "1" }),
       body: JSON.stringify({ provider: "codex", voice: "ember" }),
     });
-    expect(res.status).toBe(200);
-    const body = (await res.json()) as { session: { voice: string } };
-    expect(body.session.voice).toBe("alloy");
+    expect(res.status).toBe(403);
+    expect(upstreamCalls).toBe(0);
   });
 });
 
