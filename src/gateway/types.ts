@@ -300,6 +300,22 @@ export interface UsageRow {
   attemptKey?: string;
 }
 
+/** One deduplicated out-of-band `agy` telemetry event passed to `GatewayStore.ingestAgyTelemetry`. */
+export interface AgyTelemetryStoreEntry {
+  eventKey: string;
+  identity: string;
+  sessionId: string;
+  invocationId: string;
+  row: UsageRow;
+}
+
+/** Result of `GatewayStore.ingestAgyTelemetry`. `acceptedKeys` lists only newly stored keys. */
+export interface AgyTelemetryIngestResult {
+  accepted: number;
+  duplicates: number;
+  acceptedKeys: string[];
+}
+
 /** One live in-flight model request tracked across gateway replicas (`gateway_inflight_requests` / `GET /usage/inflight`). */
 export interface InflightRequestRow {
   requestId: string;

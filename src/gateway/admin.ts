@@ -6,6 +6,8 @@ import { registerBrowserAdmin } from "./browser/admin.ts";
 import { registerDeviceAdmin, type DeviceAdminDeps } from "./device/admin.ts";
 import { registerStoreAdmin, type StoreAdminDeps } from "./admin-store.ts";
 import { T3_QUOTA_PATH, registerT3QuotaAdmin } from "./admin-t3-quota.ts";
+import { registerAgyTelemetryAdmin } from "./admin-agy-telemetry.ts";
+import { AGY_TELEMETRY_QUOTA_PATH, AGY_TELEMETRY_USAGE_PATH } from "./agy-telemetry.ts";
 import { registerFavouritesAdmin } from "./admin-favourites.ts";
 import { registerUiPreferencesAdmin, type UiPreferencesKv } from "./admin-ui-preferences.ts";
 import { registerConsoleJobsAdmin } from "./admin-console-jobs.ts";
@@ -109,7 +111,16 @@ export interface AdminDeps {
   storeAdmin?: StoreAdminDeps;
   /** The starred models behind GET and POST /favourites (admin-favourites.ts). Read at each call: it is undefined until the chat stack is up. */
   favourites?(): FavouritesService | undefined;
-  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair" | "jobRun" | "jobSuccess" | "consoleJobError">;
+  metrics?: Pick<GatewayMetrics, "favourite" | "sessionsError" | "sessionsRestoreRequest" | "devicePair" | "jobRun" | "jobSuccess" | "consoleJobError"> & Partial<Pick<GatewayMetrics, "request">>;
+  /**
+   * Optional scoped bearer token for out-of-band `agy` telemetry & quota snapshot ingest
+   * (`POST /telemetry/agy/usage`, `POST /telemetry/agy/quota`). Opens those two routes only.
+   */
+  agyTelemetryToken?: string;
+  /** Stores a low-frequency `agy usage --json` quota snapshot into the shared Gemini usage readings store. */
+  publishAgyQuota?(identity: string, reading: PoolUsage, observedAtMs: number): Promise<void>;
+  /** Gemini identities that have a stored out-of-band quota snapshot in `usage_readings` (surfaced in `GET /limits` and `GET /t3/quota`). */
+  reportedGeminiIdentities?(): Promise<string[]>;
   /** Device pairing (src/gateway/device/admin.ts): the proxy URL that goes into a grant, the LAN policy and test hooks. Absent fields use the environment. */
   devicePair?: Pick<DeviceAdminDeps, "proxyUrl" | "lanPolicy" | "fetch">;
   /**
@@ -398,7 +409,7 @@ export function parseHistoryBody(raw: unknown): UsageHistoryRow[] | string {
  * The gateway warm-up uses this too, so the warmed set and the listed set cannot drift.
  */
 export async function limitsIdentities(
-  deps: Pick<AdminDeps, "poolMembers" | "canonical">,
+  deps: Pick<AdminDeps, "poolMembers" | "canonical" | "reportedGeminiIdentities">,
   apps: readonly GatewayApp[],
   provider: GatewayProvider,
 ): Promise<string[]> {
@@ -410,7 +421,7 @@ export async function limitsIdentities(
  * retired, so a row alone does not say the identity is in the pool: the members set does.
  */
 export async function limitsIdentitiesWithMembers(
-  deps: Pick<AdminDeps, "poolMembers" | "canonical">,
+  deps: Pick<AdminDeps, "poolMembers" | "canonical" | "reportedGeminiIdentities">,
   apps: readonly GatewayApp[],
   provider: GatewayProvider,
 ): Promise<{ names: string[]; members: ReadonlySet<string> }> {
@@ -426,6 +437,12 @@ export async function limitsIdentitiesWithMembers(
   for (const app of apps) {
     if (app.state === "active" && app.provider === provider && app.target.kind === "pin") {
       names.add((await deps.canonical?.(provider, app.target.identity)) ?? app.target.identity);
+    }
+  }
+  if (provider === "gemini" && deps.reportedGeminiIdentities) {
+    const reported = await deps.reportedGeminiIdentities().catch(() => [] as string[]);
+    for (const id of reported) {
+      names.add((await deps.canonical?.("gemini", id)) ?? id);
     }
   }
   return { names: [...names].sort(), members: poolNames };
@@ -471,7 +488,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     const route = await deps.geminiRouteOf(a.target.identity).catch(() => undefined);
     return { route: route ?? "unknown" };
   };
-  const err = (status: 400 | 401 | 404 | 409 | 410 | 422 | 429 | 500 | 503 | 504, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "5" } } : {}) });
+  const err = (status: 400 | 401 | 404 | 409 | 410 | 413 | 422 | 429 | 500 | 503 | 504, message: string): Response => Response.json({ error: message }, { status, ...(status === 429 ? { headers: { "retry-after": "5" } } : {}) });
 
   // The favourites token (derived from the admin token) opens GET and POST /favourites and nothing else.
   const favouritesBearer = deps.adminToken ? favouritesToken(deps.adminToken) : undefined;
@@ -493,9 +510,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
     if (c.req.method === "POST" && /^\/apps\/[^/]+\/instance-token$/.test(c.req.path)) return "token";
     return undefined;
   };
+  // The agy telemetry ingest token opens POST /telemetry/agy/usage and POST /telemetry/agy/quota and nothing else.
+  const agyTelemetryBearer = deps.agyTelemetryToken?.trim() || undefined;
+  const agyTelemetryRoute = (c: { req: { path: string; method: string } }): boolean =>
+    c.req.method === "POST" && (c.req.path === AGY_TELEMETRY_USAGE_PATH || c.req.path === AGY_TELEMETRY_QUOTA_PATH);
   hono.use("*", async (c, next) => {
     const given = bearer(c.req.raw);
     if (deps.adminToken && sameSecret(given, deps.adminToken)) return next();
+    if (agyTelemetryBearer && agyTelemetryRoute(c) && sameSecret(given, agyTelemetryBearer)) return next();
     if (instancesBearer && instancesRoute(c) && sameSecret(given, instancesBearer)) {
       c.set("scope" as never, "instances" as never);
       return next();
@@ -527,6 +549,14 @@ export function createAdminApp(deps: AdminDeps): Hono {
   registerConsoleJobsAdmin(hono, () => deps.consoleJobs, { ...(deps.metrics ? { metrics: deps.metrics } : {}), now: () => deps.now().getTime() });
   registerSessionsRestore(hono, deps.sessionsRestore);
   registerSessionsAdmin(hono, deps.sessions, (status, message, extra) => Response.json({ error: message, ...extra }, { status }));
+  registerAgyTelemetryAdmin(hono, {
+    store,
+    now: deps.now,
+    ...(deps.canonical ? { canonical: (provider, identity) => deps.canonical!(provider, identity) } : {}),
+    ...(deps.publishAgyQuota ? { publishQuota: deps.publishAgyQuota } : {}),
+    ...(deps.metrics?.request ? { metrics: { request: deps.metrics.request.bind(deps.metrics) } } : {}),
+    err,
+  });
 
   // Renewal state of every login the gateway keeps alive: journal (last refresh, last error) plus the stored login (expiry).
   hono.get("/logins/renewal", async (c) => {

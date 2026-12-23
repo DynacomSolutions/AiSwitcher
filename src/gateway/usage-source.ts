@@ -798,6 +798,25 @@ export function createUsageSource(opts: {
       noteOutcome(provider, identity, reading, false);
       await guarded((s) => s.save(provider, identity, reading, age), undefined);
     },
+    /**
+     * Publishes an out-of-band low-frequency quota snapshot (for example from `agy usage --json`)
+     * locally and to the shared readings store, ordering by `observedAtMs` so an older snapshot
+     * never overwrites a newer reading.
+     */
+    async publishSnapshot(provider: GatewayProvider, identity: string, reading: PoolUsage, observedAtMs: number): Promise<void> {
+      if (!hasFigure(reading)) return;
+      const key = keyOf(provider, identity);
+      const current = entries.get(key);
+      const currentAt = current ? (current.freshnessAt ?? current.at) : undefined;
+      if (currentAt === undefined || observedAtMs >= currentAt || current?.value?.stale) {
+        entries.set(key, { value: reading, at: observedAtMs, freshnessAt: observedAtMs, publishedAt: performance.now() });
+        notifyReading(provider, identity, reading);
+        lastUpstream.set(key, observedAtMs);
+        opts.onRead?.(provider, "shared");
+        noteOutcome(provider, identity, reading, false);
+      }
+      await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs), undefined);
+    },
     /** Fills the cache from shared readings at start (warm-up). A reading older than the ttl is shown stale and read again. Never overwrites an entry. */
     seed(rows: Array<SharedReading & { provider: GatewayProvider; identity: string }>): void {
       for (const r of rows) {

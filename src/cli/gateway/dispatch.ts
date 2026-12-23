@@ -56,6 +56,10 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     const { runT3TelemetryCommand } = await import("./t3-telemetry.ts");
     return runT3TelemetryCommand(rest, flags, merged);
   }
+  if (sub === "agy-telemetry") {
+    const { runAgyTelemetryCommand } = await import("./agy-telemetry.ts");
+    return runAgyTelemetryCommand(rest, flags, merged);
+  }
   if (sub === "t3-models") {
     const { runT3ModelsCommand } = await import("./t3-models.ts");
     return runT3ModelsCommand(rest, flags, merged);
@@ -113,7 +117,7 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     const { runCodexHomeCommand } = await import("./codex-home.ts");
     return runCodexHomeCommand(rest, flags, merged);
   }
-  if (sub !== "serve") throw new CliUsageError("Usage: ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|import-backup-sessions|identity-tree-check|favourites-token|instances-token|pair ...  (ais gateway --help)");
+  if (sub !== "serve") throw new CliUsageError("Usage: ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|agy-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|import-backup-sessions|identity-tree-check|favourites-token|instances-token|pair ...  (ais gateway --help)");
   const databaseUrl = process.env.AIS_GATEWAY_DATABASE_URL;
   const adminToken = process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!databaseUrl) throw new CliUsageError("AIS_GATEWAY_DATABASE_URL is required");

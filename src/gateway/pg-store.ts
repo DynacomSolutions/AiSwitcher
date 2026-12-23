@@ -4,7 +4,7 @@ import type { DeviceBinding, DevicePairing } from "./device/types.ts";
 import { bumpSideCountOn, type SqlTag } from "./side-count.ts";
 import { errorTag } from "./ledger-buffer.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
-import type { GatewayApp, GatewayProvider, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { AgyTelemetryIngestResult, AgyTelemetryStoreEntry, GatewayApp, GatewayProvider, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ModelUsageRow, RouteKind, SessionIdentityUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
 import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
@@ -89,6 +89,7 @@ import usageAttemptMetadata0083 from "./migrations/0083_usage_attempt_metadata.s
 import usageCacheWrite1h0084 from "./migrations/0084_usage_cache_write_1h.sql" with { type: "text" };
 import historicalReconcileV150085 from "./migrations/0085_historical_reconcile_v15.sql" with { type: "text" };
 import inflightRequests0086 from "./migrations/0086_inflight_requests.sql" with { type: "text" };
+import agyTelemetryIngest0087 from "./migrations/0087_agy_telemetry_ingest.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -195,6 +196,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0084_usage_cache_write_1h", sql: usageCacheWrite1h0084 },
   { version: "0085_historical_reconcile_v15", sql: historicalReconcileV150085 },
   { version: "0086_inflight_requests", sql: inflightRequests0086 },
+  { version: "0087_agy_telemetry_ingest", sql: agyTelemetryIngest0087 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -380,6 +382,39 @@ export interface PgGatewayStoreOptions {
 
 /** How long a missing or failing rollup is left alone before the next check. */
 const ROLLUP_RECHECK_MS = 60_000;
+
+function usageRowToDb(r: UsageRow) {
+  return {
+    ts: r.ts,
+    app: r.app,
+    provider: r.provider,
+    identity: r.identity,
+    model: r.model ?? null,
+    input_tokens: r.inputTokens,
+    output_tokens: r.outputTokens,
+    reasoning_tokens: r.reasoningTokens ?? null,
+    cache_read_tokens: r.cacheReadTokens,
+    cache_write_tokens: r.cacheWriteTokens,
+    cache_write_1h_tokens: r.cacheWrite1hTokens ?? 0,
+    est_cost_usd: r.estCostUsd ?? null,
+    status: r.status,
+    http_status: r.httpStatus,
+    latency_ms: r.latencyMs,
+    streamed: r.streamed,
+    session_key: r.sessionKey ?? null,
+    client: r.client ?? null,
+    project: r.project ?? null,
+    ttfb_ms: r.ttfbMs ?? null,
+    stop_reason: r.stopReason ?? null,
+    tool_calls: r.toolCalls ?? null,
+    tool_names: r.toolNames && r.toolNames.length > 0 ? JSON.stringify(r.toolNames) : null,
+    tool_errors: r.toolErrors ?? null,
+    route_kind: r.routeKind ?? null,
+    requested_model: r.requestedModel ?? null,
+    attempt_number: r.attempt ?? null,
+    attempt_key: r.attemptKey ?? null,
+  };
+}
 
 export class PgGatewayStore implements GatewayStore {
   private readonly sql: SQL;
@@ -615,40 +650,50 @@ export class PgGatewayStore implements GatewayStore {
 
   async appendUsage(rows: UsageRow[]): Promise<void> {
     if (rows.length === 0) return;
-    const values = rows.map((r) => ({
-      ts: r.ts,
-      app: r.app,
-      provider: r.provider,
-      identity: r.identity,
-      model: r.model ?? null,
-      input_tokens: r.inputTokens,
-      output_tokens: r.outputTokens,
-      reasoning_tokens: r.reasoningTokens ?? null,
-      cache_read_tokens: r.cacheReadTokens,
-      cache_write_tokens: r.cacheWriteTokens,
-      cache_write_1h_tokens: r.cacheWrite1hTokens ?? 0,
-      est_cost_usd: r.estCostUsd ?? null,
-      status: r.status,
-      http_status: r.httpStatus,
-      latency_ms: r.latencyMs,
-      streamed: r.streamed,
-      session_key: r.sessionKey ?? null,
-      client: r.client ?? null,
-      project: r.project ?? null,
-      ttfb_ms: r.ttfbMs ?? null,
-      stop_reason: r.stopReason ?? null,
-      tool_calls: r.toolCalls ?? null,
-      tool_names: r.toolNames && r.toolNames.length > 0 ? JSON.stringify(r.toolNames) : null,
-      tool_errors: r.toolErrors ?? null,
-      route_kind: r.routeKind ?? null,
-      requested_model: r.requestedModel ?? null,
-      attempt_number: r.attempt ?? null,
-      attempt_key: r.attemptKey ?? null,
-    }));
+    const values = rows.map(usageRowToDb);
     // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
     for (let i = 0; i < values.length; i += 2000) {
       await this.sql`INSERT INTO gateway_usage ${this.sql(values.slice(i, i + 2000))}`;
     }
+  }
+
+  async ingestAgyTelemetry(entries: readonly AgyTelemetryStoreEntry[]): Promise<AgyTelemetryIngestResult> {
+    if (entries.length === 0) return { accepted: 0, duplicates: 0, acceptedKeys: [] };
+    // Deduplicate within the incoming batch first; duplicates inside the same batch count as duplicates.
+    const unique: AgyTelemetryStoreEntry[] = [];
+    const seen = new Set<string>();
+    let duplicates = 0;
+    for (const entry of entries) {
+      if (seen.has(entry.eventKey)) {
+        duplicates += 1;
+        continue;
+      }
+      seen.add(entry.eventKey);
+      unique.push(entry);
+    }
+
+    const acceptedKeys = await this.sql.begin(async (tx) => {
+      const dedupRows = unique.map((e) => ({
+        event_key: e.eventKey,
+        identity: e.identity,
+        session_id: e.sessionId,
+        invocation_id: e.invocationId,
+      }));
+      const inserted = await tx`
+        INSERT INTO gateway_agy_telemetry_events ${tx(dedupRows)}
+        ON CONFLICT (event_key) DO NOTHING
+        RETURNING event_key`;
+      const claimed = new Set<string>(inserted.map((r: Row) => String(r.event_key)));
+      if (claimed.size === 0) return [] as string[];
+      const usageValues = unique.filter((e) => claimed.has(e.eventKey)).map((e) => usageRowToDb(e.row));
+      for (let i = 0; i < usageValues.length; i += 2000) {
+        await tx`INSERT INTO gateway_usage ${tx(usageValues.slice(i, i + 2000))}`;
+      }
+      return unique.filter((e) => claimed.has(e.eventKey)).map((e) => e.eventKey);
+    });
+
+    duplicates += unique.length - acceptedKeys.length;
+    return { accepted: acceptedKeys.length, duplicates, acceptedKeys };
   }
 
   async usageBySession(since: Date, until?: Date, filter: SessionUsageFilter = {}): Promise<SessionIdentityUsageRow[]> {
