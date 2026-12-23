@@ -2,7 +2,7 @@ import { projectReportDates } from "./project-report-dates.ts";
 import type { CostBackfillSummary } from "./cost-backfill-pg.ts";
 import type { AgentTokenRecord, BrowserBinding, BrowserPairing } from "../browser/types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
-import type { GatewayApp, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
+import type { AgyTelemetryIngestResult, AgyTelemetryStoreEntry, GatewayApp, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 import { priceNullCostGroup } from "./usage.ts";
 import { addDays, attributeShapes, capNewestDays, foldApps, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
 import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
@@ -73,6 +73,11 @@ export interface GatewayStore {
   /** Sends a control notice on the app-change channel (payload starts with "!", so no app name can equal it). A cache uses it to check that its subscription is alive. */
   pingAppChanges?(payload: string): Promise<void>;
   appendUsage(rows: UsageRow[]): Promise<void>;
+  /**
+   * Atomically deduplicates and records out-of-band `agy` telemetry events into `gateway_usage`.
+   * Duplicate `eventKey`s are skipped and counted in `duplicates`.
+   */
+  ingestAgyTelemetry(entries: readonly AgyTelemetryStoreEntry[]): Promise<AgyTelemetryIngestResult>;
   /**
    * Served requests (status ok) that carry a session key, per session key, provider, app and account, for rows at or after
    * `since` (before `until` when given). A session that changed account has one row per account.
@@ -182,6 +187,7 @@ export class MemoryGatewayStore implements GatewayStore {
   private apps = new Map<string, GatewayApp>();
   private tokens: TokenRecord[] = [];
   private usage: UsageRow[] = [];
+  private agyTelemetryKeys = new Set<string>();
   private inflight = new Map<string, InflightRequestRow>();
   private bindings = new Map<string, BrowserBinding>();
   private browserTokens: TokenRecord[] = [];
@@ -315,6 +321,23 @@ export class MemoryGatewayStore implements GatewayStore {
 
   async appendUsage(rows: UsageRow[]): Promise<void> {
     for (const r of rows) this.usage.push({ ...r });
+  }
+
+  async ingestAgyTelemetry(entries: readonly AgyTelemetryStoreEntry[]): Promise<AgyTelemetryIngestResult> {
+    let accepted = 0;
+    let duplicates = 0;
+    const acceptedKeys: string[] = [];
+    for (const entry of entries) {
+      if (this.agyTelemetryKeys.has(entry.eventKey)) {
+        duplicates += 1;
+        continue;
+      }
+      this.agyTelemetryKeys.add(entry.eventKey);
+      this.usage.push({ ...entry.row });
+      accepted += 1;
+      acceptedKeys.push(entry.eventKey);
+    }
+    return { accepted, duplicates, acceptedKeys };
   }
 
   private sideCounts = new Map<string, number>();

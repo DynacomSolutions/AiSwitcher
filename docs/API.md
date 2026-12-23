@@ -2104,3 +2104,66 @@ The web page keeps the filter in the URL: absent means "Used models only" is on,
 ### Placeholder model ids in usage
 
 Usage reports (`/api/usage`, gateway usage) never list a placeholder model id (`src/shared/model-id.ts`). Tokens and cost on such a row stay in every total. They appear under the fixed model name `(no model reported)`, which the web model filters leave out. A placeholder row with no tokens and no cost is dropped.
+
+### Out-of-band `agy` telemetry and quota ingest (Gateway Admin API)
+
+Direct-OAuth `agy` instances report usage and quota snapshots out of band to the gateway admin listener. Both routes fail closed on missing or invalid bearer tokens. Callers authenticate with `Authorization: Bearer <token>` using either `AIS_GATEWAY_ADMIN_TOKEN` or the scoped `AIS_GATEWAY_AGY_TELEMETRY_TOKEN` (which grants access to these two `POST` routes only).
+
+#### `POST /telemetry/agy/usage`
+
+Records one event or a batch (`{ "events": [...] }`, at most 200 events, body cap 512 KiB) from `agy`'s `PostInvocation` hook (`transcript.jsonl`) or ACP turn events into `gateway_usage` with `provider = "gemini"`, real vendor list pricing (`model-pricing.ts`), project attribution (`project` or `X-AIS-Project`), and Prometheus request/token counters.
+
+```jsonc
+{
+  "events": [
+    {
+      "identity": "user-a",
+      "session_id": "conv-123",
+      "invocation_id": "inv-001",        // or non-negative integer `step_index`
+      "model": "gemini-4-neon",
+      "requested_model": "gemini-4-neon", // optional; defaults to `model`
+      "input_tokens": 1200,               // uncached input tokens (0..100000000)
+      "output_tokens": 350,               // output tokens (0..100000000)
+      "cache_read_tokens": 800,           // optional, default 0
+      "cache_write_tokens": 0,            // optional, default 0
+      "thought_tokens": 120,              // optional reasoning token subset
+      "timestamp": "2026-12-23T12:00:00.000Z", // optional ISO-8601
+      "project": "org/repo",              // optional; falls back to X-AIS-Project
+      "app": "agy-direct",                // optional; default "agy-direct"
+      "client": "agy-post-invocation",    // optional; default "agy-post-invocation"
+      "status": "ok",                     // optional: "ok" | "error" | "aborted"
+      "http_status": 200,                 // optional integer 0..599
+      "latency_ms": 1450,                 // optional integer 0..86400000
+      "streamed": true                    // optional boolean, default true
+    }
+  ]
+}
+```
+
+Idempotency is enforced atomically per `(identity, session_id, invocation_id)` via `gateway_agy_telemetry_events` (`agy-oob:<sha256>`). Duplicate deliveries return HTTP 200 without double-counting usage rows or Prometheus metrics:
+
+```json
+{ "ok": true, "accepted": 1, "duplicates": 0 }
+```
+
+#### `POST /telemetry/agy/quota`
+
+Records a low-frequency quota snapshot from `agy usage --json` into the shared Gemini `usage_readings` store, surfacing 5-hour and weekly windows in `GET /limits?provider=gemini`, `ais limits`, and `GET /t3/quota?provider=gemini` without inline gateway polling.
+
+```jsonc
+{
+  "identity": "user-a",
+  "observed_at": "2026-12-23T12:00:00.000Z", // optional ISO-8601
+  "five_hour": {
+    "utilization": 25,                        // or used_percent / remaining_percent / remaining_fraction
+    "resets_at": "2026-12-23T17:00:00.000Z"   // optional ISO-8601
+  },
+  "seven_day": {                              // or `weekly`
+    "utilization": 10,
+    "resets_at": "2026-12-30T00:00:00.000Z"
+  }
+}
+```
+
+Also accepts `windows: [{ label: "five-hour" | "seven-day", utilization, resets_at?, model?: "Gemini" | "Third-party" }]`. Returns HTTP 200 with `{ ok: true, identity, observedAt, status, windows }`.
+

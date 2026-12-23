@@ -4028,3 +4028,17 @@ real 429 passthrough; failover; reserve refusal snapshot; the relay contract; ac
 Every OpenCode T3 instance on a host gets the plugin `plugins/ais-websearch.js` from the T3 instance sync. A pod gets it from the ACP
 relay (`ais __acp_relay opencode`), which writes it into the pod identity folder. It routes the built-in `websearch` tool to DonSeTch, so no provider form shows. Design, call path and measurements:
 `docs/agents/opencode.md`, "Web search through DonSeTch".
+
+### Out-of-band `agy` telemetry and quota ingest (mo-rjkhej)
+
+Direct-OAuth `agy` instances report usage and quota snapshots out of band without proxying model traffic through AIS Gateway. Active `t3-gemini-pool` and `v1internal` inline proxy routes remain untouched in Phase 1.
+
+- **Endpoints** (`src/gateway/admin-agy-telemetry.ts`, `src/gateway/agy-telemetry.ts`):
+  - `POST /telemetry/agy/usage`: accepts one event or `{ events: [...] }` (max 200 events, 512 KiB body cap). Computes real vendor list cost via `estimateCostWarn("gemini", ...)`, attributes `project` from payload `project` or `X-AIS-Project`, and inserts atomically via `gateway_agy_telemetry_events` (migration `0087_agy_telemetry_ingest.sql`) so retries on `(identity, session_id, invocation_id)` never double-count `gateway_usage` or Prometheus metrics.
+  - `POST /telemetry/agy/quota`: accepts `five_hour`/`seven_day` (or `weekly` / `windows[]`) snapshots from `agy usage --json`, normalises them to Gemini `PoolUsage`, and publishes them into `usage_readings` via `UsageSource.publishSnapshot`. `GET /limits?provider=gemini` and `GET /t3/quota?provider=gemini` include reported Gemini identities automatically.
+- **Auth**: both routes accept `AIS_GATEWAY_ADMIN_TOKEN` or the scoped `AIS_GATEWAY_AGY_TELEMETRY_TOKEN` (which opens only these two `POST` routes and fails closed everywhere else).
+- **CLI helper** (`src/cli/gateway/agy-telemetry.ts`):
+  - `ais gateway agy-telemetry usage [--identity=<id>] [--session=<id>] [--project=<org/repo>] [--transcript=<path>] [--url=<admin-url>] [--token=<token>] [--timeout-ms=<ms>] [--quiet]`
+  - `ais gateway agy-telemetry quota --identity=<id> [--file=<path>] [--url=<admin-url>] [--token=<token>] [--timeout-ms=<ms>] [--quiet]`
+  - Uses a 3 s default timeout so `PostInvocation` hooks stay fast and non-blocking. Never logs secrets, prompt text, or model output.
+

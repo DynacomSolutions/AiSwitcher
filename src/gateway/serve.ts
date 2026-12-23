@@ -148,6 +148,11 @@ export interface GatewayOptions {
    */
   sessionsRestore?: { token: string };
   /**
+   * Optional scoped bearer token for out-of-band `agy` telemetry & quota ingest
+   * (`POST /telemetry/agy/usage`, `POST /telemetry/agy/quota`). Falls back to `AIS_GATEWAY_AGY_TELEMETRY_TOKEN`.
+   */
+  agyTelemetryToken?: string;
+  /**
    * The t3-instances scope (instances-token.ts): the namespaces whose apps may hand a token to a T3 instance.
    * Off when absent. AIS_GATEWAY_INSTANCES_NAMESPACES sets it in the CLI (default `dev` and `agents`).
    */
@@ -1637,9 +1642,21 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const renewalAccounts = hooks.keepAliveAccounts ?? ((tool: string) => listGatewayManagedAccountsStrict(undefined, tool));
   const modelsCheckCache = createModelsCheckCache();
   const toolsZone = usageDayZoneFromEnv(process.env);
+  const agyTelemetryToken = (opts.agyTelemetryToken ?? process.env.AIS_GATEWAY_AGY_TELEMETRY_TOKEN)?.trim() || undefined;
+  if (agyTelemetryToken !== undefined) {
+    if (agyTelemetryToken.length < MIN_ADMIN_TOKEN_LENGTH) {
+      throw new Error(`gateway: the agy telemetry ingest token (AIS_GATEWAY_AGY_TELEMETRY_TOKEN) must be at least ${MIN_ADMIN_TOKEN_LENGTH} characters`);
+    }
+    if (agyTelemetryToken === opts.adminToken) {
+      throw new Error("gateway: the agy telemetry ingest token (AIS_GATEWAY_AGY_TELEMETRY_TOKEN) must differ from the admin token");
+    }
+  }
   const admin = createAdminApp({
     store,
     toolsZone,
+    ...(agyTelemetryToken ? { agyTelemetryToken } : {}),
+    publishAgyQuota: async (identity, reading, observedAtMs) => usage.publishSnapshot("gemini", await canonical("gemini", identity), reading, observedAtMs),
+    reportedGeminiIdentities: async () => (await sharedReadings.loadAll()).filter((r) => r.provider === "gemini" && (r.reading.windows?.length ?? 0) > 0).map((r) => r.identity),
     ...(creds.geminiRouteOf ? { geminiRouteOf: creds.geminiRouteOf.bind(creds) } : {}),
     ...(kvCache ? { uiPreferencesKv: kvCache } : {}),
     autoReset: autoResetConfig,
