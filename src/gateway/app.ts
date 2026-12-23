@@ -1170,7 +1170,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       rest,
       userAgent: req.headers.get("user-agent"),
       geminiRoute,
-      app,
     });
     if (!cliVerdict.ok) {
       deps.metrics.blockedNonCli?.(app.provider, cliVerdict.reason);
