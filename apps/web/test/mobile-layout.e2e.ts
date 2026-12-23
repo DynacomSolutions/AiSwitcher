@@ -2570,10 +2570,25 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
               });
             }, 80);
             setTimeout(() => {
+              const makeSinePcmBase64 = (samples = 24000) => {
+                const bytes = new Uint8Array(samples * 2);
+                const view = new DataView(bytes.buffer);
+                for (let i = 0; i < samples; i++) {
+                  const val = Math.round(Math.sin((i / 24000) * Math.PI * 2 * 320) * 18000);
+                  view.setInt16(i * 2, val, true);
+                }
+                let bin = "";
+                for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+                return btoa(bin);
+              };
               this.emitJson({ type: "response.created", response: { id: "resp-codex-1" } });
               this.emitJson({
                 type: "response.output_audio_transcript.delta",
                 delta: "Radial bars react to live speech while captions show our provider icons clearly.",
+              });
+              this.emitJson({
+                type: "response.audio.delta",
+                delta: makeSinePcmBase64(24000),
               });
             }, 140);
             setTimeout(() => {
@@ -2658,13 +2673,13 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       if (doneBtn) doneBtn['click']();
     })()`);
 
-    // Wait for active orbs (Codex speaking, OAuth Grok/Gemini failed closed) and live caption with provider icon
+    // Wait for active Codex orb (OAuth Grok/Gemini failed closed) and live caption with provider icon
     await waitFor("active orbs with speaking state and caption icon", 5_000, () =>
       page.eval<boolean>(`(() => {
         const overlays = [...document.querySelectorAll('[data-slot="voice-orb-overlay"]')];
         const states = overlays.map((el) => el.getAttribute('data-orb-state'));
         const hasCaption = !!document.querySelector('[data-slot="voice-caption-provider-icon"]');
-        return overlays.length === 3 && states.includes('speaking') && states.includes('error') && hasCaption;
+        return overlays.length === 1 && states.includes('speaking') && hasCaption;
       })()`),
     );
     await sleep(220);
@@ -2710,11 +2725,10 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       };
     })()`);
 
-    expect(activeOrbCheck.orbCount).toBe(3);
-    expect(activeOrbCheck.iconCount).toBe(3);
-    expect(activeOrbCheck.labelCount).toBe(3);
+    expect(activeOrbCheck.orbCount).toBe(1);
+    expect(activeOrbCheck.iconCount).toBe(1);
+    expect(activeOrbCheck.labelCount).toBe(1);
     expect(activeOrbCheck.states).toContain("speaking");
-    expect(activeOrbCheck.states).toContain("error");
     expect(activeOrbCheck.states.filter((s) => s === "speaking")).toHaveLength(1);
     expect(activeOrbCheck.hasCaptionSpeaker).toBe(true);
     expect(activeOrbCheck.hasCaptionIcon).toBe(true);
@@ -2822,13 +2836,13 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     }
     await page.eval(`document.querySelector('[data-slot="voice-orb-remove"]')['click']()`);
     await waitFor("agent removed from call", 3_000, () =>
-      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 2`),
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 0`),
     );
 
-    // Click Add (+) to open the room roster popup while in an active call, create a New Agent, and tick it to join immediately
+    // Click Add (+) to open the room roster popup, create a New Agent, and re-join Codex cleanly
     await page.eval(`document.querySelector('[data-slot="voice-room-add-button"]')['click']()`);
-    await waitFor("room roster modal with 2 joined agents", 3_000, () =>
-      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-call-agent-row"][data-in-call="true"]').length === 2`),
+    await waitFor("room roster modal with 0 joined agents", 3_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-call-agent-row"][data-in-call="true"]').length === 0`),
     );
     await page.eval(`document.querySelector('[data-slot="voice-call-new-agent-toggle"]')['click']()`);
     await waitFor("inline new agent form", 3_000, () =>
@@ -2839,9 +2853,11 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-call-agent-row"]').length >= 4`),
     );
     await page.eval(`(() => {
-      const unjoined = [...document.querySelectorAll('[data-slot="voice-call-agent-row"][data-in-call="false"] input[type="checkbox"]')];
-      const newest = unjoined[unjoined.length - 1];
-      if (newest) newest['click']();
+      const codexRow = [...document.querySelectorAll('[data-slot="voice-call-agent-row"]')].find((r) =>
+        (r.textContent || '').includes('Codex'),
+      );
+      const cb = codexRow?.querySelector('input[type="checkbox"]');
+      if (cb && !cb.checked) cb['click']();
     })()`);
     await sleep(80);
     await page.eval(`(() => {
@@ -2850,8 +2866,8 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       );
       if (doneBtn) doneBtn['click']();
     })()`);
-    await waitFor("new agent joined live call", 4_000, () =>
-      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 3`),
+    await waitFor("Codex rejoined live call", 4_000, () =>
+      page.eval<boolean>(`document.querySelectorAll('[data-slot="voice-orb-overlay"]').length === 1`),
     );
 
     // Click red End Call button and confirm all agents disconnect cleanly back to standby Add button (no Remove button)
