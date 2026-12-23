@@ -2517,103 +2517,28 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       return ctx.createMediaStreamDestination().stream;
     };
 
-    // Synthetic WebSocket for Grok and Gemini Live turns
+    // Track any WebSocket creation attempts so the test proves Grok/Gemini OAuth WS fail closed
+    (window as unknown as { __voiceWsOpenCount?: number }).__voiceWsOpenCount = 0;
     class FakeVoiceWebSocket extends EventTarget {
       static CONNECTING = 0;
       static OPEN = 1;
       static CLOSING = 2;
       static CLOSED = 3;
-      readyState = 0;
+      readyState = 3;
       url: string;
       onopen: ((ev: Event) => void) | null = null;
       onmessage: ((ev: MessageEvent) => void) | null = null;
       onclose: ((ev: CloseEvent) => void) | null = null;
       onerror: ((ev: Event) => void) | null = null;
-      private emitted = false;
 
       constructor(url: string) {
         super();
         this.url = String(url);
-        setTimeout(() => {
-          this.readyState = 1;
-          const ev = new Event("open");
-          this.onopen?.(ev);
-          this.dispatchEvent(ev);
-        }, 20);
+        const w = window as unknown as { __voiceWsOpenCount?: number };
+        w.__voiceWsOpenCount = (w.__voiceWsOpenCount ?? 0) + 1;
       }
 
-      emitJson(payload: unknown) {
-        const ev = new MessageEvent("message", { data: JSON.stringify(payload) });
-        this.onmessage?.(ev);
-        this.dispatchEvent(ev);
-      }
-
-      private geminiReplied = false;
-      send(data: string) {
-        if (this.url.includes("/gemini")) {
-          if (!this.emitted) {
-            this.emitted = true;
-            setTimeout(() => {
-              this.emitJson({ setupComplete: {} });
-            }, 30);
-            return;
-          }
-          try {
-            const parsed = JSON.parse(data) as { clientContent?: { turnComplete?: boolean } };
-            if (parsed.clientContent?.turnComplete && !this.geminiReplied) {
-              this.geminiReplied = true;
-              setTimeout(() => {
-                this.emitJson({
-                  serverContent: {
-                    outputTranscription: { text: "The triangular constellation keeps all three auras crisp and balanced." },
-                    turnComplete: true,
-                  },
-                });
-              }, 160);
-            }
-          } catch {
-            // ignore non-JSON frames
-          }
-          return;
-        }
-        if (this.emitted) return;
-        this.emitted = true;
-        const makeSinePcmBase64 = (samples = 9600) => {
-          const bytes = new Uint8Array(samples * 2);
-          const view = new DataView(bytes.buffer);
-          for (let i = 0; i < samples; i++) {
-            const val = Math.round(Math.sin((i / 24000) * Math.PI * 2 * 320) * 18000);
-            view.setInt16(i * 2, val, true);
-          }
-          let bin = "";
-          for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-          return btoa(bin);
-        };
-        if (this.url.includes("/grok")) {
-          setTimeout(() => {
-            this.emitJson({
-              type: "conversation.item.input_audio_transcription.completed",
-              transcript: "Can you all review the new voice orb visualiser and call flow?",
-            });
-          }, 80);
-          setTimeout(() => {
-            this.emitJson({
-              type: "response.audio_transcript.delta",
-              delta: "Radial bars react to live speech while captions show our provider icons clearly.",
-            });
-            this.emitJson({
-              type: "response.audio.delta",
-              delta: makeSinePcmBase64(24000),
-            });
-          }, 140);
-          setTimeout(() => {
-            this.emitJson({
-              type: "response.audio_transcript.done",
-              transcript: "Radial bars react to live speech while captions show our provider icons clearly.",
-            });
-          }, 1200);
-        }
-      }
+      send() {}
 
       close() {
         this.readyState = 3;
@@ -2627,22 +2552,36 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       onopen: ((ev: Event) => void) | null = null;
       onmessage: ((ev: MessageEvent) => void) | null = null;
       onclose: ((ev: Event) => void) | null = null;
-      private replied = false;
+      private started = false;
+      private emitJson(payload: unknown) {
+        const msg = new MessageEvent("message", { data: JSON.stringify(payload) });
+        this.onmessage?.(msg);
+        this.dispatchEvent(msg);
+      }
       send(data: string) {
         try {
           const parsed = JSON.parse(data) as { type?: string };
-          if (parsed.type === "response.create" && !this.replied) {
-            this.replied = true;
+          if (parsed.type === "session.update" && !this.started) {
+            this.started = true;
             setTimeout(() => {
-              const msg = new MessageEvent("message", {
-                data: JSON.stringify({
-                  type: "response.output_audio_transcript.done",
-                  transcript: "And having Voice chat alongside the T3 thread makes tracking work effortless.",
-                }),
+              this.emitJson({
+                type: "conversation.item.input_audio_transcription.completed",
+                transcript: "Can you review the new voice orb visualiser and call flow?",
               });
-              this.onmessage?.(msg);
-              this.dispatchEvent(msg);
-            }, 160);
+            }, 80);
+            setTimeout(() => {
+              this.emitJson({ type: "response.created", response: { id: "resp-codex-1" } });
+              this.emitJson({
+                type: "response.output_audio_transcript.delta",
+                delta: "Radial bars react to live speech while captions show our provider icons clearly.",
+              });
+            }, 140);
+            setTimeout(() => {
+              this.emitJson({
+                type: "response.output_audio_transcript.done",
+                transcript: "Radial bars react to live speech while captions show our provider icons clearly.",
+              });
+            }, 1200);
           }
         } catch {
           // ignore
@@ -2719,16 +2658,18 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
       if (doneBtn) doneBtn['click']();
     })()`);
 
-    // Wait for active multi-agent orbs (strict single speaker + listening peers) and live caption with provider icon
+    // Wait for active orbs (Codex speaking, OAuth Grok/Gemini failed closed) and live caption with provider icon
     await waitFor("active orbs with speaking state and caption icon", 5_000, () =>
       page.eval<boolean>(`(() => {
         const overlays = [...document.querySelectorAll('[data-slot="voice-orb-overlay"]')];
         const states = overlays.map((el) => el.getAttribute('data-orb-state'));
         const hasCaption = !!document.querySelector('[data-slot="voice-caption-provider-icon"]');
-        return overlays.length === 3 && states.includes('speaking') && states.includes('listening') && hasCaption;
+        return overlays.length === 3 && states.includes('speaking') && states.includes('error') && hasCaption;
       })()`),
     );
     await sleep(220);
+    const wsOpenCount = await page.eval<number>(`window.__voiceWsOpenCount ?? 0`);
+    expect(wsOpenCount).toBe(0);
 
     const activeOrbCheck = await page.eval<{
       orbCount: number;
@@ -2773,7 +2714,7 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     expect(activeOrbCheck.iconCount).toBe(3);
     expect(activeOrbCheck.labelCount).toBe(3);
     expect(activeOrbCheck.states).toContain("speaking");
-    expect(activeOrbCheck.states).toContain("listening");
+    expect(activeOrbCheck.states).toContain("error");
     expect(activeOrbCheck.states.filter((s) => s === "speaking")).toHaveLength(1);
     expect(activeOrbCheck.hasCaptionSpeaker).toBe(true);
     expect(activeOrbCheck.hasCaptionIcon).toBe(true);
@@ -2848,9 +2789,9 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
         const panel = document.querySelector('[data-slot="voice-chat-panel"]');
         if (!panel) return false;
         return (
-          panel.querySelectorAll('[data-chat-role="system"]').length >= 3 &&
+          panel.querySelectorAll('[data-chat-role="system"]').length >= 1 &&
           panel.querySelectorAll('[data-chat-role="user"]').length >= 1 &&
-          panel.querySelectorAll('[data-chat-role="assistant"]').length >= 3
+          panel.querySelectorAll('[data-chat-role="assistant"]').length >= 1
         );
       })()`),
     ).catch(async (err) => {
@@ -2954,8 +2895,6 @@ test("/voice desktop chat feed renders right-aligned user bubbles, left-aligned 
     expect(chatCheck.systemCentered).toBe(true);
     expect(chatCheck.userRightAligned).toBe(true);
     expect(chatCheck.agentsLeftAligned).toBe(true);
-    expect(chatCheck.providers).toContain("grok");
-    expect(chatCheck.providers).toContain("gemini");
     expect(chatCheck.providers).toContain("codex");
     expect(chatCheck.scrollWidth).toBeLessThanOrEqual(chatCheck.clientWidth);
 

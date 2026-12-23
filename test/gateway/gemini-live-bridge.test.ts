@@ -86,8 +86,12 @@ function connectAndCollect(
   headers?: Record<string, string>,
   protocols?: string | string[],
 ): Promise<{ frames: Array<Record<string, unknown>>; code: number; reason: string }> {
+  const mergedHeaders =
+    headers && Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")
+      ? headers
+      : { "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)", ...headers };
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(url, protocols ? { protocols, headers } as never : headers ? { headers } as never : undefined);
+    const ws = new WebSocket(url, protocols ? ({ protocols, headers: mergedHeaders } as never) : ({ headers: mergedHeaders } as never));
     const frames: Array<Record<string, unknown>> = [];
     ws.addEventListener("message", (event) => {
       if (typeof event.data === "string") {
@@ -109,6 +113,9 @@ function connectAndCollect(
 }
 
 function rawUpgrade(port: number, path: string, headers: Record<string, string>): Promise<string> {
+  const mergedHeaders = Object.keys(headers).some((k) => k.toLowerCase() === "user-agent")
+    ? headers
+    : { "User-Agent": "antigravity/cli/1.5.20 (SYNTHETIC)", ...headers };
   return new Promise((resolve, reject) => {
     const sock = net.connect(port, "127.0.0.1", () => {
       const lines = [
@@ -118,7 +125,7 @@ function rawUpgrade(port: number, path: string, headers: Record<string, string>)
         "Connection: Upgrade",
         `Sec-WebSocket-Key: ${WS_KEY}`,
         "Sec-WebSocket-Version: 13",
-        ...Object.entries(headers).map(([k, v]) => `${k}: ${v}`),
+        ...Object.entries(mergedHeaders).map(([k, v]) => `${k}: ${v}`),
         "",
         "",
       ];
