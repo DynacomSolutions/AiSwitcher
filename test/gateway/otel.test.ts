@@ -44,7 +44,7 @@ function baseApp(over: Partial<GatewayApp> = {}): GatewayApp {
   return {
     name: "otel-app",
     owner: "owner",
-    namespace: "ns",
+    namespace: "agents", consumer: "agents",
     provider: "claude",
     style: "anthropic",
     target: { kind: "pin", identity: "alpha" },

@@ -503,7 +503,7 @@ async function rig(answer: (call: Call, n: number) => Response | Promise<Respons
   const calls: Call[] = [];
   const store = over.replicaOf?.store ?? new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
   const t = over.replicaOf ? { token: over.replicaOf.token } : generateToken();
   if (!over.replicaOf) {
     await store.putApp(app);

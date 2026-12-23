@@ -34,7 +34,7 @@ const WRONG_APP_TOKEN = ["aisg", "abcdefgh", "SYNTHETIC_FIXTURE-wrong"].join("_"
 const metrics: GatewayMetrics = { ...noopMetrics, request: (e) => void requests.push({ app: e.app, provider: e.provider, status: e.status, httpStatus: e.httpStatus }) };
 
 async function addApp(name: string, provider: GatewayProvider, style: ApiStyle, extra: Partial<GatewayApp> = {}): Promise<void> {
-  await store.putApp({ name, owner: "o", namespace: "ns", provider, style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...extra });
+  await store.putApp({ name, owner: "o", namespace: "agents", consumer: "agents", provider, style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...extra });
   const t = generateToken();
   await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
   tokens[name] = t.token;
@@ -84,7 +84,16 @@ afterEach(async () => {
 
 async function call(app: string, path: string, init: RequestInit = {}): Promise<Response> {
   const row = await store.getApp(app);
-  const ua = row?.provider === "codex" ? "codex_cli_rs/0.167.0" : row?.provider === "gemini" ? "antigravity/cli/1.5.20" : "claude-cli/2.1.321";
+  const ua =
+    row?.provider === "codex"
+      ? "codex_cli_rs/0.167.0"
+      : row?.provider === "gemini"
+        ? "antigravity/cli/1.5.20"
+        : row?.provider === "grok"
+          ? "grok-shell/1.0.79"
+          : row?.provider === "kimi"
+            ? "kimi-code-cli/0.26.0"
+            : "claude-cli/2.1.321";
   const res = await createGatewayApp(deps).request(`http://gw.test/${app}${path}`, { ...init, headers: { authorization: `Bearer ${tokens[app]}`, "user-agent": ua, ...(init.headers as Record<string, string>) } });
   const bytes = await res.arrayBuffer();
   return new Response(bytes, { status: res.status, headers: res.headers });
@@ -1232,7 +1241,7 @@ describe("daily limits", () => {
     deps.sideDailyLimit = 3;
     const app = createGatewayApp(deps);
     const codes: number[] = [];
-    for (let i = 0; i < 4; i++) codes.push((await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}` } })).status);
+    for (let i = 0; i < 4; i++) codes.push((await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}`, "user-agent": "kimi-code-cli/0.26.0" } })).status);
     await ledger.flush();
     expect(codes).toEqual([200, 200, 200, 429]);
     expect(seen).toHaveLength(3);
@@ -1254,7 +1263,7 @@ describe("daily limits", () => {
     deps.sideDailyLimit = 3;
     const a = createGatewayApp(deps);
     const b = createGatewayApp(deps); // another replica, same database
-    const hit = async (g: ReturnType<typeof createGatewayApp>) => (await g.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}` } })).status;
+    const hit = async (g: ReturnType<typeof createGatewayApp>) => (await g.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}`, "user-agent": "kimi-code-cli/0.26.0" } })).status;
     expect([await hit(a), await hit(b), await hit(a), await hit(b)]).toEqual([200, 200, 200, 429]);
   });
 
@@ -1269,7 +1278,7 @@ describe("daily limits", () => {
     deps.sideCountHealth = (ok) => void health.push(ok);
     deps.metrics = { ...noopMetrics, failOpen: (_a, r) => void failures.push(r) };
     const app = createGatewayApp(deps);
-    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}` } })).status;
+    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}`, "user-agent": "kimi-code-cli/0.26.0" } })).status;
     expect([await hit(), await hit(), await hit()]).toEqual([200, 200, 429]);
     expect(health.every((h) => h === false)).toBe(true);
     expect(failures).toContain("side_count_failed");
@@ -1287,7 +1296,7 @@ describe("daily limits", () => {
       return new Promise<number>(() => {});
     };
     const app = createGatewayApp(deps);
-    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}` } })).status;
+    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}`, "user-agent": "kimi-code-cli/0.26.0" } })).status;
     const codes = await Promise.all(Array.from({ length: 8 }, hit));
     expect(codes.every((c) => c === 200)).toBe(true);
     expect(calls).toBe(4);
@@ -1307,7 +1316,7 @@ describe("daily limits", () => {
     deps.sideCountHealth = (ok) => void health.push(ok);
     deps.metrics = { ...noopMetrics, failOpen: () => void (failOpens += 1) };
     const app = createGatewayApp(deps);
-    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}` } })).status;
+    const hit = async () => (await app.request("http://gw.test/k/search", { method: "POST", body: "{}", headers: { authorization: `Bearer ${tokens.k}`, "user-agent": "kimi-code-cli/0.26.0" } })).status;
     const codes = await Promise.all(Array.from({ length: 20 }, hit));
     expect(codes.filter((c) => c === 200)).toHaveLength(5);
     expect(codes.filter((c) => c === 429)).toHaveLength(15);

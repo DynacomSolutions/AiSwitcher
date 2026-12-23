@@ -11,7 +11,7 @@ import type { GatewayApp } from "../../src/gateway/types.ts";
 const T0 = new Date("2026-11-25T00:00:00.000Z");
 const HOURS = 3_600_000;
 const mk = (name: string, target: GatewayApp["target"]): GatewayApp => ({
-  name, owner: "o", namespace: "n", provider: "claude", style: "anthropic", target, state: "active", createdAt: "2026-11-01T00:00:00.000Z",
+  name, owner: "o", namespace: "agents", consumer: "agents", provider: "claude", style: "anthropic", target, state: "active", createdAt: "2026-11-01T00:00:00.000Z",
 });
 const weekly = (u: number, resetMs: number): PoolUsage => ({
   status: "live", maxUtilization: u, capturedAt: T0.toISOString(), windows: [{ label: "weekly", utilization: u, resetsAt: new Date(resetMs).toISOString() }],

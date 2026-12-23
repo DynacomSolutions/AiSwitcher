@@ -47,7 +47,7 @@ let origErr: typeof console.error;
 const app: GatewayApp = {
   name: "web",
   owner: "o",
-  namespace: "ns",
+  namespace: "agents", consumer: "agents",
   provider: "claude",
   style: "anthropic",
   target: { kind: "pin", identity: "id1" },
@@ -461,7 +461,7 @@ describe("serve lifecycle", () => {
     // The refresh timer is an hour long here, so only the change notice can update B.
     await waitFor(async () => (await call(b)).status === 401);
     expect((await call(a)).status).toBe(401);
-    const put = await admin(b, "/apps/web", { method: "PUT", body: JSON.stringify({ owner: "o", namespace: "ns", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" } }) });
+    const put = await admin(b, "/apps/web", { method: "PUT", body: JSON.stringify({ owner: "o", namespace: "agents", consumer: "agents", provider: "claude", style: "anthropic", target: { kind: "pin", identity: "id1" } }) });
     expect(put.status).toBe(409);
     expect((await admin(b, "/apps/web/tokens", { method: "POST", body: "{}" })).status).toBe(409);
     expect((await call(a)).status).toBe(401);
@@ -1999,7 +1999,7 @@ describe("Codex reset credits", () => {
       ...init,
       headers: { authorization: `Bearer ${ADMIN}`, "content-type": "application/json", ...init.headers },
     });
-    expect((await admin("/apps/codex-app", { method: "PUT", body: JSON.stringify({ owner: "o", namespace: "ns", provider: "codex", style: "openai", target: { kind: "pin", identity: "codex-member" } }) })).status).toBe(201);
+    expect((await admin("/apps/codex-app", { method: "PUT", body: JSON.stringify({ owner: "o", namespace: "agents", consumer: "agents", provider: "codex", style: "openai", target: { kind: "pin", identity: "codex-member" } }) })).status).toBe(201);
     const { limits } = await (await admin("/limits?provider=codex")).json() as { limits: Array<Record<string, unknown>> };
     expect(limits.find((row) => row.identity === "codex-member")).toMatchObject({ status: "live", maxUtilization: 0, manualReset: { availableCount: 0 } });
     expect(resetRequests).toContain("/backend-api/wham/rate-limit-reset-credits");

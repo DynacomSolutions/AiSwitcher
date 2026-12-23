@@ -322,7 +322,7 @@ async function rig(known?: ReadonlySet<string>) {
   const calls: Array<{ url: string; headers: Headers; body: string; failed?: true }> = [];
   const store = new MemoryGatewayStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" };
   const t = generateToken();
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: "2026-11-29T08:00:00.000Z" });

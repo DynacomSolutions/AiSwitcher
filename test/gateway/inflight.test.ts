@@ -136,7 +136,7 @@ describe("gateway inflight request tracking (mo-frnft9)", () => {
     await proxyStore.putApp({
       name: "agents-claude",
       owner: "o",
-      namespace: "ns",
+      namespace: "agents",
       provider: "claude",
       style: "anthropic",
       target: { kind: "pin", identity: "alice" },

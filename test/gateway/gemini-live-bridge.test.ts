@@ -67,7 +67,7 @@ let store: MemoryGatewayStore;
 const geminiApp: GatewayApp = {
   name: "gem-live",
   owner: "o",
-  namespace: "ns",
+  namespace: "agents", consumer: "agents",
   provider: "gemini",
   style: "gemini",
   target: { kind: "pool" },

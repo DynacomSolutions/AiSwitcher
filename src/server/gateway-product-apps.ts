@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 import { mintedToken } from "../cli/gateway/apps.ts";
+import { PRODUCT_APP_OWNER } from "../gateway/cli-guard.ts";
 import { GATEWAY_PROVIDERS, isOAuthSubscriptionProvider, type GatewayProvider } from "../gateway/types.ts";
 import { POOL_CONSUMER } from "../t3/instances/plan.ts";
 import { EMPTY_APP_GRACE_MS, poolAppsNamespace } from "./gateway-ensure.ts";
@@ -25,7 +26,7 @@ import { HttpError } from "./types.ts";
  */
 
 /** Stored as `owner` on every app this route creates. The automatic ensurer ignores apps that carry it. */
-export const PRODUCT_APP_OWNER = "ais-console-product";
+export { PRODUCT_APP_OWNER };
 
 /** The permitted products from the deployment. Unset or empty: none. */
 export function permittedProducts(env: Record<string, string | undefined> = process.env): Set<string> {

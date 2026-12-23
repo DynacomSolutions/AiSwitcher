@@ -27,7 +27,7 @@ class CapturingStore extends MemoryGatewayStore {
 const app = (provider: GatewayProvider, extra: Partial<GatewayApp> = {}): GatewayApp => ({
   name: APP,
   owner: "o",
-  namespace: "ns",
+  namespace: "agents",
   provider,
   style: provider === "claude" ? "anthropic" : "openai",
   target: { kind: "pool" },
@@ -119,7 +119,7 @@ async function addApp(a: GatewayApp, extra: Partial<GatewayDeps> = {}): Promise<
 
 async function call(path: string, init: RequestInit = {}): Promise<Response> {
   const gw = gateway ?? createGatewayApp(deps);
-  const res = await gw.request(`http://gw.test/${APP}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", ...(init.headers as Record<string, string>) } });
+  const res = await gw.request(`http://gw.test/${APP}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "grok-shell/1.0.79 (linux; x86_64)", ...(init.headers as Record<string, string>) } });
   const bytes = await res.arrayBuffer();
   return new Response(bytes, { status: res.status, headers: res.headers });
 }

@@ -712,7 +712,7 @@ describe("gemini limits: the read-out (gateway admin, ais limits, console)", () 
         mapGatewayLimitRow({ provider: "gemini", identity, poolMember: true, ...usage })!);
       const pool = geminiPoolRow(rows, undefined, T0, reservePercent);
       const app: GatewayApp = {
-        name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini",
+        name: "gem", owner: "o", namespace: "agents", provider: "gemini", style: "gemini",
         target: { kind: "pool" }, state: "active", createdAt: usageRow.capturedAt, reservePercent,
       };
       const picked = await pickIdentity(app, {
@@ -894,7 +894,7 @@ async function rig(answer: (call: Call, who: string) => Response | Promise<Respo
   const store = new CapturingStore();
   r.store = store;
   r.ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...over.app };
   await store.putApp(app);
   const t = generateToken();
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: new Date(T0).toISOString() });
@@ -1310,7 +1310,7 @@ describe("gemini limits: a missing figure is never read as used up (re-review bl
     expect(bare.status).toBe("unavailable");
     expect(bare.windows).toEqual([]);
     for (const model of ["gemini-4-neon", "claude-sonnet-5-5", "gemini-argon-1"]) expect(utilisationOf(usageForModel(bare, model)) ?? 0).toBeLessThan(100);
-    const gemini: GatewayApp = { name: "g", owner: "o", namespace: "n", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" } as GatewayApp;
+    const gemini: GatewayApp = { name: "g", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z" } as GatewayApp;
     const deps = { usageFor: async () => bare, poolMembers: async () => ["a", "b"] };
     for (const model of ["gemini-4-neon", "claude-sonnet-5-5", "gemini-argon-1"]) expect(await pickIdentity(gemini, deps, undefined, model)).toEqual({ identity: expect.any(String) });
     expect(await pickIdentity({ ...gemini, target: { kind: "pin", identity: "a" } }, deps, undefined, "claude-sonnet-5-5")).toEqual({ identity: "a" });

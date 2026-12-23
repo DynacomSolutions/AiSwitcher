@@ -22,7 +22,7 @@ let lastFrameTypes: Array<"string" | "binary">;
 const codexApp: GatewayApp = {
   name: "voice",
   owner: "o",
-  namespace: "ns",
+  namespace: "agents", consumer: "agents",
   provider: "codex",
   style: "openai",
   target: { kind: "pin", identity: "id1" },
@@ -102,6 +102,7 @@ async function boot(token: { value: string }, extra: Partial<GatewayApp> = {}, o
 
 const defaultCliUaFor = (url: string): string | undefined => {
   if (/\/cvoice/.test(url)) return "claude-cli/2.1.321 (external, cli)";
+  if (/\/gvoice/.test(url)) return "grok-shell/1.0.79 (linux; x86_64)";
   if (/\/voice/.test(url)) return "codex_cli_rs/0.167.0 (Linux)";
   return undefined;
 };
@@ -774,6 +775,7 @@ describe("Grok voice websockets and browser subprotocol auth", () => {
           "sec-websocket-version": "13",
           "sec-websocket-key": WS_KEY,
           "sec-websocket-protocol": offered,
+          "user-agent": "grok-shell/1.0.79 (linux; x86_64)",
         },
       });
       expect(res.status, label).toBe(101);
@@ -797,6 +799,7 @@ describe("Grok voice websockets and browser subprotocol auth", () => {
         "sec-websocket-key": WS_KEY,
         authorization: `Bearer ${token.value}`,
         "sec-websocket-protocol": `xai-client-secret.${fakeSecret}, realtime`,
+        "user-agent": "grok-shell/1.0.79 (linux; x86_64)",
       },
     });
     expect(res.status).toBe(101);

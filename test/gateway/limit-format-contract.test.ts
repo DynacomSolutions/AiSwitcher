@@ -287,7 +287,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const token = await registerApp({
         name: appName,
         owner: "o",
-        namespace: "n",
+        namespace: "agents", consumer: "agents",
         provider,
         style: spec.style,
         target: { kind: "pool" },
@@ -296,7 +296,18 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
         createdAt: NOW_ISO,
       });
       const gw = createGatewayApp(makeDeps());
-      const cliUa = provider === "claude" ? "claude-cli/2.1.321" : provider === "codex" ? "codex_cli_rs/0.167.0" : provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
+      const cliUa =
+        provider === "claude"
+          ? "claude-cli/2.1.321"
+          : provider === "codex"
+            ? "codex_cli_rs/0.167.0"
+            : provider === "gemini"
+              ? "antigravity/cli/1.5.20"
+              : provider === "grok"
+                ? "grok-shell/1.0.79"
+                : provider === "kimi"
+                  ? "kimi-code-cli/0.26.0"
+                  : undefined;
       const res = await gw.request(`http://gw.test/${appName}${spec.path}`, {
         method: "POST",
         body: spec.body,
@@ -317,7 +328,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const token = await registerApp({
         name: appName,
         owner: "o",
-        namespace: "n",
+        namespace: "agents", consumer: "agents",
         provider,
         style: spec.style,
         target: { kind: "pool" },
@@ -325,7 +336,18 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
         createdAt: NOW_ISO,
       });
       const gw = createGatewayApp(makeDeps());
-      const cliUa = provider === "claude" ? "claude-cli/2.1.321" : provider === "codex" ? "codex_cli_rs/0.167.0" : provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
+      const cliUa =
+        provider === "claude"
+          ? "claude-cli/2.1.321"
+          : provider === "codex"
+            ? "codex_cli_rs/0.167.0"
+            : provider === "gemini"
+              ? "antigravity/cli/1.5.20"
+              : provider === "grok"
+                ? "grok-shell/1.0.79"
+                : provider === "kimi"
+                  ? "kimi-code-cli/0.26.0"
+                  : undefined;
       const res = await gw.request(`http://gw.test/${appName}${spec.path}`, {
         method: "POST",
         body: spec.body,
@@ -340,7 +362,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
     const kimiPoolApp = (style: "openai" | "anthropic" = "openai"): GatewayApp => ({
       name: `kimi-pool-${style}`,
       owner: "o",
-      namespace: "n",
+      namespace: "agents", consumer: "agents",
       provider: "kimi",
       style,
       target: { kind: "pool" },
@@ -351,7 +373,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
     const kimiPinApp = (style: "openai" | "anthropic" = "openai"): GatewayApp => ({
       name: `kimi-pin-${style}`,
       owner: "o",
-      namespace: "n",
+      namespace: "agents", consumer: "agents",
       provider: "kimi",
       style,
       target: { kind: "pin", identity: "member-a" },
@@ -391,7 +413,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const res1 = await gw.request(`http://gw.test/${app.name}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(seen).toEqual(["member-a"]);
       const msg1 = assertGuaranteedLimitResponse(res1, "openai", await res1.json(), NOW_MS, BUFFERED_RESET_MS);
@@ -402,7 +424,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const res2 = await gw.request(`http://gw.test/${app.name}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(seen).toEqual(["member-a", "member-a"]);
       const msg2 = assertGuaranteedLimitResponse(res2, "openai", await res2.json(), clock, BUFFERED_RESET_MS);
@@ -426,7 +448,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const res = await gw.request(`http://gw.test/${app.name}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(res.status).toBe(200);
       expect(seen).toEqual(["member-a", "member-b"]);
@@ -442,7 +464,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const res = await gw.request(`http://gw.test/${app.name}/v1/messages`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(seen).toEqual(["member-a"]);
       const msg = assertGuaranteedLimitResponse(res, "anthropic", await res.json(), NOW_MS, BUFFERED_RESET_MS);
@@ -465,7 +487,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const res = await gw.request(`http://gw.test/${app.name}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(res.status).toBe(429);
       expect(await res.text()).toBe(own);
@@ -482,7 +504,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const burstRes = await gw.request(`http://gw.test/${app.name}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(burstRes.status).toBe(429);
       expect(await burstRes.text()).toBe(burst);
@@ -494,7 +516,7 @@ describe("cross-provider usage-limit format contract (all GATEWAY_PROVIDERS)", (
       const unknownRes = await gw.request(`http://gw.test/${app.name}/v1/chat/completions`, {
         method: "POST",
         body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
-        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "kimi-code-cli/0.26.0" },
       });
       expect(unknownRes.status).toBe(429);
       expect(await unknownRes.text()).toBe(KIMI_RAW_429_BODY);

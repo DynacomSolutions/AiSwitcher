@@ -82,7 +82,7 @@ async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ 
   const store = new CapturingStore();
   const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
   const t = generateToken();
-  const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "ns", provider: c.provider, style: c.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(c.reservePercent !== undefined ? { reservePercent: c.reservePercent } : {}) };
+  const app: GatewayApp = { name: "pool-app", owner: "o", namespace: "agents", consumer: "agents", provider: c.provider, style: c.style, target: { kind: "pool" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...(c.reservePercent !== undefined ? { reservePercent: c.reservePercent } : {}) };
   await store.putApp(app);
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
   const logs: Array<Record<string, unknown>> = [];
@@ -110,7 +110,18 @@ async function rowFor(c: Case, members: string[] = ["alice", "bob"]): Promise<{ 
     },
     sleep: async () => {},
   } as unknown as GatewayDeps;
-  const cliUa = c.provider === "claude" ? "claude-cli/2.1.321" : c.provider === "codex" ? "codex_cli_rs/0.167.0" : c.provider === "gemini" ? "antigravity/cli/1.5.20" : undefined;
+  const cliUa =
+    c.provider === "claude"
+      ? "claude-cli/2.1.321"
+      : c.provider === "codex"
+        ? "codex_cli_rs/0.167.0"
+        : c.provider === "gemini"
+          ? "antigravity/cli/1.5.20"
+          : c.provider === "grok"
+            ? "grok-shell/1.0.79"
+            : c.provider === "kimi"
+              ? "kimi-code-cli/0.26.0"
+              : undefined;
   const res = await createGatewayApp(deps).request(`http://gw.test/${app.name}${c.path}`, {
     method: "POST",
     headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...(cliUa ? { "user-agent": cliUa } : {}), ...c.headers },

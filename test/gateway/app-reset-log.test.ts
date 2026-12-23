@@ -28,7 +28,7 @@ let logger: ResetLogger;
 const tokens: Record<string, string> = {};
 
 async function addApp(name: string, provider: GatewayProvider, style: ApiStyle, extra: Partial<GatewayApp> = {}): Promise<void> {
-  await store.putApp({ name, owner: "o", namespace: "ns", provider, style, target: { kind: "pin", identity: "a" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...extra });
+  await store.putApp({ name, owner: "o", namespace: "agents", consumer: "agents", provider, style, target: { kind: "pin", identity: "a" }, state: "active", createdAt: "2026-11-01T00:00:00.000Z", ...extra });
   const t = generateToken();
   await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: NOW.toISOString() });
   tokens[name] = t.token;

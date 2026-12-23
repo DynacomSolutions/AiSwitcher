@@ -34,7 +34,7 @@ const PUBLIC = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" 
 
 async function rig(upstream: Array<() => Response>, cat: unknown = catalog({ context: 1_000_000, output: 60_000 })) {
   const store = new MemoryGatewayStore();
-  const app: GatewayApp = { name: "gem", owner: "o", namespace: "ns", provider: "gemini", style: "gemini", target: { kind: "pool", route: "google-ai-plan" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" };
+  const app: GatewayApp = { name: "gem", owner: "o", namespace: "agents", consumer: "agents", provider: "gemini", style: "gemini", target: { kind: "pool", route: "google-ai-plan" }, state: "active", createdAt: "2026-12-01T00:00:00.000Z" };
   await store.putApp(app);
   const t = generateToken();
   await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: "2026-12-01T00:00:00.000Z" });
