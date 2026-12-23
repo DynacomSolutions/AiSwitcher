@@ -8,6 +8,39 @@ export const GATEWAY_PROVIDERS = ["claude", "codex", "kimi", "grok", "zai", "ope
 export type GatewayProvider = (typeof GATEWAY_PROVIDERS)[number];
 
 /**
+ * Authentication model of each gateway provider:
+ * - `oauth-subscription`: consumer subscription OAuth/OIDC grant (Claude, Codex, Gemini, Kimi, Grok).
+ * - `api-key`: static or exchanged vendor API key (Z.AI, OpenCode Go, SubQ, AWS Bedrock, Grok Build).
+ * - `self-hosted`: cluster-internal LLM with no external credential (LocalLLM, Basalt).
+ */
+export type ProviderAuthModel = "oauth-subscription" | "api-key" | "self-hosted";
+
+export const PROVIDER_AUTH_MODEL: Readonly<Record<GatewayProvider, ProviderAuthModel>> = {
+  claude: "oauth-subscription",
+  codex: "oauth-subscription",
+  gemini: "oauth-subscription",
+  kimi: "oauth-subscription",
+  grok: "oauth-subscription",
+  zai: "api-key",
+  opencode: "api-key",
+  subq: "api-key",
+  bedrock: "api-key",
+  grokbuild: "api-key",
+  localllm: "self-hosted",
+  basalt: "self-hosted",
+};
+
+/** Returns the authentication model of a gateway provider. */
+export function providerAuthModel(provider: GatewayProvider): ProviderAuthModel {
+  return PROVIDER_AUTH_MODEL[provider];
+}
+
+/** True when the provider authenticates via a consumer OAuth/OIDC subscription grant. */
+export function isOAuthSubscriptionProvider(provider: GatewayProvider): boolean {
+  return PROVIDER_AUTH_MODEL[provider] === "oauth-subscription";
+}
+
+/**
  * The login route of a Gemini pool app: it takes only the members whose login uses this route. `antigravity`: the Antigravity
  * (Code Assist) logins, which T3 runs with agy. `google-ai-plan`: the Google AI Ultra logins, which T3 runs with OpenCode.
  * Absent: every member (the form before 13 Dec 2026). Only a gemini pool app holds a route.

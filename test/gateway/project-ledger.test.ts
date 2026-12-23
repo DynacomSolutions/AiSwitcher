@@ -41,7 +41,7 @@ async function run(headers: Record<string, string>): Promise<{ store: MemoryGate
     metrics: noopMetrics,
     log: () => {},
   };
-  const res = await createGatewayApp(deps).fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...headers }, body: JSON.stringify({ model: "claude-x" }) }));
+  const res = await createGatewayApp(deps).fetch(new Request("http://gw/a/v1/messages", { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321", ...headers }, body: JSON.stringify({ model: "claude-x" }) }));
   await res.arrayBuffer();
   await ledger.flush();
   upstream.stop(true);
@@ -461,10 +461,10 @@ describe("Gemini request body project and session extraction", () => {
         contents: [{ role: "user", parts: [{ text: "hi" }] }],
       };
       const res = await createGatewayApp(deps).fetch(
-        new Request("http://gw/g/v1beta/models/gemini-2.5-pro:generateContent", {
+        new Request("http://gw/g/v1internal:generateContent", {
           method: "POST",
-          headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", ...headers },
-          body: JSON.stringify(payload),
+          headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "antigravity/cli/1.5.20", ...headers },
+          body: JSON.stringify({ project: "SYNTHETIC_FIXTURE-proj", model: "gemini-2.5-pro", request: payload }),
         }),
       );
       expect(res.status).toBe(200);
@@ -569,7 +569,7 @@ describe("Gemini request body project and session extraction", () => {
     const res = await createGatewayApp(deps).fetch(
       new Request("http://gw/c/v1/messages", {
         method: "POST",
-        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
         body: JSON.stringify({
           model: "claude-sonnet-4-6",
           max_tokens: 16,
@@ -628,7 +628,7 @@ describe("Gemini request body project and session extraction", () => {
     const res1 = await gw.fetch(
       new Request("http://gw/prod-app/v1/messages", {
         method: "POST",
-        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" },
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
         body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
       }),
     );
@@ -638,7 +638,7 @@ describe("Gemini request body project and session extraction", () => {
     const res2 = await gw.fetch(
       new Request("http://gw/prod-app/v1/messages", {
         method: "POST",
-        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "X-AIS-Project": "acme/override-repo" },
+        headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321", "X-AIS-Project": "acme/override-repo" },
         body: JSON.stringify({ model: "claude-sonnet-4-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
       }),
     );

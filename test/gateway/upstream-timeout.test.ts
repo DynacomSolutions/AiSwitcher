@@ -65,7 +65,7 @@ describe("upstream LLM calls never use Bun's 300 s fetch timeout", () => {
   });
 
   const send = async (): Promise<Response> => {
-    const res = await createGatewayApp(deps).request("http://gw.test/pin/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${token}` } });
+    const res = await createGatewayApp(deps).request("http://gw.test/pin/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${token}`, "user-agent": "claude-cli/2.1.321" } });
     await res.arrayBuffer();
     return res;
   };
@@ -170,7 +170,7 @@ describe("serve: idle timeout per request", () => {
       const url = `http://127.0.0.1:${g.port}`;
       for (const probe of ["/healthz", "/readyz", "/metrics"]) await (await fetch(`${url}${probe}`)).arrayBuffer();
       expect(calls).toEqual([]);
-      const res = await fetch(`${url}/pin/v1/messages`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}` } });
+      const res = await fetch(`${url}/pin/v1/messages`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${t.token}`, "user-agent": "claude-cli/2.1.321" } });
       await res.arrayBuffer();
       expect(res.status).toBe(200);
       expect(calls).toEqual([{ path: "/pin/v1/messages", seconds: 0 }]);

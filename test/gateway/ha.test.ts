@@ -122,7 +122,7 @@ if (!url && process.env.CI && !optOut) {
   const ask = (port: number, token: string) =>
     fetch(`http://127.0.0.1:${port}/ha-app/v1/messages`, {
       method: "POST",
-      headers: { "x-api-key": token, "content-type": "application/json", "anthropic-version": "2023-06-01" },
+      headers: { "x-api-key": token, "content-type": "application/json", "anthropic-version": "2023-06-01", "user-agent": "claude-cli/2.1.321" },
       body: JSON.stringify({ model: "claude-test", max_tokens: 8, messages: [{ role: "user", content: "hi" }] }),
     });
 

@@ -424,7 +424,7 @@ test("stop() flushes the ledger while a chat turn still runs", async () => {
     chatTransport: spy,
     fetch: (async () => new Response('{"ok":true,"usage":{"input_tokens":2,"output_tokens":4}}', { headers: { "content-type": "application/json" } })) as unknown as typeof fetch,
   });
-  const res = await fetch(`http://127.0.0.1:${g.port}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json" }, body: JSON.stringify({ model: "m", messages: [] }) });
+  const res = await fetch(`http://127.0.0.1:${g.port}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" }, body: JSON.stringify({ model: "m", messages: [] }) });
   expect(res.status).toBe(200);
   const c = await Client.open(g.port, token);
   const chatId = crypto.randomUUID();

@@ -14,6 +14,7 @@ import type { ChatAuth } from "./browser/chat-auth.ts";
 import { createMcpRoutes } from "./browser/mcp.ts";
 import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
+import { validateOAuthCliRequest } from "./cli-guard.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
@@ -37,7 +38,7 @@ import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiErrorShape, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiAllowanceExhausted, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
-import { GEMINI_INTERACTIONS_URL, GEMINI_INTERACTIONS_USER_AGENT, resolveUltraModel, type ContextOverflowFacts } from "./gemini-interactions.ts";
+import { GEMINI_INTERACTIONS_URL, resolveUltraModel, type ContextOverflowFacts } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
@@ -1154,6 +1155,27 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           : plainCall
             ? "plain"
             : "model";
+  // Fail-closed OAuth official-CLI and protocol-type guard: runs before any body read, credential lookup or upstream call.
+  // Gateway-served local metadata (`serve`, including `/ais/app`) and gateway model-list union endpoints (`route.models`) stay exempt.
+  const cliGuardExempt = route?.kind === "serve" || (route?.kind === "upstream" && route.models !== undefined);
+  if (!cliGuardExempt) {
+    const geminiRoute = app.provider !== "gemini"
+      ? undefined
+      : app.target.kind === "pool"
+        ? app.target.route
+        : await deps.creds.geminiRouteOf?.(app.target.identity).catch(() => undefined);
+    const cliVerdict = validateOAuthCliRequest({
+      provider: app.provider,
+      method: req.method,
+      rest,
+      userAgent: req.headers.get("user-agent"),
+      geminiRoute,
+    });
+    if (!cliVerdict.ok) {
+      deps.metrics.blockedNonCli?.(app.provider, cliVerdict.reason);
+      return reject(403, cliVerdict.message, identityForRow, undefined, `official_cli_required:${cliVerdict.reason}`, "official_cli_required");
+    }
+  }
   /**
    * Side and served calls are counted per app and day, apart from tokens, in the gateway's shared store (so the limit holds across
    * replicas and restarts). If the store cannot answer in time the count falls back to this replica's memory, the failure is
@@ -3456,11 +3478,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const geminiRetryContinuation = geminiCall.route === "google-ai-plan" && geminiCall.interactionsBody && geminiCall.interactionsToken
     ? async (continuationToken: string): Promise<Response> => {
         const baseObj = JSON.parse(new TextDecoder().decode(geminiCall.interactionsBody)) as Record<string, unknown>;
+        const callerUa = req.headers.get("user-agent")?.trim();
         return deps.fetch(GEMINI_INTERACTIONS_URL, {
           method: "POST",
           headers: {
             "content-type": "application/json",
-            "user-agent": GEMINI_INTERACTIONS_USER_AGENT,
+            ...(callerUa ? { "user-agent": callerUa } : {}),
             "accept-encoding": "identity",
             authorization: `Bearer ${geminiCall.interactionsToken}`,
           },

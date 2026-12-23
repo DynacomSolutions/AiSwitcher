@@ -96,7 +96,7 @@ describe("a full Claude pool returns the native 429 limit answer instead of a sy
   const post = (gw: ReturnType<typeof createGatewayApp>, app: string, token: string, stream = true) =>
     gw.request(`http://gw.test/${app}/v1/messages`, {
       method: "POST", body: JSON.stringify({ model: "claude-opus-4", stream, messages: [] }),
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
     });
 
   test("streamed request against a full pool returns native 429 immediately, never a 200 SSE hold stream", async () => {

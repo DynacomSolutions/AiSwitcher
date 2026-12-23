@@ -98,7 +98,7 @@ describe("pool failover on overload and server errors before content", () => {
   const post = (gw: ReturnType<typeof createGatewayApp>, over: { stream?: boolean; app?: string; body?: string | Uint8Array } = {}) =>
     gw.request(`http://gw.test/${over.app ?? "pool"}/v1/messages`, {
       method: "POST", body: over.body ?? JSON.stringify({ model: "claude-opus-4", stream: over.stream ?? false, messages: [] }),
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
     });
 
   test.each([529, 500, 502, 503, 504])("HTTP %i from a member reaches the harness intact without switching", async (status) => {
@@ -368,8 +368,9 @@ describe("pool failover on overload and server errors before content", () => {
     ["zz", "/zz/chat/completions"],
   ])("an OpenAI-style pool app %s at %s returns a 529 without switching", async (_name, path) => {
     handler = (m) => (m === "a" ? overloaded(529, "req_a") : new Response('{"ok":true}', { headers: { "content-type": "application/json" } }));
+    const appName = path.split("/")[1]!;
     const res = await createGatewayApp(deps).request(`http://gw.test${path}`, {
-      method: "POST", body: JSON.stringify({ model: "m", stream: false }), headers: { authorization: `Bearer ${tokens[path.split("/")[1]!]}`, "content-type": "application/json" },
+      method: "POST", body: JSON.stringify({ model: "m", stream: false }), headers: { authorization: `Bearer ${tokens[appName]}`, "content-type": "application/json", "user-agent": "codex_cli_rs/0.167.0" },
     });
     expect(res.status).toBe(529);
     expect(await res.text()).toBe(OVERLOAD_BODY("req_a"));
@@ -409,7 +410,7 @@ describe("pool failover on overload and server errors before content", () => {
     handler = () => overloaded(529, "req_a");
     for (const path of ["/pool/v1/files", "/pool/v1/messages/batches"]) {
       who.length = 0;
-      const res = await createGatewayApp(deps).request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${token}`, "content-type": "application/json" } });
+      const res = await createGatewayApp(deps).request(`http://gw.test${path}`, { method: "POST", body: "{}", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" } });
       expect(res.status).toBe(529);
       expect(await res.text()).toBe(OVERLOAD_BODY("req_a"));
       expect(who).toEqual(["a"]);
@@ -458,7 +459,7 @@ describe("answers the gateway builds itself say so", () => {
     await store.putApp(app);
     const t = generateToken();
     await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: T0.toISOString() });
-    const auth = { authorization: `Bearer ${t.token}`, "content-type": "application/json" };
+    const auth = { authorization: `Bearer ${t.token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" };
     const body = JSON.stringify({ model: "claude-opus-4", messages: [] });
     return [
       await gw.request("http://gw.test/pool/v1/messages", { method: "POST", body, headers: { "content-type": "application/json" } }), // no token

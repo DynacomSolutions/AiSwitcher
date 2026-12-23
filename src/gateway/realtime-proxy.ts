@@ -14,6 +14,7 @@ import { BASALT_CLUSTER_IDENTITY } from "./providers/basalt.ts";
 import { adapterFor, type ProviderAdapter, type ProviderCredential } from "./providers/index.ts";
 import { decodeSegment, upstreamHeaders, queryCarriesToken, type GatewayDeps } from "./app.ts";
 import { dayStartIct } from "./caps.ts";
+import { validateOAuthRealtimeRequest } from "./cli-guard.ts";
 import { fallbackCount } from "./side-count.ts";
 import { extractToken } from "./auth.ts";
 import { providerError } from "./errors.ts";
@@ -123,7 +124,6 @@ export function extractSubprotocolToken(req: Request): string | undefined {
   return undefined;
 }
 
-const CLAUDE_REALTIME_USER_AGENT = "claude-cli/2.1.351 (external, cli)";
 const CLAUDE_REALTIME_ANTHROPIC_VERSION = "2023-06-01";
 const CLAUDE_REALTIME_X_APP = "cli";
 const CLAUDE_403_PROBE_TIMEOUT_MS = 3_000;
@@ -208,8 +208,6 @@ export function realtimeUpstreamHeaders(adapter: ProviderAdapter, cred: Provider
   if (adapter.provider === "claude") {
     if (!headers.get("anthropic-version")?.trim()) headers.set("anthropic-version", CLAUDE_REALTIME_ANTHROPIC_VERSION);
     if (!headers.get("x-app")?.trim()) headers.set("x-app", CLAUDE_REALTIME_X_APP);
-    const ua = headers.get("user-agent")?.trim() ?? "";
-    if (!ua || !ua.toLowerCase().startsWith("claude-cli/")) headers.set("user-agent", CLAUDE_REALTIME_USER_AGENT);
   }
   return Object.fromEntries(headers.entries());
 }
@@ -552,6 +550,12 @@ export async function prepareRealtime(
       deps.metrics.authFailure("bad-token", app.name);
       return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
     }
+    const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"));
+    if (!cliVerdict.ok) {
+      deps.metrics.blockedNonCli?.(app.provider, cliVerdict.reason);
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity: "-", kind: "meta", status: "rejected", http: 403, reason: `official_cli_required:${cliVerdict.reason}`, method: "GET", path: url.pathname }));
+      return { kind: "refused", res: providerError(style, 403, cliVerdict.message, "official_cli_required") };
+    }
     const capped = await dailyRefusal(deps, app);
     if (capped) {
       log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity: "-", kind: "meta", status: "rejected", http: 429, reason: "gemini:live", method: "GET", path: url.pathname }));
@@ -601,6 +605,12 @@ export async function prepareRealtime(
   if (!valid) {
     deps.metrics.authFailure("bad-token", app.name);
     return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
+  }
+  const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"));
+  if (!cliVerdict.ok) {
+    deps.metrics.blockedNonCli?.(app.provider, cliVerdict.reason);
+    log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity: "-", kind: "meta", status: "rejected", http: 403, reason: `official_cli_required:${cliVerdict.reason}`, method: "GET", path: url.pathname }));
+    return { kind: "refused", res: providerError(style, 403, cliVerdict.message, "official_cli_required") };
   }
   const capped = await dailyRefusal(deps, app);
   const done = (status: number, identity: string, reason: string, diag?: { upstreamStatus?: number; diagReason?: string; detail?: string; orgResolved?: boolean }): void => {

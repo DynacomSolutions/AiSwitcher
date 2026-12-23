@@ -290,7 +290,7 @@ describe("end-to-end gateway reset boundary behaviour", () => {
     gw.request("http://gw.test/claude-pool/v1/messages", {
       method: "POST",
       body: JSON.stringify({ model: "claude-fable-5-2", messages: [] }),
-      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
     });
 
   test("at 15:00:25Z with member-a cached 5h=100% resetsAt=15:00:00Z, 7d=22% and member-b 5h=100% resetsAt=16:00:00Z, routes to member-a instead of returning 429 until 16:00Z", async () => {

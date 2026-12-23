@@ -1,4 +1,5 @@
 import { BROWSER_ERROR_CODES, BROWSER_TOOLS } from "../browser/protocol.ts";
+import { BLOCKED_NON_CLI_REASONS, CLI_GUARDED_OAUTH_PROVIDERS, type BlockedNonCliReason } from "./cli-guard.ts";
 import { CONNECT_REFUSAL_LABELS } from "./connect-guard.ts";
 import { CONSOLE_JOBS } from "./console-jobs.ts";
 import { GATEWAY_PROVIDERS } from "./types.ts";
@@ -62,6 +63,8 @@ export interface GatewayMetrics {
   authFailure(reason: "unknown-app" | "bad-token" | "auth-error", app?: string): void;
   /** A request refused by a policy of the gateway itself. */
   rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void;
+  /** An OAuth request blocked because the caller lacked a valid official CLI signature or attempted protocol switching. */
+  blockedNonCli?(provider: string, reason: BlockedNonCliReason): void;
   /** `reason` is `quota`, `credential`, `overloaded` or `server_error`. */
   failover(app: string, reason: string): void;
   /** A pool session affinity decision for one request (affinity.ts), by app and provider. `outcome` is `hit` (the pinned member served), `new` (no pin yet), `repin` (another member served, so the pin moved) or `fail_open` (the lookup failed or ran out of time, the normal pick ran). */
@@ -144,6 +147,7 @@ export const noopMetrics: GatewayMetrics = {
   request() {},
   authFailure() {},
   rejection() {},
+  blockedNonCli() {},
   failover() {},
   failOpen() {},
   browserCall() {},
@@ -278,6 +282,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly poolHeadroomGauge = new Gauge("ais_gateway_pool_members_with_headroom", "Pool members whose weekly use is below the threshold percent, by provider. Members without a reading are not counted.");
   private readonly poolReadingsGauge = new Gauge("ais_gateway_pool_members_with_reading", "Pool members with a weekly usage reading, by provider.");
   private readonly rejections = new Counter("ais_gateway_rejections_total", "Requests rejected before reaching a provider.");
+  private readonly blockedNonCliCounter = new Counter("ais_gateway_blocked_non_cli_total", "OAuth requests blocked because the caller did not present a valid official CLI client signature or attempted protocol switching, by provider and reason.");
   private readonly failovers = new Counter("ais_gateway_failovers_total", "Requests retried on another pool member.");
   private readonly affinities = new Counter("ais_gateway_pool_affinity_total", "Pool session affinity decisions by app, provider and outcome: hit (the pinned member served), new (no pin yet), repin (another member served, so the pin moved) and fail_open (the lookup failed or ran out of time).");
   private readonly metaRequests = new Counter("ais_gateway_meta_requests_total", "Meta requests (model lists, usage and limit reads, token and profile reads, catalogue) by app, provider and kind. They are not agent turns: no session, no ledger row.");
@@ -355,6 +360,9 @@ export class PrometheusMetrics implements GatewayMetrics {
     this.streamErrors.inc({ app: "-", provider: "-", event: "none", error_type: "none" }, 0);
     this.stopReasons.inc({ provider: "-", reason: "none" }, 0);
     this.usageTaps.inc({ app: "-", provider: "-", result: "ok", format: "-" }, 0);
+    for (const provider of CLI_GUARDED_OAUTH_PROVIDERS) {
+      for (const reason of BLOCKED_NON_CLI_REASONS) this.blockedNonCliCounter.inc({ provider, reason }, 0);
+    }
   }
 
   request(e: Parameters<GatewayMetrics["request"]>[0]): void {
@@ -414,6 +422,12 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void {
     this.rejections.inc({ app, reason });
+  }
+
+  blockedNonCli(provider: string, reason: BlockedNonCliReason): void {
+    const safeProvider = (GATEWAY_PROVIDERS as readonly string[]).includes(provider) ? provider : "other";
+    const safeReason = (BLOCKED_NON_CLI_REASONS as readonly string[]).includes(reason) ? reason : "non_cli_user_agent";
+    this.blockedNonCliCounter.inc({ provider: safeProvider, reason: safeReason });
   }
 
   failover(app: string, reason: string): void {
@@ -700,7 +714,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.listModels, this.streamErrors, this.stopReasons, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.consoleJobErrors, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.blockedNonCliCounter, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.listModels, this.streamErrors, this.stopReasons, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.consoleJobErrors, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     [...this.refreshDurations.values()].forEach((h, i) => out.push(...h.render(i === 0)));
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());

@@ -310,15 +310,9 @@ describe("gemini adapter prepareStream", () => {
     expect(stored.fault()).toMatchObject({ refuse: { status: 403, slug: "unowned_file_reference", family: "files" } });
   });
 
-  test("public: the envelope wraps the streamed body; countTokens cannot stream", async () => {
-    const p = prepare("/v1beta/models/gemini-synthetic-1:streamGenerateContent", '{"contents":[{"parts":[{"text":"hi"}]}]}');
-    expect(p.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
-    expect(p.ownHeaders?.["content-type"]).toBe("application/json");
-    const out = JSON.parse(await read(p.body)) as Record<string, unknown>;
-    expect(out).toMatchObject({ project: PROJECT, model: "gemini-synthetic-1", request: { contents: [{ parts: [{ text: "hi" }] }] } });
-    expect(Object.keys(out).at(-1)).toBe("model"); // the model follows the request
-    expect(String(out.requestId)).toStartWith("agent/");
-    expect(geminiAdapter.prepareStream!({ cred, method: "POST", rest: "/v1beta/models/gemini-synthetic-1:countTokens", search: "", body: chunked(enc.encode("{}"), [1]) })).toMatchObject({ refuse: { status: 413, slug: "body_too_large" } });
+  test("public /v1beta on Antigravity OAuth is refused with 403 official_cli_required (no v1beta -> v1internal wrapping)", () => {
+    expect(geminiAdapter.prepareStream!({ cred, method: "POST", rest: "/v1beta/models/gemini-synthetic-1:streamGenerateContent", search: "?alt=sse", body: chunked(enc.encode('{"contents":[{"parts":[{"text":"hi"}]}]}'), [5]) })).toMatchObject({ refuse: { status: 403, slug: "official_cli_required" } });
+    expect(geminiAdapter.prepareStream!({ cred, method: "POST", rest: "/v1beta/models/gemini-synthetic-1:countTokens", search: "", body: chunked(enc.encode("{}"), [1]) })).toMatchObject({ refuse: { status: 403, slug: "official_cli_required" } });
     expect(geminiAdapter.prepareStream!({ cred, method: "GET", rest: "/v1beta/models/gemini-synthetic-1:streamGenerateContent", search: "", body: chunked(enc.encode("{}"), [1]) })).toBeUndefined();
   });
 });
@@ -385,7 +379,7 @@ async function rig(known?: ReadonlySet<string>) {
   const gw = createGatewayApp(deps);
   return {
     calls,
-    call: (path: string, init: RequestInit) => gw.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, ...(init.headers as Record<string, string>) } }),
+    call: (path: string, init: RequestInit) => gw.request(`http://gw.test${path}`, { ...init, headers: { authorization: `Bearer ${t.token}`, "user-agent": "antigravity/cli/1.5.20 (SYNTHETIC)", ...(init.headers as Record<string, string>) } }),
   };
 }
 
@@ -439,39 +433,20 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
     expect(r.calls[0]!.body.endsWith(`"model":"models/gemini-synthetic-1","project":"${PROJECT}"}`)).toBe(true);
   }, 60_000);
 
-  test("public /v1beta call: HTTP 200 through the Cloud Code envelope", async () => {
+  test("public /v1beta call on Antigravity pool is refused fail-closed with 403 official_cli_required before upstream", async () => {
     const r = await rig();
     const res = await r.call("/gem/v1beta/models/gemini-synthetic-1:streamGenerateContent?alt=sse", streamed(bigBody('{"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}]}', over)));
-    expect(res.status).toBe(200);
-    expect(r.calls[0]!.url).toBe("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse");
-    expect(r.calls[0]!.body).toContain(`{"project":"${PROJECT}","requestId":"agent/`);
-    expect(r.calls[0]!.body).toContain('"request":{"contents":[{"parts":[{"inlineData"');
-    expect(r.calls[0]!.body.endsWith('"}}]}]},"model":"gemini-synthetic-1"}')).toBe(true);
+    expect(res.status).toBe(403);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+    expect(r.calls).toHaveLength(0);
   }, 60_000);
 
-  test("public /v1beta call: the thinking level picks the listed level model, 200 (agy capture of 1 Dec 2026, thread aafc573a)", async () => {
-    const known = new Set(["gemini-4-neon", "gemini-4-neon-low", "gemini-4-neon-medium"]);
-    for (const [prefix, suffix] of [
-      ['{"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}},"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}]}'],
-      ['{"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}],"generationConfig":{"thinkingConfig":{"thinkingLevel":"MEDIUM"}}}'],
-    ] as const) {
-      const r = await rig(known);
-      const res = await r.call("/gem/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", streamed(bigBody(prefix, suffix, over)));
-      expect(res.status).toBe(200);
-      expect(r.calls).toHaveLength(1);
-      expect(Number(r.calls[0]!.body.split("|")[0])).toBeGreaterThan(REPLAY_LIMIT_BYTES);
-      expect(r.calls[0]!.body.endsWith('"model":"gemini-4-neon-medium"}')).toBe(true);
-    }
-  }, 60_000);
-
-  test("public /v1beta call: no level, or a level that the list does not hold, keeps the base model", async () => {
-    const known = new Set(["gemini-4-neon", "gemini-4-neon-low"]);
-    for (const config of ["", ',"generationConfig":{"thinkingConfig":{"thinkingLevel":"medium"}}']) {
-      const r = await rig(known);
-      const res = await r.call("/gem/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", streamed(bigBody('{"contents":[{"parts":[{"inlineData":{"data":"', `"}}]}]${config}}`, over)));
-      expect(res.status).toBe(200);
-      expect(r.calls[0]!.body.endsWith('"model":"gemini-4-neon"}')).toBe(true);
-    }
+  test("public /v1beta countTokens on Antigravity pool is refused with 403 official_cli_required before upstream", async () => {
+    const r = await rig();
+    const res = await r.call("/gem/v1beta/models/gemini-synthetic-1:countTokens", streamed(bigBody('{"contents":[{"parts":[{"text":"', '"}]}]}', over)));
+    expect(res.status).toBe(403);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+    expect(r.calls).toHaveLength(0);
   }, 60_000);
 
   test("a duplicate project in a streamed body is refused with 400 and no complete body reaches Google", async () => {
@@ -482,17 +457,10 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
     expect(r.calls.every((c) => c.failed)).toBe(true);
   }, 60_000);
 
-  test("a stored resource in a streamed public body is refused with 403", async () => {
+  test("a stored resource in a streamed Code Assist body is refused with 403", async () => {
     const r = await rig();
-    const res = await r.call("/gem/v1beta/models/gemini-synthetic-1:generateContent", streamed(bigBody('{"contents":[{"parts":[{"inlineData":{"data":"', '"}},{"fileData":{"fileUri":"files/x"}}]}]}', over)));
+    const res = await r.call("/gem/v1internal:generateContent", streamed(bigBody(`{"project":"${PROJECT}","request":{"contents":[{"parts":[{"inlineData":{"data":"`, '"}},{"fileData":{"fileUri":"files/x"}}]}]},"model":"models/gemini-synthetic-1"}', over)));
     expect(res.status).toBe(403);
     expect(r.calls.every((c) => c.failed)).toBe(true);
-  }, 60_000);
-
-  test("a streamed countTokens body keeps the 413 (its body is rebuilt, so it cannot stream)", async () => {
-    const r = await rig();
-    const res = await r.call("/gem/v1beta/models/gemini-synthetic-1:countTokens", streamed(bigBody('{"contents":[{"parts":[{"text":"', '"}]}]}', over)));
-    expect(res.status).toBe(413);
-    expect(r.calls).toHaveLength(0);
   }, 60_000);
 });
