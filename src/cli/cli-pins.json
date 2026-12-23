@@ -33,22 +33,6 @@
         }
       }
     ],
-    "kimi": [
-      {
-        "binary": "kimi",
-        "roles": [
-          "wrapper",
-          "t3"
-        ],
-        "pin": {
-          "kind": "latest",
-          "source": "npm:@moonshot-ai/kimi-code"
-        },
-        "podArgs": {
-          "version": "KIMI_CODE_VERSION"
-        }
-      }
-    ],
     "grok": [
       {
         "binary": "grok",

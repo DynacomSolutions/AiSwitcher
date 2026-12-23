@@ -53,6 +53,8 @@ const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
   // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
   ...(["kimi", "grok", "zai", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
+  // Kimi CLI retired from cluster pod images (.cluster mo-gtpa6q); wrapper, auth, limits, usage and UI stay.
+  { provider: "kimi", cap: "cli", date: "2026-12-23", reason: "Kimi CLI retired from cluster pod images (.cluster mo-gtpa6q)" },
   // SubQ (3 Dec 2026): an API-key provider with no CLI of its own, no limits or usage endpoint and no swap pools. It has automatic apps
   // (`t3-subq-<identity>`, `agents-subq`) and a T3 instance (`t3-subq-<x>`, the OpenCode ACP agent on the gateway app).
   { provider: "subq", cap: "limits", date: "2026-12-03", reason: "SubQ publishes no limits or usage endpoint" },
