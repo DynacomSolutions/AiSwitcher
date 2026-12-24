@@ -157,6 +157,10 @@ export interface GatewayOptions {
    * Off when absent. AIS_GATEWAY_INSTANCES_NAMESPACES sets it in the CLI (default `dev` and `agents`).
    */
   instances?: { namespaces: readonly string[] };
+  /** Timeout in ms waiting for upstream response headers before aborting and returning 504. Defaults to AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS, else 120000 (0 disables). */
+  upstreamHeadersTimeoutMs?: number;
+  /** Timeout in ms waiting for the next upstream stream chunk before aborting. Defaults to AIS_GATEWAY_STREAM_IDLE_TIMEOUT_MS, else 180000 (0 disables). */
+  streamIdleTimeoutMs?: number;
 }
 
 /** Everything a test (or another host) may replace. Production uses the defaults. */
@@ -1628,6 +1632,8 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     ...(kvCache ? { kvCache } : {}),
     // Pool session affinity: every provider flag is off unless AIS_GATEWAY_AFFINITY_<PROVIDER> is set (affinity.ts).
     affinity: new PoolAffinity(affinityConfigFromEnv(process.env), kvCache, () => now().getTime()),
+    ...(opts.upstreamHeadersTimeoutMs !== undefined ? { upstreamHeadersTimeoutMs: opts.upstreamHeadersTimeoutMs } : {}),
+    ...(opts.streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs: opts.streamIdleTimeoutMs } : {}),
   };
   const proxy = createGatewayApp(appDeps);
   /** The active app of one of the given providers that a gateway token belongs to, for the CONNECT proxy. */
