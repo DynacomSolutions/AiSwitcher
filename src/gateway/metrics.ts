@@ -122,6 +122,8 @@ export interface GatewayMetrics {
   sessionsRestoreError?(kind: string): void;
   /** An error event inside a response that began with HTTP 200 (stream or body). Labels are bounded by the implementation. */
   streamError?(e: { app: string; provider: string; event: string; errorType?: string | undefined }): void;
+  /** An upstream request timed out waiting for response headers or for the next stream chunk. `phase` is `headers` or `idle`. */
+  streamTimeout?(e: { provider: string; phase: "headers" | "idle" }): void;
   /** A response that finished with a non-normal stop or finish reason (for example Gemini STOP_REASON_ERROR, MAX_TOKENS, SAFETY). Labels are bounded by the implementation. */
   stopReason?(e: { provider: string; reason: string }): void;
   /** What the usage tap found for one model-route request that the upstream answered (HTTP below 400): ok, none, unparseable, overflow or absent (the request never reached the tap). */
@@ -157,6 +159,7 @@ export const noopMetrics: GatewayMetrics = {
   chatTurn() {},
   chatError() {},
   chatPodStart() {},
+  streamTimeout() {},
   resetAttempt() {},
   resetLogWriteFailure() {},
 };
@@ -293,6 +296,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   private readonly unreadable = new Counter("ais_gateway_credential_unreadable_total", "Credential reads that failed at warm-up, per app identity.");
   private readonly streamErrors = new Counter("ais_gateway_stream_errors_total", "Error events inside a response that began with HTTP 200, by app, provider, event and error type.");
   private readonly streamErrorTypes = new Set<string>();
+  private readonly streamTimeouts = new Counter("ais_gateway_stream_timeouts_total", "Upstream requests that timed out waiting for response headers or for the next stream chunk, by provider and phase (headers or idle).");
   private readonly stopReasons = new Counter("ais_gateway_stop_reasons_total", "Responses that ended with a non-normal stop or finish reason, by provider and bounded reason.");
   private readonly stopReasonLabels = new Set<string>();
   private readonly usageTaps = new Counter("ais_gateway_usage_tap_total", "Usage tap outcome of model-route requests that the upstream answered, by app, provider, result and format (json, sse, other or -). A rise of none, unparseable, overflow or absent on a served request means tokens are not recorded. aborted is a cut answer, not a miss.");
@@ -358,6 +362,8 @@ export class PrometheusMetrics implements GatewayMetrics {
   }) {
     // A zero sample, so the series exists (and its first real increase is visible to rate()) before any stream fails.
     this.streamErrors.inc({ app: "-", provider: "-", event: "none", error_type: "none" }, 0);
+    this.streamTimeouts.inc({ provider: "-", phase: "headers" }, 0);
+    this.streamTimeouts.inc({ provider: "-", phase: "idle" }, 0);
     this.stopReasons.inc({ provider: "-", reason: "none" }, 0);
     this.usageTaps.inc({ app: "-", provider: "-", result: "ok", format: "-" }, 0);
     for (const provider of CLI_GUARDED_OAUTH_PROVIDERS) {
@@ -471,6 +477,12 @@ export class PrometheusMetrics implements GatewayMetrics {
       else this.streamErrorTypes.add(errorType);
     }
     this.streamErrors.inc({ app: e.app, provider: e.provider, event, error_type: errorType });
+  }
+  /** Upstream response-headers or mid-stream chunk idle timeout, by provider and phase (`headers` or `idle`). */
+  streamTimeout(e: { provider: string; phase: "headers" | "idle" }): void {
+    const provider = /^[A-Za-z0-9_.-]{1,40}$/.test(e.provider) ? e.provider.toLowerCase() : "other";
+    const phase = e.phase === "headers" || e.phase === "idle" ? e.phase : "other";
+    this.streamTimeouts.inc({ provider, phase });
   }
   /** `provider` and `reason` are cut to a safe label, and past 40 distinct reasons the rest count as "other". */
   stopReason(e: { provider: string; reason: string }): void {
@@ -714,7 +726,7 @@ export class PrometheusMetrics implements GatewayMetrics {
 
   render(): string {
     const out: string[] = [];
-    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.blockedNonCliCounter, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.listModels, this.streamErrors, this.stopReasons, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.consoleJobErrors, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
+    for (const c of [this.requests, this.tokens, this.refreshes, this.keepAlives, this.usageReads, this.usageSharedErrors, this.resets, this.resetLogWriteFailures, this.heartbeatWrites, this.refreshAttempts, this.refreshSuccesses, this.refreshFailures, this.refreshDegraded, this.refreshLockWaits, this.refreshLockWaitSeconds, this.deadGrants, this.attemptOutcomes, this.refusedRetries, this.attemptWriteFailures, this.rejections, this.blockedNonCliCounter, this.failovers, this.failOpens, this.metaRequests, this.affinities, this.geminiRefusals, this.codexModels, this.listModels, this.streamErrors, this.streamTimeouts, this.stopReasons, this.usageTaps, this.unreadable, this.browserCalls, this.browserMcpRequests, this.browserPairings, this.devicePairs, this.chatSessions, this.chatTurns, this.chatErrors, this.favourites, this.jobRuns, this.consoleJobErrors, this.sessionsRequests, this.sessionsRecords, this.sessionsPartsTotal, this.sessionsBytes, this.sessionsErrors, this.sessionsRestoreRequests, this.sessionsRestoreBytesTotal, this.sessionsRestoreErrors, this.toolCalls, this.toolErrors]) out.push(...c.render());
     out.push(...this.renderTtfb());
     [...this.refreshDurations.values()].forEach((h, i) => out.push(...h.render(i === 0)));
     out.push(...this.sessionsSeconds.render(), ...this.sessionsLagSeconds.render(), ...this.sessionsRestoreSeconds.render());

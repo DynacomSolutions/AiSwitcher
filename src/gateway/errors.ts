@@ -32,13 +32,13 @@ export function markGatewayError(res: Response, reason: string): Response {
 
 /** Google's own status names (`google.rpc.Code`) for the codes the gateway answers with. */
 function googleStatus(status: number): string {
-  const names: Record<number, string> = { 400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 413: "INVALID_ARGUMENT", 429: "RESOURCE_EXHAUSTED", 502: "UNAVAILABLE", 503: "UNAVAILABLE" };
+  const names: Record<number, string> = { 400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 413: "INVALID_ARGUMENT", 429: "RESOURCE_EXHAUSTED", 502: "UNAVAILABLE", 503: "UNAVAILABLE", 504: "DEADLINE_EXCEEDED" };
   return names[status] ?? (status >= 500 ? "INTERNAL" : "INVALID_ARGUMENT");
 }
 
 /** Cursor / ConnectRPC status codes (`@connectrpc/connect` and `CursorSdkCatalog`) for gateway-built refusals. */
 function cursorCode(status: number): string {
-  const names: Record<number, string> = { 400: "invalid_argument", 401: "unauthenticated", 403: "permission_denied", 404: "not_found", 413: "invalid_argument", 429: "resource_exhausted", 502: "unavailable", 503: "unavailable" };
+  const names: Record<number, string> = { 400: "invalid_argument", 401: "unauthenticated", 403: "permission_denied", 404: "not_found", 413: "invalid_argument", 429: "resource_exhausted", 502: "unavailable", 503: "unavailable", 504: "deadline_exceeded" };
   return names[status] ?? (status >= 500 ? "internal" : "invalid_argument");
 }
 

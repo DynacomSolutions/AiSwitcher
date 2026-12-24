@@ -138,6 +138,10 @@ export interface GatewayDeps {
   replicaId?: string;
   /** Heartbeat interval for live in-flight requests in ms (default 30_000). */
   inflightHeartbeatMs?: number;
+  /** Timeout in ms waiting for upstream response headers before aborting and returning 504. Defaults to AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS, else DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS (0 disables). */
+  upstreamHeadersTimeoutMs?: number;
+  /** Timeout in ms waiting for the next upstream stream chunk before aborting. Defaults to AIS_GATEWAY_STREAM_IDLE_TIMEOUT_MS, else DEFAULT_STREAM_IDLE_TIMEOUT_MS (0 disables). */
+  streamIdleTimeoutMs?: number;
 }
 
 /** Side-count database calls in flight at once for the whole gateway process (all apps share one gate); the rest queue for a slot. */
@@ -150,6 +154,42 @@ export const BODY_BUDGET_BYTES = 1024 * 1024 * 1024;
 export function bodyBudgetFromEnv(env: Record<string, string | undefined> = process.env): number {
   const mb = Number(env.AIS_GATEWAY_BODY_BUDGET_MB ?? "");
   return Number.isFinite(mb) && mb > 0 ? Math.floor(mb * 1024 * 1024) : BODY_BUDGET_BYTES;
+}
+
+/** Default timeout waiting for upstream response headers (2 minutes). */
+export const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 120_000;
+/** Default per-chunk idle timeout while streaming an upstream response (3 minutes). */
+export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
+
+function parseTimeoutMs(raw: string | undefined, fallback: number): number {
+  const trimmed = raw?.trim();
+  if (!trimmed) return fallback;
+  const ms = Number(trimmed);
+  return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms) : fallback;
+}
+
+/** Upstream response-headers timeout in ms: `AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS` (`0` disables), else 120000. */
+export function upstreamHeadersTimeoutFromEnv(env: Record<string, string | undefined> = process.env): number {
+  return parseTimeoutMs(env.AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS, DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS);
+}
+
+/** Per-chunk stream idle timeout in ms: `AIS_GATEWAY_STREAM_IDLE_TIMEOUT_MS` (`0` disables), else 180000. */
+export function streamIdleTimeoutFromEnv(env: Record<string, string | undefined> = process.env): number {
+  return parseTimeoutMs(env.AIS_GATEWAY_STREAM_IDLE_TIMEOUT_MS, DEFAULT_STREAM_IDLE_TIMEOUT_MS);
+}
+
+class UpstreamHeadersTimeoutError extends Error {
+  constructor(readonly timeoutMs: number) {
+    super(`upstream response headers timed out after ${timeoutMs}ms`);
+    this.name = "UpstreamHeadersTimeoutError";
+  }
+}
+
+class StreamIdleTimeoutError extends Error {
+  constructor(readonly timeoutMs: number, readonly idleMs: number) {
+    super(`upstream stream idle timeout after ${idleMs}ms (limit ${timeoutMs}ms)`);
+    this.name = "StreamIdleTimeoutError";
+  }
 }
 
 /**
@@ -894,7 +934,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (answered !== undefined && !isClaudeModelLabel(answered)) return answered;
     return isClaudeModelLabel(name) ? target : name;
   };
-  const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta): void => {
+  const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta, diag?: { idleMs?: number }): void => {
     endInflight();
     if (recorded) return;
     recorded = true;
@@ -954,7 +994,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // A served model-route request must carry a tap result. "absent" says it never reached the tap, so a silent drop shows in the log and the metric.
       // A client abort or a stream error inside a 200 answer is no tap miss: the answer was cut, so it logs and counts "aborted". A Gemini countTokens call runs no model and has no usage.
       const tapExpected = !metaCall && routeKind === "model" && httpStatus < 400;
-      const cut = status === "client_aborted" || status === "stream_error";
+      const cut = status === "client_aborted" || status === "stream_error" || status === "stream_idle_timeout";
       const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
       const diagnostic = tapDiagnostic;
       if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic && loggedTap !== "ok" ? { format: diagnostic.responseShape.format } : {}) });
@@ -965,7 +1005,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         : httpStatus >= 400
           ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname }
           : {};
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(abnormalStopReason ? { stopReason: abnormalStopReason } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      const includeDuration = status === "upstream_headers_timeout" || status === "stream_idle_timeout" || status === "client_aborted";
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...(includeDuration ? { durationMs: latencyMs } : {}), ...(diag?.idleMs !== undefined ? { idleMs: diag.idleMs } : {}), ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(abnormalStopReason ? { stopReason: abnormalStopReason } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = !inference ? undefined : deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) {
@@ -1056,6 +1097,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   } catch (err) {
     // Anything unexpected after auth: one ledger row and the app's own error shape, never the cause.
     req.signal.removeEventListener("abort", onAbort);
+    if (err instanceof UpstreamHeadersTimeoutError || ctrl.signal.reason instanceof UpstreamHeadersTimeoutError) {
+      deps.metrics.streamTimeout?.({ provider: app.provider, phase: "headers" });
+      record(identity, "upstream_headers_timeout", 504, undefined, false, undefined, model, "upstream_headers_timeout");
+      return providerError(style, 504, "upstream provider timed out before sending response headers", "upstream_headers_timeout");
+    }
     if (req.signal.aborted || ctrl.signal.aborted) {
       record(identity, "client_aborted", 499, undefined, false, undefined, model);
       return new Response(null, { status: 499 });
@@ -1965,6 +2011,68 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     r.family
       ? new Response(JSON.stringify(refusalBody({ status: r.status === 404 ? 404 : 403, family: r.family, slug: r.slug, reason: r.message }, req.method, app.name, rest)), { status: r.status, headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: r.slug } })
       : providerError(style, r.status, r.message, r.slug);
+  const upstreamHeadersTimeoutMs = deps.upstreamHeadersTimeoutMs !== undefined
+    ? (Number.isFinite(deps.upstreamHeadersTimeoutMs) && deps.upstreamHeadersTimeoutMs >= 0 ? Math.floor(deps.upstreamHeadersTimeoutMs) : DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS)
+    : upstreamHeadersTimeoutFromEnv();
+  const streamIdleTimeoutMs = deps.streamIdleTimeoutMs !== undefined
+    ? (Number.isFinite(deps.streamIdleTimeoutMs) && deps.streamIdleTimeoutMs >= 0 ? Math.floor(deps.streamIdleTimeoutMs) : DEFAULT_STREAM_IDLE_TIMEOUT_MS)
+    : streamIdleTimeoutFromEnv();
+  const fetchWithHeadersTimeout = (
+    target: string,
+    init: RequestInit & { duplex?: "half" },
+    signal: AbortSignal,
+  ): Promise<Response> => {
+    // Bun's own 300 s fetch timeout must not abort a slow upstream LLM call (a long first-token wait).
+    // The headers timeout, the client abort, the drain and the call budget still cancel it through `signal`.
+    (init as { timeout?: boolean }).timeout = false;
+    if (upstreamHeadersTimeoutMs <= 0) return deps.fetch(target, init);
+    let headersTimedOut = false;
+    let headersTimer: ReturnType<typeof setTimeout> | undefined;
+    let headersCtrl: AbortController | undefined;
+    if (signal !== ctrl.signal) {
+      headersCtrl = new AbortController();
+      init.signal = AbortSignal.any([signal, headersCtrl.signal]);
+    }
+    const clearHeadersTimer = (): void => {
+      if (headersTimer !== undefined) {
+        clearTimeout(headersTimer);
+        headersTimer = undefined;
+      }
+    };
+    const rawFetch = deps.fetch(target, init);
+    return new Promise<Response>((resolve, reject) => {
+      headersTimer = setTimeout(() => {
+        if (ctrl.signal.aborted || signal.aborted) {
+          clearHeadersTimer();
+          return;
+        }
+        headersTimedOut = true;
+        const timeoutErr = new UpstreamHeadersTimeoutError(upstreamHeadersTimeoutMs);
+        ctrl.abort(timeoutErr);
+        headersCtrl?.abort(timeoutErr);
+        reject(timeoutErr);
+      }, upstreamHeadersTimeoutMs);
+      headersTimer.unref?.();
+      rawFetch.then(
+        (res) => {
+          clearHeadersTimer();
+          if (headersTimedOut) {
+            void discard(res);
+            return;
+          }
+          resolve(res);
+        },
+        (err: unknown) => {
+          clearHeadersTimer();
+          if (headersTimedOut) {
+            reject(new UpstreamHeadersTimeoutError(upstreamHeadersTimeoutMs));
+            return;
+          }
+          reject(err);
+        },
+      );
+    });
+  };
   const send = (cred: ProviderCredential, signal = ctrl.signal, attemptSpanId?: string): Promise<Response> => {
     // A client that is already gone gets no upstream call.
     if (req.signal.aborted || signal.aborted) return Promise.reject(new DOMException("aborted", "AbortError"));
@@ -1974,9 +2082,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       headers.set("traceparent", formatTraceparent(trace.traceId, attemptSpanId, trace.traceFlags));
     }
     const init: RequestInit & { duplex?: "half" } = { method: req.method, headers, signal, redirect: "manual" };
-    // Bun's own 300 s fetch timeout must not abort a slow upstream LLM call (a long first-token wait).
-    // The client abort, the drain and the call budget still cancel it through `signal`.
-    (init as { timeout?: boolean }).timeout = false;
     if (body.kind === "buffered" && body.bytes.length > 0) init.body = outgoingUsage?.rewritten ?? body.bytes;
     else if (body.kind === "stream") {
       init.body = body.stream;
@@ -2030,7 +2135,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const r = streamFault?.();
       return r ? refusal(refusalAnswer(r.refuse), r.refuse.slug) : undefined;
     };
-    const first = deps.fetch(target, init).catch((err: unknown) => {
+    const first = fetchWithHeadersTimeout(target, init, signal).catch((err: unknown) => {
+      if (err instanceof UpstreamHeadersTimeoutError) throw err;
       const answer = faulted();
       if (answer) return answer;
       throw err;
@@ -2140,7 +2246,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       recordAttempt(res.status, res.status >= 400);
       return res;
     } catch (err) {
-      const reason = ctrl.signal.aborted || signal.aborted
+      const reason = err instanceof UpstreamHeadersTimeoutError || ctrl.signal.reason instanceof UpstreamHeadersTimeoutError
+        ? "upstream_headers_timeout"
+        : ctrl.signal.aborted || signal.aborted
           ? "aborted"
           : err instanceof GatewayCredentialError
             ? `credential:${err.code}`
@@ -3354,6 +3462,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   } catch (err) {
     if (err === shortWaitDrained) throw err;
     req.signal.removeEventListener("abort", onAbort);
+    if (err instanceof UpstreamHeadersTimeoutError || ctrl.signal.reason instanceof UpstreamHeadersTimeoutError) {
+      deps.metrics.streamTimeout?.({ provider: app.provider, phase: "headers" });
+      record(identity, "upstream_headers_timeout", 504, undefined, false, undefined, model, "upstream_headers_timeout");
+      return providerError(style, 504, "upstream provider timed out before sending response headers", "upstream_headers_timeout");
+    }
     if (ctrl.signal.aborted) {
       record(identity, "client_aborted", 499, undefined, false, undefined, model);
       return new Response(null, { status: 499 });
@@ -3479,7 +3592,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     ? async (continuationToken: string): Promise<Response> => {
         const baseObj = JSON.parse(new TextDecoder().decode(geminiCall.interactionsBody)) as Record<string, unknown>;
         const callerUa = req.headers.get("user-agent")?.trim();
-        return deps.fetch(GEMINI_INTERACTIONS_URL, {
+        return fetchWithHeadersTimeout(GEMINI_INTERACTIONS_URL, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -3490,7 +3603,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           body: JSON.stringify({ ...baseObj, continuation_token: continuationToken }),
           signal: ctrl.signal,
           redirect: "manual",
-        });
+        }, ctrl.signal);
       }
     : undefined;
   /** The overflow facts of one conversation: the last count Google measured, and the input and output limits of the model from the enumerated list. */
@@ -3571,8 +3684,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   /** The provider's own words for a refusal, for the request log: the first bytes of the error body as it streams to the client. */
   const errorPeek = httpStatus >= 400 ? new ErrorPeek(ERROR_PEEK_BYTES) : undefined;
-  const finish = (status: string): void => {
+  let onStreamAbort: (() => void) | undefined;
+  const finish = (status: string, diag?: { idleMs?: number }): void => {
     req.signal.removeEventListener("abort", onAbort);
+    if (onStreamAbort) req.signal.removeEventListener("abort", onStreamAbort);
     const counts = plainCall || fileUpload || !tap ? undefined : tap.result();
     // An error inside a 200 answer: the status line said success, the body said otherwise. It is logged and counted, and
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
@@ -3605,7 +3720,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = !plainCall && httpStatus < 400 && tap && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap?.isSse() ?? false, tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta);
+    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap?.isSse() ?? false, tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta, diag);
   };
 
   if (!up.body) {
@@ -3613,36 +3728,87 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return new Response(null, { status: httpStatus, statusText: up.statusText, headers });
   }
   const reader = up.body.getReader();
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  let idleTimedOut = false;
+  let lastActivityAt = performance.now();
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== undefined) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+  };
+  const readNext = (): ReturnType<typeof reader.read> => {
+    if (streamIdleTimeoutMs <= 0) return reader.read();
+    return new Promise<Awaited<ReturnType<typeof reader.read>>>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        clearIdleTimer();
+        fn();
+      };
+      idleTimer = setTimeout(() => {
+        done(() => {
+          idleTimedOut = true;
+          const idleMs = Math.round(performance.now() - lastActivityAt);
+          const timeoutErr = new StreamIdleTimeoutError(streamIdleTimeoutMs, idleMs);
+          ctrl.abort(timeoutErr);
+          void reader.cancel().catch(() => undefined);
+          deps.metrics.streamTimeout?.({ provider: app.provider, phase: "idle" });
+          finish("stream_idle_timeout", { idleMs });
+          reject(timeoutErr);
+        });
+      }, streamIdleTimeoutMs);
+      idleTimer.unref?.();
+      reader.read().then(
+        (res) => done(() => resolve(res)),
+        (err: unknown) => done(() => reject(err)),
+      );
+    });
+  };
   const out = new ReadableStream<Uint8Array>({
     async pull(c) {
       try {
-        const r = await reader.read();
+        const r = await readNext();
         if (r.done) {
+          clearIdleTimer();
           finish(okStatus);
           c.close();
           return;
         }
+        lastActivityAt = performance.now();
         if (ttfbMs === undefined && !peekedUpload && r.value.length > 0) ttfbMs = Math.round(performance.now() - started);
         if (!sideFed && tap) tap.write(r.value);
         errorPeek?.write(r.value);
         c.enqueue(r.value);
       } catch {
-        finish(ctrl.signal.aborted ? "client_aborted" : "stream_error");
+        clearIdleTimer();
+        if (!idleTimedOut) finish(ctrl.signal.aborted ? "client_aborted" : "stream_error");
         try {
-          c.error(new Error("upstream stream failed"));
+          c.error(new Error(idleTimedOut ? "upstream stream idle timeout" : "upstream stream failed"));
         } catch {
           // already closed
         }
+      } finally {
+        clearIdleTimer();
       }
     },
     cancel() {
+      clearIdleTimer();
       ctrl.abort();
       finish("client_aborted");
       return reader.cancel().catch(() => undefined);
     },
   });
-  // A client that vanishes before pulling again: the request signal ends the upstream read.
-  req.signal.addEventListener("abort", () => finish("client_aborted"), { once: true });
+  // A client that vanishes before pulling again: abort upstream, cancel the reader, and clear any active idle timer.
+  onStreamAbort = (): void => {
+    clearIdleTimer();
+    ctrl.abort();
+    finish("client_aborted");
+    void reader.cancel().catch(() => undefined);
+  };
+  req.signal.addEventListener("abort", onStreamAbort, { once: true });
+  if (req.signal.aborted) onStreamAbort();
   inflightStreamOwned = true;
   return new Response(out, { status: httpStatus, statusText: up.statusText, headers });
   }
