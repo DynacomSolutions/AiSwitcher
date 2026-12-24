@@ -30,7 +30,11 @@ const CODEX_CLI_UA = /^(?:codex_cli_rs|codex_exec|codex_sdk_ts|T3 Code)\/\S+/i;
 const ANTIGRAVITY_CLI_UA = /^antigravity\/\S+/i;
 const OPENCODE_CLI_UA = /^opencode\/\S+/i;
 const GROK_CLI_UA = /^(?:grok-shell|grok-build|grok-cli|grok|T3 Code)\/\S+/i;
-const KIMI_CLI_UA = /^(?:kimi-code-cli|kimi-code|kimi-cli|kimicli|kimi|T3 Code)\/\S+/i;
+const KIMI_CLI_UA = /^(?:kimi-code-cli|kimi_code_cli|kimi-code|kimi-cli|kimicli|kimi|T3 Code)\/\S+/i;
+const KIMI_ACP_SDK_UA = /^(?:OpenAI|Anthropic)\/JS\s+\S+/i;
+const KIMI_PLATFORM_HEADER = /^kimi_code_(?:cli|desktop|vscode)$/i;
+const MAX_KIMI_CLIENT_METADATA_LENGTH = 4096;
+const KIMI_EXPECTED_LABEL = "Kimi (kimi-code-cli/, kimi_code_cli/, kimi-cli/, KimiCLI/, T3 Code/)";
 
 const ANY_OFFICIAL_CLI_UA = [
   CLAUDE_CLI_UA,
@@ -77,11 +81,49 @@ function checkUserAgent(
   };
 }
 
+function hasValidKimiClientMetadata(raw: string | null | undefined): boolean {
+  if (!raw || raw.length > MAX_KIMI_CLIENT_METADATA_LENGTH) return false;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    const record = parsed as Record<string, unknown>;
+    return (
+      typeof record.agent_role === "string" &&
+      record.agent_role.trim().length > 0 &&
+      typeof record.session_mode === "string" &&
+      record.session_mode.trim().length > 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function hasValidKimiPlatform(raw: string | null | undefined): boolean {
+  return typeof raw === "string" && KIMI_PLATFORM_HEADER.test(raw.trim());
+}
+
+function checkKimiRequest(input: ValidateOAuthCliInput): CliGuardVerdict {
+  const verdict = checkUserAgent(input.userAgent, KIMI_CLI_UA, KIMI_EXPECTED_LABEL);
+  if (verdict.ok) return verdict;
+  const ua = input.userAgent?.trim() ?? "";
+  if (
+    KIMI_ACP_SDK_UA.test(ua) &&
+    (hasValidKimiClientMetadata(input.kimiClientMetadata) || hasValidKimiPlatform(input.kimiPlatform))
+  ) {
+    return { ok: true };
+  }
+  return verdict;
+}
+
 export interface ValidateOAuthCliInput {
   provider: GatewayProvider;
   method: string;
   rest: string;
   userAgent: string | null | undefined;
+  /** Optional `x-msh-client-metadata` header sent by official Kimi Code CLI/ACP requests. */
+  kimiClientMetadata?: string | null | undefined;
+  /** Optional `x-msh-platform` header sent by official Kimi Code CLI/ACP requests. */
+  kimiPlatform?: string | null | undefined;
   /** Resolved Gemini route for the target pool or pinned identity (`"antigravity"` or `"google-ai-plan"`). */
   geminiRoute?: GeminiPoolRoute | undefined;
 }
@@ -102,7 +144,7 @@ export function validateOAuthCliRequest(input: ValidateOAuthCliInput): CliGuardV
     case "grok":
       return checkUserAgent(input.userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/, T3 Code/)");
     case "kimi":
-      return checkUserAgent(input.userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/, T3 Code/)");
+      return checkKimiRequest(input);
     case "gemini": {
       const isPost = input.method.toUpperCase() === "POST";
       const isPublicV1Beta = isPost && parsePublicCall(input.rest) !== undefined;
@@ -154,6 +196,6 @@ export function validateOAuthRealtimeRequest(
     case "grok":
       return checkUserAgent(userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/, T3 Code/)");
     case "kimi":
-      return checkUserAgent(userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/, T3 Code/)");
+      return checkUserAgent(userAgent, KIMI_CLI_UA, KIMI_EXPECTED_LABEL);
   }
 }

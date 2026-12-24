@@ -90,7 +90,7 @@ describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
   });
 
   test("kimi accepts official Kimi CLI UAs and rejects raw HTTP, missing UA, and other CLIs", () => {
-    for (const ua of ["kimi-code-cli/0.26.0", "kimi-code/0.26.0", "kimi-cli/1.0.0", "KimiCLI/1.0.0", "kimi/0.26.0"]) {
+    for (const ua of ["kimi-code-cli/0.26.0", "kimi_code_cli/0.26.0", "kimi-code/0.26.0", "kimi-cli/1.0.0", "KimiCLI/1.0.0", "kimi/0.26.0"]) {
       expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: ua })).toEqual({ ok: true });
     }
     expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: "" })).toMatchObject({ ok: false, reason: "missing_user_agent" });
@@ -100,6 +100,99 @@ describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
     for (const ua of ["claude-cli/2.1.321", "codex_cli_rs/0.167.0", "grok-shell/1.0.79"]) {
       expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: ua })).toMatchObject({ ok: false, reason: "client_mismatch" });
     }
+  });
+
+  test("kimi acp accepts OpenAI/JS or Anthropic/JS only with valid Kimi headers", () => {
+    const validMeta = JSON.stringify({
+      agent_role: "main",
+      turn_trigger: "user",
+      step_reason: "turn_start",
+      session_mode: "interactive",
+      user_input_id: "msg_123",
+    });
+
+    // Allowed: OpenAI/JS + valid x-msh-client-metadata
+    expect(validateOAuthCliRequest({
+      provider: "kimi",
+      method: "POST",
+      rest: "/v1/chat/completions",
+      userAgent: "OpenAI/JS 6.34.0",
+      kimiClientMetadata: validMeta,
+    })).toEqual({ ok: true });
+
+    // Allowed: Anthropic/JS + valid x-msh-client-metadata
+    expect(validateOAuthCliRequest({
+      provider: "kimi",
+      method: "POST",
+      rest: "/v1/chat/completions",
+      userAgent: "Anthropic/JS 0.50.0",
+      kimiClientMetadata: validMeta,
+    })).toEqual({ ok: true });
+
+    // Allowed: OpenAI/JS + valid x-msh-platform
+    for (const platform of ["kimi_code_cli", "kimi_code_desktop", "kimi_code_vscode"]) {
+      expect(validateOAuthCliRequest({
+        provider: "kimi",
+        method: "POST",
+        rest: "/v1/chat/completions",
+        userAgent: "OpenAI/JS 6.34.0",
+        kimiPlatform: platform,
+      })).toEqual({ ok: true });
+    }
+
+    // Rejected: bare OpenAI/JS or Anthropic/JS without Kimi headers
+    for (const ua of ["OpenAI/JS 6.34.0", "Anthropic/JS 0.50.0"]) {
+      expect(validateOAuthCliRequest({
+        provider: "kimi",
+        method: "POST",
+        rest: "/v1/chat/completions",
+        userAgent: ua,
+      })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
+    }
+
+    // Rejected: invalid, empty, array, null, missing-fields, whitespace-only, or oversized x-msh-client-metadata
+    const badMetas = [
+      "",
+      "{not json",
+      "null",
+      "[]",
+      "\"string\"",
+      JSON.stringify({}),
+      JSON.stringify({ agent_role: "main" }),
+      JSON.stringify({ session_mode: "interactive" }),
+      JSON.stringify({ agent_role: "", session_mode: "interactive" }),
+      JSON.stringify({ agent_role: "   ", session_mode: "interactive" }),
+      JSON.stringify({ agent_role: "main", session_mode: "   " }),
+      JSON.stringify({ agent_role: 123, session_mode: "interactive" }),
+      JSON.stringify({ agent_role: "main", session_mode: "interactive", pad: "x".repeat(4096) }),
+    ];
+    for (const meta of badMetas) {
+      expect(validateOAuthCliRequest({
+        provider: "kimi",
+        method: "POST",
+        rest: "/v1/chat/completions",
+        userAgent: "OpenAI/JS 6.34.0",
+        kimiClientMetadata: meta,
+      })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
+    }
+
+    // Rejected: curl even WITH valid x-msh-client-metadata
+    expect(validateOAuthCliRequest({
+      provider: "kimi",
+      method: "POST",
+      rest: "/v1/chat/completions",
+      userAgent: "curl/8.0.0",
+      kimiClientMetadata: validMeta,
+    })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
+
+    // Rejected: other-provider CLI even WITH valid x-msh-client-metadata
+    expect(validateOAuthCliRequest({
+      provider: "kimi",
+      method: "POST",
+      rest: "/v1/chat/completions",
+      userAgent: "claude-cli/2.1.100",
+      kimiClientMetadata: validMeta,
+    })).toMatchObject({ ok: false, reason: "client_mismatch" });
   });
 
   test("gemini Antigravity accepts antigravity/ on v1internal and blocks v1beta protocol switching", () => {
@@ -332,10 +425,29 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     }));
     expect(km.status).toBe(200);
 
-    expect(h.upstreamCalls.length).toBe(8);
+    const kmAcp = await h.app.fetch(new Request("http://gw.test/agents-kimi/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${h.tokens.kimiTok}`,
+        "user-agent": "OpenAI/JS 6.34.0",
+        "x-msh-client-metadata": JSON.stringify({
+          agent_role: "main",
+          turn_trigger: "user",
+          step_reason: "turn_start",
+          session_mode: "interactive",
+          user_input_id: "msg_123",
+        }),
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
+    }));
+    expect(kmAcp.status).toBe(200);
+
+    expect(h.upstreamCalls.length).toBe(9);
     expect(h.upstreamCalls[5]!.ua).toBe("opencode/2.5.1");
     expect(h.upstreamCalls[6]!.ua).toBe("grok-shell/1.0.79 (linux; x86_64)");
     expect(h.upstreamCalls[7]!.ua).toBe("kimi-code-cli/0.26.0");
+    expect(h.upstreamCalls[8]!.ua).toBe("OpenAI/JS 6.34.0");
   });
 
   test("API-key providers remain open to product apps and non-CLI callers", async () => {
