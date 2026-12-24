@@ -1350,7 +1350,10 @@ if (!url && process.env.CI && !optOut) {
           expect(claude.totals[key].estCostUsd + codex.totals[key].estCostUsd).toBeCloseTo(found.totals[key].estCostUsd, 8);
         }
         const wider = (await store.usageProjectSessions({ ...filter, from: "2026-11-15" }, ZONE))!;
-        expect(wider.slices.filter((slice) => slice.sessionKey === "swapped")).toEqual(found.slices.filter((slice) => slice.sessionKey === "swapped"));
+        expect(wider.slices.filter((slice) => slice.sessionKey === "swapped" && slice.client !== "claude-cli"))
+          .toEqual(found.slices.filter((slice) => slice.sessionKey === "swapped" && slice.client !== "claude-cli"));
+        expect(wider.slices.filter((slice) => slice.sessionKey === "swapped" && slice.app === "fixture-unrelated"))
+          .toMatchObject([{ client: "claude-cli", identity: switched, projectVerified: false, requests: 1 }]);
         expect(found.slices.filter((slice) => slice.app === "web").map(({ client, accountCount, sessionTotal }) => [client, accountCount, sessionTotal.requests, sessionTotal.unpricedRequests]))
           .toEqual([
             ["claude", 1, 2, 0],
