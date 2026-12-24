@@ -7,7 +7,7 @@ import { expandPath } from "../identities/match.ts";
 import { allowedAccounts, findPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
-import { BROWSER_REGISTRIES, type BrowserTool } from "./clients.ts";
+import { BROWSER_REGISTRIES, BROWSER_TOKEN_FILE_ENV, type BrowserTool } from "./clients.ts";
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { chatNameResolver, type ChatTool } from "./chat-name.ts";
 import { agentSessionId, sessionName } from "./session-label.ts";
@@ -188,6 +188,13 @@ async function readToken(env: NodeJS.ProcessEnv, configDir?: string): Promise<st
     if (!dir) continue;
     try {
       const t = (await readFile(join(dir, BROWSER_TOKEN_FILE), "utf8")).trim();
+      if (t) return t;
+    } catch {}
+  }
+  const envFile = env[BROWSER_TOKEN_FILE_ENV]?.trim();
+  if (envFile) {
+    try {
+      const t = (await readFile(envFile, "utf8")).trim();
       if (t) return t;
     } catch {}
   }
