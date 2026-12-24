@@ -30,7 +30,9 @@ describe("provider auth-model classification", () => {
       "grok",
       "kimi",
     ]);
-    expect([...CLI_GUARDED_OAUTH_PROVIDERS].sort() as GatewayProvider[]).toEqual(oauthProviders);
+    expect([...CLI_GUARDED_OAUTH_PROVIDERS].sort() as GatewayProvider[]).toEqual(
+      oauthProviders.filter((p) => p !== "kimi"),
+    );
     expect(GATEWAY_PROVIDERS.filter((p) => providerAuthModel(p) === "api-key").sort()).toEqual([
       "bedrock",
       "grokbuild",
@@ -89,110 +91,10 @@ describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
     }
   });
 
-  test("kimi accepts official Kimi CLI UAs and rejects raw HTTP, missing UA, and other CLIs", () => {
-    for (const ua of ["kimi-code-cli/0.26.0", "kimi_code_cli/0.26.0", "kimi-code/0.26.0", "kimi-cli/1.0.0", "KimiCLI/1.0.0", "kimi/0.26.0"]) {
+  test("kimi is exempt from the OAuth CLI User-Agent gate (owner exception, 25 Dec 2026)", () => {
+    for (const ua of ["OpenAI/JS 6.34.0", "kimi-code-cli/2.10.1", "curl/8.0.0", "node", "undici", "claude-cli/2.1.321", "", undefined, null]) {
       expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: ua })).toEqual({ ok: true });
     }
-    expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: "" })).toMatchObject({ ok: false, reason: "missing_user_agent" });
-    for (const ua of ["node", "undici", "curl/8.5.0", "python-requests/2.31.0"]) {
-      expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: ua })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
-    }
-    for (const ua of ["claude-cli/2.1.321", "codex_cli_rs/0.167.0", "grok-shell/1.0.79"]) {
-      expect(validateOAuthCliRequest({ provider: "kimi", method: "POST", rest: "/v1/chat/completions", userAgent: ua })).toMatchObject({ ok: false, reason: "client_mismatch" });
-    }
-  });
-
-  test("kimi acp accepts OpenAI/JS or Anthropic/JS only with valid Kimi headers", () => {
-    const validMeta = JSON.stringify({
-      agent_role: "main",
-      turn_trigger: "user",
-      step_reason: "turn_start",
-      session_mode: "interactive",
-      user_input_id: "msg_123",
-    });
-
-    // Allowed: OpenAI/JS + valid x-msh-client-metadata
-    expect(validateOAuthCliRequest({
-      provider: "kimi",
-      method: "POST",
-      rest: "/v1/chat/completions",
-      userAgent: "OpenAI/JS 6.34.0",
-      kimiClientMetadata: validMeta,
-    })).toEqual({ ok: true });
-
-    // Allowed: Anthropic/JS + valid x-msh-client-metadata
-    expect(validateOAuthCliRequest({
-      provider: "kimi",
-      method: "POST",
-      rest: "/v1/chat/completions",
-      userAgent: "Anthropic/JS 0.50.0",
-      kimiClientMetadata: validMeta,
-    })).toEqual({ ok: true });
-
-    // Allowed: OpenAI/JS + valid x-msh-platform
-    for (const platform of ["kimi_code_cli", "kimi_code_desktop", "kimi_code_vscode"]) {
-      expect(validateOAuthCliRequest({
-        provider: "kimi",
-        method: "POST",
-        rest: "/v1/chat/completions",
-        userAgent: "OpenAI/JS 6.34.0",
-        kimiPlatform: platform,
-      })).toEqual({ ok: true });
-    }
-
-    // Rejected: bare OpenAI/JS or Anthropic/JS without Kimi headers
-    for (const ua of ["OpenAI/JS 6.34.0", "Anthropic/JS 0.50.0"]) {
-      expect(validateOAuthCliRequest({
-        provider: "kimi",
-        method: "POST",
-        rest: "/v1/chat/completions",
-        userAgent: ua,
-      })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
-    }
-
-    // Rejected: invalid, empty, array, null, missing-fields, whitespace-only, or oversized x-msh-client-metadata
-    const badMetas = [
-      "",
-      "{not json",
-      "null",
-      "[]",
-      "\"string\"",
-      JSON.stringify({}),
-      JSON.stringify({ agent_role: "main" }),
-      JSON.stringify({ session_mode: "interactive" }),
-      JSON.stringify({ agent_role: "", session_mode: "interactive" }),
-      JSON.stringify({ agent_role: "   ", session_mode: "interactive" }),
-      JSON.stringify({ agent_role: "main", session_mode: "   " }),
-      JSON.stringify({ agent_role: 123, session_mode: "interactive" }),
-      JSON.stringify({ agent_role: "main", session_mode: "interactive", pad: "x".repeat(4096) }),
-    ];
-    for (const meta of badMetas) {
-      expect(validateOAuthCliRequest({
-        provider: "kimi",
-        method: "POST",
-        rest: "/v1/chat/completions",
-        userAgent: "OpenAI/JS 6.34.0",
-        kimiClientMetadata: meta,
-      })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
-    }
-
-    // Rejected: curl even WITH valid x-msh-client-metadata
-    expect(validateOAuthCliRequest({
-      provider: "kimi",
-      method: "POST",
-      rest: "/v1/chat/completions",
-      userAgent: "curl/8.0.0",
-      kimiClientMetadata: validMeta,
-    })).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
-
-    // Rejected: other-provider CLI even WITH valid x-msh-client-metadata
-    expect(validateOAuthCliRequest({
-      provider: "kimi",
-      method: "POST",
-      rest: "/v1/chat/completions",
-      userAgent: "claude-cli/2.1.100",
-      kimiClientMetadata: validMeta,
-    })).toMatchObject({ ok: false, reason: "client_mismatch" });
   });
 
   test("gemini Antigravity accepts antigravity/ on v1internal and blocks v1beta protocol switching", () => {
@@ -224,7 +126,9 @@ describe("validateOAuthCliRequest & validateOAuthRealtimeRequest", () => {
     expect(validateOAuthRealtimeRequest("grok", "grok-shell/1.0.79 (linux; x86_64)")).toEqual({ ok: true });
     expect(validateOAuthRealtimeRequest("grok", "undici")).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
     expect(validateOAuthRealtimeRequest("kimi", "kimi-code-cli/0.26.0")).toEqual({ ok: true });
-    expect(validateOAuthRealtimeRequest("kimi", "curl/8.5.0")).toMatchObject({ ok: false, reason: "non_cli_user_agent" });
+    expect(validateOAuthRealtimeRequest("kimi", "OpenAI/JS 6.34.0")).toEqual({ ok: true });
+    expect(validateOAuthRealtimeRequest("kimi", "curl/8.0.0")).toEqual({ ok: true });
+    expect(validateOAuthRealtimeRequest("kimi", undefined)).toEqual({ ok: true });
   });
 });
 
@@ -430,13 +334,6 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
       headers: {
         authorization: `Bearer ${h.tokens.kimiTok}`,
         "user-agent": "OpenAI/JS 6.34.0",
-        "x-msh-client-metadata": JSON.stringify({
-          agent_role: "main",
-          turn_trigger: "user",
-          step_reason: "turn_start",
-          session_mode: "interactive",
-          user_input_id: "msg_123",
-        }),
         "content-type": "application/json",
       },
       body: JSON.stringify({ model: "kimi-for-coding", messages: [] }),
@@ -581,7 +478,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     expect(r4.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
     expect(((await r4.json()) as { error: { reason: string } }).error.reason).toBe("official_cli_required");
 
-    // 5. Raw HTTP on Grok and Kimi
+    // 5. Raw HTTP on Grok is still blocked; Kimi is exempt by owner exception (25 Dec 2026)
     const r5 = await h.app.fetch(new Request("http://gw.test/agents-grok/xai/v1/chat/completions", {
       method: "POST",
       headers: { authorization: `Bearer ${h.tokens.grokTok}`, "user-agent": "undici", "content-type": "application/json" },
@@ -589,14 +486,6 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     }));
     expect(r5.status).toBe(403);
     expect(r5.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
-
-    const r6 = await h.app.fetch(new Request("http://gw.test/agents-kimi/v1/chat/completions", {
-      method: "POST",
-      headers: { authorization: `Bearer ${h.tokens.kimiTok}`, "user-agent": "curl/8.5.0", "content-type": "application/json" },
-      body: "{}",
-    }));
-    expect(r6.status).toBe(403);
-    expect(r6.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
 
     // Zero upstream fetches occurred for any blocked request!
     expect(h.upstreamCalls.length).toBe(0);
@@ -609,7 +498,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="codex",reason="non_cli_user_agent"} 4');
     expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="gemini",reason="protocol_switch"} 1');
     expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="grok",reason="non_cli_user_agent"} 1');
-    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="kimi",reason="non_cli_user_agent"} 1');
+    expect(rendered).not.toContain('ais_gateway_blocked_non_cli_total{provider="kimi"');
     for (const provider of CLI_GUARDED_OAUTH_PROVIDERS) {
       for (const reason of BLOCKED_NON_CLI_REASONS) {
         expect(rendered).toContain(`ais_gateway_blocked_non_cli_total{provider="${provider}",reason="${reason}"}`);

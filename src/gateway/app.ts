@@ -1236,8 +1236,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       method: req.method,
       rest,
       userAgent: req.headers.get("user-agent"),
-      kimiClientMetadata: req.headers.get("x-msh-client-metadata"),
-      kimiPlatform: req.headers.get("x-msh-platform"),
       geminiRoute,
     });
     if (!cliVerdict.ok) {
