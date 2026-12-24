@@ -4,6 +4,7 @@ import { validProjectLabel } from "../shared/project-label.ts";
 import { validSessionText } from "./session-usage.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { cleanLabel } from "./usage.ts";
+import { normalizeThoughtLevel, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
 
 /**
  * Out-of-band telemetry and quota snapshot contract for direct-OAuth `agy` instances.
@@ -52,6 +53,7 @@ export interface AgyUsageEvent {
   invocationId: string;
   model: string;
   requestedModel: string;
+  thoughtLevel: ThoughtLevel;
   inputTokens: number;
   outputTokens: number;
   cacheReadTokens: number;
@@ -79,6 +81,8 @@ export interface AgyUsageEventInput {
   step_index?: number;
   model: string;
   requested_model?: string;
+  thought_level?: string;
+  thinking_level?: string;
   input_tokens: number;
   output_tokens: number;
   cache_read_tokens?: number;
@@ -200,6 +204,16 @@ function parseSingleUsageEvent(raw: unknown, index: number, nowMs: number, heade
     requestedModel = parsed;
   }
 
+  const rawThoughtLevel = raw.thought_level ?? raw.thoughtLevel ?? raw.thinking_level ?? raw.thinkingLevel;
+  let thoughtLevel: ThoughtLevel;
+  if (rawThoughtLevel !== undefined && rawThoughtLevel !== null && rawThoughtLevel !== "") {
+    const parsedLevel = readCleanString(rawThoughtLevel, 32);
+    if (!parsedLevel) return `${prefix}.thought_level must be 1 to 32 characters`;
+    thoughtLevel = normalizeThoughtLevel(parsedLevel);
+  } else {
+    thoughtLevel = splitModelThoughtLevel(requestedModel).thoughtLevel ?? splitModelThoughtLevel(model).thoughtLevel ?? "none";
+  }
+
   const rawInput = raw.input_tokens ?? raw.inputTokens;
   const inputTokens = readBoundedInt(rawInput, 0, MAX_TOKENS);
   if (inputTokens === undefined) return `${prefix}.input_tokens must be an integer from 0 to ${MAX_TOKENS}`;
@@ -318,6 +332,7 @@ function parseSingleUsageEvent(raw: unknown, index: number, nowMs: number, heade
     invocationId,
     model,
     requestedModel,
+    thoughtLevel,
     inputTokens,
     outputTokens,
     cacheReadTokens,

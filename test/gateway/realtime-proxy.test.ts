@@ -1919,4 +1919,110 @@ describe("early upstream frame buffering before relayOpen", () => {
       resetRealtimeDrain();
     }
   });
+
+  test("preserves session.created reasoning.effort on response.done ledger row and Prometheus metric without zero latency", async () => {
+    const { prepareRealtime, relayClose, relayOpen } = await import("../../src/gateway/realtime-proxy.ts");
+    const { PrometheusMetrics } = await import("../../src/gateway/metrics.ts");
+    const appRecord: GatewayApp = {
+      ...codexApp,
+      name: "voice-thought-level",
+      target: { kind: "pin", identity: "id1" },
+    };
+    await store.putApp(appRecord);
+    const tok = generateToken();
+    await store.addToken({ app: appRecord.name, prefix: tok.prefix, hash: tok.hash, createdAt: appRecord.createdAt });
+
+    const pushedRows: Array<Record<string, unknown>> = [];
+    const metrics = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
+    let upstreamTarget!: EventTarget;
+
+    const req = new Request("http://127.0.0.1/voice-thought-level/backend-api/codex/realtime", {
+      headers: {
+        upgrade: "websocket",
+        "user-agent": "codex_cli_rs/0.167.0 (Linux)",
+        authorization: `Bearer ${tok.token}`,
+        "session-id": "SYNTHETIC_FIXTURE-rt-sess-1",
+      },
+    });
+    const prep = await prepareRealtime(
+      req,
+      {
+        store,
+        ledger: { push(row: Record<string, unknown>) { pushedRows.push(row); } } as never,
+        creds: {
+          get: async (_p: string, identity: string) => ({ identity, accessToken: MEMBER_LOGIN, accountId: "acct-member" }),
+          refreshAfter401: async (_p: string, identity: string) => ({ identity, accessToken: MEMBER_LOGIN, accountId: "acct-member" }),
+        } as never,
+        usageFor: async () => undefined,
+        poolMembers: async () => ["id1"],
+        fetch,
+        now: () => new Date("2026-12-24T08:00:00Z"),
+        metrics,
+      },
+      () => undefined,
+      {
+        connect: () => {
+          const et = new EventTarget();
+          upstreamTarget = et;
+          queueMicrotask(() => {
+            et.dispatchEvent(new Event("open"));
+          });
+          return Object.assign(et, { binaryType: "arraybuffer", protocol: "", readyState: WebSocket.OPEN, close() {} }) as unknown as WebSocket;
+        },
+      },
+    );
+    expect(prep.kind).toBe("upgrade");
+    if (prep.kind !== "upgrade" || prep.session.kind !== "realtime") {
+      throw new Error("expected realtime upgrade session");
+    }
+
+    const clientWs = { data: prep.session, send() {}, close() {} };
+    relayOpen(clientWs);
+
+    // 1. session.created establishes reasoning.effort = "high"
+    upstreamTarget.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({
+        type: "session.created",
+        session: { model: "gpt-realtime", reasoning: { effort: "high" } },
+      }),
+    }));
+    // 2. session.updated without reasoning must NOT clear s.thoughtLevel
+    upstreamTarget.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({
+        type: "session.updated",
+        session: { model: "gpt-realtime" },
+      }),
+    }));
+    // 3. response.done carries usage without its own reasoning object -> must inherit "high"
+    upstreamTarget.dispatchEvent(new MessageEvent("message", {
+      data: JSON.stringify({
+        type: "response.done",
+        response: {
+          status: "completed",
+          usage: { input_tokens: 150, output_tokens: 45, input_token_details: { cached_tokens: 30 } },
+        },
+      }),
+    }));
+
+    relayClose(clientWs);
+
+    expect(pushedRows).toHaveLength(1);
+    expect(pushedRows[0]).toMatchObject({
+      app: "voice-thought-level",
+      provider: "codex",
+      identity: "id1",
+      model: "gpt-realtime",
+      thoughtLevel: "high",
+      inputTokens: 120,
+      cacheReadTokens: 30,
+      outputTokens: 45,
+      sessionKey: "SYNTHETIC_FIXTURE-rt-sess-1",
+    });
+
+    const prom = metrics.render();
+    expect(prom).toContain('ais_gateway_requests_total{app="voice-thought-level",provider="codex",identity="id1",status="ok",model="gpt-realtime",thought_level="high"} 1');
+    expect(prom).toContain('ais_gateway_tokens_total{app="voice-thought-level",provider="codex",identity="id1",kind="input",model="gpt-realtime",thought_level="high"} 120');
+    expect(prom).toContain('ais_gateway_tokens_total{app="voice-thought-level",provider="codex",identity="id1",kind="output",model="gpt-realtime",thought_level="high"} 45');
+    expect(prom).toContain("ais_gateway_upstream_seconds_count 0");
+  });
 });

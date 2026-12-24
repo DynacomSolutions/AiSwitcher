@@ -30,5 +30,5 @@ export const grokAdapter: ProviderAdapter = {
   authHeaders: (cred) => ({ authorization: bearer(cred.accessToken) }),
   stripRequestHeaders: BASE_STRIP_HEADERS,
   refreshable: true,
-  usageStyle: () => GROK_USAGE_STYLE,
+  usageStyle: (_style, rest) => (rest && /\/responses(?:\/|$)/.test(rest) ? "openai-responses" : GROK_USAGE_STYLE),
 };

@@ -371,7 +371,7 @@ export const geminiAdapter: ProviderAdapter = {
    * The streamed form of `prepare` (a body over the replay cap, never held in memory). Same refusals, same headers. A fault inside the
    * body is found while it passes: the stream fails, no complete body reaches Google, and `fault()` gives the answer for the client.
    */
-  prepareStream: ({ cred, method, rest, search, body, publicModel, headers, known, onModel }) => {
+  prepareStream: ({ cred, method, rest, search, body, publicModel, headers, known, onModel, onSessionKey, onThoughtLevel }) => {
     if (parseInteractionsPath(rest)) return { refuse: { status: 413, message: "request too large for this provider", slug: "body_too_large" } };
     if (cred.geminiRoute === "google-ai-plan") {
       return { refuse: { status: 501, message: "Google AI Ultra accounts do not support streamed request bodies over the replay cap", slug: "unsupported_ultra_operation" } };
@@ -398,7 +398,7 @@ export const geminiAdapter: ProviderAdapter = {
     const encoding = headers?.get("content-encoding")?.trim().toLowerCase();
     if (encoding && encoding !== "identity") return { refuse: { status: 415, message: "the request body must not use a content encoding", slug: "unsupported_content_encoding" } };
     if (!cred.projectId) return { refuse: { status: 502, message: "this Gemini login has no Cloud Code project; log in again", slug: "no_project" } };
-    return { url: codeAssistUrl(call, search), body: rewriteGeminiBody(body, { mode: "code-assist", project: cred.projectId, insert: call.model, ...(onModel ? { onModel } : {}), fail }), fault, setHeaders: { "content-type": "application/json" } };
+    return { url: codeAssistUrl(call, search), body: rewriteGeminiBody(body, { mode: "code-assist", project: cred.projectId, insert: call.model, ...(onModel ? { onModel } : {}), ...(onSessionKey ? { onSessionKey } : {}), ...(onThoughtLevel ? { onThoughtLevel } : {}), fail }), fault, setHeaders: { "content-type": "application/json" } };
   },
   transformResponse: async (res, ctx) => {
     if (ctx?.geminiRoute === "google-ai-plan" && ctx.nativeInteractions) {

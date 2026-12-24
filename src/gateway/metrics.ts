@@ -2,7 +2,38 @@ import { BROWSER_ERROR_CODES, BROWSER_TOOLS } from "../browser/protocol.ts";
 import { BLOCKED_NON_CLI_REASONS, CLI_GUARDED_OAUTH_PROVIDERS, type BlockedNonCliReason } from "./cli-guard.ts";
 import { CONNECT_REFUSAL_LABELS } from "./connect-guard.ts";
 import { CONSOLE_JOBS } from "./console-jobs.ts";
+import {
+  AWS_BEDROCK_MODEL_PRICES,
+  CHAT_MODEL_ALIASES,
+  CHAT_MODEL_PRICES,
+  OPENCODE_GO_MODEL_ALIASES,
+  OPENCODE_GO_MODEL_PRICES,
+  ROUTE_MODEL_ALIASES,
+  ZAI_MODEL_PRICES,
+} from "../identities/model-pricing.ts";
 import { GATEWAY_PROVIDERS } from "./types.ts";
+import { normalizeThoughtLevel, sanitizeMetricModel, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
+
+/**
+ * Known static priced model labels (pre-sanitized). These are fixed at build time from the
+ * vendor price tables, so emitting them never consumes the 64-slot cap reserved for
+ * unknown/unpriced served models.
+ */
+const KNOWN_STATIC_MODELS: ReadonlySet<string> = (() => {
+  const out = new Set<string>();
+  const add = (raw: string): void => {
+    const m = sanitizeMetricModel(raw);
+    if (m !== "-" && m !== "other") out.add(m);
+  };
+  for (const k of Object.keys(CHAT_MODEL_PRICES)) add(k);
+  for (const k of Object.keys(CHAT_MODEL_ALIASES)) add(k);
+  for (const k of Object.keys(ZAI_MODEL_PRICES)) add(k);
+  for (const k of Object.keys(OPENCODE_GO_MODEL_PRICES)) add(k);
+  for (const k of Object.keys(OPENCODE_GO_MODEL_ALIASES)) add(k);
+  for (const k of Object.keys(AWS_BEDROCK_MODEL_PRICES)) add(k);
+  for (const v of Object.values(ROUTE_MODEL_ALIASES)) add(v.claude);
+  return out;
+})();
 
 /** Fixed label sets of ais_gateway_browser_mcp_requests_total. */
 export const MCP_METHOD_LABELS = ["initialize", "ping", "tools/list", "tools/call", "notification", "delete", "get", "other"] as const;
@@ -49,10 +80,15 @@ export interface GatewayMetrics {
     identity: string;
     status: string;
     httpStatus: number;
-    latencyMs: number;
+    /** Upstream request duration in milliseconds. Omit for realtime/live websocket turns where HTTP latency does not apply. */
+    latencyMs?: number;
     tokens?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
-    /** The model, for the TTFB and tool metrics. Bounded to 64 distinct values; the rest count as `other`. */
+    /** The model, for requests, tokens, TTFB and tool metrics. Known priced models are always permitted; unknown served models are bounded to 64 distinct values; missing is `-`, invalid or overflow is `other`. */
     model?: string;
+    /** Whether an unknown (unpriced) model on this request may claim a cardinality slot. Rejected pre-upstream calls set `false` so spoofed models cannot exhaust the 64-slot cap. */
+    admitModel?: boolean;
+    /** Normalized reasoning/thinking level (`low`, `medium`, `high`, `xhigh`, `max`, `auto`, `none`). Derived from Gemini model suffix when omitted. */
+    thoughtLevel?: ThoughtLevel | string;
     /** Milliseconds from arrival to the first upstream body byte. */
     ttfbMs?: number;
     /** Tool calls in the answer, and tool errors the request reported back. Counts only: never a tool name. */
@@ -372,27 +408,35 @@ export class PrometheusMetrics implements GatewayMetrics {
   }
 
   request(e: Parameters<GatewayMetrics["request"]>[0]): void {
+    const admit = e.admitModel ?? (e.status === "ok");
+    const model = this.modelLabel(e.model, admit);
+    const thoughtLevel: ThoughtLevel =
+      e.thoughtLevel !== undefined
+        ? normalizeThoughtLevel(e.thoughtLevel)
+        : (splitModelThoughtLevel(e.model).thoughtLevel ?? "none");
     const base = { app: e.app, provider: e.provider, identity: e.identity };
-    this.requests.inc({ ...base, status: e.status });
+    this.requests.inc({ ...base, status: e.status, model, thought_level: thoughtLevel });
     if (e.tokens) {
-      this.tokens.inc({ ...base, kind: "input" }, e.tokens.inputTokens);
-      this.tokens.inc({ ...base, kind: "output" }, e.tokens.outputTokens);
-      this.tokens.inc({ ...base, kind: "cache_read" }, e.tokens.cacheReadTokens);
-      this.tokens.inc({ ...base, kind: "cache_write" }, e.tokens.cacheWriteTokens);
+      this.tokens.inc({ ...base, kind: "input", model, thought_level: thoughtLevel }, e.tokens.inputTokens);
+      this.tokens.inc({ ...base, kind: "output", model, thought_level: thoughtLevel }, e.tokens.outputTokens);
+      this.tokens.inc({ ...base, kind: "cache_read", model, thought_level: thoughtLevel }, e.tokens.cacheReadTokens);
+      this.tokens.inc({ ...base, kind: "cache_write", model, thought_level: thoughtLevel }, e.tokens.cacheWriteTokens);
     }
-    this.requestMeta(e);
-    const s = e.latencyMs / 1000;
-    this.durationCount += 1;
-    this.durationSum += s;
-    BUCKETS.forEach((b, i) => {
-      if (s <= b) this.bucketCounts[i] = (this.bucketCounts[i] ?? 0) + 1;
-    });
+    this.requestMeta(e, model);
+    if (e.latencyMs !== undefined) {
+      const s = e.latencyMs / 1000;
+      this.durationCount += 1;
+      this.durationSum += s;
+      BUCKETS.forEach((b, i) => {
+        if (s <= b) this.bucketCounts[i] = (this.bucketCounts[i] ?? 0) + 1;
+      });
+    }
   }
 
   /** TTFB, tool calls and tool errors, labelled by provider and model only (no session, app, identity or tool name). */
-  private requestMeta(e: Parameters<GatewayMetrics["request"]>[0]): void {
+  private requestMeta(e: Parameters<GatewayMetrics["request"]>[0], model: string): void {
     if (e.ttfbMs === undefined && !e.toolCalls && !e.toolErrors) return;
-    const l = { provider: e.provider, model: this.modelLabel(e.model) };
+    const l = { provider: e.provider, model };
     if (e.toolCalls) this.toolCalls.inc(l, e.toolCalls);
     if (e.toolErrors) this.toolErrors.inc(l, e.toolErrors);
     if (e.ttfbMs !== undefined) {
@@ -412,11 +456,16 @@ export class PrometheusMetrics implements GatewayMetrics {
     return out;
   }
 
-  /** A model name as a label: unknown is `-`, and past 64 distinct names every new one is `other`, so a client cannot grow the series. */
-  private modelLabel(model: string | undefined): string {
-    if (!model) return "-";
-    const m = model.slice(0, 80);
-    if (this.metricModels.has(m)) return m;
+  /**
+   * A model name as a label: missing is `-`, invalid collapses to `other`, static priced models are
+   * always allowed without consuming slots, and unknown served models are capped at 64 distinct values.
+   * Rejected/unadmitted unknown models collapse to `other` without consuming a slot.
+   */
+  private modelLabel(model: string | undefined, admit: boolean): string {
+    const m = sanitizeMetricModel(model);
+    if (m === "-" || m === "other") return m;
+    if (KNOWN_STATIC_MODELS.has(m) || this.metricModels.has(m)) return m;
+    if (!admit) return "other";
     if (this.metricModels.size >= MAX_MODEL_LABELS) return "other";
     this.metricModels.add(m);
     return m;

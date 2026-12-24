@@ -566,7 +566,7 @@ const PROJECT_SESSION_PAGE_SIZE = 50;
  * are local to a provider, client and account unless the gateway ties those accounts to the same
  * app and session in this project. A conflicting app or stored project prevents that link.
  */
-const PROJECT_SESSIONS_SQL = `${projectAttributionSql(true)},
+export const PROJECT_SESSIONS_SQL = `${projectAttributionSql(true)},
 anchor_keys AS (
   SELECT DISTINCT provider, identity, session_key, client, evidence_day
   FROM classified
@@ -588,23 +588,28 @@ anchor_keys AS (
     AND bool_or(g.status = 'ok' AND ${storedProject("g.project")} = $6)
 ), selected AS (
   SELECT b.*, CASE
-    WHEN b.historical_key = '' AND b.app <> 'historical-ingest' THEN 'other'
+    WHEN b.historical_key = '' AND b.app <> 'historical-ingest' AND b.session_key IS NULL THEN 'other'
     WHEN b.session_key IS NULL OR b.historical_key LIKE 'hh:%' THEN 'without_session'
     WHEN b.stored_project IS NULL AND b.report_project <> '' THEN 'unverified_project'
     ELSE 'sessions'
   END AS category
   FROM classified b
   WHERE b.report_project = $6 AND ($7::text IS NULL OR b.provider = $7) AND ($8::text IS NULL OR b.identity = $8)
-), slices AS (
-  SELECT b.provider, b.client, b.session_key, b.identity, a.app AS session_app,
-    CASE WHEN a.app IS NULL THEN b.identity ELSE '' END AS account_scope,
-    b.category = 'sessions' AS project_verified,
-    ${PROJECT_AMOUNTS_SQL}
+), slice_rows AS (
+  SELECT b.*,
+    CASE WHEN b.historical_key = '' AND b.app <> 'historical-ingest' THEN NULLIF(b.app, '') ELSE a.app END AS session_app
   FROM selected b
-  LEFT JOIN live_anchors a ON a.provider = b.provider AND a.identity = b.identity
+  LEFT JOIN live_anchors a ON (b.historical_key <> '' OR b.app = 'historical-ingest')
+    AND a.provider = b.provider AND a.identity = b.identity
     AND a.session_key = b.session_key AND a.client = b.client AND a.evidence_day = b.evidence_day AND b.stored_project = $6
   WHERE b.category IN ('sessions', 'unverified_project')
-  GROUP BY b.provider, b.client, b.session_key, b.identity, a.app, b.category
+), slices AS (
+  SELECT provider, client, session_key, identity, session_app,
+    CASE WHEN session_app IS NULL THEN identity ELSE '' END AS account_scope,
+    category = 'sessions' AS project_verified,
+    ${PROJECT_AMOUNTS_SQL}
+  FROM slice_rows
+  GROUP BY provider, client, session_key, identity, session_app, category
 ), page AS (
   SELECT *, COUNT(*) OVER session_group AS account_count,
     SUM(requests) OVER session_group AS session_requests,

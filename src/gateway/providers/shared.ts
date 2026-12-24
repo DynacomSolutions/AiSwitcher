@@ -1,3 +1,4 @@
+import type { ThoughtLevel } from "../telemetry-labels.ts";
 import type { ApiStyle, GatewayProvider } from "../types.ts";
 
 export type UsageStyle = "anthropic" | "openai-responses" | "openai-chat" | "gemini" | "bedrock" | "cursor";
@@ -78,7 +79,7 @@ export interface ProviderAdapter {
    * `prepare` for a streamed body (one over the replay cap). Absent: a streamed body for this provider is refused with 413. The body
    * is read once and never held: the rewrite and its checks run as the bytes pass, with memory that does not grow with the body.
    */
-  prepareStream?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: ReadableStream<Uint8Array>; publicModel?: string; headers?: Headers; /** Gemini: the live list ids (for the level model of a streamed public call). */ known?: ReadonlySet<string>; /** Gemini: receives the model that goes upstream, once the whole body has passed. */ onModel?: (model: string) => void }): PreparedStreamRequest | RequestRefusal | undefined;
+  prepareStream?(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: ReadableStream<Uint8Array>; publicModel?: string; headers?: Headers; /** Gemini: the live list ids (for the level model of a streamed public call). */ known?: ReadonlySet<string>; /** Gemini: receives the model that goes upstream, once the whole body has passed. */ onModel?: (model: string) => void; /** Gemini: receives a session key read from the streamed body once the whole body has passed. */ onSessionKey?: (sessionKey: string) => void; /** Gemini: receives a thinking level read from the streamed body once the whole body has passed. */ onThoughtLevel?: (thoughtLevel: ThoughtLevel) => void }): PreparedStreamRequest | RequestRefusal | undefined;
   /**
    * Reads the provider's answer for the client (Gemini: the credit balances, and the marker header of a suspension). The answer bytes
    * are never changed. Runs after the quota and failover decisions.

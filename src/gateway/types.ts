@@ -1,4 +1,5 @@
 import { REMOVED_PROVIDERS } from "../shared/removed-providers.ts";
+import type { ThoughtLevel } from "./telemetry-labels.ts";
 
 /**
  * Every provider the gateway serves: the one runtime list. Console pages and APIs that list providers derive from it, so a new
@@ -294,6 +295,8 @@ export interface UsageRow {
   routeKind?: RouteKind;
   /** The model name the gateway read from the request. For a Gemini public call it is the levelled id (the client name with the thinking level applied), not the original client name. `model` is the one the upstream reported in its answer (the requested name only when the answer names none). Absent when the request named no model. */
   requestedModel?: string;
+  /** Normalized thinking/reasoning level extracted from the request (`low`, `medium`, `high`, `xhigh`, `max`, `none`). Absent on legacy rows. */
+  thoughtLevel?: ThoughtLevel;
   /** 1-based upstream attempt number within a single incoming request (1 for the first upstream call, 2 for the first retry/failover, etc.). Absent when no upstream attempt ran. */
   attempt?: number;
   /** Per-attempt idempotency key (`<requestId>:<attempt>`) distinguishing retries from each other and from the final response. Absent when no upstream attempt ran. */

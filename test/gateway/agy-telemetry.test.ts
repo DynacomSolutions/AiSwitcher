@@ -154,10 +154,10 @@ describe("out-of-band agy telemetry & quota ingest", () => {
 
     // Prometheus metrics incremented exactly once
     const prom = metrics.render();
-    expect(prom).toContain('ais_gateway_requests_total{app="agy-direct",provider="gemini",identity="user-alpha",status="ok"} 1');
-    expect(prom).toContain('ais_gateway_tokens_total{app="agy-direct",provider="gemini",identity="user-alpha",kind="input"} 2000');
-    expect(prom).toContain('ais_gateway_tokens_total{app="agy-direct",provider="gemini",identity="user-alpha",kind="output"} 500');
-    expect(prom).toContain('ais_gateway_tokens_total{app="agy-direct",provider="gemini",identity="user-alpha",kind="cache_read"} 1000');
+    expect(prom).toContain('ais_gateway_requests_total{app="agy-direct",provider="gemini",identity="user-alpha",status="ok",model="gemini-4-neon",thought_level="none"} 1');
+    expect(prom).toContain('ais_gateway_tokens_total{app="agy-direct",provider="gemini",identity="user-alpha",kind="input",model="gemini-4-neon",thought_level="none"} 2000');
+    expect(prom).toContain('ais_gateway_tokens_total{app="agy-direct",provider="gemini",identity="user-alpha",kind="output",model="gemini-4-neon",thought_level="none"} 500');
+    expect(prom).toContain('ais_gateway_tokens_total{app="agy-direct",provider="gemini",identity="user-alpha",kind="cache_read",model="gemini-4-neon",thought_level="none"} 1000');
   });
 
   test("attributes project from payload or X-AIS-Project header and prices via vendor list prices", async () => {

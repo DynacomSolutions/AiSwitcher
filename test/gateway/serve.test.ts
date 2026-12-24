@@ -656,8 +656,8 @@ describe("metrics", () => {
     await fetch(`${base(g)}/web/v1/messages`, { method: "POST", headers: { authorization: `Bearer ${WRONG_TOKEN}` }, body: "{}" });
     await fetch(`${base(g)}/nosuchapp-${"x".repeat(20)}/v1/messages`, { method: "POST", body: "{}" });
     const text = await (await fetch(`${base(g)}/metrics`)).text();
-    expect(text).toContain('ais_gateway_requests_total{app="web",provider="claude",identity="id1",status="ok"} 1');
-    expect(text).toContain('ais_gateway_tokens_total{app="web",provider="claude",identity="id1",kind="output"} 4');
+    expect(text).toContain('ais_gateway_requests_total{app="web",provider="claude",identity="id1",status="ok",model="-",thought_level="none"} 1');
+    expect(text).toContain('ais_gateway_tokens_total{app="web",provider="claude",identity="id1",kind="output",model="-",thought_level="none"} 4');
     expect(text).toContain('ais_gateway_rejections_total{app="web",reason="bad-token"} 1');
     expect(text).toContain('ais_gateway_rejections_total{app="-",reason="unknown-app"} 1');
     expect(text).toContain("ais_gateway_upstream_seconds_bucket");

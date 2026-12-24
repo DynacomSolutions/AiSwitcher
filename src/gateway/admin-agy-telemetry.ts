@@ -79,6 +79,7 @@ export function registerAgyTelemetryAdmin(hono: Hono, deps: AgyTelemetryAdminDep
         identity,
         model: ev.model,
         requestedModel: ev.requestedModel,
+        thoughtLevel: ev.thoughtLevel,
         inputTokens: ev.inputTokens,
         outputTokens: ev.outputTokens,
         ...(ev.reasoningTokens !== undefined ? { reasoningTokens: ev.reasoningTokens } : {}),
@@ -123,6 +124,7 @@ export function registerAgyTelemetryAdmin(hono: Hono, deps: AgyTelemetryAdminDep
         httpStatus: row.httpStatus,
         latencyMs: row.latencyMs,
         model: row.model,
+        ...(row.thoughtLevel !== undefined ? { thoughtLevel: row.thoughtLevel } : {}),
         ...(row.toolCalls !== undefined ? { toolCalls: row.toolCalls } : {}),
         ...(row.toolErrors !== undefined ? { toolErrors: row.toolErrors } : {}),
         tokens: {

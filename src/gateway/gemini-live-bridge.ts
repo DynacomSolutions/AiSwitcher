@@ -34,6 +34,7 @@ import {
   type GeminiLiveUsageMetadata,
 } from "./gemini-live-proto.ts";
 import { pickIdentity } from "./select.ts";
+import { extractThoughtLevelFromObject, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
 import type { GatewayApp } from "./types.ts";
 
 export const GEMINI_LIVE_UPSTREAM_ORIGIN = "https://aicode.googleapis.com";
@@ -139,6 +140,8 @@ export interface GeminiLiveSession {
   identity: string;
   /** Model name from the client's `setup` frame. */
   model: string;
+  /** Thinking/reasoning level extracted from the client's `setup` frame or model suffix. */
+  thoughtLevel?: ThoughtLevel;
   /** Epoch ms when the client WebSocket opened. */
   startedAtMs: number;
   /** Number of completed model turns (`serverContent.turnComplete`). */
@@ -701,6 +704,10 @@ function recordGeminiLiveUsage(s: GeminiLiveSession, usage: GeminiLiveUsageMetad
     if (inputTokens + outputTokens + cacheReadTokens <= 0) return;
 
     const model = s.model && s.model !== "-" ? s.model.replace(/^models\//, "") : undefined;
+    const resolvedThoughtLevel: ThoughtLevel =
+      s.thoughtLevel && s.thoughtLevel !== "none"
+        ? s.thoughtLevel
+        : (splitModelThoughtLevel(model).thoughtLevel ?? s.thoughtLevel ?? "none");
     const cost = estimateCostWarn(
       "gemini",
       { ...(model ? { model } : {}), inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 },
@@ -713,6 +720,7 @@ function recordGeminiLiveUsage(s: GeminiLiveSession, usage: GeminiLiveUsageMetad
       provider: "gemini",
       identity: s.identity,
       ...(model ? { model } : {}),
+      thoughtLevel: resolvedThoughtLevel,
       inputTokens,
       outputTokens,
       cacheReadTokens,
@@ -727,6 +735,16 @@ function recordGeminiLiveUsage(s: GeminiLiveSession, usage: GeminiLiveUsageMetad
       ...(s.project ? { project: s.project } : {}),
       ...(stopReason ? { stopReason } : {}),
       routeKind: "model",
+    });
+    s.deps.metrics?.request({
+      app: s.app.name,
+      provider: "gemini",
+      identity: s.identity,
+      status: "ok",
+      httpStatus: 200,
+      ...(model ? { model } : {}),
+      thoughtLevel: resolvedThoughtLevel,
+      tokens: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 },
     });
   } catch {
     // Passive metering must never disrupt frame relay.
@@ -900,6 +918,14 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
     const rawModel = encoded.model?.trim();
     const normalizedModel = rawModel ? normalizeGeminiLiveModel(rawModel) : undefined;
     s.model = normalizedModel || "-";
+    const setupObj = (parsed as { setup?: unknown }).setup;
+    const fromSetup =
+      (typeof setupObj === "object" && setupObj !== null && !Array.isArray(setupObj)
+        ? extractThoughtLevelFromObject("gemini", setupObj as Record<string, unknown>)
+        : undefined) ??
+      extractThoughtLevelFromObject("gemini", parsed as Record<string, unknown>) ??
+      splitModelThoughtLevel(rawModel ?? normalizedModel).thoughtLevel;
+    if (fromSetup) s.thoughtLevel = fromSetup;
     if (!isModelAllowedForApp(s.app, rawModel ?? "")) {
       s.deps.metrics.rejection(s.app.name, "model");
       closeSession(s, 1008, "model not allowed for this app", "model_not_allowed");
