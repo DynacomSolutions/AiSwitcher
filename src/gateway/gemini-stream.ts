@@ -103,7 +103,19 @@ const OTHER = Symbol("other");
 type LevelValue = string | null | typeof OTHER | undefined;
 /** The spelling of a config key: camel (`thinkingConfig`) or snake (`thinking_config`). Same precedence as `levelModelId`: camel first. */
 type Spell = "c" | "s";
-type SessionSlot = "reqSid" | "topSid" | "reqCid" | "topCid" | "reqUpid" | "topUpid";
+type SessionSlot =
+  | "reqSid"
+  | "topSid"
+  | "reqCid"
+  | "topCid"
+  | "reqMetaSid"
+  | "topMetaSid"
+  | "reqMetaCid"
+  | "topMetaCid"
+  | "reqUpid"
+  | "topUpid"
+  | "reqMetaUpid"
+  | "topMetaUpid";
 interface TcSlot {
   level: { c?: LevelValue; s?: LevelValue };
   budget: { c?: number | null; s?: number | null };
@@ -309,11 +321,20 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
   }
 
   private resolvedSessionKey(): string | undefined {
-    for (const slot of ["reqSid", "topSid", "reqCid", "topCid"] as const) {
+    for (const slot of [
+      "reqSid",
+      "topSid",
+      "reqCid",
+      "topCid",
+      "reqMetaSid",
+      "topMetaSid",
+      "reqMetaCid",
+      "topMetaCid",
+    ] as const) {
       const v = this.sess[slot];
       if (v !== undefined && isValidSessionKey(v)) return v;
     }
-    for (const slot of ["reqUpid", "topUpid"] as const) {
+    for (const slot of ["reqUpid", "topUpid", "reqMetaUpid", "topMetaUpid"] as const) {
       const parsed = sessionKeyFromUserPromptId(this.sess[slot]);
       if (parsed !== undefined) return parsed;
     }
@@ -459,15 +480,15 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     }
   }
 
-  private assignSessionSlot(f: Frame, key: string, inRequest: boolean): void {
+  private assignSessionSlot(f: Frame, key: string, inRequest: boolean, inMeta: boolean): void {
     if (key === "sessionId" || key === "session_id") {
-      f.sessSlot = inRequest ? "reqSid" : "topSid";
+      f.sessSlot = inMeta ? (inRequest ? "reqMetaSid" : "topMetaSid") : (inRequest ? "reqSid" : "topSid");
       this.sess[f.sessSlot] = undefined;
     } else if (key === "conversationId" || key === "conversation_id") {
-      f.sessSlot = inRequest ? "reqCid" : "topCid";
+      f.sessSlot = inMeta ? (inRequest ? "reqMetaCid" : "topMetaCid") : (inRequest ? "reqCid" : "topCid");
       this.sess[f.sessSlot] = undefined;
     } else if (key === "userPromptId" || key === "user_prompt_id") {
-      f.sessSlot = inRequest ? "reqUpid" : "topUpid";
+      f.sessSlot = inMeta ? (inRequest ? "reqMetaUpid" : "topMetaUpid") : (inRequest ? "reqUpid" : "topUpid");
       this.sess[f.sessSlot] = undefined;
     }
   }
@@ -497,7 +518,7 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     }
     switch (f.role) {
       case CA_ROOT:
-        this.assignSessionSlot(f, key, false);
+        this.assignSessionSlot(f, key, false, false);
         if (key === "request") f.nextRole = CA_REQ_IF_OBJ;
         else if (key === "metadata") f.nextRole = CA_META_IF_OBJ;
         else if (key === "generationConfig" || key === "generation_config") {
@@ -508,7 +529,7 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
         }
         break;
       case CA_REQ:
-        this.assignSessionSlot(f, key, true);
+        this.assignSessionSlot(f, key, true, false);
         if (key === "metadata") f.nextRole = CA_META_IF_OBJ;
         else if (key === "generationConfig" || key === "generation_config") {
           const spell: Spell = key === "generationConfig" ? "c" : "s";
@@ -518,11 +539,11 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
         }
         break;
       case CA_META:
-        this.assignSessionSlot(f, key, f.depth > 0);
+        this.assignSessionSlot(f, key, f.depth > 0, true);
         break;
       case ROOT:
         if (this.stack.length === 1) {
-          this.assignSessionSlot(f, key, false);
+          this.assignSessionSlot(f, key, false, false);
           if (key === "metadata") f.nextRole = CA_META_IF_OBJ;
           if (key === "generationConfig" || key === "generation_config") {
             const spell: Spell = key === "generationConfig" ? "c" : "s";

@@ -199,7 +199,8 @@ function claudeMetadataSession(metadata: string): string | undefined {
  *
  * Order of choice (a plain field counts only at top level or one level in, so a model cannot replace the real id):
  * the `session_id` or legacy `_session_` suffix inside `metadata.user_id`, the last plain `session_id`,
- * the last `request.sessionId`, `prompt_cache_key`, and at the end a quoted or nested `session_id` or `sessionId`.
+ * the last `request.sessionId`, `prompt_cache_key`, the last plain `conversation_id`/`conversationId`,
+ * and at the end a quoted or nested `session_id` or `sessionId`.
  * Claude's `user_id` must be a direct field of the top-level `metadata` object.
  */
 export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: string; cacheKey: boolean; quoted: boolean } | undefined {
@@ -227,11 +228,11 @@ export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: stri
   if (plain) return { key: plain[1]!, cacheKey: false, quoted: false };
   const camel = lastOf(camelAll, (m) => own(m.index));
   if (camel) return { key: camel[1]!, cacheKey: false, quoted: false };
-  const conv = lastOf(convAll, (m) => own(m.index));
-  if (conv) return { key: conv[1]!, cacheKey: false, quoted: false };
   let key: string | undefined;
   for (const m of tail.matchAll(PROMPT_CACHE_KEY)) if (eligible(m.index)) key = m[1];
   if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true, quoted: false };
+  const conv = lastOf(convAll, (m) => own(m.index));
+  if (conv) return { key: conv[1]!, cacheKey: false, quoted: false };
   const other = sidAll.at(-1)?.[1] ?? camelAll.at(-1)?.[1];
   return other !== undefined ? { key: other, cacheKey: false, quoted: true } : undefined;
 }
@@ -246,7 +247,9 @@ export interface GeminiBodyMetadata {
   project?: string;
 }
 
-const USER_INFO_BLOCK = /<user_information>([\s\S]*?)<\/user_information>/u;
+const MAX_USER_INFO_SCAN_CHARS = 64 * 1024;
+const USER_INFO_OPEN = "<user_information>";
+const USER_INFO_CLOSE = "</user_information>";
 const CMD_WORKING_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:(?:Command |Current |Primary |Project )?(?:Working )?Directory|cwd):[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
 const PROSE_WORKING_DIR = /(?:The )?(?:user's )?(?:current )?working directory is:?[ \t]*[`"']?(\/[^\r\n`"']+)/iu;
 const WORKSPACE_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Workspace(?: Root| Path| Directory)?|Project Root|Repository Root|Root Directory|Repo Root):[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
@@ -294,11 +297,22 @@ function projectFromSystemScope(scope: string): string | undefined {
   return undefined;
 }
 
+function extractUserInfoBlock(text: string): string | undefined {
+  const slice = text.length > MAX_USER_INFO_SCAN_CHARS ? text.slice(0, MAX_USER_INFO_SCAN_CHARS) : text;
+  const openIdx = slice.indexOf(USER_INFO_OPEN);
+  if (openIdx === -1) return undefined;
+  const contentStart = openIdx + USER_INFO_OPEN.length;
+  const closeIdx = slice.indexOf(USER_INFO_CLOSE, contentStart);
+  if (closeIdx === -1) return undefined;
+  return slice.slice(contentStart, closeIdx);
+}
+
 /** Extracts project label and optional conversation id from client-generated system/developer instruction text. */
 export function metadataFromSystemText(text: string): GeminiBodyMetadata {
   if (!text) return {};
-  const infoBlock = USER_INFO_BLOCK.exec(text)?.[1];
-  const project = (infoBlock ? projectFromSystemScope(infoBlock) : undefined) ?? projectFromSystemScope(text);
+  const bounded = text.length > MAX_USER_INFO_SCAN_CHARS ? text.slice(0, MAX_USER_INFO_SCAN_CHARS) : text;
+  const infoBlock = extractUserInfoBlock(bounded);
+  const project = (infoBlock ? projectFromSystemScope(infoBlock) : undefined) ?? projectFromSystemScope(bounded);
   let sessionKey: string | undefined;
   if (infoBlock) {
     const cid = CONVERSATION_ID.exec(infoBlock)?.[1]?.trim();

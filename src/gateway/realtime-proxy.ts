@@ -1038,7 +1038,6 @@ function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
       identity: s.identity,
       status: "ok",
       httpStatus: 200,
-      latencyMs: 0,
       ...(turnModel ? { model: turnModel } : {}),
       thoughtLevel: resolvedThoughtLevel,
       tokens: {
@@ -1131,7 +1130,6 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
       identity: s.identity,
       status: turnStatus,
       httpStatus: 200,
-      latencyMs: 0,
       ...(turnModel ? { model: turnModel } : {}),
       thoughtLevel: resolvedThoughtLevel,
       tokens: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 },

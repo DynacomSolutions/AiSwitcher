@@ -6,7 +6,7 @@ import type { GatewayProvider } from "./types.ts";
  * and usage ledger recording across all gateway providers.
  */
 
-export const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh", "max", "none"] as const;
+export const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh", "max", "auto", "none"] as const;
 export type ThoughtLevel = (typeof THOUGHT_LEVELS)[number];
 
 export const DEFAULT_THOUGHT_LEVEL: ThoughtLevel = "none";
@@ -43,6 +43,9 @@ export function normalizeThoughtLevel(raw: unknown): ThoughtLevel {
     case "max":
     case "maximum":
       return "max";
+    case "auto":
+    case "dynamic":
+      return "auto";
     default:
       return "none";
   }
@@ -59,6 +62,7 @@ function isExplicitNoThought(raw: unknown): boolean {
  * Maps a numeric thinking/reasoning token budget to the fixed `thought_level` enum.
  *
  * Thresholds:
+ * - `-1` -> `"auto"` (Gemini dynamic thinking)
  * - `0` -> `"none"`
  * - `1..4096` -> `"low"`
  * - `4097..16384` -> `"medium"`
@@ -68,8 +72,9 @@ function isExplicitNoThought(raw: unknown): boolean {
 export function thoughtLevelFromBudget(budget: unknown): ThoughtLevel | undefined {
   let n: number | undefined;
   if (typeof budget === "number" && Number.isFinite(budget)) n = Math.floor(budget);
-  else if (typeof budget === "string" && /^\d{1,12}$/.test(budget.trim())) n = Number(budget.trim());
-  if (n === undefined || n < 0) return undefined;
+  else if (typeof budget === "string" && /^-?\d{1,12}$/.test(budget.trim())) n = Number(budget.trim());
+  if (n === undefined || n < -1) return undefined;
+  if (n === -1) return "auto";
   if (n === 0) return "none";
   if (n <= 4096) return "low";
   if (n <= 16384) return "medium";
@@ -143,9 +148,7 @@ function readGeminiThinking(container: Obj): { level?: ThoughtLevel; explicitNon
       if (fromBudget !== undefined) {
         return fromBudget === "none" ? { explicitNone: true } : { level: fromBudget };
       }
-      if (tc.includeThoughts === false || tc.include_thoughts === false) {
-        return { explicitNone: true };
-      }
+      // Note: `includeThoughts: false` only suppresses thought summaries in responses and does NOT disable thinking.
     }
   }
   return {};
@@ -209,13 +212,14 @@ function readBedrockAdditional(container: Obj): { level?: ThoughtLevel; explicit
 
 /**
  * Extracts normalized `thought_level` from a parsed JSON request object and/or model name
- * across every gateway provider.
+ * across every gateway provider. Returns `undefined` when neither the object nor model
+ * specifies an explicit thinking/reasoning level (explicit disable returns `"none"`).
  */
 export function extractThoughtLevelFromObject(
   provider: GatewayProvider | string,
   obj: Obj | undefined,
   model?: string,
-): ThoughtLevel {
+): ThoughtLevel | undefined {
   const bodyModel =
     typeof obj?.model === "string"
       ? obj.model
@@ -224,7 +228,7 @@ export function extractThoughtLevelFromObject(
         : undefined;
   const suffixLevel = splitModelThoughtLevel(model ?? bodyModel).thoughtLevel;
 
-  if (!obj) return suffixLevel ?? "none";
+  if (!obj) return suffixLevel;
 
   if (provider === "gemini") {
     const direct = readGeminiThinking(obj);
@@ -235,14 +239,14 @@ export function extractThoughtLevelFromObject(
       if (nested.level) return nested.level;
       if (nested.explicitNone) return "none";
     }
-    return suffixLevel ?? "none";
+    return suffixLevel;
   }
 
   if (provider === "codex") {
     const oai = readOpenAiReasoning(obj);
     if (oai.level) return oai.level;
     if (oai.explicitNone) return "none";
-    return suffixLevel ?? "none";
+    return suffixLevel;
   }
 
   if (provider === "claude") {
@@ -251,7 +255,7 @@ export function extractThoughtLevelFromObject(
     if (anth.explicitNone) return "none";
     const oai = readOpenAiReasoning(obj);
     if (oai.level) return oai.level;
-    return suffixLevel ?? "none";
+    return suffixLevel;
   }
 
   // All other providers (grok, grokbuild, opencode, zai, bedrock, basalt, subq, localllm, kimi):
@@ -275,7 +279,7 @@ export function extractThoughtLevelFromObject(
     if (gem.level) return gem.level;
     if (gem.explicitNone) return "none";
   }
-  return suffixLevel ?? "none";
+  return suffixLevel;
 }
 
 const FAST_KEY_HINTS = [
@@ -329,7 +333,7 @@ function extractThoughtLevelFromHead(provider: GatewayProvider | string, head: U
       const norm = normalizeThoughtLevel(lvl);
       return norm !== "none" ? norm : isExplicitNoThought(lvl) ? "none" : (suffixLevel ?? "none");
     }
-    const budget = /"(?:thinkingBudget|thinking_budget)"\s*:\s*(\d{1,12})/.exec(safe)?.[1];
+    const budget = /"(?:thinkingBudget|thinking_budget)"\s*:\s*(-?\d{1,12})/.exec(safe)?.[1];
     if (budget) return thoughtLevelFromBudget(budget) ?? suffixLevel ?? "none";
     return suffixLevel ?? "none";
   }
@@ -382,7 +386,7 @@ export function extractThoughtLevel(input: {
         if (shouldParse) {
           try {
             const parsed: unknown = JSON.parse(dec.decode(payload.subarray(firstNonWs)));
-            if (isObj(parsed)) return extractThoughtLevelFromObject(provider, parsed, model);
+            if (isObj(parsed)) return extractThoughtLevelFromObject(provider, parsed, model) ?? "none";
           } catch {
             // Fall through to suffix fallback.
           }

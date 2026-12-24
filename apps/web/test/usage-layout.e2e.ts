@@ -409,7 +409,7 @@ describe("Usage comparisons", () => {
           await panel.getByRole("button", { name: "Close" }).click();
           await projects.getByRole("button", { name: "(no project reported)" }).click();
           const blank = projects.getByRole("dialog", { name: "(no project reported)" });
-          await blank.getByText("No imported session slices in this range.").waitFor();
+          await blank.getByText("No session slices in this range.").waitFor();
           expect(await blank.innerText()).toContain("$3.00 est.");
           expect(sessionQueries.at(-1)?.get("project")).toBe("");
           if (evidence && mobile) await projects.screenshot({ path: join(evidence, "project-sessions-unattributed-390.png") });

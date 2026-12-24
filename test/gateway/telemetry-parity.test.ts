@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, upstreamHeaders, type GatewayDeps } from "../../src/gateway/app.ts";
 import { rewriteGeminiBody } from "../../src/gateway/gemini-stream.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
@@ -8,6 +8,7 @@ import { adapterFor } from "../../src/gateway/providers/index.ts";
 import {
   geminiBodyMetadata,
   geminiHeadMetadata,
+  metadataFromSystemText,
   sessionKeyFromBodyTailWithSource,
   sessionKeyFromHeaders,
   sessionKeyFromUserPromptId,
@@ -15,6 +16,7 @@ import {
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import {
   extractThoughtLevel,
+  extractThoughtLevelFromObject,
   MAX_METRIC_MODEL_LENGTH,
   normalizeThoughtLevel,
   sanitizeMetricModel,
@@ -52,7 +54,7 @@ const enc = new TextEncoder();
 
 describe("telemetry-labels normalization and cardinality guard", () => {
   test("THOUGHT_LEVELS is a small fixed enum", () => {
-    expect([...THOUGHT_LEVELS]).toEqual(["low", "medium", "high", "xhigh", "max", "none"]);
+    expect([...THOUGHT_LEVELS]).toEqual(["low", "medium", "high", "xhigh", "max", "auto", "none"]);
   });
 
   test("normalizeThoughtLevel maps aliases cleanly and defaults unknown values to none", () => {
@@ -64,15 +66,19 @@ describe("telemetry-labels normalization and cardinality guard", () => {
     expect(normalizeThoughtLevel("xhigh")).toBe("xhigh");
     expect(normalizeThoughtLevel("extra_high")).toBe("xhigh");
     expect(normalizeThoughtLevel("max")).toBe("max");
+    expect(normalizeThoughtLevel("auto")).toBe("auto");
+    expect(normalizeThoughtLevel("dynamic")).toBe("auto");
     expect(normalizeThoughtLevel("off")).toBe("none");
     expect(normalizeThoughtLevel("none")).toBe("none");
     expect(normalizeThoughtLevel("bogus-level")).toBe("none");
     expect(normalizeThoughtLevel(123)).toBe("none");
   });
 
-  test("thoughtLevelFromBudget maps non-negative token budgets into the fixed enum", () => {
+  test("thoughtLevelFromBudget maps dynamic (-1) and non-negative token budgets into the fixed enum", () => {
+    expect(thoughtLevelFromBudget(-2)).toBeUndefined();
+    expect(thoughtLevelFromBudget(-1)).toBe("auto");
+    expect(thoughtLevelFromBudget("-1")).toBe("auto");
     expect(thoughtLevelFromBudget(0)).toBe("none");
-    expect(thoughtLevelFromBudget(-1)).toBeUndefined();
     expect(thoughtLevelFromBudget(1024)).toBe("low");
     expect(thoughtLevelFromBudget(8192)).toBe("medium");
     expect(thoughtLevelFromBudget(20000)).toBe("high");
@@ -166,6 +172,31 @@ describe("telemetry-labels normalization and cardinality guard", () => {
       bodyBytes: enc.encode(JSON.stringify({ reasoningConfig: { effort: "high" } })),
     })).toBe("high");
 
+    // Gemini: thinkingBudget -1 (dynamic thinking) and includeThoughts: false (hides summaries only)
+    expect(extractThoughtLevel({
+      provider: "gemini",
+      model: "gemini-4-neon",
+      bodyBytes: enc.encode(JSON.stringify({ generationConfig: { thinkingConfig: { thinkingBudget: -1 } } })),
+    })).toBe("auto");
+    expect(extractThoughtLevel({
+      provider: "gemini",
+      model: "gemini-4-neon",
+      bodyHead: enc.encode('{"generationConfig":{"thinkingConfig":{"thinkingBudget":-1}},"contents":[]}'),
+    })).toBe("auto");
+    expect(extractThoughtLevel({
+      provider: "gemini",
+      model: "gemini-4-neon",
+      bodyBytes: enc.encode(JSON.stringify({ generationConfig: { thinkingConfig: { includeThoughts: false, thinkingBudget: 8192 } } })),
+    })).toBe("medium");
+    expect(extractThoughtLevel({
+      provider: "gemini",
+      model: "gemini-4-neon-high",
+      bodyBytes: enc.encode(JSON.stringify({ generationConfig: { thinkingConfig: { includeThoughts: false } } })),
+    })).toBe("high");
+    expect(extractThoughtLevelFromObject("gemini", { generationConfig: { thinkingConfig: { includeThoughts: false } } })).toBeUndefined();
+    expect(extractThoughtLevelFromObject("codex", { model: "gpt-5.4" })).toBeUndefined();
+    expect(extractThoughtLevelFromObject("codex", { reasoning: { effort: "none" } })).toBe("none");
+
     // Generic fallback when no thinking/reasoning config is present
     expect(extractThoughtLevel({
       provider: "grok",
@@ -231,10 +262,96 @@ describe("PrometheusMetrics bounded model and thought_level labels", () => {
     expect(text).toContain('ais_gateway_tokens_total{app="bad-app",provider="codex",identity="id1",kind="input",model="other",thought_level="xhigh"} 5');
     expect(text).not.toContain("malicious");
 
-    // 63rd synthetic-model-62 fits (1 + 63 = 64); synthetic-model-63..69 overflow to "other" (7 requests).
-    expect(text).toContain('ais_gateway_requests_total{app="load",provider="openai",identity="id1",status="ok",model="synthetic-model-62",thought_level="low"} 1');
-    expect(text).not.toContain('model="synthetic-model-63"');
-    expect(text).toContain('ais_gateway_requests_total{app="load",provider="openai",identity="id1",status="ok",model="other",thought_level="low"} 7');
+    // Known static priced models (like gemini-4-neon) do not consume unknown-model slots, so all 64 unknown slots
+    // fit synthetic-model-0..63 and synthetic-model-64..69 overflow to "other" (6 requests).
+    expect(text).toContain('ais_gateway_requests_total{app="load",provider="openai",identity="id1",status="ok",model="synthetic-model-63",thought_level="low"} 1');
+    expect(text).not.toContain('model="synthetic-model-64"');
+    expect(text).toContain('ais_gateway_requests_total{app="load",provider="openai",identity="id1",status="ok",model="other",thought_level="low"} 6');
+  });
+
+  test("omitting latencyMs increments request counters without polluting ais_gateway_upstream_seconds", () => {
+    const m = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
+    m.request({
+      app: "voice",
+      provider: "codex",
+      identity: "id1",
+      status: "ok",
+      httpStatus: 200,
+      model: "gpt-realtime",
+      thoughtLevel: "high",
+      tokens: { inputTokens: 80, outputTokens: 20, cacheReadTokens: 0, cacheWriteTokens: 0 },
+    });
+    const text = m.render();
+    expect(text).toContain('ais_gateway_requests_total{app="voice",provider="codex",identity="id1",status="ok",model="gpt-realtime",thought_level="high"} 1');
+    expect(text).toContain('ais_gateway_tokens_total{app="voice",provider="codex",identity="id1",kind="input",model="gpt-realtime",thought_level="high"} 80');
+    expect(text).toContain("ais_gateway_upstream_seconds_count 0");
+    expect(text).toContain("ais_gateway_upstream_seconds_sum 0");
+  });
+
+  test("rejected 403 allowlist requests with fabricated models cannot exhaust the 64-model cardinality cap", async () => {
+    const store = new CapturingStore();
+    const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+    const metrics = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
+    const tok = generateToken();
+    const appRecord: GatewayApp = {
+      name: "guarded-app",
+      owner: "o",
+      namespace: "agents",
+      consumer: "agents",
+      provider: "localllm",
+      style: "openai",
+      target: { kind: "pool" },
+      state: "active",
+      models: ["synthetic-allowed-model"],
+      createdAt: "2026-11-01T00:00:00.000Z",
+    };
+    await store.putApp(appRecord);
+    await store.addToken({ app: appRecord.name, prefix: tok.prefix, hash: tok.hash, createdAt: NOW.toISOString() });
+
+    const deps = {
+      store,
+      ledger,
+      metrics,
+      creds: {
+        get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }),
+        loggedOut: async () => false,
+      } as unknown as GatewayDeps["creds"],
+      usageFor: async () => ({ status: "live" as const, maxUtilization: 5, capturedAt: NOW.toISOString() }),
+      poolMembers: async () => ["alice"],
+      fetch: (async () => new Response(JSON.stringify({
+        model: "synthetic-allowed-model",
+        usage: { prompt_tokens: 42, completion_tokens: 13 },
+      }), { headers: { "content-type": "application/json" } })) as unknown as typeof fetch,
+      now: () => NOW,
+      log: () => {},
+    } satisfies Partial<GatewayDeps>;
+
+    const app = createGatewayApp(deps as GatewayDeps);
+    // Send 70 rejected 403 allowlist requests with distinct fabricated unknown model names.
+    for (let i = 0; i < 70; i += 1) {
+      const r = await app.request(`http://gateway.example.invalid/${appRecord.name}/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: `fabricated-bogus-model-${i}`, messages: [] }),
+      });
+      expect(r.status).toBe(403);
+    }
+
+    // Now send a valid served request for an unpriced allowed model; it must still get its real model label everywhere.
+    const ok = await app.request(`http://gateway.example.invalid/${appRecord.name}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "synthetic-allowed-model", messages: [] }),
+    });
+    expect(ok.status).toBe(200);
+    await ok.text();
+
+    const prom = metrics.render();
+    expect(prom).not.toContain("fabricated-bogus-model-");
+    expect(prom).toContain('ais_gateway_requests_total{app="guarded-app",provider="localllm",identity="-",status="rejected",model="other",thought_level="none"} 70');
+    expect(prom).toContain('ais_gateway_requests_total{app="guarded-app",provider="localllm",identity="alice",status="ok",model="synthetic-allowed-model",thought_level="none"} 1');
+    expect(prom).toContain('ais_gateway_tokens_total{app="guarded-app",provider="localllm",identity="alice",kind="input",model="synthetic-allowed-model",thought_level="none"} 42');
+    expect(prom).toContain('ais_gateway_ttfb_seconds_count{provider="localllm",model="synthetic-allowed-model"} 1');
   });
 });
 
@@ -284,10 +401,43 @@ describe("Gemini v1internal and v1beta session_key and thought_level extraction"
     }));
     expect(geminiBodyMetadata(userInfoBody).sessionKey).toBe(SID);
 
-    // Body tail fallback for plain conversation_id on generic JSON providers
+    // Body tail precedence: prompt_cache_key outranks conversation_id (with cacheKey: true); standalone conversation_id has cacheKey: false
+    const both = sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({
+      model: "m",
+      prompt_cache_key: `${SID}-cache`,
+      conversation_id: `${SID}-conv`,
+    })));
+    expect(both).toEqual({ key: `${SID}-cache`, cacheKey: true, quoted: false });
+
     const tail = sessionKeyFromBodyTailWithSource(enc.encode(JSON.stringify({ model: "m", conversation_id: SID })));
-    expect(tail?.key).toBe(SID);
-    expect(tail?.cacheKey).toBe(false);
+    expect(tail).toEqual({ key: SID, cacheKey: false, quoted: false });
+  });
+
+  test("metadataFromSystemText scans repeated unclosed <user_information> tags in linear time", () => {
+    const evil = "<user_information>".repeat(15_000); // ~270 KB
+    const start = performance.now();
+    const res = metadataFromSystemText(evil);
+    const elapsedMs = performance.now() - start;
+    expect(res).toEqual({});
+    expect(elapsedMs).toBeLessThan(100);
+  });
+
+  test("upstreamHeaders strips internal x-ais-session and x-ais-session-id headers before forwarding", () => {
+    const incoming = new Headers({
+      "x-ais-project": "org/repo",
+      "x-ais-session": SID,
+      "x-ais-session-id": `${SID}-alt`,
+      "content-type": "application/json",
+    });
+    const out = upstreamHeaders(
+      adapterFor("localllm"),
+      { identity: "alice", accessToken: "tok-SYNTHETIC_FIXTURE" },
+      incoming,
+    );
+    expect(out.has("x-ais-project")).toBe(false);
+    expect(out.has("x-ais-session")).toBe(false);
+    expect(out.has("x-ais-session-id")).toBe(false);
+    expect(out.get("content-type")).toBe("application/json");
   });
 
   test("streamed Gemini v1internal rewriter extracts sessionKey and thoughtLevel even when placed after contents", async () => {
@@ -351,6 +501,56 @@ describe("Gemini v1internal and v1beta session_key and thought_level extraction"
       onSessionKey: (s) => seenSessions.push(s),
     })).text();
     expect(seenSessions).toEqual([SID]);
+  });
+
+  test("streamed Gemini v1internal rewriter ranks request.sessionId above metadata.session_id and resists non-string metadata", async () => {
+    const sidPrimary = "SYNTHETIC_FIXTURE-req-sid-1";
+    const sidMeta = "SYNTHETIC_FIXTURE-meta-sid-2";
+    const run = async (payloadObj: Record<string, unknown>): Promise<string[]> => {
+      const seen: string[] = [];
+      const source = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(enc.encode(JSON.stringify(payloadObj)));
+          controller.close();
+        },
+      });
+      await new Response(rewriteGeminiBody(source, {
+        mode: "code-assist",
+        project: "SYNTHETIC_FIXTURE-server-proj",
+        fail: (fault) => new Error(fault.kind),
+        onSessionKey: (s) => seen.push(s),
+      })).text();
+      return seen;
+    };
+
+    expect(await run({
+      project: "SYNTHETIC_FIXTURE-client-proj",
+      model: "gemini-4-neon",
+      request: {
+        sessionId: sidPrimary,
+        metadata: { session_id: sidMeta },
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+    })).toEqual([sidPrimary]);
+
+    expect(await run({
+      project: "SYNTHETIC_FIXTURE-client-proj",
+      model: "gemini-4-neon",
+      request: {
+        sessionId: sidPrimary,
+        metadata: { session_id: 12345 },
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+    })).toEqual([sidPrimary]);
+
+    expect(await run({
+      project: "SYNTHETIC_FIXTURE-client-proj",
+      model: "gemini-4-neon",
+      request: {
+        metadata: { session_id: sidMeta },
+        contents: [{ role: "user", parts: [{ text: "hello" }] }],
+      },
+    })).toEqual([sidMeta]);
   });
 
   test("PROJECT_SESSIONS_SQL includes live gateway rows with session_key in slices instead of other", () => {
@@ -617,9 +817,14 @@ describe("end-to-end gateway telemetry parity across all 12 providers", () => {
         } as unknown as GatewayDeps["creds"],
         usageFor: async () => ({ status: "live" as const, maxUtilization: 5, capturedAt: NOW.toISOString() }),
         poolMembers: async () => ["alice"],
-        fetch: (async () => new Response(c.answer, {
-          headers: { "content-type": c.answerContentType ?? "application/json" },
-        })) as unknown as typeof fetch,
+        fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          const sentHeaders = new Headers(init?.headers);
+          expect(sentHeaders.has("x-ais-session")).toBe(false);
+          expect(sentHeaders.has("x-ais-session-id")).toBe(false);
+          return new Response(c.answer, {
+            headers: { "content-type": c.answerContentType ?? "application/json" },
+          });
+        }) as unknown as typeof fetch,
         now: () => NOW,
         log: () => {},
       } satisfies Partial<GatewayDeps>;

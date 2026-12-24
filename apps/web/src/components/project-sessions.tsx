@@ -84,10 +84,10 @@ function ProjectSessions({ filter, reportRows }: { filter: Filter; reportRows: r
       <Button variant="outline" size="sm" onClick={() => void query.refetch()}>Try again</Button>
     </div>
   );
-  if (!data) return <p role="status" className="text-sm text-muted-foreground">Loading imported session spend…</p>;
+  if (!data) return <p role="status" className="text-sm text-muted-foreground">Loading session spend…</p>;
 
-  const imported = add(add(data.totals.sessions, data.totals.withoutSession), data.totals.unverifiedProject);
-  const ledger = add(imported, data.totals.other);
+  const attributed = add(add(data.totals.sessions, data.totals.withoutSession), data.totals.unverifiedProject);
+  const ledger = add(attributed, data.totals.other);
   const snapshot = reportTotal(reportRows, filter.project);
   const difference = add(snapshot, ledger, -1);
 
@@ -95,10 +95,10 @@ function ProjectSessions({ filter, reportRows }: { filter: Filter; reportRows: r
     <>
       <dl className="grid gap-3 rounded-md border p-3 sm:grid-cols-2">
         {([
-          ["Imported total", imported],
-          ["Imported with sessions", data.totals.sessions],
+          ["Session-attributed total", attributed],
+          ["Attributed with sessions", data.totals.sessions],
           ["Imported without a session ID", data.totals.withoutSession],
-          ["Imported with unverified project attribution", data.totals.unverifiedProject],
+          ["Unverified project attribution", data.totals.unverifiedProject],
           ["Other project usage", data.totals.other],
           ["Project report total", snapshot],
         ] as const).map(([label, amounts]) => (
@@ -114,7 +114,7 @@ function ProjectSessions({ filter, reportRows }: { filter: Filter; reportRows: r
           </div>
         )}
       </dl>
-      {data.slices.length === 0 && <p className="text-sm text-muted-foreground">No imported session slices in this range.</p>}
+      {data.slices.length === 0 && <p className="text-sm text-muted-foreground">No session slices in this range.</p>}
       <ul className="space-y-3">
         {[...groupSlices(data.slices)].map(([key, slices]) => {
           const first = slices[0]!;

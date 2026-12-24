@@ -742,7 +742,6 @@ function recordGeminiLiveUsage(s: GeminiLiveSession, usage: GeminiLiveUsageMetad
       identity: s.identity,
       status: "ok",
       httpStatus: 200,
-      latencyMs: 0,
       ...(model ? { model } : {}),
       thoughtLevel: resolvedThoughtLevel,
       tokens: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 },

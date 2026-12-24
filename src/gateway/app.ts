@@ -322,8 +322,8 @@ export function stripHopByHop(headers: Headers): void {
 export function upstreamHeaders(adapter: ProviderAdapter, cred: ProviderCredential, incoming: Headers, targetUrl?: string): Headers {
   const headers = new Headers(incoming);
   stripHopByHop(headers);
-  // `x-ais-project` is the wrapper's project label for the ledger. It stays at the gateway and never goes to a provider.
-  for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding", PROJECT_HEADER.toLowerCase(), AGY_QUOTA_HEADER]) headers.delete(h);
+  // Internal AIS headers (`x-ais-project`, `x-ais-session`, `x-ais-session-id`) stay at the gateway and never go to a provider.
+  for (const h of [...adapter.stripRequestHeaders, "host", "content-length", "accept-encoding", PROJECT_HEADER.toLowerCase(), "x-ais-session", "x-ais-session-id", AGY_QUOTA_HEADER]) headers.delete(h);
   // Cloudflare (tunnel, Access) adds its own headers, including Access JWTs and client ids/secrets: none of them goes to a provider.
   // Proxy metadata (client and pod addresses, request ids, envoy/forwarding headers) stays inside too.
   for (const name of [...headers.keys()]) if (name.startsWith("cf-") || name.startsWith("x-envoy-") || name.startsWith("x-forwarded-") || PROXY_METADATA.has(name)) headers.delete(name);
@@ -1002,6 +1002,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         httpStatus,
         latencyMs,
         ...(row.model ?? model ? { model: row.model ?? model } : {}),
+        admitModel: attemptSeq > 0 || served,
         thoughtLevel: resolvedThoughtLevel,
         ...(counts ? { tokens: c } : {}),
         ...(served ? { ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}),
