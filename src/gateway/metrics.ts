@@ -408,7 +408,7 @@ export class PrometheusMetrics implements GatewayMetrics {
   }
 
   request(e: Parameters<GatewayMetrics["request"]>[0]): void {
-    const admit = e.admitModel ?? (e.status !== "rejected" && e.status !== "rate_limited");
+    const admit = e.admitModel ?? (e.status === "ok");
     const model = this.modelLabel(e.model, admit);
     const thoughtLevel: ThoughtLevel =
       e.thoughtLevel !== undefined

@@ -248,19 +248,34 @@ export interface GeminiBodyMetadata {
 }
 
 const MAX_USER_INFO_SCAN_CHARS = 64 * 1024;
+const MAX_CAPTURED_PATH_CHARS = 1024;
 const USER_INFO_OPEN = "<user_information>";
 const USER_INFO_CLOSE = "</user_information>";
-const CMD_WORKING_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:(?:Command |Current |Primary |Project )?(?:Working )?Directory|cwd):[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
-const PROSE_WORKING_DIR = /(?:The )?(?:user's )?(?:current )?working directory is:?[ \t]*[`"']?(\/[^\r\n`"']+)/iu;
-const WORKSPACE_DIR = /^[ \t]*(?:[-*][ \t]+)?(?:Workspace(?: Root| Path| Directory)?|Project Root|Repository Root|Root Directory|Repo Root):[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
-const XML_CWD = /<(?:cwd|working_directory|workspace)>[\s`"']*(\/[^<\r\n]+)<\/(?:cwd|working_directory|workspace)>/iu;
-const ACTIVE_WORKSPACE_FIRST = /^[ \t]*(?:[-*][ \t]+)?Active Workspaces:[ \t]*\r?\n[ \t]*-[ \t]*[`"']?(\/[^\r\n`"']+)/imu;
-const REPO_LINE = /^[ \t]*(?:[-*][ \t]+)?(?:Repo|Repository|Project):[ \t]*[`"']?([^\s()`"']+)/imu;
-const RULE_OR_MD_PATH = /(?:<RULE\[|Contents of |# AGENTS\.md instructions for )[`"']?(\/[^\]\r\n"']+)/iu;
-const CONVERSATION_ID = /^[ \t]*(?:[-*][ \t]+)?Conversation ID:[ \t]*([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\b/im;
+const TRAILING_PUNCT = new Set([".", ",", ";", ":", "`", '"', "'"]);
+const CMD_WORKING_DIR = /^[ \t]{0,64}(?:[-*][ \t]{1,32})?(?:(?:Command |Current |Primary |Project )?(?:Working )?Directory|cwd):[ \t]{0,32}[`"']?(\/[^\r\n`"']{1,1024})/imu;
+const PROSE_WORKING_DIR = /(?:The )?(?:user's )?(?:current )?working directory is:?[ \t]{0,32}[`"']?(\/[^\r\n`"']{1,1024})/iu;
+const WORKSPACE_DIR = /^[ \t]{0,64}(?:[-*][ \t]{1,32})?(?:Workspace(?: Root| Path| Directory)?|Project Root|Repository Root|Root Directory|Repo Root):[ \t]{0,32}[`"']?(\/[^\r\n`"']{1,1024})/imu;
+const XML_CWD = /<(?:cwd|working_directory|workspace)>[\s`"']{0,32}(\/[^<\r\n]{1,1024})<\/(?:cwd|working_directory|workspace)>/iu;
+const ACTIVE_WORKSPACE_FIRST = /^[ \t]{0,64}(?:[-*][ \t]{1,32})?Active Workspaces:[ \t]{0,32}\r?\n[ \t]{0,64}-[ \t]{0,32}[`"']?(\/[^\r\n`"']{1,1024})/imu;
+const REPO_LINE = /^[ \t]{0,64}(?:[-*][ \t]{1,32})?(?:Repo|Repository|Project):[ \t]{0,32}[`"']?([^\s()`"']{1,1024})/imu;
+const RULE_OR_MD_PATH = /(?:<RULE\[|Contents of |# AGENTS\.md instructions for )[`"']?(\/[^\]\r\n"']{1,1024})/iu;
+const CONVERSATION_ID = /^[ \t]{0,64}(?:[-*][ \t]{1,32})?Conversation ID:[ \t]{0,32}([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\b/im;
+
+function trimTrailingPunct(raw: string): string {
+  let end = Math.min(raw.length, MAX_CAPTURED_PATH_CHARS);
+  while (end > 0 && TRAILING_PUNCT.has(raw[end - 1]!)) end -= 1;
+  return raw.slice(0, end);
+}
 
 function cleanCapturedPath(raw: string): string {
-  return raw.trim().replace(/\s+\(.*$/u, "").replace(/[.,;:`"']+$/u, "").trim();
+  let s = raw.slice(0, MAX_CAPTURED_PATH_CHARS).trim();
+  for (let i = 1; i < s.length; i += 1) {
+    if (s[i] === "(" && /\s/u.test(s[i - 1]!)) {
+      s = s.slice(0, i).trimEnd();
+      break;
+    }
+  }
+  return trimTrailingPunct(s).trim();
 }
 
 function textFromContent(container: unknown): string {
@@ -291,28 +306,27 @@ function projectFromSystemScope(scope: string): string | undefined {
   }
   const repo = REPO_LINE.exec(scope)?.[1];
   if (repo) {
-    const proj = validProjectLabel(repo.replace(/[.,;:`"']+$/u, ""));
+    const proj = validProjectLabel(trimTrailingPunct(repo));
     if (proj) return proj;
   }
   return undefined;
 }
 
 function extractUserInfoBlock(text: string): string | undefined {
-  const slice = text.length > MAX_USER_INFO_SCAN_CHARS ? text.slice(0, MAX_USER_INFO_SCAN_CHARS) : text;
-  const openIdx = slice.indexOf(USER_INFO_OPEN);
+  const openIdx = text.indexOf(USER_INFO_OPEN);
   if (openIdx === -1) return undefined;
   const contentStart = openIdx + USER_INFO_OPEN.length;
-  const closeIdx = slice.indexOf(USER_INFO_CLOSE, contentStart);
+  const closeIdx = text.indexOf(USER_INFO_CLOSE, contentStart);
   if (closeIdx === -1) return undefined;
-  return slice.slice(contentStart, closeIdx);
+  const end = Math.min(closeIdx, contentStart + MAX_USER_INFO_SCAN_CHARS);
+  return text.slice(contentStart, end);
 }
 
 /** Extracts project label and optional conversation id from client-generated system/developer instruction text. */
 export function metadataFromSystemText(text: string): GeminiBodyMetadata {
   if (!text) return {};
-  const bounded = text.length > MAX_USER_INFO_SCAN_CHARS ? text.slice(0, MAX_USER_INFO_SCAN_CHARS) : text;
-  const infoBlock = extractUserInfoBlock(bounded);
-  const project = (infoBlock ? projectFromSystemScope(infoBlock) : undefined) ?? projectFromSystemScope(bounded);
+  const infoBlock = extractUserInfoBlock(text);
+  const project = (infoBlock ? projectFromSystemScope(infoBlock) : undefined) ?? projectFromSystemScope(text);
   let sessionKey: string | undefined;
   if (infoBlock) {
     const cid = CONVERSATION_ID.exec(infoBlock)?.[1]?.trim();

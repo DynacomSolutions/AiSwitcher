@@ -12,6 +12,7 @@ import {
   sessionKeyFromBodyTailWithSource,
   sessionKeyFromHeaders,
   sessionKeyFromUserPromptId,
+  systemProjectFromBody,
 } from "../../src/gateway/session-key.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import {
@@ -353,6 +354,75 @@ describe("PrometheusMetrics bounded model and thought_level labels", () => {
     expect(prom).toContain('ais_gateway_tokens_total{app="guarded-app",provider="localllm",identity="alice",kind="input",model="synthetic-allowed-model",thought_level="none"} 42');
     expect(prom).toContain('ais_gateway_ttfb_seconds_count{provider="localllm",model="synthetic-allowed-model"} 1');
   });
+
+  test("failed upstream 404 requests with fabricated models cannot exhaust the 64-model cardinality cap (admitModel: served)", async () => {
+    const store = new CapturingStore();
+    const ledger = new LedgerBuffer(store, { max: 100, flushMs: 3_600_000 });
+    const metrics = new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 });
+    const tok = generateToken();
+    const appRecord: GatewayApp = {
+      name: "open-app",
+      owner: "o",
+      namespace: "agents",
+      consumer: "agents",
+      provider: "localllm",
+      style: "openai",
+      target: { kind: "pool" },
+      state: "active",
+      createdAt: "2026-11-01T00:00:00.000Z",
+    };
+    await store.putApp(appRecord);
+    await store.addToken({ app: appRecord.name, prefix: tok.prefix, hash: tok.hash, createdAt: NOW.toISOString() });
+
+    let return404 = true;
+    const deps = {
+      store,
+      ledger,
+      metrics,
+      creds: {
+        get: async (_p: string, identity: string) => ({ identity, accessToken: `tok-${identity}-SYNTHETIC_FIXTURE` }),
+        loggedOut: async () => false,
+      } as unknown as GatewayDeps["creds"],
+      usageFor: async () => ({ status: "live" as const, maxUtilization: 5, capturedAt: NOW.toISOString() }),
+      poolMembers: async () => ["alice"],
+      fetch: (async () => {
+        if (return404) return new Response(JSON.stringify({ error: { message: "model not found" } }), { status: 404, headers: { "content-type": "application/json" } });
+        return new Response(JSON.stringify({
+          model: "synthetic-served-after-404s",
+          usage: { prompt_tokens: 18, completion_tokens: 7 },
+        }), { headers: { "content-type": "application/json" } });
+      }) as unknown as typeof fetch,
+      now: () => NOW,
+      log: () => {},
+    } satisfies Partial<GatewayDeps>;
+
+    const app = createGatewayApp(deps as GatewayDeps);
+    for (let i = 0; i < 70; i += 1) {
+      const r = await app.request(`http://gateway.example.invalid/${appRecord.name}/chat/completions`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+        body: JSON.stringify({ model: `fabricated-404-model-${i}`, messages: [] }),
+      });
+      expect(r.status).toBe(404);
+      await r.text();
+    }
+
+    return404 = false;
+    const ok = await app.request(`http://gateway.example.invalid/${appRecord.name}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok.token}`, "content-type": "application/json" },
+      body: JSON.stringify({ model: "synthetic-served-after-404s", messages: [] }),
+    });
+    expect(ok.status).toBe(200);
+    await ok.text();
+
+    const prom = metrics.render();
+    expect(prom).not.toContain("fabricated-404-model-");
+    expect(prom).toContain('ais_gateway_requests_total{app="open-app",provider="localllm",identity="alice",status="upstream_error",model="other",thought_level="none"} 70');
+    expect(prom).toContain('ais_gateway_requests_total{app="open-app",provider="localllm",identity="alice",status="ok",model="synthetic-served-after-404s",thought_level="none"} 1');
+    expect(prom).toContain('ais_gateway_tokens_total{app="open-app",provider="localllm",identity="alice",kind="input",model="synthetic-served-after-404s",thought_level="none"} 18');
+    expect(prom).toContain('ais_gateway_ttfb_seconds_count{provider="localllm",model="synthetic-served-after-404s"} 1');
+  });
 });
 
 describe("Gemini v1internal and v1beta session_key and thought_level extraction", () => {
@@ -420,6 +490,38 @@ describe("Gemini v1internal and v1beta session_key and thought_level extraction"
     const elapsedMs = performance.now() - start;
     expect(res).toEqual({});
     expect(elapsedMs).toBeLessThan(100);
+  });
+
+  test("metadataFromSystemText and systemProjectFromBody resist quadratic path and repo cleanup DoS (< 50 ms each)", () => {
+    const evilInputs = [
+      `Working Directory: /${" ".repeat(65_000)}x`,
+      `Working Directory: /${".".repeat(65_000)}x`,
+      `Repo: ${".".repeat(60_000)}x`,
+    ];
+    for (const evil of evilInputs) {
+      const t0 = performance.now();
+      const meta = metadataFromSystemText(evil);
+      const dtMeta = performance.now() - t0;
+      expect(meta).toEqual({});
+      expect(dtMeta).toBeLessThan(50);
+
+      const payload = enc.encode(JSON.stringify({ system: evil, messages: [] }));
+      const t1 = performance.now();
+      const proj = systemProjectFromBody(payload);
+      const dtBody = performance.now() - t1;
+      expect(proj).toBeUndefined();
+      expect(dtBody).toBeLessThan(50);
+    }
+  });
+
+  test("metadataFromSystemText still extracts sessionKey and project from <user_information> after a >72 KiB prefix", () => {
+    const prefix = "instruction line\n".repeat(4_500); // > 76 KiB
+    const text = `${prefix}<user_information>\nRepo: example-org/example-repo\nConversation ID: ${SID}\n</user_information>`;
+    expect(prefix.length).toBeGreaterThan(72 * 1024);
+    expect(metadataFromSystemText(text)).toEqual({
+      sessionKey: SID,
+      project: "example-org/example-repo",
+    });
   });
 
   test("upstreamHeaders strips internal x-ais-session and x-ais-session-id headers before forwarding", () => {

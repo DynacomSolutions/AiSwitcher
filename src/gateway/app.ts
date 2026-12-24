@@ -1002,7 +1002,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         httpStatus,
         latencyMs,
         ...(row.model ?? model ? { model: row.model ?? model } : {}),
-        admitModel: attemptSeq > 0 || served,
+        admitModel: served,
         thoughtLevel: resolvedThoughtLevel,
         ...(counts ? { tokens: c } : {}),
         ...(served ? { ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}),

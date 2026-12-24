@@ -95,7 +95,7 @@ function ProjectSessions({ filter, reportRows }: { filter: Filter; reportRows: r
     <>
       <dl className="grid gap-3 rounded-md border p-3 sm:grid-cols-2">
         {([
-          ["Session-attributed total", attributed],
+          ["Total (sessions + imported)", attributed],
           ["Attributed with sessions", data.totals.sessions],
           ["Imported without a session ID", data.totals.withoutSession],
           ["Unverified project attribution", data.totals.unverifiedProject],
@@ -163,7 +163,7 @@ export function ProjectSessionsLink({ label, filter, reportRows }: { label: stri
       <DialogContent className="grid-rows-[auto_minmax(0,1fr)] overflow-hidden sm:max-w-3xl">
         <DialogHeader className="pr-6">
           <DialogTitle className="break-all">{label}</DialogTitle>
-          <DialogDescription>Imported session spend · {filter.from === filter.to ? filter.from : `${filter.from} to ${filter.to}`} · {filter.zone}</DialogDescription>
+          <DialogDescription>Live and imported session spend · {filter.from === filter.to ? filter.from : `${filter.from} to ${filter.to}`} · {filter.zone}</DialogDescription>
         </DialogHeader>
         <div className="min-h-0 space-y-4 overflow-y-auto pe-1">
           <ProjectSessions key={JSON.stringify(filter)} filter={filter} reportRows={reportRows} />
