@@ -1,5 +1,6 @@
 import { readFile } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
+import { BROWSER_TOKEN_FILE_ENV } from "../../browser/clients.ts";
 import { readUploadFiles } from "../../browser/upload.ts";
 import { resolvePoolAuth } from "../../browser/mcp-shim.ts";
 import { expandPath } from "../../identities/match.ts";
@@ -30,7 +31,7 @@ const defaultDeps = (): UploadDeps => ({
   fetch,
   out: (line) => console.info(line),
   registryPath: (tool) => (tool === "claude" ? CLAUDE_CONFIG : CODEX_CONFIG).identitiesJsonPath,
-  gatewayUrl: async () => process.env.AIS_GATEWAY_PROXY_URL || (await readSecretsKey("AIS_GATEWAY_PROXY_URL")),
+  gatewayUrl: async () => process.env.AIS_GATEWAY_PROXY_URL || process.env.AIS_GATEWAY_URL || (await readSecretsKey("AIS_GATEWAY_PROXY_URL")),
   readFile: (p) => readFile(p, "utf8"),
 });
 
@@ -42,11 +43,26 @@ async function tokenIn(deps: UploadDeps, dir: string): Promise<string | undefine
   }
 }
 
-/** The caller: identity or pool. Resolved from the flags, else from the tool's config folder in the env (as a launch does). */
+async function tokenFromEnvFile(deps: UploadDeps, tokenFile: string): Promise<{ identity: string; token: string }> {
+  let raw: string;
+  try {
+    raw = await deps.readFile(tokenFile);
+  } catch (e) {
+    throw new Error(`${BROWSER_TOKEN_FILE_ENV} (${tokenFile}) is unreadable: ${e instanceof Error ? e.message : String(e)}`);
+  }
+  const token = raw.trim();
+  if (!token) throw new Error(`${BROWSER_TOKEN_FILE_ENV} (${tokenFile}) is empty`);
+  const identity = deps.env.AI_PROFILE_SWITCHER_IDENTITY?.trim() || deps.env.AGENT_IDENTITY?.trim() || basename(tokenFile) || "pod";
+  return { identity, token };
+}
+
+/** The caller: identity or pool. Resolved from flags, else from AIS_BROWSER_AGENT_TOKEN_FILE (pod), else from the tool's config folder in the env. */
 async function resolveAuth(deps: UploadDeps, tool: "claude" | "codex", flags: Record<string, string | true>): Promise<{ identity: string; token: string }> {
-  const registry = deps.registryPath(tool);
   const poolName = stringFlag(flags, "pool");
   const identityName = stringFlag(flags, "identity");
+  const tokenFile = deps.env[BROWSER_TOKEN_FILE_ENV]?.trim() || undefined;
+  if (!identityName && !poolName && tokenFile) return tokenFromEnvFile(deps, tokenFile);
+  const registry = deps.registryPath(tool);
   const file = await loadIdentitiesFile(registry);
   let id = identityName ? findIdentityByNameOrAlias(file.identities, identityName) : undefined;
   if (identityName && !id) throw new CliUsageError(`unknown identity ${identityName}`);
@@ -96,7 +112,7 @@ export async function runBrowserUpload(argv: string[], overrides: Partial<Upload
   if (positionals.length === 0) throw new CliUsageError("give at least one file path");
   const tool: "claude" | "codex" = stringFlag(flags, "tool") === "codex" || (stringFlag(flags, "tool") === undefined && !deps.env.CLAUDE_CONFIG_DIR && !!deps.env.CODEX_HOME) ? "codex" : "claude";
   const gateway = stringFlag(flags, "gateway") || (await deps.gatewayUrl());
-  if (!gateway) throw new Error("AIS_GATEWAY_PROXY_URL is not set (env or ~/.secrets)");
+  if (!gateway) throw new Error("AIS_GATEWAY_PROXY_URL (or AIS_GATEWAY_URL) is not set (env or ~/.secrets)");
 
   const files = await readUploadFiles(positionals);
   const { identity, token } = await resolveAuth(deps, tool, flags);

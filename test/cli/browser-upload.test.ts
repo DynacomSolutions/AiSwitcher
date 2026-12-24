@@ -94,3 +94,107 @@ test("no identity for the env folder is a usage error", async () => {
   await expect(runBrowserUpload(["--session", "s", "--tab", "1", "--ref", "r", join(root, "a.txt")], { ...d, env: {} })).rejects.toThrow("cannot tell which identity");
   expect(seen).toHaveLength(0);
 });
+
+test("pod mode: uses AIS_BROWSER_AGENT_TOKEN_FILE with empty or missing identities.json (AGENT_IDENTITY set)", async () => {
+  const seen: Seen[] = [];
+  const podTokenFile = join(root, "gemini-pool");
+  writeFileSync(podTokenFile, "SYNTHETIC_FIXTURE-pod-tok\n");
+  const emptyReg = join(root, "empty-identities.json");
+  writeFileSync(emptyReg, JSON.stringify({ version: 1, identities: [] }));
+  const { d } = deps(seen);
+  const ok = await runBrowserUpload(["--session", "s-pod", "--label", "Pod chat", "--tab", "2", "--ref", "ref_1", join(root, "a.txt")], {
+    ...d,
+    registryPath: () => emptyReg,
+    env: { AIS_BROWSER_AGENT_TOKEN_FILE: podTokenFile, AGENT_IDENTITY: "pool" },
+  });
+  expect(ok).toBe(true);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.auth).toBe("Bearer SYNTHETIC_FIXTURE-pod-tok");
+  expect(seen[0]!.body.session).toEqual({ id: "s-pod", identity: "pool", label: "Pod chat" });
+});
+
+test("pod mode: falls back to basename of AIS_BROWSER_AGENT_TOKEN_FILE when identity env vars are unset", async () => {
+  const seen: Seen[] = [];
+  const podTokenFile = join(root, "gemini-pool");
+  writeFileSync(podTokenFile, "SYNTHETIC_FIXTURE-pod-tok-2\n");
+  const missingReg = join(root, "does-not-exist-identities.json");
+  const { d } = deps(seen);
+  const ok = await runBrowserUpload(["--session", "s-pod-2", "--tab", "3", "--ref", "ref_9", join(root, "a.txt")], {
+    ...d,
+    registryPath: () => missingReg,
+    env: { AIS_BROWSER_AGENT_TOKEN_FILE: podTokenFile, CLAUDE_CONFIG_DIR: join(root, "unregistered") },
+  });
+  expect(ok).toBe(true);
+  expect(seen).toHaveLength(1);
+  expect(seen[0]!.auth).toBe("Bearer SYNTHETIC_FIXTURE-pod-tok-2");
+  expect(seen[0]!.body.session.identity).toBe("gemini-pool");
+});
+
+test("pod mode: prefers AI_PROFILE_SWITCHER_IDENTITY over AGENT_IDENTITY", async () => {
+  const seen: Seen[] = [];
+  const podTokenFile = join(root, "gemini-pool");
+  writeFileSync(podTokenFile, "SYNTHETIC_FIXTURE-pod-tok-3\n");
+  const { d } = deps(seen);
+  await runBrowserUpload(["--session", "s-pod-3", "--tab", "1", "--ref", "r", join(root, "a.txt")], {
+    ...d,
+    registryPath: () => join(root, "missing-reg.json"),
+    env: { AIS_BROWSER_AGENT_TOKEN_FILE: podTokenFile, AI_PROFILE_SWITCHER_IDENTITY: "alice", AGENT_IDENTITY: "pool" },
+  });
+  expect(seen[0]!.body.session.identity).toBe("alice");
+});
+
+test("pod mode: unreadable or empty AIS_BROWSER_AGENT_TOKEN_FILE fails with a clear error", async () => {
+  const seen: Seen[] = [];
+  const { d } = deps(seen);
+  const missingTokenFile = join(root, "no-such-token");
+  await expect(
+    runBrowserUpload(["--session", "s", "--tab", "1", "--ref", "r", join(root, "a.txt")], {
+      ...d,
+      env: { AIS_BROWSER_AGENT_TOKEN_FILE: missingTokenFile },
+    }),
+  ).rejects.toThrow("AIS_BROWSER_AGENT_TOKEN_FILE");
+
+  const emptyTokenFile = join(root, "empty-token");
+  writeFileSync(emptyTokenFile, "   \n");
+  await expect(
+    runBrowserUpload(["--session", "s", "--tab", "1", "--ref", "r", join(root, "a.txt")], {
+      ...d,
+      env: { AIS_BROWSER_AGENT_TOKEN_FILE: emptyTokenFile },
+    }),
+  ).rejects.toThrow("is empty");
+  expect(seen).toHaveLength(0);
+});
+
+test("explicit --identity takes precedence over AIS_BROWSER_AGENT_TOKEN_FILE", async () => {
+  const seen: Seen[] = [];
+  const podTokenFile = join(root, "gemini-pool");
+  writeFileSync(podTokenFile, "SYNTHETIC_FIXTURE-pod-tok\n");
+  const { d } = deps(seen);
+  const ok = await runBrowserUpload(["--session", "s", "--identity", "work", "--tab", "1", "--ref", "r", join(root, "a.txt")], {
+    ...d,
+    env: { AIS_BROWSER_AGENT_TOKEN_FILE: podTokenFile },
+  });
+  expect(ok).toBe(true);
+  expect(seen[0]!.auth).toBe("Bearer SYNTHETIC_FIXTURE-tok");
+  expect(seen[0]!.body.session.identity).toBe("work");
+});
+
+test("gateway URL falls back to AIS_GATEWAY_URL when AIS_GATEWAY_PROXY_URL is unset", async () => {
+  const seen: Seen[] = [];
+  const prevProxy = process.env.AIS_GATEWAY_PROXY_URL;
+  const prevUrl = process.env.AIS_GATEWAY_URL;
+  delete process.env.AIS_GATEWAY_PROXY_URL;
+  process.env.AIS_GATEWAY_URL = "https://gw-fallback.example.test/gateway";
+  try {
+    const { d } = deps(seen);
+    const { gatewayUrl: _omit, ...withoutGatewayOverride } = d;
+    const ok = await runBrowserUpload(["--session", "s", "--tab", "1", "--ref", "r", join(root, "a.txt")], withoutGatewayOverride);
+    expect(ok).toBe(true);
+    expect(seen[0]!.url).toBe("https://gw-fallback.example.test/gateway/browser/call");
+  } finally {
+    if (prevProxy === undefined) delete process.env.AIS_GATEWAY_PROXY_URL;
+    else process.env.AIS_GATEWAY_PROXY_URL = prevProxy;
+    if (prevUrl === undefined) delete process.env.AIS_GATEWAY_URL;
+    else process.env.AIS_GATEWAY_URL = prevUrl;
+  }
+});
