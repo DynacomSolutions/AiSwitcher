@@ -17,8 +17,13 @@ export const BLOCKED_NON_CLI_REASONS = [
 
 export type BlockedNonCliReason = (typeof BLOCKED_NON_CLI_REASONS)[number];
 
-/** OAuth subscription providers whose live proxied routes require an official CLI/SDK client signature. */
-export const CLI_GUARDED_OAUTH_PROVIDERS = ["claude", "codex", "gemini", "grok", "kimi"] as const;
+/**
+ * OAuth subscription providers whose live proxied routes require an official CLI/SDK client signature.
+ *
+ * Exception (owner override, 25 Dec 2026): `"kimi"` is intentionally excluded so Kimi Code CLI/ACP
+ * traffic continues running without User-Agent enforcement.
+ */
+export const CLI_GUARDED_OAUTH_PROVIDERS = ["claude", "codex", "gemini", "grok"] as const;
 export type CliGuardedOAuthProvider = (typeof CLI_GUARDED_OAUTH_PROVIDERS)[number];
 
 export type CliGuardVerdict =
@@ -101,8 +106,6 @@ export function validateOAuthCliRequest(input: ValidateOAuthCliInput): CliGuardV
       return checkUserAgent(input.userAgent, CODEX_CLI_UA, "Codex (codex_cli_rs/, codex_exec/, codex_sdk_ts/, T3 Code/)");
     case "grok":
       return checkUserAgent(input.userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/, T3 Code/)");
-    case "kimi":
-      return checkUserAgent(input.userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/, T3 Code/)");
     case "gemini": {
       const isPost = input.method.toUpperCase() === "POST";
       const isPublicV1Beta = isPost && parsePublicCall(input.rest) !== undefined;
@@ -153,7 +156,5 @@ export function validateOAuthRealtimeRequest(
       return checkUserAgent(userAgent, ANTIGRAVITY_CLI_UA, "Antigravity (antigravity/)");
     case "grok":
       return checkUserAgent(userAgent, GROK_CLI_UA, "Grok (grok-shell/, grok-build/, grok-cli/, grok/, T3 Code/)");
-    case "kimi":
-      return checkUserAgent(userAgent, KIMI_CLI_UA, "Kimi (kimi-code-cli/, kimi-cli/, KimiCLI/, T3 Code/)");
   }
 }
