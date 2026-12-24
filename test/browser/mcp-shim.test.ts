@@ -280,3 +280,22 @@ test("a context with a resolved root sends the root chat id and the root title a
   await handleRpc({ id: 9, method: "tools/call", params: { name: "screenshot", arguments: { tabId: 3, browser: "b1" } } }, c);
   expect(seen[0]!.body.session).toEqual({ id: "abcdef123", identity: "work", label: "Root title", rootChatId: "thread:root" });
 });
+
+test("readToken falls back to AIS_BROWSER_AGENT_TOKEN_FILE when config folders have no token", async () => {
+  const { contextFromEnv } = await import("../../src/browser/mcp-shim.ts");
+  const { mkdtempSync, writeFileSync, rmSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "ais-shim-pod-"));
+  try {
+    const podFile = join(dir, "pod-token");
+    writeFileSync(podFile, "SYNTHETIC_FIXTURE-shim-pod\n");
+    const c = contextFromEnv({ AIS_BROWSER_AGENT_TOKEN_FILE: podFile, CLAUDE_CONFIG_DIR: join(dir, "empty") }, { identity: "pool" });
+    expect(await c.token()).toBe("SYNTHETIC_FIXTURE-shim-pod");
+    writeFileSync(join(dir, "ais-browser-token"), "SYNTHETIC_FIXTURE-shim-own\n");
+    const own = contextFromEnv({ AIS_BROWSER_AGENT_TOKEN_FILE: podFile, CLAUDE_CONFIG_DIR: dir }, { identity: "work" });
+    expect(await own.token()).toBe("SYNTHETIC_FIXTURE-shim-own");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
