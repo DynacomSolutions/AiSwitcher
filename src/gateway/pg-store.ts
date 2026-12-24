@@ -90,6 +90,7 @@ import usageCacheWrite1h0084 from "./migrations/0084_usage_cache_write_1h.sql" w
 import historicalReconcileV150085 from "./migrations/0085_historical_reconcile_v15.sql" with { type: "text" };
 import inflightRequests0086 from "./migrations/0086_inflight_requests.sql" with { type: "text" };
 import agyTelemetryIngest0087 from "./migrations/0087_agy_telemetry_ingest.sql" with { type: "text" };
+import usageThoughtLevel0088 from "./migrations/0088_usage_thought_level.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -197,6 +198,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0085_historical_reconcile_v15", sql: historicalReconcileV150085 },
   { version: "0086_inflight_requests", sql: inflightRequests0086 },
   { version: "0087_agy_telemetry_ingest", sql: agyTelemetryIngest0087 },
+  { version: "0088_usage_thought_level", sql: usageThoughtLevel0088 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -390,6 +392,7 @@ function usageRowToDb(r: UsageRow) {
     provider: r.provider,
     identity: r.identity,
     model: r.model ?? null,
+    thought_level: r.thoughtLevel ?? null,
     input_tokens: r.inputTokens,
     output_tokens: r.outputTokens,
     reasoning_tokens: r.reasoningTokens ?? null,

@@ -26,5 +26,5 @@ export const opencodeAdapter: ProviderAdapter = {
   },
   stripRequestHeaders: BASE_STRIP_HEADERS,
   refreshable: false,
-  usageStyle: () => "openai-chat",
+  usageStyle: (_style, rest) => (rest && /\/responses(?:\/|$)/.test(rest) ? "openai-responses" : "openai-chat"),
 };

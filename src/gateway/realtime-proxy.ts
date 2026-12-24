@@ -27,6 +27,8 @@ import { CLAUDE_VOICE_SCOPE } from "../identities/oauth-refresh.ts";
 import { redactText } from "./upstream-error.ts";
 import { estimateCostWarn } from "./usage.ts";
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
+import type { GatewayMetrics } from "./metrics.ts";
+import { extractThoughtLevelFromObject, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
 import type { GatewayProvider } from "./types.ts";
 import {
   closeAllGeminiLive,
@@ -61,12 +63,16 @@ export interface RealtimeSession {
   early?: EarlyUpstreamState;
   /** Optional ledger buffer for passive `response.done` usage metering. */
   ledger?: LedgerBuffer;
+  /** Optional Prometheus metrics sink for passive realtime turn metering. */
+  metrics?: GatewayMetrics;
   /** Clock for ledger timestamps (defaults to `new Date()`). */
   now?: () => Date;
   /** Structured logger for unpriced-model warnings. */
   log?: (line: string) => void;
   /** Active realtime model, seeded from query `?model=` and updated from `session.created` / `session.updated`. */
   model?: string;
+  /** Thinking/reasoning level observed on realtime session or response frames. */
+  thoughtLevel?: ThoughtLevel;
   /** Client session key from request headers, when present. */
   sessionKey?: string;
   /** Client family derived from User-Agent, when present. */
@@ -841,6 +847,7 @@ export async function prepareRealtime(
         closed: false,
         early,
         ledger: deps.ledger,
+        metrics: deps.metrics,
         now: deps.now,
         log,
         ...(queryModel ? { model: queryModel } : {}),
@@ -936,6 +943,8 @@ function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
         (isObj(parsed.session) ? (nonEmptyString(parsed.session.voice_model) ?? nonEmptyString(parsed.session.model)) : undefined) ??
         (isObj(parsed.config) ? (nonEmptyString(parsed.config.voice_model) ?? nonEmptyString(parsed.config.model)) : undefined);
       if (model) s.model = model;
+      const lvl = extractThoughtLevelFromObject(s.provider, parsed) ?? (isObj(parsed.session) ? extractThoughtLevelFromObject(s.provider, parsed.session) : undefined) ?? (isObj(parsed.config) ? extractThoughtLevelFromObject(s.provider, parsed.config) : undefined);
+      if (lvl) s.thoughtLevel = lvl;
       return;
     }
     if (parsed.type !== "message_sse") return;
@@ -977,6 +986,12 @@ function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
     const cacheWrite1hTokens = rawCacheWrite1h !== undefined && rawCacheWrite1h > 0 ? rawCacheWrite1h : undefined;
     const cacheWriteTokens = Math.max(rawCacheWrite ?? 0, cacheWrite1hTokens ?? 0);
     const turnModel = frameModel ?? s.model;
+    const resolvedThoughtLevel: ThoughtLevel =
+      extractThoughtLevelFromObject(s.provider, payload) ??
+      (msg ? extractThoughtLevelFromObject(s.provider, msg) : undefined) ??
+      s.thoughtLevel ??
+      splitModelThoughtLevel(turnModel).thoughtLevel ??
+      "none";
     const cost = estimateCostWarn(
       s.provider,
       {
@@ -1000,6 +1015,7 @@ function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
       provider: s.provider,
       identity: s.identity,
       ...(turnModel ? { model: turnModel } : {}),
+      thoughtLevel: resolvedThoughtLevel,
       inputTokens,
       outputTokens,
       cacheReadTokens,
@@ -1015,6 +1031,23 @@ function observeClaudeRealtimeFrame(s: RealtimeSession, text: string): void {
       ...(s.project ? { project: s.project } : {}),
       ...(stopReason ? { stopReason } : {}),
       routeKind: "model",
+    });
+    s.metrics?.request({
+      app: s.app,
+      provider: s.provider,
+      identity: s.identity,
+      status: "ok",
+      httpStatus: 200,
+      latencyMs: 0,
+      ...(turnModel ? { model: turnModel } : {}),
+      thoughtLevel: resolvedThoughtLevel,
+      tokens: {
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        ...(cacheWrite1hTokens !== undefined ? { cacheWrite1hTokens } : {}),
+      },
     });
   } catch {
     // Passive metering must never disrupt frame relay.
@@ -1037,8 +1070,12 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
     const parsed: unknown = JSON.parse(text);
     if (!isObj(parsed) || typeof parsed.type !== "string") return;
     if (parsed.type === "session.created" || parsed.type === "session.updated") {
-      if (isObj(parsed.session) && typeof parsed.session.model === "string" && parsed.session.model.trim() !== "") {
-        s.model = parsed.session.model.trim();
+      if (isObj(parsed.session)) {
+        if (typeof parsed.session.model === "string" && parsed.session.model.trim() !== "") {
+          s.model = parsed.session.model.trim();
+        }
+        const lvl = extractThoughtLevelFromObject(s.provider, parsed.session);
+        if (lvl) s.thoughtLevel = lvl;
       }
       return;
     }
@@ -1058,20 +1095,27 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
     const inputTokens = totalIn - cacheReadTokens;
     const outputTokens = rawOut ?? 0;
     const turnModel = typeof resp.model === "string" && resp.model.trim() !== "" ? resp.model.trim() : s.model;
+    const resolvedThoughtLevel: ThoughtLevel =
+      extractThoughtLevelFromObject(s.provider, resp) ??
+      s.thoughtLevel ??
+      splitModelThoughtLevel(turnModel).thoughtLevel ??
+      "none";
     const cost = estimateCostWarn(s.provider, { ...(turnModel ? { model: turnModel } : {}), inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 }, s.log);
     const stopReason = typeof resp.status === "string" && resp.status.trim() !== "" ? resp.status.trim().slice(0, 64) : undefined;
+    const turnStatus = stopReason === "failed" ? "upstream_error" : "ok";
     s.ledger.push({
       ts: (s.now ? s.now() : new Date()).toISOString(),
       app: s.app,
       provider: s.provider,
       identity: s.identity,
       ...(turnModel ? { model: turnModel } : {}),
+      thoughtLevel: resolvedThoughtLevel,
       inputTokens,
       outputTokens,
       cacheReadTokens,
       cacheWriteTokens: 0,
       ...(cost !== undefined ? { estCostUsd: cost } : {}),
-      status: stopReason === "failed" ? "upstream_error" : "ok",
+      status: turnStatus,
       httpStatus: 200,
       latencyMs: 0,
       streamed: true,
@@ -1080,6 +1124,17 @@ function observeRealtimeFrame(s: RealtimeSession, text: string): void {
       ...(s.project ? { project: s.project } : {}),
       ...(stopReason ? { stopReason } : {}),
       routeKind: "model",
+    });
+    s.metrics?.request({
+      app: s.app,
+      provider: s.provider,
+      identity: s.identity,
+      status: turnStatus,
+      httpStatus: 200,
+      latencyMs: 0,
+      ...(turnModel ? { model: turnModel } : {}),
+      thoughtLevel: resolvedThoughtLevel,
+      tokens: { inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens: 0 },
     });
   } catch {
     // Passive metering must never disrupt frame relay.

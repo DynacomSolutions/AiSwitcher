@@ -24,6 +24,7 @@ import { clientFamily, geminiBodyMetadata, geminiHeadMetadata, grokbuildSessionK
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import { type GatewayMetrics, isAbnormalStopReason } from "./metrics.ts";
+import { extractThoughtLevel, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
 import { adapterFor } from "./providers/index.ts";
 import { GROKBUILD_SHARED_PREFIX } from "./providers/grokbuild.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
@@ -946,13 +947,20 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // provider billed in tokens (an embedding, for example) still writes its row, without a session key, so real spend stays complete.
     const inference = !metaCall;
     const c = counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const finalModel = servedModel(c.model, model);
+    const modelSplit = splitModelThoughtLevel(finalModel ?? model);
+    const resolvedThoughtLevel: ThoughtLevel =
+      thoughtLevel !== undefined && thoughtLevel !== "none"
+        ? thoughtLevel
+        : (modelSplit.thoughtLevel ?? thoughtLevel ?? "none");
     const cost = counts ? estimateCostWarn(app.provider, { ...counts, model: counts.model ?? model }, log) : undefined;
     const row: UsageRow = {
       ts: deps.now().toISOString(),
       app: app.name,
       provider: app.provider,
       identity,
-      ...(servedModel(c.model, model) ? { model: servedModel(c.model, model) } : {}),
+      ...(finalModel ? { model: finalModel } : {}),
+      ...(inference || finalModel !== undefined || resolvedThoughtLevel !== "none" ? { thoughtLevel: resolvedThoughtLevel } : {}),
       inputTokens: c.inputTokens,
       outputTokens: c.outputTokens,
       ...(counts?.reasoningTokens !== undefined ? { reasoningTokens: counts.reasoningTokens } : {}),
@@ -986,7 +994,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         geminiState.notePromptTokens(app.name, sessionKey, geminiCall.ultraModel, counts.inputTokens + counts.cacheReadTokens);
       }
       if (!inference) deps.metrics.metaRequest?.(app.name, app.provider, otelRouteKind === "model" ? "other" : otelRouteKind);
-      deps.metrics.request({ app: app.name, provider: app.provider, identity, status, httpStatus, latencyMs, ...(counts ? { tokens: c } : {}), ...(served ? { ...(row.model ? { model: row.model } : {}), ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}) });
+      deps.metrics.request({
+        app: app.name,
+        provider: app.provider,
+        identity,
+        status,
+        httpStatus,
+        latencyMs,
+        ...(row.model ?? model ? { model: row.model ?? model } : {}),
+        thoughtLevel: resolvedThoughtLevel,
+        ...(counts ? { tokens: c } : {}),
+        ...(served ? { ...(ttfbMs !== undefined ? { ttfbMs } : {}), ...(meta ? { toolCalls: meta.toolCalls } : {}), ...(toolErrors ? { toolErrors } : {}) } : {}),
+      });
       const abnormalStopReason = isAbnormalStopReason(meta?.stopReason) ? meta.stopReason : undefined;
       if (abnormalStopReason) deps.metrics.stopReason?.({ provider: app.provider, reason: abnormalStopReason });
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
@@ -1061,6 +1080,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
 
   let identity = identityForRow;
   let model: string | undefined;
+  let thoughtLevel: ThoughtLevel | undefined;
   /** The listed level id of a public Gemini call, when it differs from the path model. */
   let publicModel: string | undefined;
   const ctrl = new AbortController();
@@ -1372,6 +1392,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const levelled = thinkingLevel !== undefined ? pickLevelModel(publicCall.model, thinkingLevel, geminiKnown) : levelModelId(publicCall.model, body.bytes, geminiKnown);
     if (levelled !== publicCall.model) model = publicModel = levelled;
   }
+  thoughtLevel = extractThoughtLevel({
+    provider: app.provider,
+    model,
+    ...(body.kind === "buffered" ? { bodyBytes: body.bytes } : body.kind === "stream" && body.head ? { bodyHead: body.head } : {}),
+  });
   if (body.kind === "buffered" && adapter.usageStyle(style) === "anthropic" && /\/messages\/?$/.test(rest)) toolErrors = countToolErrors(body.bytes);
   if (!sessionKey && body.kind === "buffered") {
     const fromBody = sessionKeyFromBodyTailWithSource(body.bytes);
@@ -2093,7 +2118,26 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
       // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
       const input = { cred, style, method: req.method, rest, search: url.search, headers: req.headers, ...(publicModel ? { publicModel } : {}) };
-      const prepared = body.kind === "stream" && adapter.prepareStream ? adapter.prepareStream({ ...input, body: body.stream, ...(geminiKnown ? { known: geminiKnown } : {}), onModel: (m) => { model = m; } }) : adapter.prepare({ ...input, body: body.kind === "buffered" ? body.bytes : undefined });
+      const prepared = body.kind === "stream" && adapter.prepareStream
+        ? adapter.prepareStream({
+            ...input,
+            body: body.stream,
+            ...(geminiKnown ? { known: geminiKnown } : {}),
+            onModel: (m) => {
+              model = m;
+            },
+            onSessionKey: (key) => {
+              if (sessionKey === undefined || sessionKeyIsQuoted) {
+                sessionKey = key;
+                sessionKeyIsCacheKey = false;
+                sessionKeyIsQuoted = false;
+              }
+            },
+            onThoughtLevel: (lvl) => {
+              thoughtLevel = lvl;
+            },
+          })
+        : adapter.prepare({ ...input, body: body.kind === "buffered" ? body.bytes : undefined });
       // A refusal is the gateway's own answer to the request or the login, not an upstream failure: it is logged as `rejected`.
       if (!prepared) return Promise.resolve(refusal(providerError(style, 404, "this path is not available through the gateway", "path_denied"), "path_denied"));
       if ("refuse" in prepared) {

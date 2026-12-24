@@ -24,13 +24,47 @@ import { validProjectLabel } from "../shared/project-label.ts";
  */
 
 const OPENCODE_SESSION_ID_HEADER = "x-opencode-session-id";
-const SESSION_HEADERS = ["x-claude-code-session-id", OPENCODE_SESSION_ID_HEADER, "session-id", "session_id", "x-session-id", "x-opencode-session", "x-grok-conv-id", "x-kimi-session-id", "x-conversation-id"] as const;
+const SESSION_HEADERS = [
+  "x-claude-code-session-id",
+  OPENCODE_SESSION_ID_HEADER,
+  "x-ais-session",
+  "x-ais-session-id",
+  "session-id",
+  "session_id",
+  "thread-id",
+  "x-thread-id",
+  "x-session-id",
+  "x-opencode-session",
+  "x-grok-conv-id",
+  "x-kimi-session-id",
+  "x-conversation-id",
+] as const;
 const SHAPE = /^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/;
+
+/** True when a candidate string matches the bounded session key shape. */
+export function isValidSessionKey(value: unknown): value is string {
+  return typeof value === "string" && SHAPE.test(value);
+}
+
+/**
+ * Extracts a bounded session id from a Gemini/Code Assist `user_prompt_id` / `userPromptId` field.
+ * `agy` / Gemini CLI format `user_prompt_id` as `<session-uuid>########<turn>` (or a bare id);
+ * strip any `#+...` turn suffix before validating against `SHAPE`.
+ */
+export function sessionKeyFromUserPromptId(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  const hashIdx = trimmed.indexOf("#");
+  const candidate = hashIdx >= 0 ? trimmed.slice(0, hashIdx).trim() : trimmed;
+  return SHAPE.test(candidate) ? candidate : undefined;
+}
 /** How much of the end of a buffered body is searched for `metadata.user_id` (Claude Code puts `metadata` last). */
 export const BODY_TAIL_BYTES = 4096;
 const SESSION_ID_ALL = /\\?"session_id\\?"\s*:\s*\\?"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})\\?"/g;
 /** agy's `request.sessionId`: plain (unescaped) field only, the last one of the tail wins, so a copy quoted inside a message is skipped. */
 const CAMEL_SESSION_ID = /"sessionId"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
+/** Plain conversation id field at top-level or one level in (`conversation_id` / `conversationId`). */
+const CONVERSATION_ID_FIELD = /"(?:conversation_id|conversationId)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/g;
 const SESSION_SUFFIX_PATTERN = /_session_([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 /**
  * `prompt_cache_key` is a top-level field of the body. It is read only when written plain (no escaped quote), and the LAST match of the tail
@@ -182,12 +216,19 @@ export function sessionKeyFromBodyTailWithSource(bytes: Uint8Array): { key: stri
   const sidAll = [...tail.matchAll(SESSION_ID_ALL)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index)
     && !userKeys.some((user) => m.index > user.index && m.index < user.index + user[0].length));
   const camelAll = [...tail.matchAll(CAMEL_SESSION_ID)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index));
-  const depth = depthsAt(tail, [...sidAll.filter((m) => !m[0].includes("\\")).map((m) => m.index), ...camelAll.map((m) => m.index)]);
+  const convAll = [...tail.matchAll(CONVERSATION_ID_FIELD)].filter((m) => SHAPE.test(m[1]!) && eligible(m.index));
+  const depth = depthsAt(tail, [
+    ...sidAll.filter((m) => !m[0].includes("\\")).map((m) => m.index),
+    ...camelAll.map((m) => m.index),
+    ...convAll.map((m) => m.index),
+  ]);
   const own = (index: number): boolean => (depth.get(index) ?? Number.POSITIVE_INFINITY) <= OWN_FIELD_DEPTH;
   const plain = lastOf(sidAll, (m) => !m[0].includes("\\") && own(m.index));
   if (plain) return { key: plain[1]!, cacheKey: false, quoted: false };
   const camel = lastOf(camelAll, (m) => own(m.index));
   if (camel) return { key: camel[1]!, cacheKey: false, quoted: false };
+  const conv = lastOf(convAll, (m) => own(m.index));
+  if (conv) return { key: conv[1]!, cacheKey: false, quoted: false };
   let key: string | undefined;
   for (const m of tail.matchAll(PROMPT_CACHE_KEY)) if (eligible(m.index)) key = m[1];
   if (key !== undefined && SHAPE.test(key)) return { key, cacheKey: true, quoted: false };
@@ -274,21 +315,44 @@ export function metadataFromSystemText(text: string): GeminiBodyMetadata {
 export function geminiBodyMetadata(bytes: Uint8Array): GeminiBodyMetadata {
   if (bytes.length === 0) return {};
   try {
-    const body = JSON.parse(new TextDecoder().decode(bytes)) as {
+    interface GeminiSessionBag {
       sessionId?: unknown;
       session_id?: unknown;
+      conversationId?: unknown;
+      conversation_id?: unknown;
+      userPromptId?: unknown;
+      user_prompt_id?: unknown;
+    }
+    const body = JSON.parse(new TextDecoder().decode(bytes)) as GeminiSessionBag & {
+      metadata?: GeminiSessionBag;
       systemInstruction?: unknown;
       system_instruction?: unknown;
-      request?: {
-        sessionId?: unknown;
-        session_id?: unknown;
+      request?: GeminiSessionBag & {
+        metadata?: GeminiSessionBag;
         systemInstruction?: unknown;
         system_instruction?: unknown;
       };
     };
     let sessionKey: string | undefined;
-    for (const v of [body.request?.sessionId, body.request?.session_id, body.sessionId, body.session_id]) {
-      if (typeof v === "string" && SHAPE.test(v)) {
+    for (const v of [
+      body.request?.sessionId,
+      body.request?.session_id,
+      body.sessionId,
+      body.session_id,
+      body.request?.conversationId,
+      body.request?.conversation_id,
+      body.conversationId,
+      body.conversation_id,
+      body.request?.metadata?.sessionId,
+      body.request?.metadata?.session_id,
+      body.metadata?.sessionId,
+      body.metadata?.session_id,
+      body.request?.metadata?.conversationId,
+      body.request?.metadata?.conversation_id,
+      body.metadata?.conversationId,
+      body.metadata?.conversation_id,
+    ]) {
+      if (isValidSessionKey(v)) {
         sessionKey = v;
         break;
       }
@@ -297,8 +361,28 @@ export function geminiBodyMetadata(bytes: Uint8Array): GeminiBodyMetadata {
       body.request?.systemInstruction ?? body.request?.system_instruction ?? body.systemInstruction ?? body.system_instruction,
     );
     const fromSys = metadataFromSystemText(sysText);
+    let fallbackPromptSession: string | undefined;
+    if (!sessionKey && !fromSys.sessionKey) {
+      for (const v of [
+        body.request?.userPromptId,
+        body.request?.user_prompt_id,
+        body.userPromptId,
+        body.user_prompt_id,
+        body.request?.metadata?.userPromptId,
+        body.request?.metadata?.user_prompt_id,
+        body.metadata?.userPromptId,
+        body.metadata?.user_prompt_id,
+      ]) {
+        const parsed = sessionKeyFromUserPromptId(v);
+        if (parsed !== undefined) {
+          fallbackPromptSession = parsed;
+          break;
+        }
+      }
+    }
+    const resolvedSession = sessionKey ?? fromSys.sessionKey ?? fallbackPromptSession;
     return {
-      ...(sessionKey ?? fromSys.sessionKey ? { sessionKey: sessionKey ?? fromSys.sessionKey } : {}),
+      ...(resolvedSession ? { sessionKey: resolvedSession } : {}),
       ...(fromSys.project ? { project: fromSys.project } : {}),
     };
   } catch {
@@ -320,7 +404,7 @@ function unescapeJsonSlice(slice: string): string {
 
 /**
  * Best-effort metadata from the leading bytes (`head`) of a streamed Gemini body that exceeded the replay cap.
- * Reads only `systemInstruction` and top-level session fields before any `contents` field. Never throws.
+ * Reads only `systemInstruction` and top-level/request session fields before any `contents` field. Never throws.
  */
 export function geminiHeadMetadata(head: Uint8Array): GeminiBodyMetadata {
   if (head.length === 0) return {};
@@ -328,12 +412,18 @@ export function geminiHeadMetadata(head: Uint8Array): GeminiBodyMetadata {
   const contentsIdx = raw.search(/"contents"\s*:/);
   const beforeContents = contentsIdx >= 0 ? raw.slice(0, contentsIdx) : raw;
   let sessionKey: string | undefined;
-  const sidMatch = /"(?:sessionId|session_id)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/.exec(beforeContents);
+  const sidMatch = /"(?:sessionId|session_id|conversationId|conversation_id)"\s*:\s*"([A-Za-z0-9][A-Za-z0-9._:-]{7,127})"/.exec(beforeContents);
   if (sidMatch && SHAPE.test(sidMatch[1]!)) sessionKey = sidMatch[1];
   const sysIdx = beforeContents.search(/"system(?:Instruction|_instruction)"\s*:/);
   const fromSys = sysIdx >= 0 ? metadataFromSystemText(unescapeJsonSlice(beforeContents.slice(sysIdx))) : {};
+  let fallbackPromptSession: string | undefined;
+  if (!sessionKey && !fromSys.sessionKey) {
+    const upidMatch = /"(?:userPromptId|user_prompt_id)"\s*:\s*"([^"\\]{8,192})"/.exec(beforeContents);
+    if (upidMatch) fallbackPromptSession = sessionKeyFromUserPromptId(upidMatch[1]);
+  }
+  const resolvedSession = sessionKey ?? fromSys.sessionKey ?? fallbackPromptSession;
   return {
-    ...(sessionKey ?? fromSys.sessionKey ? { sessionKey: sessionKey ?? fromSys.sessionKey } : {}),
+    ...(resolvedSession ? { sessionKey: resolvedSession } : {}),
     ...(fromSys.project ? { project: fromSys.project } : {}),
   };
 }

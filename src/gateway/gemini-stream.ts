@@ -1,4 +1,6 @@
 import { DROPPED_KEYS, FILE_SCAN_LIMIT_SLUG, STORED_URI, UNOWNED_FILE_SLUG, norm, pickLevelModel, type StoredFamily } from "./gemini-wire.ts";
+import { isValidSessionKey, sessionKeyFromUserPromptId } from "./session-key.ts";
+import { normalizeThoughtLevel, thoughtLevelFromBudget, type ThoughtLevel } from "./telemetry-labels.ts";
 
 /**
  * The streaming form of the Gemini body rewrite (gemini-wire.ts: `withMemberProject`, `wrapGenerate`, `checkCodeAssistFileRefs`).
@@ -42,6 +44,10 @@ export interface RewriteOptions {
   model?: { base: string; known?: ReadonlySet<string> };
   /** Called once, when the whole body has passed, with the model that goes upstream (public: the envelope model; Code Assist: the body's top-level `model`, when it names one). */
   onModel?: (model: string) => void;
+  /** Called once, when the whole body has passed, with a valid session key read from top-level, `request`, or `metadata` fields (never `contents`). */
+  onSessionKey?: (sessionKey: string) => void;
+  /** Called once, when the whole body has passed, with a thinking level derived from `generationConfig.thinkingConfig`. */
+  onThoughtLevel?: (thoughtLevel: ThoughtLevel) => void;
   /** Builds the error that fails the stream (the caller maps it to its answer). */
   fail: (fault: StreamFault) => Error;
 }
@@ -71,6 +77,11 @@ const GC_IF_OBJ = 11; // the top-level `generationConfig` / `generation_config`:
 const GC = 12;
 const TC_IF_OBJ = 13; // its `thinkingConfig` / `thinking_config`
 const TC = 14;
+const CA_ROOT = 15; // Code Assist top-level object
+const CA_REQ_IF_OBJ = 16; // Code Assist `request` member when it is an object
+const CA_REQ = 17;
+const CA_META_IF_OBJ = 18; // `metadata` member at root or under `request`
+const CA_META = 19;
 
 // What the reader does with the current top-level member.
 const KEEP = 0;
@@ -92,8 +103,10 @@ const OTHER = Symbol("other");
 type LevelValue = string | null | typeof OTHER | undefined;
 /** The spelling of a config key: camel (`thinkingConfig`) or snake (`thinking_config`). Same precedence as `levelModelId`: camel first. */
 type Spell = "c" | "s";
+type SessionSlot = "reqSid" | "topSid" | "reqCid" | "topCid" | "reqUpid" | "topUpid";
 interface TcSlot {
   level: { c?: LevelValue; s?: LevelValue };
+  budget: { c?: number | null; s?: number | null };
 }
 interface GcSlot {
   /** `null`: the key was seen, its value is not an object. */
@@ -117,8 +130,12 @@ interface Frame {
   spell?: Spell;
   /** TC frame: the level key just read. */
   lvlKey?: Spell;
+  /** TC frame: the budget key just read. */
+  bgtKey?: Spell;
   /** Code Assist top-level frame: the key just read is `model`. */
   modelKey?: boolean;
+  /** Session key slot when the key just read is a session/conversation/user_prompt id at root, `request`, or `metadata`. */
+  sessSlot?: SessionSlot;
 }
 
 const ws = (c: number): boolean => c === 0x20 || c === 0x0a || c === 0x0d || c === 0x09;
@@ -156,10 +173,12 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
   private ctrl!: TransformStreamDefaultController<Uint8Array>;
   private readonly dec = new TextDecoder("utf-8", { fatal: true });
   private readonly publicMode: boolean;
-  /** Public: the `generationConfig` slots of the top-level object (a repeated key replaces the earlier one, as `JSON.parse` does). */
+  /** Public or Code Assist: the `generationConfig` slots (a repeated key replaces the earlier one, as `JSON.parse` does). */
   private readonly gc: { c?: GcSlot | null; s?: GcSlot | null } = {};
   /** Code Assist: the top-level `model` string. */
   private envModel: string | undefined;
+  /** Streamed session key candidates captured from top-level, `request`, or `metadata` (never `contents`). */
+  private readonly sess: Partial<Record<SessionSlot, string>> = {};
   private smallOver = false;
 
   constructor(private readonly opts: RewriteOptions) {
@@ -225,7 +244,7 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
         if (c === 0xef) throw this.fault({ kind: "refuse" }); // a byte order mark
         if (c !== 0x7b) throw this.fault({ kind: "invalid" });
         this.phase = 1;
-        this.stack.push({ obj: true, st: 0, role: this.publicMode ? ROOT : IGN, depth: 0, nextRole: IGN, nextDepth: 0, fileUri: false });
+        this.stack.push({ obj: true, st: 0, role: this.publicMode ? ROOT : CA_ROOT, depth: 0, nextRole: IGN, nextDepth: 0, fileUri: false });
         this.emit(`${this.opts.head ?? ""}{`);
         i++;
         continue;
@@ -252,6 +271,10 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       return; // an empty Code Assist body passes as it came
     }
     if (this.phase !== 2 || this.inTok || this.sMode !== S_NONE) throw this.fault({ kind: "invalid" });
+    const resolvedSession = this.resolvedSessionKey();
+    if (resolvedSession !== undefined) this.opts.onSessionKey?.(resolvedSession);
+    const resolvedThought = this.resolvedThoughtLevel();
+    if (resolvedThought !== undefined) this.opts.onThoughtLevel?.(resolvedThought);
     if (this.publicMode) {
       const m = this.opts.model;
       if (m) {
@@ -271,6 +294,30 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     const g = this.gc.c ?? this.gc.s;
     const t = g ? (g.tc.c ?? g.tc.s) : undefined;
     return t ? (t.level.c ?? t.level.s) : undefined;
+  }
+
+  private resolvedThoughtLevel(): ThoughtLevel | undefined {
+    const lvl = this.level();
+    if (typeof lvl === "string") {
+      const normLevel = normalizeThoughtLevel(lvl);
+      if (normLevel !== undefined) return normLevel;
+    }
+    const g = this.gc.c ?? this.gc.s;
+    const t = g ? (g.tc.c ?? g.tc.s) : undefined;
+    const bgt = t ? (t.budget.c ?? t.budget.s) : undefined;
+    return typeof bgt === "number" ? thoughtLevelFromBudget(bgt) : undefined;
+  }
+
+  private resolvedSessionKey(): string | undefined {
+    for (const slot of ["reqSid", "topSid", "reqCid", "topCid"] as const) {
+      const v = this.sess[slot];
+      if (v !== undefined && isValidSessionKey(v)) return v;
+    }
+    for (const slot of ["reqUpid", "topUpid"] as const) {
+      const parsed = sessionKeyFromUserPromptId(this.sess[slot]);
+      if (parsed !== undefined) return parsed;
+    }
+    return undefined;
   }
 
   /** One structural byte: the delimiter or the start of a value, an object key or a colon. Returns the next index. */
@@ -404,10 +451,24 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       const value = over ? OTHER : this.captured();
       if (f.lvlKey) (f.slot as TcSlot).level[f.lvlKey] = value;
       else if (f.modelKey && typeof value === "string") this.envModel = value;
+      else if (f.sessSlot && typeof value === "string") this.sess[f.sessSlot] = value;
       this.valueDone(end);
     } else {
       if (mode === S_VAL_CAP && STORED_URI.test(this.captured().trim())) throw this.fault({ kind: "stored", family: "files", slug: UNOWNED_FILE_SLUG });
       this.valueDone(end);
+    }
+  }
+
+  private assignSessionSlot(f: Frame, key: string, inRequest: boolean): void {
+    if (key === "sessionId" || key === "session_id") {
+      f.sessSlot = inRequest ? "reqSid" : "topSid";
+      this.sess[f.sessSlot] = undefined;
+    } else if (key === "conversationId" || key === "conversation_id") {
+      f.sessSlot = inRequest ? "reqCid" : "topCid";
+      this.sess[f.sessSlot] = undefined;
+    } else if (key === "userPromptId" || key === "user_prompt_id") {
+      f.sessSlot = inRequest ? "reqUpid" : "topUpid";
+      this.sess[f.sessSlot] = undefined;
     }
   }
 
@@ -416,7 +477,9 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     f.nextRole = IGN;
     f.nextDepth = f.depth;
     f.lvlKey = undefined;
+    f.bgtKey = undefined;
     f.modelKey = false;
+    f.sessSlot = undefined;
     const nk = norm(key);
     if (!this.publicMode && nk === "fileuri") f.fileUri = true;
     if (!this.publicMode && this.stack.length === 1 && key === "model") {
@@ -432,14 +495,41 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       if (this.action === KEEP) this.emit(this.cap.slice(0, this.capLen));
       this.emit(":");
     }
-    if (!this.publicMode) return;
     switch (f.role) {
-      case ROOT:
-        if (this.stack.length === 1 && (key === "generationConfig" || key === "generation_config")) {
+      case CA_ROOT:
+        this.assignSessionSlot(f, key, false);
+        if (key === "request") f.nextRole = CA_REQ_IF_OBJ;
+        else if (key === "metadata") f.nextRole = CA_META_IF_OBJ;
+        else if (key === "generationConfig" || key === "generation_config") {
           const spell: Spell = key === "generationConfig" ? "c" : "s";
-          this.gc[spell] = null; // a repeated key replaces the earlier value, whatever it was
+          this.gc[spell] = null;
           f.spell = spell;
           f.nextRole = GC_IF_OBJ;
+        }
+        break;
+      case CA_REQ:
+        this.assignSessionSlot(f, key, true);
+        if (key === "metadata") f.nextRole = CA_META_IF_OBJ;
+        else if (key === "generationConfig" || key === "generation_config") {
+          const spell: Spell = key === "generationConfig" ? "c" : "s";
+          this.gc[spell] = null;
+          f.spell = spell;
+          f.nextRole = GC_IF_OBJ;
+        }
+        break;
+      case CA_META:
+        this.assignSessionSlot(f, key, f.depth > 0);
+        break;
+      case ROOT:
+        if (this.stack.length === 1) {
+          this.assignSessionSlot(f, key, false);
+          if (key === "metadata") f.nextRole = CA_META_IF_OBJ;
+          if (key === "generationConfig" || key === "generation_config") {
+            const spell: Spell = key === "generationConfig" ? "c" : "s";
+            this.gc[spell] = null; // a repeated key replaces the earlier value, whatever it was
+            f.spell = spell;
+            f.nextRole = GC_IF_OBJ;
+          }
         }
         if (nk === "cachedcontent") throw this.fault({ kind: "stored", family: "cachedContents" });
         if (nk === "contents" || nk === "systeminstruction") f.nextRole = CONTENTS;
@@ -462,6 +552,10 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
           const spell: Spell = key === "thinkingLevel" ? "c" : "s";
           (f.slot as TcSlot).level[spell] = OTHER; // until the value shows a string or null
           f.lvlKey = spell;
+        } else if (key === "thinkingBudget" || key === "thinking_budget") {
+          const spell: Spell = key === "thinkingBudget" ? "c" : "s";
+          (f.slot as TcSlot).budget[spell] = null;
+          f.bgtKey = spell;
         }
         break;
       case CONTENT_OBJ:
@@ -512,7 +606,16 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
         } else if (role === FR_IF_OBJ) role = isObj ? FR : IGN;
         else if (role === GC_IF_OBJ) role = isObj ? GC : IGN;
         else if (role === TC_IF_OBJ) role = isObj ? TC : IGN;
+        else if (role === CA_META_IF_OBJ) role = isObj ? CA_META : IGN;
         else if (isObj) role = role === CONTENTS ? CONTENT_OBJ : role === PARTS ? PART_OBJ : role === TOOLS ? TOOL_OBJ : role;
+      } else {
+        role = f.nextRole;
+        depth = f.role === CA_REQ ? 1 : f.nextDepth;
+        if (role === CA_REQ_IF_OBJ) role = isObj ? CA_REQ : IGN;
+        else if (role === CA_META_IF_OBJ) role = isObj ? CA_META : IGN;
+        else if (role === GC_IF_OBJ) role = isObj ? GC : IGN;
+        else if (role === TC_IF_OBJ) role = isObj ? TC : IGN;
+        else role = IGN;
       }
       let nextRole = IGN;
       if (!isObj) nextRole = role === CONTENTS ? CONTENT_OBJ : role === PARTS ? PART_OBJ : role === TOOLS ? TOOL_OBJ : IGN;
@@ -522,7 +625,7 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
         this.gc[f.spell as Spell] = slot;
         frame.slot = slot;
       } else if (role === TC) {
-        const slot: TcSlot = { level: {} };
+        const slot: TcSlot = { level: {}, budget: {} };
         (f.slot as GcSlot).tc[f.spell as Spell] = slot;
         frame.slot = slot;
       }
@@ -530,7 +633,7 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       return i + 1;
     }
     if (c === 0x22) {
-      const small = f.obj && (f.lvlKey !== undefined || f.modelKey === true);
+      const small = f.obj && (f.lvlKey !== undefined || f.modelKey === true || f.sessSlot !== undefined);
       this.beginString(small ? S_VAL_SMALL : !f.obj || !f.fileUri ? S_VAL_SKIP : S_VAL_CAP);
       this.smallOver = false;
       if (this.sMode === S_VAL_CAP) this.push(0x22);
@@ -559,6 +662,7 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
     if (!(t === "true" || t === "false" || t === "null" || NUMBER.test(t))) throw this.fault({ kind: "invalid" });
     const f = this.stack[this.stack.length - 1] as Frame;
     if (t === "null" && f.obj && f.lvlKey) (f.slot as TcSlot).level[f.lvlKey] = null; // `null ?? snake`: the snake level counts
+    if (f.obj && f.bgtKey && NUMBER.test(t)) (f.slot as TcSlot).budget[f.bgtKey] = Number(t);
     this.valueDone(i);
   }
 

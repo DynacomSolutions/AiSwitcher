@@ -402,9 +402,7 @@ export function normaliseChatModelId(model: string): string {
   const base = normaliseModelId(model).replace(/(?:-\d{8}|@\d{8})$/, "");
   const aliased = CHAT_MODEL_ALIASES[base] ?? base;
   if (aliased.startsWith("gemini-")) {
-    const unsuffixed = aliased.startsWith("gemini-4-")
-      ? aliased.replace(/-(xhigh|high|medium|low)$/, "")
-      : aliased.replace(/-(low|medium|high)$/, "");
+    const unsuffixed = aliased.replace(/-(minimal|low|medium|high|xhigh|max)$/, "");
     if (unsuffixed !== aliased) {
       const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
       if (hasChatModelPrice(target)) return target;

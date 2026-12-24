@@ -1314,6 +1314,7 @@ if (!url && process.env.CI && !optOut) {
       try {
         await store.appendUsage([
           live(identity), live(switched),
+          { ...live(identity), sessionKey: undefined },
           { ...live(switched), app: "fixture-unrelated", project: undefined, ts: at(3) },
           { ...live(identity), sessionKey: "inferred", ts: at(2) },
           { ...live(identity), sessionKey: pageSplit, project: pagedProject },
@@ -1331,13 +1332,15 @@ if (!url && process.env.CI && !optOut) {
         const before = await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`;
         const found = (await store.usageProjectSessions(filter, "UTC"))!;
         expect(found.zone).toBe(ZONE);
-        expect(found.slices.map(({ provider, sessionKey, identity, app, requests, projectVerified }) => [provider, sessionKey, identity, app, requests, projectVerified])).toEqual([
-          ["claude", "independent", identity, null, 1, true],
-          ["claude", "inferred", identity, null, 1, false],
-          ["claude", "swapped", identity, "web", 2, true],
-          ["claude", "swapped", switched, null, 1, true],
-          ["claude", "swapped", unrelated, null, 1, true],
-          ["codex", "swapped", identity, null, 1, true],
+        expect(found.slices.map(({ provider, client, sessionKey, identity, app, requests, projectVerified }) => [provider, client, sessionKey, identity, app, requests, projectVerified])).toEqual([
+          ["claude", "claude", "independent", identity, null, 1, true],
+          ["claude", "claude", "inferred", identity, null, 1, false],
+          ["claude", "claude", "swapped", identity, "web", 2, true],
+          ["claude", "claude", "swapped", switched, null, 1, true],
+          ["claude", "claude", "swapped", unrelated, null, 1, true],
+          ["claude", "claude-cli", "swapped", identity, "web", 1, true],
+          ["claude", "claude-cli", "swapped", switched, "web", 1, true],
+          ["codex", "codex", "swapped", identity, null, 1, true],
         ]);
         const claude = (await store.usageProjectSessions({ ...filter, provider: "claude" }, ZONE))!;
         expect(claude.slices).toEqual(found.slices.filter(slice => slice.provider === "claude"));
@@ -1348,21 +1351,30 @@ if (!url && process.env.CI && !optOut) {
         }
         const wider = (await store.usageProjectSessions({ ...filter, from: "2026-11-15" }, ZONE))!;
         expect(wider.slices.filter((slice) => slice.sessionKey === "swapped")).toEqual(found.slices.filter((slice) => slice.sessionKey === "swapped"));
-        expect(found.slices.filter((slice) => slice.app === "web").map(({ accountCount, sessionTotal }) => [accountCount, sessionTotal.requests, sessionTotal.unpricedRequests]))
-          .toEqual([[1, 2, 0]]);
+        expect(found.slices.filter((slice) => slice.app === "web").map(({ client, accountCount, sessionTotal }) => [client, accountCount, sessionTotal.requests, sessionTotal.unpricedRequests]))
+          .toEqual([
+            ["claude", 1, 2, 0],
+            ["claude-cli", 2, 2, 0],
+            ["claude-cli", 2, 2, 0],
+          ]);
         expect(found.totals).toMatchObject({
-          sessions: { requests: 6, inputTokens: 60, outputTokens: 12, cacheReadTokens: 18, cacheWriteTokens: 24, unpricedRequests: 1, estCostUsd: 5 },
+          sessions: { requests: 8, inputTokens: 62, outputTokens: 16, cacheReadTokens: 20, cacheWriteTokens: 24, unpricedRequests: 1, estCostUsd: 7 },
           withoutSession: { requests: 1, estCostUsd: 2 },
           unverifiedProject: { requests: 1, estCostUsd: 1 },
-          other: { requests: 2, estCostUsd: 2 },
+          other: { requests: 1, estCostUsd: 1 },
         });
         const report = (await store.usageProjectsDaily({ from: day, to: day }, ZONE))!.rows.filter((row) => row.project === project);
         for (const metric of ["requests", "inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens", "unpricedRequests", "estCostUsd"] as const) {
           expect(Object.values(found.totals).reduce((sum, total) => sum + total[metric], 0)).toBe(report.reduce((sum, row) => sum + row[metric], 0));
         }
         const scoped = (await store.usageProjectSessions({ ...filter, provider: "claude", identity }, ZONE))!;
-        expect(scoped.slices.map((slice) => slice.sessionKey)).toEqual(["independent", "inferred", "swapped"]);
-        expect(scoped.totals.sessions.requests).toBe(3);
+        expect(scoped.slices.map((slice) => [slice.client, slice.sessionKey])).toEqual([
+          ["claude", "independent"],
+          ["claude", "inferred"],
+          ["claude", "swapped"],
+          ["claude-cli", "swapped"],
+        ]);
+        expect(scoped.totals.sessions.requests).toBe(4);
         const unattributed = (await store.usageProjectSessions({ ...filter, project: "" }, ZONE))!;
         expect(unattributed.slices).toEqual([]);
         expect(unattributed.totals.withoutSession.requests).toBe(1);
@@ -1373,12 +1385,81 @@ if (!url && process.env.CI && !optOut) {
         expect(firstPage.nextOffset).toBe(50);
         const nextPage = (await store.usageProjectSessions({ ...filter, project: pagedProject, offset: firstPage.nextOffset! }, ZONE))!;
         expect(firstPage.slices.at(-1)).toMatchObject({ sessionKey: pageSplit, identity, accountCount: 2, sessionTotal: { requests: 2 } });
-        expect(nextPage.slices).toHaveLength(1);
-        expect(nextPage.slices[0]).toMatchObject({ sessionKey: pageSplit, identity: switched, accountCount: 2, sessionTotal: { requests: 2 } });
+        expect(nextPage.slices).toHaveLength(3);
+        expect(nextPage.slices[0]).toMatchObject({ client: "claude", sessionKey: pageSplit, identity: switched, accountCount: 2, sessionTotal: { requests: 2 } });
+        expect(nextPage.slices[1]).toMatchObject({ client: "claude-cli", sessionKey: pageSplit, identity, app: "web", accountCount: 2, sessionTotal: { requests: 2 } });
+        expect(nextPage.slices[2]).toMatchObject({ client: "claude-cli", sessionKey: pageSplit, identity: switched, app: "web", accountCount: 2, sessionTotal: { requests: 2 } });
         expect(nextPage.nextOffset).toBeNull();
         expect(nextPage.totals).toEqual(firstPage.totals);
-        expect(nextPage.totals.sessions.requests).toBe(51);
+        expect(nextPage.totals.sessions.requests).toBe(53);
         expect<unknown>(await db`SELECT to_jsonb(g)::text AS row FROM gateway_usage g ORDER BY row`).toEqual(before);
+      } finally {
+        await db.close();
+      }
+    }, 30_000);
+
+    test("live Gemini v1internal rows with session_key appear in project session slices and persist thought_level", async () => {
+      const store = await fresh();
+      const db = new SQL(url as string);
+      const project = "fixture-org/gemini-live";
+      const day = "2026-11-19";
+      const sid = "SYNTHETIC_FIXTURE-agy-session-01";
+      try {
+        await store.appendUsage([
+          {
+            ...base,
+            ts: at(1),
+            provider: "gemini",
+            app: "agy-default",
+            client: "agy",
+            identity: "gemini-member-a",
+            model: "gemini-4-neon",
+            thoughtLevel: "high",
+            sessionKey: sid,
+            project,
+            inputTokens: 1200,
+            outputTokens: 300,
+            cacheReadTokens: 400,
+            estCostUsd: 0.05,
+          },
+          {
+            ...base,
+            ts: at(1, 4),
+            provider: "gemini",
+            app: "agy-default",
+            client: "agy",
+            identity: "gemini-member-a",
+            model: "gemini-4-neon",
+            thoughtLevel: "none",
+            sessionKey: undefined,
+            project,
+            inputTokens: 100,
+            outputTokens: 20,
+            cacheReadTokens: 0,
+            estCostUsd: 0.01,
+          },
+        ]);
+        const storedLevels = await db`SELECT session_key, thought_level FROM gateway_usage WHERE project = ${project} ORDER BY ts`;
+        expect(storedLevels).toEqual([
+          { session_key: sid, thought_level: "high" },
+          { session_key: null, thought_level: "none" },
+        ]);
+        await store.rollupProjectsDaily(ZONE, { now: NOW });
+        const view = (await store.usageProjectSessions({ project, from: day, to: day, zone: ZONE, offset: 0 }, ZONE))!;
+        expect(view.slices).toHaveLength(1);
+        expect(view.slices[0]).toMatchObject({
+          provider: "gemini",
+          client: "agy",
+          sessionKey: sid,
+          identity: "gemini-member-a",
+          app: "agy-default",
+          projectVerified: true,
+          requests: 1,
+          inputTokens: 1200,
+          outputTokens: 300,
+        });
+        expect(view.totals.sessions.requests).toBe(1);
+        expect(view.totals.other.requests).toBe(1);
       } finally {
         await db.close();
       }
@@ -1434,7 +1515,11 @@ if (!url && process.env.CI && !optOut) {
           const one = (await store.usageProjectSessions(filter, zone))!;
           const month = (await store.usageProjectSessions({ ...filter, from: day, to: "2026-01-31" }, zone))!;
           expect(one.slices.map((slice) => [slice.sessionKey, slice.inputTokens])).toEqual([["nearby", 2]]);
-          expect(month.slices).toEqual(one.slices);
+          expect(month.slices.filter((slice) => slice.client === "claude")).toEqual(one.slices);
+          expect(month.slices.filter((slice) => slice.client === "claude-cli").map((slice) => [slice.sessionKey, slice.inputTokens, slice.app])).toEqual([
+            ["nearby", 32, "web"],
+            ["too-far", 32, "web"],
+          ]);
           const unlabelled = (await store.usageProjectSessions({ ...filter, project: "", from: day, to: "2026-01-31" }, zone))!;
           expect(unlabelled.slices.map((slice) => slice.sessionKey)).toEqual(["too-far", "wrong-account", "wrong-session-record", "wrong-transcript"]);
           const rebuilt = await store.rollupProjectsDaily(zone, { now, from: eventDay, chunkDays: 14 });

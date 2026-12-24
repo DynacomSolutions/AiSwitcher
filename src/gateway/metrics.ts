@@ -3,6 +3,7 @@ import { BLOCKED_NON_CLI_REASONS, CLI_GUARDED_OAUTH_PROVIDERS, type BlockedNonCl
 import { CONNECT_REFUSAL_LABELS } from "./connect-guard.ts";
 import { CONSOLE_JOBS } from "./console-jobs.ts";
 import { GATEWAY_PROVIDERS } from "./types.ts";
+import { normalizeThoughtLevel, sanitizeMetricModel, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
 
 /** Fixed label sets of ais_gateway_browser_mcp_requests_total. */
 export const MCP_METHOD_LABELS = ["initialize", "ping", "tools/list", "tools/call", "notification", "delete", "get", "other"] as const;
@@ -51,8 +52,10 @@ export interface GatewayMetrics {
     httpStatus: number;
     latencyMs: number;
     tokens?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
-    /** The model, for the TTFB and tool metrics. Bounded to 64 distinct values; the rest count as `other`. */
+    /** The model, for requests, tokens, TTFB and tool metrics. Sanitized and bounded to 64 distinct values; missing is `-`, invalid or overflow is `other`. */
     model?: string;
+    /** Normalized reasoning/thinking level (`low`, `medium`, `high`, `xhigh`, `max`, `none`). Derived from Gemini model suffix when omitted. */
+    thoughtLevel?: ThoughtLevel | string;
     /** Milliseconds from arrival to the first upstream body byte. */
     ttfbMs?: number;
     /** Tool calls in the answer, and tool errors the request reported back. Counts only: never a tool name. */
@@ -372,15 +375,20 @@ export class PrometheusMetrics implements GatewayMetrics {
   }
 
   request(e: Parameters<GatewayMetrics["request"]>[0]): void {
+    const model = this.modelLabel(e.model);
+    const thoughtLevel: ThoughtLevel =
+      e.thoughtLevel !== undefined
+        ? normalizeThoughtLevel(e.thoughtLevel)
+        : (splitModelThoughtLevel(e.model).thoughtLevel ?? "none");
     const base = { app: e.app, provider: e.provider, identity: e.identity };
-    this.requests.inc({ ...base, status: e.status });
+    this.requests.inc({ ...base, status: e.status, model, thought_level: thoughtLevel });
     if (e.tokens) {
-      this.tokens.inc({ ...base, kind: "input" }, e.tokens.inputTokens);
-      this.tokens.inc({ ...base, kind: "output" }, e.tokens.outputTokens);
-      this.tokens.inc({ ...base, kind: "cache_read" }, e.tokens.cacheReadTokens);
-      this.tokens.inc({ ...base, kind: "cache_write" }, e.tokens.cacheWriteTokens);
+      this.tokens.inc({ ...base, kind: "input", model, thought_level: thoughtLevel }, e.tokens.inputTokens);
+      this.tokens.inc({ ...base, kind: "output", model, thought_level: thoughtLevel }, e.tokens.outputTokens);
+      this.tokens.inc({ ...base, kind: "cache_read", model, thought_level: thoughtLevel }, e.tokens.cacheReadTokens);
+      this.tokens.inc({ ...base, kind: "cache_write", model, thought_level: thoughtLevel }, e.tokens.cacheWriteTokens);
     }
-    this.requestMeta(e);
+    this.requestMeta(e, model);
     const s = e.latencyMs / 1000;
     this.durationCount += 1;
     this.durationSum += s;
@@ -390,9 +398,9 @@ export class PrometheusMetrics implements GatewayMetrics {
   }
 
   /** TTFB, tool calls and tool errors, labelled by provider and model only (no session, app, identity or tool name). */
-  private requestMeta(e: Parameters<GatewayMetrics["request"]>[0]): void {
+  private requestMeta(e: Parameters<GatewayMetrics["request"]>[0], model: string): void {
     if (e.ttfbMs === undefined && !e.toolCalls && !e.toolErrors) return;
-    const l = { provider: e.provider, model: this.modelLabel(e.model) };
+    const l = { provider: e.provider, model };
     if (e.toolCalls) this.toolCalls.inc(l, e.toolCalls);
     if (e.toolErrors) this.toolErrors.inc(l, e.toolErrors);
     if (e.ttfbMs !== undefined) {
@@ -412,10 +420,10 @@ export class PrometheusMetrics implements GatewayMetrics {
     return out;
   }
 
-  /** A model name as a label: unknown is `-`, and past 64 distinct names every new one is `other`, so a client cannot grow the series. */
+  /** A model name as a label: unknown is `-`, invalid collapses to `other`, and past 64 distinct sanitized names every new one is `other`. */
   private modelLabel(model: string | undefined): string {
-    if (!model) return "-";
-    const m = model.slice(0, 80);
+    const m = sanitizeMetricModel(model);
+    if (m === "-" || m === "other") return m;
     if (this.metricModels.has(m)) return m;
     if (this.metricModels.size >= MAX_MODEL_LABELS) return "other";
     this.metricModels.add(m);
