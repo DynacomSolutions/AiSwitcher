@@ -150,7 +150,12 @@ src/
                           JSON-RPC error with its reason, a generic error message gets the detail
                           from `data`, an empty turn gets a notice; `pending:` `session/load|resume`
                           fails fast in 0 ms and real `session/load|resume` calls time out after
-                          `sessionResumeTimeoutMs`, default 45 s; every other line unchanged),
+                          `sessionResumeTimeoutMs`, default 45 s; silence keepalives and active
+                          tool-call heartbeats run every `KEEPALIVE_INTERVAL_MS` = 30 s across all
+                          six ACP agents; every other line unchanged),
+                          agy-turn.ts reads how an agy turn ended from its SQLite session DB and
+                          tails complete lines from agy task logs (`pollToolOutput`, agy-only;
+                          gateway.md, "Silence keepalive, active tool progress, and provider parity"),
                           browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
                           limit-snooze.ts snoozes and resumes a limited thread through T3's MCP tools; relay.ts option `limitInMessage` (agy only) reads a limit shown as the final chat message (gateway.md, "Gemini (agy) usage limit"), option `cancelOrphanedAsks` (agy only) cancels asks the client never answered before the next prompt (gateway.md, "Orphaned question cards"),

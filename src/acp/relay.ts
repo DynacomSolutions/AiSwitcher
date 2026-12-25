@@ -90,6 +90,11 @@ export interface RelayAdapter {
   turnOutcome?(sessionId: string, mark: unknown, expectFailure?: boolean): Promise<TurnOutcome>;
   /** A long usage-limit retry inside the open turn whose prompt gave `mark`, or undefined. Implemented for kimi only. */
   inTurnLimit?(sessionId: string, mark: unknown): Promise<TurnFailure | undefined>;
+  /**
+   * Reads any new live command/tool output written to the agent's local logs since the previous poll for the open prompt
+   * whose `promptStarting` returned `mark`. Returns undefined when no new output is available. Must never throw.
+   */
+  pollToolOutput?(sessionId: string, mark: unknown): Promise<string | undefined>;
 }
 
 export interface RelayOptions {
@@ -145,6 +150,48 @@ export interface RelayOptions {
   recoverMidstreamInvalidArgument?: boolean;
   /** Maximum in-place `"continue"` retries per turn for mid-stream generic 400 recovery. Default `MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES`. */
   maxMidstreamInvalidArgumentRetries?: number;
+}
+
+/** Default silence interval (ms) during an open `session/prompt` before emitting an ACP keepalive update. */
+export const KEEPALIVE_INTERVAL_MS = 30_000;
+/** Maximum length (chars) of a redacted live command output chunk emitted in a `tool_call_update` heartbeat. */
+export const PROGRESS_TEXT_MAX = 4000;
+/** Terminal `tool_call_update` statuses: once seen, a tool call is no longer considered active. */
+const TERMINAL_TOOL_STATUSES = new Set(["completed", "failed", "cancelled", "canceled", "error"]);
+
+/** An active (non-terminal) tool call observed on the ACP stream for a session. */
+export interface ActiveToolCall {
+  sessionId: string;
+  toolCallId: string;
+  title?: string;
+  kind?: string;
+  status: string;
+  startedAt: number;
+}
+
+/** A candidate keepalive line with the prompt/tool identifiers needed to re-validate right before writing. */
+export interface KeepaliveEntry {
+  sessionId: string;
+  promptKey: string;
+  toolCallId?: string;
+  toolStatus?: string;
+  line: string;
+}
+
+interface TrackedToolCall extends ActiveToolCall {
+  accumulatedOutput?: string;
+}
+
+/** Formats an elapsed duration in milliseconds as a concise human-readable string (e.g. `45s`, `1m 30s`, `1h 2m`). */
+export function formatElapsed(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const totalMin = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  if (totalMin < 60) return sec > 0 ? `${totalMin}m ${sec}s` : `${totalMin}m`;
+  const hr = Math.floor(totalMin / 60);
+  const min = totalMin % 60;
+  return min > 0 ? `${hr}h ${min}m` : `${hr}h`;
 }
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
@@ -378,6 +425,8 @@ interface Prompt {
   mark: unknown;
   /** The session's output count when the prompt was sent. */
   outputAtStart: number;
+  /** Timestamp (ms) when this prompt was tracked by the relay. */
+  startedAt: number;
   /** Whether this turn has emitted real model output or tool calls (excluding held/standalone invalid-arg warning chunks). */
   hadRealOutput?: boolean;
   /** The client cancelled or steered the prompt, so an empty end is not a silent failure. */
@@ -490,6 +539,10 @@ export class AcpRelay {
   /** Internal `"continue"` prompt id keys mapped back to the client prompt key (`recoverMidstreamInvalidArgument`). */
   private readonly continueToPrompt = new Map<string, string>();
   private continueSeq = 0;
+  /** Active (non-terminal) tool calls per session (`${sessionId}\0${toolCallId}` -> entry). */
+  private readonly activeTools = new Map<string, TrackedToolCall>();
+  /** Terminal tool call keys (`${sessionId}\0${toolCallId}`) observed in the current turn, so a late statusless update cannot reopen them. */
+  private readonly finishedTools = new Set<string>();
   /** In-flight real `session/load` and `session/resume` requests awaiting a child response within the timeout. */
   private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
   /** Ids of timed-out `session/load` / `session/resume` requests so a late child answer is dropped once. */
@@ -777,6 +830,14 @@ export class AcpRelay {
     for (const p of this.prompts.values()) {
       if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
     }
+    // A new prompt (including a steer) starts a fresh turn: retire the previous turn's open tools into `finishedTools`
+    // (preserving already-finished keys) so late `tool_call_update` frames from turn 1 cannot reopen old/completed cards.
+    const prefix = `${sessionId}\0`;
+    for (const toolKey of [...this.activeTools.keys()]) {
+      if (!toolKey.startsWith(prefix)) continue;
+      this.activeTools.delete(toolKey);
+      this.finishedTools.add(toolKey);
+    }
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
@@ -784,7 +845,7 @@ export class AcpRelay {
       mark = undefined;
     }
     this.messageTail.delete(sessionId);
-    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0 });
+    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0, startedAt: this.now() });
   }
 
   /** `session/cancel` or `$/cancelRequest` from the client: the matching open prompts are marked cancelled. */
@@ -892,6 +953,8 @@ export class AcpRelay {
     this.busyAlone.clear();
     this.orphanCancelled = false;
     this.continueToPrompt.clear();
+    this.activeTools.clear();
+    this.finishedTools.clear();
     for (const entry of this.pendingSessionLoads.values()) {
       clearTimeout(entry.timer);
       this.opts.log?.(`acp-relay: ${entry.method} for session ${entry.sessionId} aborted because agent process restarted; returning error to client`);
@@ -913,6 +976,185 @@ export class AcpRelay {
   /** Whether any prompt is open. The process runs the in-turn limit watch only while one is. */
   hasOpenPrompts(): boolean {
     return this.prompts.size > 0;
+  }
+
+  /** Returns active (non-terminal) tool calls, optionally filtered to a single session. */
+  activeToolCalls(sessionId?: string): ActiveToolCall[] {
+    const out: ActiveToolCall[] = [];
+    for (const tool of this.activeTools.values()) {
+      if (sessionId === undefined || tool.sessionId === sessionId) {
+        const { accumulatedOutput: _ignored, ...pub } = tool;
+        out.push(pub);
+      }
+    }
+    return out;
+  }
+
+  private isPromptActive(promptKey: string, sessionId: string): boolean {
+    const p = this.prompts.get(promptKey);
+    return p !== undefined && !p.cancelled && p.sessionId === sessionId;
+  }
+
+  /**
+   * Filters prebuilt keepalive entries against current prompt and tool state right before writing to the client.
+   * Ensures a keepalive never lands after a prompt ended/cancelled or reopens a tool call that completed while queued.
+   */
+  filterValidKeepalives(entries: readonly KeepaliveEntry[]): string[] {
+    const out: string[] = [];
+    for (const entry of entries) {
+      if (!this.isPromptActive(entry.promptKey, entry.sessionId)) continue;
+      if (entry.toolCallId !== undefined) {
+        const current = this.activeTools.get(`${entry.sessionId}\0${entry.toolCallId}`);
+        if (!current) continue;
+        if (entry.toolStatus !== undefined && current.status !== entry.toolStatus) continue;
+      }
+      out.push(entry.line);
+    }
+    return out;
+  }
+
+  private redactProgressLines(raw: string): string {
+    const redactedLines = raw
+      .split(/\r?\n/)
+      .map((line) => (line.trim() === "" ? "" : redactText(line, PROGRESS_TEXT_MAX)))
+      .filter((line) => line !== "");
+    return redactedLines.join("\n");
+  }
+
+  private trackToolUpdate(sessionId: string, kind: unknown, update: Json | undefined): void {
+    if (kind !== "tool_call" && kind !== "tool_call_update") return;
+    const toolCallId = str(update?.toolCallId);
+    if (toolCallId === undefined) return;
+    const key = `${sessionId}\0${toolCallId}`;
+    const status = str(update?.status);
+    if (status !== undefined && TERMINAL_TOOL_STATUSES.has(status.toLowerCase())) {
+      this.activeTools.delete(key);
+      this.finishedTools.add(key);
+      return;
+    }
+    if (kind === "tool_call") {
+      this.finishedTools.delete(key);
+    } else if (this.finishedTools.has(key)) {
+      // Ignore late statusless/non-terminal `tool_call_update` after a terminal status so a finished tool card cannot reopen.
+      return;
+    }
+    const existing = this.activeTools.get(key);
+    const title = str(update?.title) ?? existing?.title;
+    const toolKind = str(update?.kind) ?? existing?.kind;
+    this.activeTools.set(key, {
+      sessionId,
+      toolCallId,
+      ...(title !== undefined ? { title } : {}),
+      ...(toolKind !== undefined ? { kind: toolKind } : {}),
+      status: status ?? existing?.status ?? (kind === "tool_call" ? "pending" : "in_progress"),
+      startedAt: existing?.startedAt ?? this.now(),
+      ...(existing?.accumulatedOutput !== undefined ? { accumulatedOutput: existing.accumulatedOutput } : {}),
+    });
+  }
+
+  private dropActiveTools(sessionId: string): void {
+    const prefix = `${sessionId}\0`;
+    for (const key of this.activeTools.keys()) {
+      if (key.startsWith(prefix)) this.activeTools.delete(key);
+    }
+    for (const key of this.finishedTools) {
+      if (key.startsWith(prefix)) this.finishedTools.delete(key);
+    }
+  }
+
+  /**
+   * Builds ACP `session/update` keepalive / progress entries for every session with an active (non-cancelled) `session/prompt`.
+   * - When a tool call is open: emits `tool_call_update` preserving the tracked `status`, keeping elapsed time in `_meta`
+   *   (never mutating `title`), and when `pollToolOutput` provides new complete lines, sending the accumulated redacted tail.
+   * - When no tool call is open: emits a non-polluting `agent_thought_chunk` with empty text and `_meta` heartbeat fields.
+   * Never modifies `this.output`, `hadRealOutput`, or `held`. Never throws.
+   */
+  async buildKeepaliveEntries(): Promise<KeepaliveEntry[]> {
+    if (this.prompts.size === 0) return [];
+    const out: KeepaliveEntry[] = [];
+    const seen = new Set<string>();
+    const pollToolOutput = this.opts.adapter?.pollToolOutput?.bind(this.opts.adapter);
+    const nowMs = this.now();
+    for (const [promptKey, p] of this.prompts.entries()) {
+      if (p.cancelled || seen.has(p.sessionId)) continue;
+      seen.add(p.sessionId);
+
+      // Prefer the most recently started `in_progress` tool call, else the most recently started open tool call.
+      let activeTool: TrackedToolCall | undefined;
+      for (const tool of this.activeTools.values()) {
+        if (tool.sessionId !== p.sessionId) continue;
+        if (!activeTool) activeTool = tool;
+        else {
+          const toolActive = tool.status === "in_progress";
+          const curActive = activeTool.status === "in_progress";
+          if ((toolActive && !curActive) || (toolActive === curActive && tool.startedAt >= activeTool.startedAt)) {
+            activeTool = tool;
+          }
+        }
+      }
+
+      if (activeTool) {
+        const toolKey = `${p.sessionId}\0${activeTool.toolCallId}`;
+        let liveOutput: string | undefined;
+        if (pollToolOutput) {
+          try {
+            const raw = await pollToolOutput(p.sessionId, p.mark);
+            if (typeof raw === "string" && raw.trim() !== "") {
+              const redacted = this.redactProgressLines(raw);
+              if (redacted !== "") liveOutput = redacted;
+            }
+          } catch {
+            liveOutput = undefined;
+          }
+        }
+        // Re-check after await so we never emit stray updates after a prompt finished/cancelled or after the tool completed.
+        if (!this.isPromptActive(promptKey, p.sessionId)) continue;
+        const currentTool = this.activeTools.get(toolKey);
+        if (!currentTool) continue;
+
+        let accumulated: string | undefined;
+        if (liveOutput !== undefined) {
+          const combined = currentTool.accumulatedOutput ? `${currentTool.accumulatedOutput}\n${liveOutput}` : liveOutput;
+          accumulated = combined.length > PROGRESS_TEXT_MAX ? `…${combined.slice(-(PROGRESS_TEXT_MAX - 1))}` : combined;
+          currentTool.accumulatedOutput = accumulated;
+        }
+        const elapsedMs = Math.max(0, nowMs - currentTool.startedAt);
+        const update: Json = {
+          sessionUpdate: "tool_call_update",
+          toolCallId: currentTool.toolCallId,
+          status: currentTool.status,
+          ...(accumulated !== undefined
+            ? { content: [{ type: "content", content: { type: "text", text: accumulated } }] }
+            : {}),
+          _meta: { "ais/keepalive": true, elapsedMs },
+        };
+        out.push({
+          sessionId: p.sessionId,
+          promptKey,
+          toolCallId: currentTool.toolCallId,
+          toolStatus: currentTool.status,
+          line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }),
+        });
+      } else {
+        const elapsedMs = Math.max(0, nowMs - p.startedAt);
+        const update: Json = {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "" },
+          _meta: { "ais/keepalive": true, elapsedMs },
+        };
+        out.push({
+          sessionId: p.sessionId,
+          promptKey,
+          line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }),
+        });
+      }
+    }
+    return out;
+  }
+
+  /** Convenience wrapper returning only the serialized JSON-RPC keepalive lines. */
+  async buildKeepaliveLines(): Promise<string[]> {
+    return (await this.buildKeepaliveEntries()).map((e) => e.line);
   }
 
   /**
@@ -1032,6 +1274,7 @@ export class AcpRelay {
         if (this.promptOpen(sessionId)) {
           this.output.set(sessionId, (this.output.get(sessionId) ?? 0) + 1);
           if (kind !== "agent_message_chunk") this.markRealOutput(sessionId);
+          this.trackToolUpdate(sessionId, kind, update);
         } else if (!this.busyAlone.has(sessionId)) {
           this.busyAlone.add(sessionId);
           this.opts.log?.("acp-relay: the agent sent output with no prompt open (a turn it started itself)");
@@ -1096,7 +1339,10 @@ export class AcpRelay {
     }
 
     this.prompts.delete(promptKey);
-    if (!this.promptOpen(prompt.sessionId)) this.dropPendingAsks(prompt.sessionId);
+    if (!this.promptOpen(prompt.sessionId)) {
+      this.dropPendingAsks(prompt.sessionId);
+      this.dropActiveTools(prompt.sessionId);
+    }
     this.suppressHeld = false;
     const answer = await this.answerPrompt(clientMsg, prompt, clientLine, held?.text);
     // Held chunks are dropped when the turn is answered with a structured error that replaces them.

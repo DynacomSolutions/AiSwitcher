@@ -14,7 +14,8 @@
  * started count, and only when the last of them is an error step.
  */
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
@@ -22,6 +23,8 @@ import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
 const SESSION_ID = /^[\w-]{1,128}$/;
 const ERROR_STEP_TYPE = 17;
 const MAX_ERROR_PAYLOAD_BYTES = 16384;
+/** Maximum bytes read per task log file on a single keepalive poll tick. */
+const MAX_TASK_LOG_READ_BYTES = 16384;
 /** How long to wait for the steps of this turn: the answer can reach the relay before the log is written. */
 const WAIT_MS = 600;
 const STEP_MS = 40;
@@ -121,15 +124,62 @@ export interface AgyTurnOptions {
   now?: () => number;
 }
 
-/** Where a prompt starts in the session log: the last step index before it (-1 for a new log). */
+/** Where a prompt starts in the session log: the last step index before it (-1 for a new log, undefined if DB unreadable) and pre-existing task log sizes. */
 interface Mark {
-  index: number;
+  index?: number;
+  taskLogOffsets?: Record<string, number>;
+  /** Task log files that ended mid-line (last byte != `\n`) when the prompt started; discard until next `\n` so a split secret tail cannot leak. */
+  taskLogMidLine?: string[];
+}
+
+interface TaskPollState {
+  offsets: Map<string, number>;
+  /** Files currently inside an oversized or pre-existing partial line being discarded until the next `\n`. */
+  skipUntilNewline: Set<string>;
+}
+
+/** Snapshots sizes (and mid-line status) of existing `*.log` files under `<root>/brain/<sessionId>/.system_generated/tasks/`. */
+function snapshotTaskLogOffsets(roots: readonly string[], sessionId: string): { offsets: Record<string, number>; midLine: string[] } {
+  const offsets: Record<string, number> = {};
+  const midLine: string[] = [];
+  const lastByte = Buffer.alloc(1);
+  for (const root of roots) {
+    const dir = join(root, "brain", sessionId, ".system_generated", "tasks");
+    if (!existsSync(dir)) continue;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".log")) continue;
+      const fullPath = join(dir, name);
+      try {
+        const size = statSync(fullPath).size;
+        offsets[fullPath] = size;
+        if (size > 0) {
+          const fd = openSync(fullPath, "r");
+          try {
+            const read = readSync(fd, lastByte, 0, 1, size - 1);
+            if (read === 1 && lastByte[0] !== 0x0a) midLine.push(fullPath);
+          } finally {
+            closeSync(fd);
+          }
+        }
+      } catch {
+        // ignore disappearing or unreadable files
+      }
+    }
+  }
+  return { offsets, midLine };
 }
 
 export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}): RelayAdapter {
   const waitMs = opts.waitMs ?? WAIT_MS;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? (() => Date.now());
+  const taskStateByMark = new WeakMap<object, TaskPollState>();
   const logOf = (sessionId: string): string | undefined => {
     if (!SESSION_ID.test(sessionId)) return undefined;
     for (const root of roots) {
@@ -142,12 +192,19 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     nativeQuotaRefusal: true,
     promptStarting(sessionId: string): Mark | undefined {
       if (!SESSION_ID.test(sessionId)) return undefined;
+      const { offsets, midLine } = snapshotTaskLogOffsets(roots, sessionId);
+      const taskField = {
+        ...(Object.keys(offsets).length > 0 ? { taskLogOffsets: offsets } : {}),
+        ...(midLine.length > 0 ? { taskLogMidLine: midLine } : {}),
+      };
       const file = logOf(sessionId);
-      if (!file) return { index: -1 };
+      if (!file) return { index: -1, ...taskField };
       try {
-        return { index: withDb(file, lastIndex) ?? -1 };
+        return { index: withDb(file, lastIndex) ?? -1, ...taskField };
       } catch {
-        return undefined;
+        // DB unreadable/locked at prompt start: omit `index` so `turnOutcome` will not blame an older step on this turn,
+        // while keeping `taskLogOffsets` for live task log tailing.
+        return { ...taskField };
       }
     },
     async turnOutcome(sessionId: string, mark: unknown, expectFailure = false): Promise<TurnOutcome> {
@@ -168,6 +225,98 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
         if (now() >= deadline) return undefined;
         await sleep(STEP_MS);
       }
+    },
+    async pollToolOutput(sessionId: string, mark: unknown): Promise<string | undefined> {
+      if (!SESSION_ID.test(sessionId) || typeof mark !== "object" || mark === null) return undefined;
+      const m = mark as Mark;
+      let state = taskStateByMark.get(m);
+      if (!state) {
+        state = {
+          offsets: new Map<string, number>(Object.entries(m.taskLogOffsets ?? {})),
+          skipUntilNewline: new Set<string>(m.taskLogMidLine ?? []),
+        };
+        taskStateByMark.set(m, state);
+      }
+      const { offsets, skipUntilNewline } = state;
+      const chunks: Array<{ name: string; text: string }> = [];
+      for (const root of roots) {
+        const dir = join(root, "brain", sessionId, ".system_generated", "tasks");
+        let names: string[];
+        try {
+          names = await readdir(dir);
+        } catch {
+          continue;
+        }
+        names.sort();
+        for (const name of names) {
+          if (!name.endsWith(".log")) continue;
+          const fullPath = join(dir, name);
+          let size: number;
+          try {
+            size = (await stat(fullPath)).size;
+          } catch {
+            continue;
+          }
+          const prev = offsets.get(fullPath) ?? 0;
+          let start = prev;
+          if (size < prev) {
+            start = 0;
+            skipUntilNewline.delete(fullPath);
+          }
+          if (size <= start) {
+            offsets.set(fullPath, size);
+            continue;
+          }
+          const toRead = Math.min(size - start, MAX_TASK_LOG_READ_BYTES);
+          let text = "";
+          try {
+            const fh = await open(fullPath, "r");
+            try {
+              const buf = Buffer.alloc(toRead);
+              const { bytesRead } = await fh.read(buf, 0, toRead, start);
+              if (bytesRead <= 0) continue;
+              let slice = buf.subarray(0, bytesRead);
+              let baseOffset = start;
+              if (skipUntilNewline.has(fullPath)) {
+                const firstNl = slice.indexOf(0x0a);
+                if (firstNl === -1) {
+                  offsets.set(fullPath, start + bytesRead);
+                  continue;
+                }
+                skipUntilNewline.delete(fullPath);
+                baseOffset = start + firstNl + 1;
+                slice = slice.subarray(firstNl + 1);
+                if (slice.length === 0) {
+                  offsets.set(fullPath, baseOffset);
+                  continue;
+                }
+              }
+              const lastNl = slice.lastIndexOf(0x0a);
+              if (lastNl === -1) {
+                // No newline in this read: if we hit the per-read cap, this single line exceeds MAX_TASK_LOG_READ_BYTES,
+                // so discard it until the next newline (prevents splitting a secret across reads). Otherwise wait for `\n`.
+                if (bytesRead === MAX_TASK_LOG_READ_BYTES) {
+                  offsets.set(fullPath, start + bytesRead);
+                  skipUntilNewline.add(fullPath);
+                } else {
+                  offsets.set(fullPath, baseOffset);
+                }
+                continue;
+              }
+              offsets.set(fullPath, baseOffset + lastNl + 1);
+              text = slice.subarray(0, lastNl + 1).toString("utf8");
+            } finally {
+              await fh.close();
+            }
+          } catch {
+            continue;
+          }
+          if (text.trim() !== "") chunks.push({ name, text });
+        }
+      }
+      if (chunks.length === 0) return undefined;
+      if (chunks.length === 1) return chunks[0]!.text;
+      return chunks.map((c) => `[${c.name}]\n${c.text}`).join("\n");
     },
   };
 }

@@ -1054,6 +1054,218 @@ process.stdin.on("end", () => process.exit(0));
   }, 30_000);
 });
 
+describe("silence keepalive and active tool progress in relay process (mo-6c8iie)", () => {
+  const sleep = (ms: number) => new Promise<void>((res) => setTimeout(res, ms));
+
+  function startScriptAgent(script: string, extra: Partial<RelayProcessOptions> = {}) {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines: Array<Record<string, any>> = [];
+    const waiters: Array<() => void> = [];
+    let buf = "";
+    stdout.on("data", (d: Buffer) => {
+      buf += d.toString("utf8");
+      for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
+        const raw = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (raw.trim() === "") continue;
+        lines.push(JSON.parse(raw));
+      }
+      for (const w of waiters.splice(0)) w();
+    });
+    const waitFor = async (pred: () => boolean, timeoutMs = 5000): Promise<void> => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() >= deadline) throw new Error(`timed out waiting for condition; got ${JSON.stringify(lines)}`);
+        await new Promise<void>((res) => {
+          const t = setTimeout(res, 25);
+          waiters.push(() => { clearTimeout(t); res(); });
+        });
+      }
+    };
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: ["-e", script],
+      stdin,
+      stdout,
+      limit: false,
+      recoverOnUnexpectedExit0: false,
+      log: () => {},
+      ...extra,
+    });
+    const send = (msg: Record<string, unknown>) => stdin.write(`${JSON.stringify(msg)}\n`);
+    return { stdin, stdout, lines, waitFor, send, exit };
+  }
+
+  test("emits periodic tool_call_update heartbeats during silent tool call and stops cleanly on completion", async () => {
+    const script = `
+      const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+          const m = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+          if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-ka-1" } });
+          if (m.method === "session/prompt") {
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-1", update: { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "Long build", status: "in_progress" } } });
+            setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-1", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed" } } }), 140);
+            setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }), 160);
+          }
+        }
+      });
+    `;
+    const a = startScriptAgent(script, { keepaliveIntervalMs: 40 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 0));
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 1));
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s-ka-1", prompt: [{ type: "text", text: "build" }] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 2));
+
+    const heartbeats = a.lines.filter(
+      (l) => l.method === "session/update" && l.params?.update?.sessionUpdate === "tool_call_update" && l.params?.update?._meta?.["ais/keepalive"] === true,
+    );
+    expect(heartbeats.length).toBeGreaterThanOrEqual(2);
+    expect(heartbeats[0]!.params.update.status).toBe("in_progress");
+    expect(heartbeats[0]!.params.update.toolCallId).toBe("tc-1");
+    expect(heartbeats[0]!.params.update.title).toBeUndefined();
+    expect(typeof heartbeats[0]!.params.update._meta.elapsedMs).toBe("number");
+
+    const countAtEnd = a.lines.length;
+    await sleep(120);
+    expect(a.lines.length).toBe(countAtEnd);
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+  });
+
+  test("emits empty agent_thought_chunk keepalive when no tool call is open and stops on child exit", async () => {
+    const script = `
+      const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+          const m = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+          if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-ka-2" } });
+          if (m.method === "session/prompt") {
+            setTimeout(() => process.exit(1), 130);
+          }
+        }
+      });
+    `;
+    const a = startScriptAgent(script, { keepaliveIntervalMs: 40 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 0));
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 1));
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s-ka-2", prompt: [{ type: "text", text: "think" }] } });
+
+    expect(await a.exit).toBe(1);
+    const keepalives = a.lines.filter(
+      (l) => l.method === "session/update" && l.params?.update?.sessionUpdate === "agent_thought_chunk" && l.params?.update?._meta?.["ais/keepalive"] === true,
+    );
+    expect(keepalives.length).toBeGreaterThanOrEqual(2);
+    expect(keepalives[0]!.params.update.content.text).toBe("");
+
+    const countAtEnd = a.lines.length;
+    await sleep(120);
+    expect(a.lines.length).toBe(countAtEnd);
+  });
+
+  test("resets the silence timer when real child output arrives", async () => {
+    const script = `
+      const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+          const m = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+          if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-ka-3" } });
+          if (m.method === "session/prompt") {
+            let n = 0;
+            const iv = setInterval(() => {
+              n++;
+              send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-3", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tick" + n } } } });
+              if (n === 5) {
+                clearInterval(iv);
+                send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+              }
+            }, 35);
+          }
+        }
+      });
+    `;
+    const a = startScriptAgent(script, { keepaliveIntervalMs: 80 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 0));
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 1));
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s-ka-3", prompt: [{ type: "text", text: "chatty" }] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 2));
+
+    const keepalives = a.lines.filter((l) => l.method === "session/update" && l.params?.update?._meta?.["ais/keepalive"] === true);
+    expect(keepalives).toHaveLength(0);
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+  });
+
+  test("slow pollToolOutput never reopens a tool call that completed before the poll finished", async () => {
+    const script = `
+      const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+          const m = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+          if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-ka-race" } });
+          if (m.method === "session/prompt") {
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-race", update: { sessionUpdate: "tool_call", toolCallId: "tc-race", title: "Build", status: "in_progress" } } });
+            setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-race", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-race", status: "completed" } } }), 60);
+            setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }), 180);
+          }
+        }
+      });
+    `;
+    const a = startScriptAgent(script, {
+      keepaliveIntervalMs: 30,
+      adapter: {
+        promptStarting: () => ({}),
+        pollToolOutput: async () => {
+          await sleep(80);
+          return "delayed log line\n";
+        },
+      },
+    });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 0));
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 1));
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s-ka-race", prompt: [{ type: "text", text: "race" }] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 2));
+
+    const toolUpdates = a.lines.filter(
+      (l) => l.method === "session/update" && l.params?.update?.toolCallId === "tc-race",
+    );
+    const completedIdx = toolUpdates.findIndex((l) => l.params?.update?.status === "completed");
+    expect(completedIdx).toBeGreaterThanOrEqual(0);
+    // No tool_call_update may follow the terminal "completed" status.
+    expect(toolUpdates.slice(completedIdx + 1)).toEqual([]);
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+  });
+});
+
 describe("pending: session fail-fast and bounded session/load|resume timeouts (mo-wxpkpd)", () => {
   async function startSessionAgent(name: string, extra: Partial<RelayProcessOptions> = {}) {
     const dir = join(root, name);

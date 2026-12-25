@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGY_GENERIC_FAILURE, agyAdapter, agyFailureFromText, agyLogRoots, agyResetAt } from "../../src/acp/agy-turn.ts";
@@ -159,6 +159,116 @@ describe("relay: agy quota turn takes the gateway's reset from agy's session log
     expect(await relay.fromAgent(chunk(QUOTA_CHUNK))).toEqual([]);
     const answer = JSON.parse((await relay.fromAgent(line({ id: 2, result: { stopReason: "end_turn" } })))[0] as string);
     expect(answer.result).toEqual({ stopReason: "refusal", _meta: { "ais/usage_limit": { sessionId: SESSION } } });
+    g.close();
+  });
+});
+
+describe("agy live task log tailing (pollToolOutput, mo-6c8iie)", () => {
+  test("streams only new task log bytes after promptStarting without duplicates and handles truncation", async () => {
+    const g = geminiDir();
+    const tasksDir = join(g.dir, "antigravity-cli", "brain", SESSION, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    const log1 = join(tasksDir, "task-1.log");
+    writeFileSync(log1, "old output from previous turn\n", "utf8");
+
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION);
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+
+    appendFileSync(log1, "new line 1\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("new line 1\n");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+
+    const log2 = join(tasksDir, "task-2.log");
+    writeFileSync(log2, "second task output\n", "utf8");
+    appendFileSync(log1, "new line 2\n", "utf8");
+    const combined = await adapter.pollToolOutput!(SESSION, mark);
+    expect(combined).toContain("[task-1.log]\nnew line 2\n");
+    expect(combined).toContain("[task-2.log]\nsecond task output\n");
+
+    // Truncated/replaced file resets offset to 0.
+    writeFileSync(log1, "restarted\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("restarted\n");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+    g.close();
+  });
+
+  test("rejects unsafe session ids and returns undefined when no task log dir exists", async () => {
+    const g = geminiDir();
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION);
+    expect(await adapter.pollToolOutput!("../escape", mark)).toBeUndefined();
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+    g.close();
+  });
+
+  test("waits for newline before emitting partial lines and drops oversized lines > 16 KiB without splitting secrets", async () => {
+    const g = geminiDir();
+    const tasksDir = join(g.dir, "antigravity-cli", "brain", SESSION, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    const log = join(tasksDir, "split.log");
+    writeFileSync(log, "", "utf8");
+
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION);
+
+    // Partial line containing first half of a secret must NOT be emitted until newline arrives.
+    appendFileSync(log, "Authorization: Bearer SYNTHETIC_FIXTURE_part1_", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+
+    // Completing the line emits the whole line intact so relay redaction sees the entire secret.
+    appendFileSync(log, "part2_secret\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("Authorization: Bearer SYNTHETIC_FIXTURE_part1_part2_secret\n");
+
+    // A single line longer than 16 KiB without a newline is discarded until the next newline, then normal lines resume.
+    appendFileSync(log, `${"x".repeat(16380)}SYNTHETIC_FIXTURE_overcap_secret_tail\nafter oversized\n`, "utf8");
+    // First read hits 16 KiB with no newline and enters skip-until-newline mode.
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+    // Next read skips through the first newline and returns only the following normal line.
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("after oversized\n");
+
+    // Prompt starting while a pre-existing task log ends mid-line (no trailing newline) discards the remainder of that line
+    // so the tail of a pre-existing secret cannot leak unredacted.
+    const midLineLog = join(tasksDir, "task-midline.log");
+    writeFileSync(midLineLog, "Authorization: Bearer SYNTHETIC_FIXTURE_first", "utf8");
+    const mark2 = adapter.promptStarting!(SESSION);
+    appendFileSync(midLineLog, "_tailhalf99\nnext safe line\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark2)).toBe("next safe line\n");
+    g.close();
+  });
+
+  test("unreadable session DB at promptStarting omits index so turnOutcome never blames an old error, while pollToolOutput still works", async () => {
+    const g = geminiDir();
+    const convDir = join(g.dir, "antigravity-cli", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    // Corrupt/unreadable DB file so `withDb` throws inside `promptStarting`.
+    const dbPath = join(convDir, `${SESSION}.db`);
+    writeFileSync(dbPath, "not a sqlite database", "utf8");
+    const tasksDir = join(g.dir, "antigravity-cli", "brain", SESSION, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    const log = join(tasksDir, "task-db-err.log");
+    writeFileSync(log, "old\n", "utf8");
+
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION) as { index?: number; taskLogOffsets?: Record<string, number> };
+    expect(mark.index).toBeUndefined();
+    expect(mark.taskLogOffsets?.[log]).toBe(4);
+
+    // Replace the corrupt file with a real DB containing an old 429 error step: turnOutcome must still return undefined.
+    rmSync(dbPath, { force: true });
+    const db = new Database(dbPath, { create: true });
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+    db.query("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)").run(
+      1,
+      17,
+      new TextEncoder().encode("RESOURCE_EXHAUSTED (code 429): old turn failure"),
+    );
+    db.close();
+    expect(await adapter.turnOutcome!(SESSION, mark)).toBeUndefined();
+
+    // Task log tailing still works with the snapshotted offsets.
+    appendFileSync(log, "fresh line\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("fresh line\n");
     g.close();
   });
 });

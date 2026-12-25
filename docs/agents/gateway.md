@@ -1809,7 +1809,8 @@ instance behind the relay too: it writes `~/.ais/t3/acp/zcode-<hash of the origi
 launcher (two ZCode instances with different launchers never share one). It records the original launcher (`ORIGINAL=`)
 and starts `ais __acp_relay zcode --binary=<original launcher>` (probed with `--supported=binary`, so a T3 install record
 never wins over the launcher that exports the config), or the original launcher directly when `ais` is missing or has no
-relay. `__acp_relay zcode` has no agent adapter: it passes every line through and adds only the error above. The
+relay. `__acp_relay zcode` has no agent adapter: it passes normal lines through and applies the shared relay rules
+(generic error detail, fail-fast `pending:` / bounded `session/load|resume` timeouts, and silence keepalives). The
 model-list sync (`src/identities/t3-gateway-models.ts`) follows the recorded original launcher to find
 `ZCODE_PERSONAL_PROVIDER_CONFIG_FILE`, so it keeps working. `--remove` puts each original launcher back as `commandPath`.
 A re-run changes nothing.
@@ -1873,6 +1874,23 @@ answers it, sends `session/cancel` for the session, or the prompt ends. A new `s
 the agent `{"result":{"action":"cancel"}}` per elicitation (`{"result":{"outcome":{"outcome":"cancelled"}}}` per permission request), then
 `session/cancel`, then the prompt. The relay logs `acp-relay: cancelled orphaned elicitation <id> ... before new prompt`. A late client answer
 to a cancelled id is dropped (`fromClient` returns null).
+
+**Silence keepalive, active tool progress, and provider parity (`mo-6c8iie`, 26 Dec 2026).** During long silent commands or model waits,
+T3's `idle_timeout` can terminate an active ACP session. `ais __acp_relay` runs a silence timer (`KEEPALIVE_INTERVAL_MS = 30_000`,
+configurable via `keepaliveIntervalMs`, `0` disables) while any `session/prompt` is open and active, resetting on real child stdout and
+stopping on prompt end, cancel, in-place recovery, or exit:
+- **All six ACP agents (`agy`, `kimi-code`, `grok-build`, `glm-acp-agent`, `zcode`, `opencode`)**: when an open tool call is silent, the
+  relay emits `tool_call_update` preserving the tracked `status` (never mutating `title`, carrying elapsed time in `_meta["ais/keepalive"]`
+  and `elapsedMs`); when no tool call is open, it emits a non-polluting empty `agent_thought_chunk` with `_meta`. Keepalives bypass
+  `fromAgent` so they never affect `EMPTY_TURN_NOTICE` or mid-stream recovery, and are re-validated per session and per tool call inside the
+  ordered output `chain` right before writing so a completed tool card is never reopened and a cancelled prompt never gets a stray update.
+- **Live task-log tailing (`pollToolOutput`) — `agy` only, with proof:** `agy` writes background shell output to
+  `<gemini-dir>/antigravity-{cli,acp}/brain/<sessionId>/.system_generated/tasks/*.log` without streaming it over ACP while a command runs.
+  `agyAdapter.pollToolOutput` (`src/acp/agy-turn.ts`) tails complete newline-terminated lines from those files (capped at 16 KiB per read,
+  dropping oversized single lines until the next newline so secrets split across reads are never partially emitted, redacting each line while
+  preserving newlines, and accumulating the latest `PROGRESS_TEXT_MAX` tail). The other five ACP agents (`kimi-code`, `grok-build`,
+  `glm-acp-agent`, `zcode`, `opencode`) do not write per-command task log files to a documented local directory — they stream tool output
+  over ACP directly and still receive the shared silence keepalives and active tool-call heartbeats.
 
 ### Codex credits per identity (`src/gateway/codex-settings.ts`, 13 Dec 2026)
 
