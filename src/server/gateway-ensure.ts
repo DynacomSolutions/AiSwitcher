@@ -17,6 +17,7 @@ import { geminiLoginStatus, listGeminiBlockedIdentities, listGeminiIdentities, r
 import { GEMINI_POOL_ROUTES, type ApiStyle, type GatewayProvider, type GeminiPoolRoute } from "../gateway/types.ts";
 import { GROKBUILD_PROVIDER, isGrokbuildKeyExpired, readGrokbuildKey } from "../identities/grokbuild-key.ts";
 import { readEffectiveGrant } from "../identities/oauth-refresh.ts";
+import { isUsableOAuthGrant } from "../identities/oauth-reconcile.ts";
 import { appPoolMemberNames, isSwapPool } from "../identities/pool/swap-pool.ts";
 import { isRetired } from "../identities/retired.ts";
 import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/store.ts";
@@ -27,7 +28,7 @@ import { BASALT_PROVIDER, basaltEnabled } from "../gateway/providers/basalt.ts";
 import { loadRegistryFor } from "../gateway/credentials.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
 import { PRODUCT_APP_OWNER } from "./gateway-product-apps.ts";
-import { gatewayModeActive, readGatewayBedrockState, readGatewayGeminiAccounts, readGatewayGrokbuildState, readGatewaySubqState, type GatewayRegistryDeps } from "./gateway-registry.ts";
+import { gatewayModeActive, readGatewayBedrockState, readGatewayGeminiAccounts, readGatewayGrokbuildState, readGatewaySubqState, readGatewayToolCredentials, type GatewayRegistryDeps } from "./gateway-registry.ts";
 import { isInstancePrefix, parseToken } from "../gateway/tokens.ts";
 import { PIN_CONSUMER, POOL_CONSUMER, instanceIdsForApp } from "../t3/instances/plan.ts";
 import { HttpError } from "./types.ts";
@@ -286,9 +287,11 @@ async function hasOpencodeGoKey(configDir: string): Promise<boolean> {
 /**
  * Default eligibility: the same rules each provider already uses elsewhere.
  * - claude/codex: live identity with a refreshable member-store copy not marked revoked (login-revoked.json).
- * - kimi/grok: live identity with a readable OAuth grant (`readEffectiveGrant`) not marked revoked (login-revoked.json).
- * - zai: live identity with a literal Z.ai API key in `crush.json` (`readZaiApiKey`).
- * - opencode: live identity with an `opencode-go` key (v2 DB, derived `ais-gateway-key.json`, or legacy `auth.json`).
+ * - kimi/grok: live identity with a readable, usable OAuth grant (`readEffectiveGrant`, or PostgreSQL store in gateway mode).
+ *   Note: `login-revoked.json` markers currently apply only to `MEMBER_STORE_TOOLS` (`claude`, `codex`); `kimi` and `grok`
+ *   reject grants that are expired without a refresh token.
+ * - zai: live identity with a literal Z.ai API key in `crush.json` (`readZaiApiKey`, or PostgreSQL store in gateway mode).
+ * - opencode: live identity with an `opencode-go` key (v2 DB, derived `ais-gateway-key.json`, or legacy `auth.json`; PostgreSQL store in gateway mode).
  * - gemini/subq/bedrock/grokbuild/localllm/basalt: delegated to their provider candidate helpers.
  * A pool app needs at least one such live, signed-in member, by the same rule the gateway uses (`appPoolMemberNames`).
  */
@@ -304,11 +307,19 @@ export async function defaultCandidates(provider: string, over: { root?: string;
     const routes = Object.fromEntries(members.map((name) => [name, logins.get(name)?.grant?.route ?? "antigravity"] as const));
     return { pins: members, pool: members.length > 0, canonical, routes };
   }
+  if ((provider === "zai" || provider === "kimi" || provider === "grok" || provider === "opencode") && over.root === undefined && over.registryPath === undefined && (await gatewayModeActive(over.gatewayRegistry))) {
+    const { file, eligible } = await readGatewayToolCredentials(provider, over.gatewayRegistry, over.nowMs);
+    const pins = [...eligible].sort();
+    const pool = appPoolMemberNames(file).some((m) => eligible.has(m));
+    const canonical = async (identity: string): Promise<string> => findIdentityByNameOrAlias(file.identities, identity)?.name ?? identity;
+    return { pins, pool, canonical };
+  }
   const root = over.root ?? memberStoreRoot();
   if (provider === "gemini") return geminiCandidates(root, over.registryPath ? [over.registryPath] : undefined);
   const cfg = (TOOL_CONFIGS as Record<string, { identitiesJsonPath: string } | undefined>)[provider];
   if (!cfg) return { pins: [], pool: false };
   const file = await loadIdentitiesFile(over.registryPath ?? cfg.identitiesJsonPath);
+  const nowMs = over.nowMs ?? Date.now();
   const pins: string[] = [];
   for (const i of file.identities) {
     if (isRetired(i) || isSwapPool(i)) continue;
@@ -316,7 +327,8 @@ export async function defaultCandidates(provider: string, over: { root?: string;
     if (provider === "claude" || provider === "codex") {
       eligible = hasMemberCopy(provider, i.name, root) && readLoginRevoked(provider, i.name, root) === undefined;
     } else if (provider === "kimi" || provider === "grok") {
-      eligible = readLoginRevoked(provider, i.name, root) === undefined && (await readEffectiveGrant(provider, i).catch(() => undefined)) !== undefined;
+      const found = await readEffectiveGrant(provider, i).catch(() => undefined);
+      eligible = found !== undefined && isUsableOAuthGrant(found.grant, nowMs);
     } else if (provider === "zai") {
       eligible = (await readZaiApiKey(i.configDir).catch(() => undefined)) !== undefined;
     } else if (provider === "opencode") {
@@ -604,11 +616,11 @@ export class GatewayAppsEnsurer {
     const localllmActive = !this.deps.candidates && localLlmEnabled(this.deps.env ?? process.env);
     const basaltActive = !this.deps.candidates && basaltEnabled(this.deps.env ?? process.env);
     const missingMemberStore = !this.deps.candidates && !existsSync(memberStoreRoot());
-    const dbOnlyProviders = new Set<string>([SUBQ_PROVIDER, BEDROCK_PROVIDER, GROKBUILD_PROVIDER]);
+    const dbBackedProviders = new Set<string>([SUBQ_PROVIDER, BEDROCK_PROVIDER, GROKBUILD_PROVIDER, "gemini", "zai", "kimi", "grok", "opencode"]);
     // No member store means no disk-backed login can be seen: say so once, not once per provider.
-    // In gateway mode, SubQ/Bedrock/Grok Build read directly from PostgreSQL, Local LLM reads from AIS_LOCAL_LLM_URL, and Basalt reads from AIS_BASALT_UPSTREAM.
+    // In gateway mode, SubQ/Bedrock/Grok Build/Gemini/Z.ai/Kimi/Grok/OpenCode read directly from PostgreSQL, Local LLM reads from AIS_LOCAL_LLM_URL, and Basalt reads from AIS_BASALT_UPSTREAM.
     const skipMemberStoreWarning =
-      (dbBacked && scope.provider !== undefined && dbOnlyProviders.has(scope.provider)) ||
+      (dbBacked && scope.provider !== undefined && dbBackedProviders.has(scope.provider)) ||
       (localllmActive && scope.provider === LOCALLLM_PROVIDER) ||
       (basaltActive && scope.provider === BASALT_PROVIDER);
     if (missingMemberStore && !skipMemberStoreWarning) {
@@ -618,7 +630,7 @@ export class GatewayAppsEnsurer {
 
     for (const provider of Object.keys(ENSURE_PROVIDERS) as GatewayProvider[]) {
       if (scope.provider !== undefined && scope.provider !== provider) continue;
-      if (missingMemberStore && !dbOnlyProviders.has(provider) && provider !== LOCALLLM_PROVIDER && provider !== BASALT_PROVIDER) continue;
+      if (missingMemberStore && !(dbBacked && dbBackedProviders.has(provider)) && provider !== LOCALLLM_PROVIDER && provider !== BASALT_PROVIDER) continue;
       let cand: ProviderCandidates;
       try {
         cand = await (this.deps.candidates ?? ((p: string) => defaultCandidates(p, { gatewayRegistry: gw, ...(this.deps.env ? { env: this.deps.env } : {}) })))(provider);

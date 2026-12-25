@@ -344,12 +344,13 @@ already holds the admin credential and uses the same token delivery as `ais gate
   Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
 - Eligible means live (not retired, not a swap pool, not deleted), with a readable login/key, and not dead:
   - `claude`, `codex`: refreshable copy in the member store without a `login-revoked.json` marker for its current refresh token.
-  - `kimi`, `grok`: readable OAuth grant (`readEffectiveGrant`) without a `login-revoked.json` marker.
-  - `zai`: literal Z.ai API key in `crush.json` (`readZaiApiKey`).
-  - `opencode`: usable `opencode-go` key (v2 DB, derived `ais-gateway-key.json`, or legacy `auth.json`).
-  - `gemini`: non-`blocked`, non-`needs_signin` grant (`src/identities/gemini-eligibility.ts`).
+  - `kimi`, `grok`: readable, usable OAuth grant (`readEffectiveGrant`, or PostgreSQL store in gateway mode); grants expired without a refresh token are excluded. (`login-revoked.json` markers currently exist only for `claude` and `codex`.)
+  - `zai`: literal Z.ai API key in `crush.json` (`readZaiApiKey`, or PostgreSQL store in gateway mode).
+  - `opencode`: usable `opencode-go` key (v2 DB, derived `ais-gateway-key.json`, or legacy `auth.json`; PostgreSQL store in gateway mode).
+  - `gemini`: non-`blocked`, non-`needs_signin` grant (`src/identities/gemini-eligibility.ts`, or PostgreSQL store in gateway mode).
   - `subq`, `bedrock`, `grokbuild`: stored key row in the member store (or PostgreSQL in gateway mode); `bedrock` requires a valid region, and `grokbuild` requires an unexpired key.
   - `localllm`, `basalt`: enabled by environment (`localLlmEnabled` / `basaltEnabled`).
+  In gateway mode, `subq`, `bedrock`, `grokbuild`, `gemini`, `zai`, `kimi`, `grok` and `opencode` read directly from PostgreSQL and are exempt from the local member-store directory check. Saving keys via `/api/auth/subq-key`, `/api/auth/zai-key`, `/api/auth/bedrock-key` or `/api/auth/grokbuild-key` triggers `gatewayEnsure` immediately.
   A pool app needs at least one live, signed-in member; members named by an alias count as the identity they name. The pool
   rule is the one the gateway uses for a pool app (`appPoolMemberNames`, `src/identities/pool/swap-pool.ts`): the allowed
   accounts of the swap pools, and every real login when the registry has no swap pool record at all.
@@ -598,7 +599,7 @@ back; meeting it is the app's job.
     Amazon Ergo (`amazon.ergo-1.0`, not "Ergon") is priced at input 1.00, output 3.00, cache read 0.03, cache write 1.25 USD per million
     tokens, also as `global.amazon.ergo-1.0`. The `us.amazon.ergo-1.0` profile has its own row (1.10, 3.30, 0.033, 1.375). The lookup takes
     the full id first, so a regional profile keeps its own rate before the region prefix is stripped.
-  - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): automatic apps, a T3 instance kind, limits and a pool adapter.
+  - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): a T3 instance kind, limits and a pool adapter.
     Bedrock quotas are AWS service quotas, so there is no per-key window to read. A pool app uses every Bedrock account that holds a key.
   - Limit: a body over the replay cap is refused with 413 (the adapter has `prepare` and no `prepareStream`).
 - **grokbuild** (`cursor` style, T3 Grok Build `cursor` driver, `src/gateway/providers/grokbuild.ts`, added 7 Dec 2026): a DB-first gateway provider for T3 0.1.14's `@cursor/sdk` ("Grok Build") driver (`T3_PROVIDER_REGISTRY.grokbuild = null` until T3 instance sync is wired). It is separate from the xAI `grok` provider (which uses the `grok-build` ACP agent). It never translates wire formats and never reads host login files.

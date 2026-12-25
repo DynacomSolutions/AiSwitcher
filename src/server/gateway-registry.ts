@@ -26,7 +26,8 @@ import { parseTombstones, tombstoneCovers } from "../identities/tombstones.ts";
 import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
 import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from "../gateway/home-mirror.ts";
 import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
-import { zaiAuthContent } from "../identities/zai-auth.ts";
+import { parseZaiApiKey, zaiAuthContent } from "../identities/zai-auth.ts";
+import { isUsableOAuthGrant, parseNativeGrokGrant, parseNativeKimiGrant } from "../identities/oauth-reconcile.ts";
 import { CliUsageError } from "../cli/errors.ts";
 import { BEDROCK_KEY_FILE, BEDROCK_PROVIDER, bedrockFingerprint, bedrockKeyContent, isBedrockApiKey, isBedrockIdentityName, isBedrockRegion, parseBedrockKey } from "../identities/bedrock-key.ts";
 import { GROKBUILD_KEY_FILE, GROKBUILD_PROVIDER, grokbuildFingerprint, grokbuildKeyContent, isGrokbuildApiKey, isGrokbuildIdentityName, isGrokbuildKeyExpired, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
@@ -925,6 +926,73 @@ export async function gatewayWriteSubqKey(identityName: string, apiKey: string, 
   const { identity } = await gatewayRegistryIdentity(SUBQ_PROVIDER, identityName, deps);
   await putGatewayCredential(SUBQ_PROVIDER, identity.name, subqKeyRowPath(identity.name), deps, () => subqKeyContent(apiKey));
   return { ok: true };
+}
+
+/**
+ * Reads the registry row and per-identity credential rows for `zai`, `kimi`, `grok` or `opencode` directly from the
+ * PostgreSQL gateway store (gateway mode). Returns the registry file and the set of live, non-pool identities that hold
+ * a usable credential row in the store.
+ */
+export async function readGatewayToolCredentials(
+  tool: "zai" | "kimi" | "grok" | "opencode",
+  deps: GatewayRegistryDeps = {},
+  nowMs: number = Date.now(),
+): Promise<{ file: IdentitiesFile; eligible: Set<string> }> {
+  return withGatewayStore(deps, async (store) => {
+    const read = await readRegistry(store, tool, true);
+    const live = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool);
+    const pathsFor = (identity: Identity): string[] => {
+      switch (tool) {
+        case "zai":
+          return [credentialRowPath(identity.configDir, "crush.json")];
+        case "kimi":
+          return [credentialRowPath(identity.configDir, join("credentials", "kimi-code.json"))];
+        case "grok":
+          return [credentialRowPath(identity.configDir, "auth.json")];
+        case "opencode":
+          return [
+            credentialRowPath(identity.configDir, join("data", "opencode", "ais-gateway-key.json")),
+            credentialRowPath(identity.configDir, join("data", "opencode", "auth.json")),
+          ];
+      }
+    };
+    const allPaths = [...new Set(live.flatMap(pathsFor))];
+    const rows = allPaths.length > 0 ? await store.get(allPaths) : [];
+    const byPath = new Map(rows.filter((r) => r.kind === "login" || r.kind === "derived").map((r) => [r.path, r.content.toString("utf8")] as const));
+    const eligible = new Set<string>();
+    const parseJsonObj = (text: string | undefined): Record<string, unknown> | undefined => {
+      if (!text) return undefined;
+      try {
+        const parsed: unknown = JSON.parse(text);
+        return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    for (const identity of live) {
+      const [p0, p1] = pathsFor(identity);
+      let ok = false;
+      if (tool === "zai") {
+        const text = p0 ? byPath.get(p0) : undefined;
+        ok = text !== undefined && parseZaiApiKey(text) !== undefined;
+      } else if (tool === "kimi") {
+        const raw = parseJsonObj(p0 ? byPath.get(p0) : undefined);
+        const grant = raw ? parseNativeKimiGrant(raw) : undefined;
+        ok = grant !== undefined && isUsableOAuthGrant(grant, nowMs);
+      } else if (tool === "grok") {
+        const raw = parseJsonObj(p0 ? byPath.get(p0) : undefined);
+        const grant = raw ? parseNativeGrokGrant(raw)?.grant : undefined;
+        ok = grant !== undefined && isUsableOAuthGrant(grant, nowMs);
+      } else {
+        const derived = parseJsonObj(p0 ? byPath.get(p0) : undefined)?.["opencode-go"] as { key?: unknown } | undefined;
+        const legacy = parseJsonObj(p1 ? byPath.get(p1) : undefined)?.["opencode-go"] as { key?: unknown } | undefined;
+        const key = typeof derived?.key === "string" && derived.key.trim().length > 0 ? derived.key : typeof legacy?.key === "string" && legacy.key.trim().length > 0 ? legacy.key : undefined;
+        ok = key !== undefined;
+      }
+      if (ok) eligible.add(identity.name);
+    }
+    return { file: read.file, eligible };
+  });
 }
 
 /** The tools whose logins the gateway renews itself. A console in gateway mode never refreshes them: a second refresher would fork the rotating refresh token. */

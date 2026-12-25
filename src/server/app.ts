@@ -1248,8 +1248,11 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const tool = requireOneOf(body.tool, ["zai"] as const, "tool");
     const identity = requireString(body.identity, "identity");
     // Gateway mode: the key becomes a row of the PostgreSQL store; a store that fails is an error, never a key left on this disk.
-    if (await gatewayMode()) return c.json(await gatewayWriteZaiKey(identity, String(body.apiKey ?? ""), gw));
-    return c.json(await authApi.writeProviderKey(tool, identity, String(body.apiKey ?? "")));
+    const written = (await gatewayMode())
+      ? await gatewayWriteZaiKey(identity, String(body.apiKey ?? ""), gw)
+      : await authApi.writeProviderKey(tool, identity, String(body.apiKey ?? ""));
+    deps.gatewayEnsure?.trigger({ provider: "zai", identity });
+    return c.json(written);
   });
 
   // Bedrock API key and region, write-only. Gateway mode only: a key never lands on this console's disk, so a console without the gateway
@@ -1259,7 +1262,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "body must be a JSON object");
     const identity = requireString(body.identity, "identity");
     if (!(await gatewayMode())) throw new HttpError(503, "Bedrock keys are stored in the gateway store only, and this console has none configured");
-    return c.json(await gatewayWriteBedrockKey(identity, body.apiKey, body.region, gw));
+    const written = await gatewayWriteBedrockKey(identity, body.apiKey, body.region, gw);
+    deps.gatewayEnsure?.trigger({ provider: "bedrock", identity });
+    return c.json(written);
   });
 
   // Grok Build (T3 cursor driver) API key, write-only. Gateway mode only: a key never lands on this console's disk.
@@ -1268,7 +1273,9 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     if (typeof body !== "object" || body === null || Array.isArray(body)) throw new HttpError(400, "body must be a JSON object");
     const identity = requireString(body.identity, "identity");
     if (!(await gatewayMode())) throw new HttpError(503, "Grok Build keys are stored in the gateway store only, and this console has none configured");
-    return c.json(await gatewayWriteGrokbuildKey(identity, body.apiKey, { email: body.email, apiKeyExpiresAtMs: body.apiKeyExpiresAtMs }, gw));
+    const written = await gatewayWriteGrokbuildKey(identity, body.apiKey, { email: body.email, apiKeyExpiresAtMs: body.apiKeyExpiresAtMs }, gw);
+    deps.gatewayEnsure?.trigger({ provider: "grokbuild", identity });
+    return c.json(written);
   });
 
   app.post("/api/auth/kimi-refresh", async (c) => {

@@ -927,17 +927,64 @@ describe("default eligibility", () => {
     expect(await defaultCandidates("grokbuild", { root, registryPath: gbReg, nowMs })).toMatchObject({ pins: ["live1"], pool: true });
   });
 
-  test("the default kimi, zai and opencode sources read each provider's local credential store", async () => {
-    // kimi
+  test("the default kimi, grok, zai and opencode sources read each provider's local credential store and reject expired grants without refresh tokens", async () => {
+    const nowMs = 1_700_000_000_000;
+    const futureSec = Math.floor((nowMs + 3_600_000) / 1000);
+    const pastSec = Math.floor((nowMs - 60_000) / 1000);
+
+    // kimi: valid refreshable grant vs expired grant without refresh token
     const kimiDir = join(dir, "cfg", "dynacom-kimi");
     mkdirSync(join(kimiDir, "credentials"), { recursive: true });
     writeFileSync(
       join(kimiDir, "credentials", "kimi-code.json"),
-      JSON.stringify({ access_token: "at-kimi-SYNTHETIC_FIXTURE", refresh_token: "rt-kimi-SYNTHETIC_FIXTURE", expires_at: 4_000_000_000 }),
+      JSON.stringify({ access_token: "at-kimi-SYNTHETIC_FIXTURE", refresh_token: "rt-kimi-SYNTHETIC_FIXTURE", expires_at: pastSec }),
+    );
+    const kimiDeadDir = join(dir, "cfg", "dead-kimi");
+    mkdirSync(join(kimiDeadDir, "credentials"), { recursive: true });
+    writeFileSync(
+      join(kimiDeadDir, "credentials", "kimi-code.json"),
+      JSON.stringify({ access_token: "at-kimi-dead-SYNTHETIC_FIXTURE", expires_at: pastSec }),
     );
     const kimiReg = join(dir, "kimi-identities.json");
-    writeFileSync(kimiReg, JSON.stringify({ version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: kimiDir }, entry("nokey")] }));
-    expect(await defaultCandidates("kimi", { root, registryPath: kimiReg })).toMatchObject({ pins: ["dynacom"], pool: true });
+    writeFileSync(
+      kimiReg,
+      JSON.stringify({
+        version: 1,
+        identities: [
+          { name: "dynacom", label: "dynacom", configDir: kimiDir },
+          { name: "expired", label: "expired", configDir: kimiDeadDir },
+          entry("nokey"),
+        ],
+      }),
+    );
+    expect(await defaultCandidates("kimi", { root, registryPath: kimiReg, nowMs })).toMatchObject({ pins: ["dynacom"], pool: true });
+
+    // grok: valid grant vs expired grant without refresh token
+    const grokDir = join(dir, "cfg", "dynacom-grok");
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(
+      join(grokDir, "auth.json"),
+      JSON.stringify({ "acct-1": { key: "at-grok-SYNTHETIC_FIXTURE", refresh_token: "rt-grok-SYNTHETIC_FIXTURE", expires_at: futureSec } }),
+    );
+    const grokDeadDir = join(dir, "cfg", "dead-grok");
+    mkdirSync(grokDeadDir, { recursive: true });
+    writeFileSync(
+      join(grokDeadDir, "auth.json"),
+      JSON.stringify({ "acct-2": { key: "at-grok-dead-SYNTHETIC_FIXTURE", expires_at: pastSec } }),
+    );
+    const grokReg = join(dir, "grok-identities.json");
+    writeFileSync(
+      grokReg,
+      JSON.stringify({
+        version: 1,
+        identities: [
+          { name: "dynacom", label: "dynacom", configDir: grokDir },
+          { name: "expired", label: "expired", configDir: grokDeadDir },
+          entry("nokey"),
+        ],
+      }),
+    );
+    expect(await defaultCandidates("grok", { root, registryPath: grokReg, nowMs })).toMatchObject({ pins: ["dynacom"], pool: true });
 
     // zai
     const zaiDir = join(dir, "cfg", "dynacom-zai");
@@ -954,6 +1001,69 @@ describe("default eligibility", () => {
     const ocReg = join(dir, "opencode-identities.json");
     writeFileSync(ocReg, JSON.stringify({ version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: ocDir }, entry("nokey")] }));
     expect(await defaultCandidates("opencode", { root, registryPath: ocReg })).toMatchObject({ pins: ["dynacom"], pool: true });
+  });
+
+  test("in gateway mode, zai, kimi, grok, opencode, bedrock and grokbuild read eligibility directly from the store without a local member store", async () => {
+    const nowMs = 1_700_000_000_000;
+    const futureSec = Math.floor((nowMs + 3_600_000) / 1000);
+    const rows = new Map<string, { path: string; kind: "registry" | "derived" | "login" | "marker"; account: string | null; version: number; updatedAt: string; sha256: string; content: Buffer }>();
+    const addRow = (path: string, kind: "registry" | "derived" | "login" | "marker", account: string | null, value: unknown) => {
+      rows.set(path, { path, kind, account, version: 1, updatedAt: new Date(nowMs).toISOString(), sha256: "0".repeat(64), content: Buffer.from(typeof value === "string" ? value : JSON.stringify(value)) });
+    };
+
+    addRow(".zai/identities.json", "registry", null, { version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: "~/.zai/identities/dynacom" }] });
+    addRow(".zai/identities/dynacom/crush.json", "login", "zai/dynacom", { providers: { zai: { api_key: "zai-db-SYNTHETIC_FIXTURE" } } });
+
+    addRow(".kimi-code/identities.json", "registry", null, { version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: "~/.kimi-code/identities/dynacom" }] });
+    addRow(".kimi-code/identities/dynacom/credentials/kimi-code.json", "login", "kimi/dynacom", { access_token: "at-kimi-db-SYNTHETIC_FIXTURE", refresh_token: "rt-kimi-db-SYNTHETIC_FIXTURE", expires_at: futureSec });
+
+    addRow(".grok/identities.json", "registry", null, { version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: "~/.grok/identities/dynacom" }] });
+    addRow(".grok/identities/dynacom/auth.json", "login", "grok/dynacom", { "acct-1": { key: "at-grok-db-SYNTHETIC_FIXTURE", refresh_token: "rt-grok-db-SYNTHETIC_FIXTURE", expires_at: futureSec } });
+
+    addRow(".opencode/identities.json", "registry", null, { version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: "~/.opencode/identities/dynacom" }] });
+    addRow(".opencode/identities/dynacom/data/opencode/ais-gateway-key.json", "derived", "opencode/dynacom", { "opencode-go": { key: "oc-db-SYNTHETIC_FIXTURE" } });
+
+    addRow(".ais/bedrock/identities.json", "derived", null, { version: 1, identities: [{ name: "aws1", label: "aws1", configDir: "~/.ais/gateway-members/bedrock/aws1" }] });
+    addRow(".ais/gateway-members/bedrock/aws1/api-key.json", "login", "bedrock/aws1", bedrockKeyContent({ apiKey: "bk-db-SYNTHETIC_FIXTURE", region: "us-east-1" }));
+
+    addRow(".ais/grokbuild/identities.json", "derived", null, { version: 1, identities: [{ name: "live1", label: "live1", configDir: "~/.ais/gateway-members/grokbuild/live1" }] });
+    addRow(".ais/gateway-members/grokbuild/live1/api-key.json", "login", "grokbuild/live1", grokbuildKeyContent({ apiKey: "gb-db-SYNTHETIC_FIXTURE", apiKeyExpiresAtMs: nowMs + 60_000 }));
+
+    const fakeStore = {
+      list: async () => [...rows.values()].map(({ path, kind, account, version }) => ({ path, kind, account, version, updatedAt: new Date(nowMs).toISOString(), sha256: "0".repeat(64) })),
+      get: async (paths: string[]) => paths.flatMap((p) => (rows.has(p) ? [rows.get(p)!] : [])),
+      put: async () => ({ ok: true as const, version: 2 }),
+      close: async () => {},
+    };
+
+    const gw = { store: fakeStore };
+    expect(await defaultCandidates("zai", { gatewayRegistry: gw, nowMs })).toMatchObject({ pins: ["dynacom"], pool: true });
+    expect(await defaultCandidates("kimi", { gatewayRegistry: gw, nowMs })).toMatchObject({ pins: ["dynacom"], pool: true });
+    expect(await defaultCandidates("grok", { gatewayRegistry: gw, nowMs })).toMatchObject({ pins: ["dynacom"], pool: true });
+    expect(await defaultCandidates("opencode", { gatewayRegistry: gw, nowMs })).toMatchObject({ pins: ["dynacom"], pool: true });
+    expect(await defaultCandidates("bedrock", { gatewayRegistry: gw, nowMs })).toMatchObject({ pins: ["aws1"], pool: true });
+    expect(await defaultCandidates("grokbuild", { gatewayRegistry: gw, nowMs })).toMatchObject({ pins: ["live1"], pool: true });
+
+    // With no local member store, scoped ensure for DB-backed providers succeeds with no member-store warning.
+    const saved = process.env.AIS_GATEWAY_MEMBERS_DIR;
+    process.env.AIS_GATEWAY_MEMBERS_DIR = join(dir, "no-such-store");
+    try {
+      const e = new GatewayAppsEnsurer({
+        admin: ADMIN,
+        secretsPath,
+        fetch: fakeFetch(),
+        kubectl: async () => ({ code: 0, stderr: "" }),
+        gatewayRegistry: gw,
+        log: (l) => logs.push(l),
+        now: () => nowMs,
+      });
+      const r = await e.run({ provider: "kimi" });
+      expect(r.failed).toEqual([]);
+      expect(r.created.map((c) => c.name)).toEqual(["agents-kimi", "t3-kimi-dynacom"]);
+    } finally {
+      if (saved === undefined) delete process.env.AIS_GATEWAY_MEMBERS_DIR;
+      else process.env.AIS_GATEWAY_MEMBERS_DIR = saved;
+    }
   });
 
   test("the default SubQ source lists live accounts with a stored key, never a retired or keyless one", async () => {
@@ -1077,6 +1187,38 @@ describe("triggers", () => {
     });
     expect((await app.request("/api/gateway/pools/claude/agent-pool/members/alice", { method: "PUT", headers: mutating })).status).toBe(200);
     expect(seen).toEqual([{ provider: "claude" }]);
+  });
+
+  test("saving zai, bedrock or grokbuild keys triggers the ensure for that provider and identity", async () => {
+    const seen: unknown[] = [];
+    const rows = new Map<string, { path: string; kind: "registry" | "derived" | "login" | "marker"; account: string | null; version: number; updatedAt: string; sha256: string; content: Buffer }>();
+    const addRow = (path: string, kind: "registry" | "derived", value: unknown) => {
+      rows.set(path, { path, kind, account: null, version: 1, updatedAt: new Date(clock).toISOString(), sha256: "0".repeat(64), content: Buffer.from(JSON.stringify(value)) });
+    };
+    addRow(".zai/identities.json", "registry", { version: 1, identities: [{ name: "z1", label: "z1", configDir: "~/.zai/identities/z1" }] });
+    addRow(".ais/bedrock/identities.json", "derived", { version: 1, identities: [{ name: "b1", label: "b1", configDir: "~/.ais/gateway-members/bedrock/b1" }] });
+    addRow(".ais/grokbuild/identities.json", "derived", { version: 1, identities: [{ name: "g1", label: "g1", configDir: "~/.ais/gateway-members/grokbuild/g1" }] });
+    const fakeStore = {
+      list: async () => [...rows.values()].map(({ path, kind, account, version, updatedAt, sha256 }) => ({ path, kind, account, version, updatedAt, sha256 })),
+      get: async (paths: string[]) => paths.flatMap((p) => (rows.has(p) ? [rows.get(p)!] : [])),
+      put: async (path: string, content: Buffer, opts: { account: string | null; kind: "registry" | "derived" | "login" | "marker" }) => {
+        rows.set(path, { path, kind: opts.kind, account: opts.account, version: 2, updatedAt: new Date(clock).toISOString(), sha256: "0".repeat(64), content });
+        return { ok: true as const, version: 2 };
+      },
+      close: async () => {},
+    };
+    const app = appWith({
+      gatewayRegistry: { store: fakeStore },
+      gatewayEnsure: { run: async () => ({ at: "", created: [], existing: [], failed: [] }), status: () => ({ pendingDelivery: [] }), trigger: (scope) => void seen.push(scope) },
+    });
+    expect((await app.request("/api/auth/zai-key", { method: "POST", headers: mutating, body: JSON.stringify({ tool: "zai", identity: "z1", apiKey: "zai-SYNTHETIC_FIXTURE" }) })).status).toBe(200);
+    expect((await app.request("/api/auth/bedrock-key", { method: "POST", headers: mutating, body: JSON.stringify({ identity: "b1", apiKey: "bk-SYNTHETIC_FIXTURE", region: "us-east-1" }) })).status).toBe(200);
+    expect((await app.request("/api/auth/grokbuild-key", { method: "POST", headers: mutating, body: JSON.stringify({ identity: "g1", apiKey: "gb-SYNTHETIC_FIXTURE" }) })).status).toBe(200);
+    expect(seen).toEqual([
+      { provider: "zai", identity: "z1" },
+      { provider: "bedrock", identity: "b1" },
+      { provider: "grokbuild", identity: "g1" },
+    ]);
   });
 
   test("a failed run shows on the apps list as ensureError", async () => {

@@ -235,11 +235,12 @@ export function zaiAuthContent(existing: Record<string, unknown>, apiKey: string
  * callers treat undefined the same as "not authenticated yet" rather than
  * sending a literal placeholder string as a Bearer token.
  */
-export async function readZaiApiKey(configDir: string): Promise<string | undefined> {
-  const authPath = join(expandPath(configDir), "crush.json");
+export function parseZaiApiKey(text: string): string | undefined {
   let contents: Record<string, unknown>;
   try {
-    contents = (await Bun.file(authPath).json()) as Record<string, unknown>;
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return undefined;
+    contents = parsed as Record<string, unknown>;
   } catch {
     return undefined;
   }
@@ -248,4 +249,13 @@ export async function readZaiApiKey(configDir: string): Promise<string | undefin
   const apiKey = zai?.api_key;
   if (typeof apiKey !== "string" || apiKey.length === 0 || apiKey.startsWith("$")) return undefined;
   return apiKey;
+}
+
+export async function readZaiApiKey(configDir: string): Promise<string | undefined> {
+  const authPath = join(expandPath(configDir), "crush.json");
+  try {
+    return parseZaiApiKey(await Bun.file(authPath).text());
+  } catch {
+    return undefined;
+  }
 }
