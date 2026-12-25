@@ -8,6 +8,9 @@ import { refreshFingerprint } from "../../src/identities/gateway-routed.ts";
 import { writeGeminiRevoked } from "../../src/identities/gemini-grant.ts";
 import { EMPTY_APP_GRACE_MS, ENSURE_PROVIDERS, GatewayAppsEnsurer, RETRY_MAX_MS, RETRY_MIN_MS, defaultCandidates, geminiCandidates, type EnsureDeps, type ProviderCandidates } from "../../src/server/gateway-ensure.ts";
 import { writeSubqKey } from "../../src/identities/subq-key.ts";
+import { bedrockKeyContent, bedrockKeyPath } from "../../src/identities/bedrock-key.ts";
+import { grokbuildKeyContent, grokbuildKeyPath } from "../../src/identities/grokbuild-key.ts";
+import { GATEWAY_PROVIDERS } from "../../src/gateway/types.ts";
 import { GeminiLoginManager } from "../../src/server/gemini-login.ts";
 import { HttpError } from "../../src/server/types.ts";
 
@@ -790,11 +793,48 @@ describe("ensureGatewayApps", () => {
     expect(again.existing.map((x) => x.name)).toEqual(["t3-gemini-alice"]);
   });
 
-  test("ENSURE_PROVIDERS names basalt, claude, codex, gemini, localllm and subq", () => {
-    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual(["basalt", "claude", "codex", "gemini", "localllm", "subq"]);
+  test("ENSURE_PROVIDERS covers every member of GATEWAY_PROVIDERS with its native style", () => {
+    expect(Object.keys(ENSURE_PROVIDERS).sort()).toEqual([...GATEWAY_PROVIDERS].sort());
+    expect(ENSURE_PROVIDERS.claude).toEqual({ style: "anthropic" });
+    expect(ENSURE_PROVIDERS.codex).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.kimi).toEqual({ style: "anthropic" });
+    expect(ENSURE_PROVIDERS.grok).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.zai).toEqual({ style: "anthropic" });
+    expect(ENSURE_PROVIDERS.opencode).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.gemini).toEqual({ style: "gemini" });
     expect(ENSURE_PROVIDERS.subq).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.bedrock).toEqual({ style: "openai" });
+    expect(ENSURE_PROVIDERS.grokbuild).toEqual({ style: "cursor" });
     expect(ENSURE_PROVIDERS.localllm).toEqual({ style: "openai" });
     expect(ENSURE_PROVIDERS.basalt).toEqual({ style: "openai" });
+  });
+
+  test("creates agents-<provider> for newly added providers when active and skips when inactive", async () => {
+    const added = [
+      ["kimi", "anthropic"],
+      ["grok", "openai"],
+      ["zai", "anthropic"],
+      ["opencode", "openai"],
+      ["bedrock", "openai"],
+      ["grokbuild", "cursor"],
+    ] as const;
+
+    for (const [provider] of added) {
+      const off = await ensurer({ [provider]: { pins: [], pool: false } }).run({ provider });
+      expect(off.created).toEqual([]);
+      expect(off.failed).toEqual([]);
+    }
+
+    for (const [provider, style] of added) {
+      const on = await ensurer({ [provider]: { pins: ["dynacom"], pool: true } }).run({ provider });
+      expect(on.failed).toEqual([]);
+      expect(on.created).toEqual([
+        { name: `agents-${provider}`, provider, target: { kind: "pool" } },
+        { name: `t3-${provider}-dynacom`, provider, target: { kind: "pin", identity: "dynacom" } },
+      ]);
+      const poolApp = apps.find((a) => a.name === `agents-${provider}`);
+      expect(poolApp).toMatchObject({ provider, style, target: { kind: "pool" }, consumer: "agents" });
+    }
   });
 
   test("creates t3-subq-<identity> and agents-subq as OpenAI-style apps with the T3 consumers", async () => {
@@ -863,6 +903,58 @@ describe("default eligibility", () => {
     const refresh = (JSON.parse(cred(name)) as { claudeAiOauth: { refreshToken: string } }).claudeAiOauth.refreshToken;
     expect(await recordLoginRevoked("claude", name, "invalid_grant", refreshFingerprint(refresh).slice(0, 8), root)).toBe(true);
   };
+
+  test("the default bedrock source lists live accounts with a valid key and region", async () => {
+    const bedrockReg = join(dir, "bedrock-identities.json");
+    writeFileSync(bedrockReg, JSON.stringify({ version: 1, identities: [entry("aws1"), entry("keyless"), entry("gone", { retired: true })] }));
+    const p1 = bedrockKeyPath("aws1", root);
+    mkdirSync(join(root, "bedrock", "aws1"), { recursive: true });
+    writeFileSync(p1, bedrockKeyContent({ apiKey: "bk-SYNTHETIC_FIXTURE", region: "us-east-1" }));
+    const p2 = bedrockKeyPath("gone", root);
+    mkdirSync(join(root, "bedrock", "gone"), { recursive: true });
+    writeFileSync(p2, bedrockKeyContent({ apiKey: "bk-gone-SYNTHETIC_FIXTURE", region: "us-east-1" }));
+    expect(await defaultCandidates("bedrock", { root, registryPath: bedrockReg })).toMatchObject({ pins: ["aws1"], pool: true });
+  });
+
+  test("the default grokbuild source lists live accounts with an unexpired key", async () => {
+    const gbReg = join(dir, "grokbuild-identities.json");
+    const nowMs = 1_700_000_000_000;
+    writeFileSync(gbReg, JSON.stringify({ version: 1, identities: [entry("live1"), entry("exp1"), entry("gone", { retired: true })] }));
+    mkdirSync(join(root, "grokbuild", "live1"), { recursive: true });
+    writeFileSync(grokbuildKeyPath("live1", root), grokbuildKeyContent({ apiKey: "gb-live-SYNTHETIC_FIXTURE", apiKeyExpiresAtMs: nowMs + 60_000 }));
+    mkdirSync(join(root, "grokbuild", "exp1"), { recursive: true });
+    writeFileSync(grokbuildKeyPath("exp1", root), grokbuildKeyContent({ apiKey: "gb-exp-SYNTHETIC_FIXTURE", apiKeyExpiresAtMs: nowMs - 1_000 }));
+    expect(await defaultCandidates("grokbuild", { root, registryPath: gbReg, nowMs })).toMatchObject({ pins: ["live1"], pool: true });
+  });
+
+  test("the default kimi, zai and opencode sources read each provider's local credential store", async () => {
+    // kimi
+    const kimiDir = join(dir, "cfg", "dynacom-kimi");
+    mkdirSync(join(kimiDir, "credentials"), { recursive: true });
+    writeFileSync(
+      join(kimiDir, "credentials", "kimi-code.json"),
+      JSON.stringify({ access_token: "at-kimi-SYNTHETIC_FIXTURE", refresh_token: "rt-kimi-SYNTHETIC_FIXTURE", expires_at: 4_000_000_000 }),
+    );
+    const kimiReg = join(dir, "kimi-identities.json");
+    writeFileSync(kimiReg, JSON.stringify({ version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: kimiDir }, entry("nokey")] }));
+    expect(await defaultCandidates("kimi", { root, registryPath: kimiReg })).toMatchObject({ pins: ["dynacom"], pool: true });
+
+    // zai
+    const zaiDir = join(dir, "cfg", "dynacom-zai");
+    mkdirSync(zaiDir, { recursive: true });
+    writeFileSync(join(zaiDir, "crush.json"), JSON.stringify({ providers: { zai: { api_key: "zai-SYNTHETIC_FIXTURE" } } }));
+    const zaiReg = join(dir, "zai-identities.json");
+    writeFileSync(zaiReg, JSON.stringify({ version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: zaiDir }, entry("nokey")] }));
+    expect(await defaultCandidates("zai", { root, registryPath: zaiReg })).toMatchObject({ pins: ["dynacom"], pool: true });
+
+    // opencode (legacy auth.json fallback)
+    const ocDir = join(dir, "cfg", "dynacom-oc");
+    mkdirSync(join(ocDir, "data", "opencode"), { recursive: true });
+    writeFileSync(join(ocDir, "data", "opencode", "auth.json"), JSON.stringify({ "opencode-go": { key: "oc-SYNTHETIC_FIXTURE" } }));
+    const ocReg = join(dir, "opencode-identities.json");
+    writeFileSync(ocReg, JSON.stringify({ version: 1, identities: [{ name: "dynacom", label: "dynacom", configDir: ocDir }, entry("nokey")] }));
+    expect(await defaultCandidates("opencode", { root, registryPath: ocReg })).toMatchObject({ pins: ["dynacom"], pool: true });
+  });
 
   test("the default SubQ source lists live accounts with a stored key, never a retired or keyless one", async () => {
     const subqReg = join(dir, "subq-identities.json");
@@ -962,6 +1054,15 @@ describe("triggers", () => {
     const again = (await (await app.request("/api/gateway/apps/ensure", { method: "POST", headers: mutating, body: "{}" })).json()) as { created: unknown[]; existing: unknown[] };
     expect(again.created).toEqual([]);
     expect(again.existing).toHaveLength(2);
+  });
+
+  test("POST /api/gateway/apps/ensure creates agents-kimi when kimi has an active member", async () => {
+    const app = appWith({ gatewayEnsure: ensurer({ kimi: { pins: ["dynacom"], pool: true } }) });
+    const res = await app.request("/api/gateway/apps/ensure", { method: "POST", headers: mutating, body: JSON.stringify({ provider: "kimi" }) });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { created: Array<{ name: string; provider: string }>; failed: unknown[] };
+    expect(body.failed).toEqual([]);
+    expect(body.created.map((c) => c.name)).toEqual(["agents-kimi", "t3-kimi-dynacom"]);
   });
 
   test("the route answers 503 when the feature is not running", async () => {
