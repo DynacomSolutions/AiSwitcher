@@ -169,6 +169,18 @@ export interface ActiveToolCall {
   startedAt: number;
 }
 
+/** A candidate keepalive line with the prompt/tool identifiers needed to re-validate right before writing. */
+export interface KeepaliveEntry {
+  sessionId: string;
+  promptKey: string;
+  toolCallId?: string;
+  line: string;
+}
+
+interface TrackedToolCall extends ActiveToolCall {
+  accumulatedOutput?: string;
+}
+
 /** Formats an elapsed duration in milliseconds as a concise human-readable string (e.g. `45s`, `1m 30s`, `1h 2m`). */
 export function formatElapsed(ms: number): string {
   const totalSec = Math.max(0, Math.floor(ms / 1000));
@@ -527,7 +539,7 @@ export class AcpRelay {
   private readonly continueToPrompt = new Map<string, string>();
   private continueSeq = 0;
   /** Active (non-terminal) tool calls per session (`${sessionId}\0${toolCallId}` -> entry). */
-  private readonly activeTools = new Map<string, ActiveToolCall>();
+  private readonly activeTools = new Map<string, TrackedToolCall>();
   /** In-flight real `session/load` and `session/resume` requests awaiting a child response within the timeout. */
   private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
   /** Ids of timed-out `session/load` / `session/resume` requests so a late child answer is dropped once. */
@@ -958,9 +970,39 @@ export class AcpRelay {
   activeToolCalls(sessionId?: string): ActiveToolCall[] {
     const out: ActiveToolCall[] = [];
     for (const tool of this.activeTools.values()) {
-      if (sessionId === undefined || tool.sessionId === sessionId) out.push({ ...tool });
+      if (sessionId === undefined || tool.sessionId === sessionId) {
+        const { accumulatedOutput: _ignored, ...pub } = tool;
+        out.push(pub);
+      }
     }
     return out;
+  }
+
+  private isPromptActive(promptKey: string, sessionId: string): boolean {
+    const p = this.prompts.get(promptKey);
+    return p !== undefined && !p.cancelled && p.sessionId === sessionId;
+  }
+
+  /**
+   * Filters prebuilt keepalive entries against current prompt and tool state right before writing to the client.
+   * Ensures a keepalive never lands after a prompt ended/cancelled or reopens a tool call that completed while queued.
+   */
+  filterValidKeepalives(entries: readonly KeepaliveEntry[]): string[] {
+    const out: string[] = [];
+    for (const entry of entries) {
+      if (!this.isPromptActive(entry.promptKey, entry.sessionId)) continue;
+      if (entry.toolCallId !== undefined && !this.activeTools.has(`${entry.sessionId}\0${entry.toolCallId}`)) continue;
+      out.push(entry.line);
+    }
+    return out;
+  }
+
+  private redactProgressLines(raw: string): string {
+    const redactedLines = raw
+      .split(/\r?\n/)
+      .map((line) => (line.trim() === "" ? "" : redactText(line, PROGRESS_TEXT_MAX)))
+      .filter((line) => line !== "");
+    return redactedLines.join("\n");
   }
 
   private trackToolUpdate(sessionId: string, kind: unknown, update: Json | undefined): void {
@@ -983,6 +1025,7 @@ export class AcpRelay {
       ...(toolKind !== undefined ? { kind: toolKind } : {}),
       status: status ?? existing?.status ?? (kind === "tool_call" ? "pending" : "in_progress"),
       startedAt: existing?.startedAt ?? this.now(),
+      ...(existing?.accumulatedOutput !== undefined ? { accumulatedOutput: existing.accumulatedOutput } : {}),
     });
   }
 
@@ -994,25 +1037,24 @@ export class AcpRelay {
   }
 
   /**
-   * Builds ACP `session/update` keepalive / progress notification lines for every session with an open `session/prompt`.
-   * - When a tool call is open: emits `tool_call_update` (`status: "in_progress"`) with elapsed time and, when the adapter
-   *   provides new live command output via `pollToolOutput`, its redacted text chunk.
-   * - When no tool call is open: emits a non-polluting `agent_thought_chunk` with empty text and `_meta` heartbeat fields
-   *   so the client's idle reaper resets without altering assistant output or creating fake tool cards.
+   * Builds ACP `session/update` keepalive / progress entries for every session with an active (non-cancelled) `session/prompt`.
+   * - When a tool call is open: emits `tool_call_update` preserving the tracked `status`, keeping elapsed time in `_meta`
+   *   (never mutating `title`), and when `pollToolOutput` provides new complete lines, sending the accumulated redacted tail.
+   * - When no tool call is open: emits a non-polluting `agent_thought_chunk` with empty text and `_meta` heartbeat fields.
    * Never modifies `this.output`, `hadRealOutput`, or `held`. Never throws.
    */
-  async buildKeepaliveLines(): Promise<string[]> {
+  async buildKeepaliveEntries(): Promise<KeepaliveEntry[]> {
     if (this.prompts.size === 0) return [];
-    const out: string[] = [];
+    const out: KeepaliveEntry[] = [];
     const seen = new Set<string>();
     const pollToolOutput = this.opts.adapter?.pollToolOutput?.bind(this.opts.adapter);
     const nowMs = this.now();
-    for (const p of this.prompts.values()) {
+    for (const [promptKey, p] of this.prompts.entries()) {
       if (p.cancelled || seen.has(p.sessionId)) continue;
       seen.add(p.sessionId);
 
       // Prefer the most recently started `in_progress` tool call, else the most recently started open tool call.
-      let activeTool: ActiveToolCall | undefined;
+      let activeTool: TrackedToolCall | undefined;
       for (const tool of this.activeTools.values()) {
         if (tool.sessionId !== p.sessionId) continue;
         if (!activeTool) activeTool = tool;
@@ -1026,34 +1068,46 @@ export class AcpRelay {
       }
 
       if (activeTool) {
+        const toolKey = `${p.sessionId}\0${activeTool.toolCallId}`;
         let liveOutput: string | undefined;
         if (pollToolOutput) {
           try {
             const raw = await pollToolOutput(p.sessionId, p.mark);
             if (typeof raw === "string" && raw.trim() !== "") {
-              const redacted = redactText(raw, PROGRESS_TEXT_MAX);
+              const redacted = this.redactProgressLines(raw);
               if (redacted !== "") liveOutput = redacted;
             }
           } catch {
             liveOutput = undefined;
           }
         }
-        // Re-check after await so we never emit stray updates after a prompt finished or was cancelled.
-        if (!this.promptOpen(p.sessionId)) continue;
-        const elapsedMs = Math.max(0, nowMs - activeTool.startedAt);
-        const elapsedLabel = formatElapsed(elapsedMs);
-        const title = activeTool.title ? `${activeTool.title} (${elapsedLabel})` : `Working (${elapsedLabel})`;
+        // Re-check after await so we never emit stray updates after a prompt finished/cancelled or after the tool completed.
+        if (!this.isPromptActive(promptKey, p.sessionId)) continue;
+        const currentTool = this.activeTools.get(toolKey);
+        if (!currentTool) continue;
+
+        let accumulated: string | undefined;
+        if (liveOutput !== undefined) {
+          const combined = currentTool.accumulatedOutput ? `${currentTool.accumulatedOutput}\n${liveOutput}` : liveOutput;
+          accumulated = combined.length > PROGRESS_TEXT_MAX ? `…${combined.slice(-(PROGRESS_TEXT_MAX - 1))}` : combined;
+          currentTool.accumulatedOutput = accumulated;
+        }
+        const elapsedMs = Math.max(0, nowMs - currentTool.startedAt);
         const update: Json = {
           sessionUpdate: "tool_call_update",
-          toolCallId: activeTool.toolCallId,
-          status: "in_progress",
-          title,
-          ...(liveOutput !== undefined
-            ? { content: [{ type: "content", content: { type: "text", text: liveOutput } }] }
+          toolCallId: currentTool.toolCallId,
+          status: currentTool.status,
+          ...(accumulated !== undefined
+            ? { content: [{ type: "content", content: { type: "text", text: accumulated } }] }
             : {}),
           _meta: { "ais/keepalive": true, elapsedMs },
         };
-        out.push(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }));
+        out.push({
+          sessionId: p.sessionId,
+          promptKey,
+          toolCallId: currentTool.toolCallId,
+          line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }),
+        });
       } else {
         const elapsedMs = Math.max(0, nowMs - p.startedAt);
         const update: Json = {
@@ -1061,10 +1115,19 @@ export class AcpRelay {
           content: { type: "text", text: "" },
           _meta: { "ais/keepalive": true, elapsedMs },
         };
-        out.push(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }));
+        out.push({
+          sessionId: p.sessionId,
+          promptKey,
+          line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }),
+        });
       }
     }
     return out;
+  }
+
+  /** Convenience wrapper returning only the serialized JSON-RPC keepalive lines. */
+  async buildKeepaliveLines(): Promise<string[]> {
+    return (await this.buildKeepaliveEntries()).map((e) => e.line);
   }
 
   /**

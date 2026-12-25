@@ -201,4 +201,66 @@ describe("agy live task log tailing (pollToolOutput, mo-6c8iie)", () => {
     expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
     g.close();
   });
+
+  test("waits for newline before emitting partial lines and drops oversized lines > 16 KiB without splitting secrets", async () => {
+    const g = geminiDir();
+    const tasksDir = join(g.dir, "antigravity-cli", "brain", SESSION, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    const log = join(tasksDir, "split.log");
+    writeFileSync(log, "", "utf8");
+
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION);
+
+    // Partial line containing first half of a secret must NOT be emitted until newline arrives.
+    appendFileSync(log, "Authorization: Bearer SYNTHETIC_FIXTURE_part1_", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+
+    // Completing the line emits the whole line intact so relay redaction sees the entire secret.
+    appendFileSync(log, "part2_secret\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("Authorization: Bearer SYNTHETIC_FIXTURE_part1_part2_secret\n");
+
+    // A single line longer than 16 KiB without a newline is discarded until the next newline, then normal lines resume.
+    appendFileSync(log, `${"x".repeat(16380)}SYNTHETIC_FIXTURE_overcap_secret_tail\nafter oversized\n`, "utf8");
+    // First read hits 16 KiB with no newline and enters skip-until-newline mode.
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+    // Next read skips through the first newline and returns only the following normal line.
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("after oversized\n");
+    g.close();
+  });
+
+  test("unreadable session DB at promptStarting omits index so turnOutcome never blames an old error, while pollToolOutput still works", async () => {
+    const g = geminiDir();
+    const convDir = join(g.dir, "antigravity-cli", "conversations");
+    mkdirSync(convDir, { recursive: true });
+    // Corrupt/unreadable DB file so `withDb` throws inside `promptStarting`.
+    const dbPath = join(convDir, `${SESSION}.db`);
+    writeFileSync(dbPath, "not a sqlite database", "utf8");
+    const tasksDir = join(g.dir, "antigravity-cli", "brain", SESSION, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    const log = join(tasksDir, "task-db-err.log");
+    writeFileSync(log, "old\n", "utf8");
+
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION) as { index?: number; taskLogOffsets?: Record<string, number> };
+    expect(mark.index).toBeUndefined();
+    expect(mark.taskLogOffsets?.[log]).toBe(4);
+
+    // Replace the corrupt file with a real DB containing an old 429 error step: turnOutcome must still return undefined.
+    rmSync(dbPath, { force: true });
+    const db = new Database(dbPath, { create: true });
+    db.exec("CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, step_payload BLOB)");
+    db.query("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)").run(
+      1,
+      17,
+      new TextEncoder().encode("RESOURCE_EXHAUSTED (code 429): old turn failure"),
+    );
+    db.close();
+    expect(await adapter.turnOutcome!(SESSION, mark)).toBeUndefined();
+
+    // Task log tailing still works with the snapshotted offsets.
+    appendFileSync(log, "fresh line\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("fresh line\n");
+    g.close();
+  });
 });

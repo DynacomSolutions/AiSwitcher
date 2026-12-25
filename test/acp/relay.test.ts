@@ -1848,7 +1848,23 @@ describe("silence keepalive and active tool progress (mo-6c8iie)", () => {
     await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Run tests", kind: "execute", status: "pending" }));
     expect(r.activeToolCalls("s1")).toHaveLength(1);
 
+    // Pending tool preserves its tracked "pending" status and does not overwrite title.
     now += 15_000;
+    const hbPending = JSON.parse((await r.buildKeepaliveLines())[0]!);
+    expect(hbPending).toEqual({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-1",
+          status: "pending",
+          _meta: { "ais/keepalive": true, elapsedMs: 15_000 },
+        },
+      },
+    });
+
     await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-1", status: "in_progress" }));
     now += 45_000;
     const hb1 = JSON.parse((await r.buildKeepaliveLines())[0]!);
@@ -1861,22 +1877,27 @@ describe("silence keepalive and active tool progress (mo-6c8iie)", () => {
           sessionUpdate: "tool_call_update",
           toolCallId: "tc-1",
           status: "in_progress",
-          title: "Run tests (1m)",
           _meta: { "ais/keepalive": true, elapsedMs: 60_000 },
         },
       },
     });
 
-    // Live command output is included and secrets are redacted.
-    nextOutput = "running with Authorization: Bearer SYNTHETIC_FIXTURE_secret_token_1234567890";
+    // Live command output is included, preserves newlines, accumulates across polls, and redacts secrets.
+    nextOutput = "line 1\nrunning with Authorization: Bearer SYNTHETIC_FIXTURE_secret_token_1234567890\n";
     now += 30_000;
     const hb2 = JSON.parse((await r.buildKeepaliveLines())[0]!);
     expect(hb2.params.update.sessionUpdate).toBe("tool_call_update");
     expect(hb2.params.update.status).toBe("in_progress");
-    expect(hb2.params.update.title).toBe("Run tests (1m 30s)");
+    expect(hb2.params.update.title).toBeUndefined();
     const streamed = hb2.params.update.content[0].content.text as string;
     expect(streamed).not.toContain("SYNTHETIC_FIXTURE_secret_token_1234567890");
-    expect(streamed).toContain("running with");
+    expect(streamed).toContain("line 1\nrunning with");
+
+    nextOutput = "line 3\n";
+    now += 30_000;
+    const hb3 = JSON.parse((await r.buildKeepaliveLines())[0]!);
+    expect(hb3.params.update.content[0].content.text).toContain("line 1\nrunning with");
+    expect(hb3.params.update.content[0].content.text).toContain("\nline 3");
 
     // Completing the tool call removes it from active tracking.
     await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-1", status: "completed" }));
@@ -1890,21 +1911,72 @@ describe("silence keepalive and active tool progress (mo-6c8iie)", () => {
     expect(await r.buildKeepaliveLines()).toEqual([]);
   });
 
-  test("does not emit a stray keepalive if the prompt closes while pollToolOutput is awaiting", async () => {
-    let finishPoll!: (value: string | undefined) => void;
-    const r = new AcpRelay({
-      adapter: {
-        promptStarting: () => ({}),
-        pollToolOutput: () => new Promise<string | undefined>((res) => { finishPoll = res; }),
-      },
-    });
-    r.fromClient(prompt(1));
-    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Build", status: "in_progress" }));
+  test("does not emit a stray keepalive if the prompt closes, is cancelled, or the tool finishes during pollToolOutput", async () => {
+    // Case 1: prompt ends during pollToolOutput.
+    {
+      let finishPoll!: (value: string | undefined) => void;
+      const r = new AcpRelay({
+        adapter: {
+          promptStarting: () => ({}),
+          pollToolOutput: () => new Promise<string | undefined>((res) => { finishPoll = res; }),
+        },
+      });
+      r.fromClient(prompt(1));
+      await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Build", status: "in_progress" }));
+      const pending = r.buildKeepaliveLines();
+      await r.fromAgent(endTurn(1));
+      finishPoll("late output\n");
+      expect(await pending).toEqual([]);
+    }
 
-    const pending = r.buildKeepaliveLines();
-    await r.fromAgent(endTurn(1));
-    finishPoll("late output");
-    expect(await pending).toEqual([]);
+    // Case 2: session/cancel arrives during pollToolOutput.
+    {
+      let finishPoll!: (value: string | undefined) => void;
+      const r = new AcpRelay({
+        adapter: {
+          promptStarting: () => ({}),
+          pollToolOutput: () => new Promise<string | undefined>((res) => { finishPoll = res; }),
+        },
+      });
+      r.fromClient(prompt(1));
+      await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Build", status: "in_progress" }));
+      const pending = r.buildKeepaliveLines();
+      r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } }));
+      finishPoll("late output\n");
+      expect(await pending).toEqual([]);
+    }
+
+    // Case 3: tool completes during pollToolOutput -> must never reopen the finished tool card.
+    {
+      let finishPoll!: (value: string | undefined) => void;
+      const r = new AcpRelay({
+        adapter: {
+          promptStarting: () => ({}),
+          pollToolOutput: () => new Promise<string | undefined>((res) => { finishPoll = res; }),
+        },
+      });
+      r.fromClient(prompt(1));
+      await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Build", status: "in_progress" }));
+      const pending = r.buildKeepaliveLines();
+      await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-1", status: "completed" }));
+      finishPoll("late output\n");
+      expect(await pending).toEqual([]);
+    }
+
+    // Case 4: filterValidKeepalives drops entries for a finished session or completed tool even if another session stays open.
+    {
+      const r = new AcpRelay();
+      r.fromClient(prompt(1, "s1"));
+      r.fromClient(prompt(2, "s2"));
+      await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-a", title: "A", status: "in_progress" }, "s1"));
+      await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-b", title: "B", status: "in_progress" }, "s2"));
+      const entries = await r.buildKeepaliveEntries();
+      expect(entries).toHaveLength(2);
+      await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-a", status: "completed" }, "s1"));
+      const valid = r.filterValidKeepalives(entries);
+      expect(valid).toHaveLength(1);
+      expect(JSON.parse(valid[0]!).params.sessionId).toBe("s2");
+    }
   });
 
   test("resetAfterAgentRestart clears tracked active tool calls", async () => {

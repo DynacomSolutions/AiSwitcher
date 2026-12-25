@@ -1130,7 +1130,8 @@ describe("silence keepalive and active tool progress in relay process (mo-6c8iie
     expect(heartbeats.length).toBeGreaterThanOrEqual(2);
     expect(heartbeats[0]!.params.update.status).toBe("in_progress");
     expect(heartbeats[0]!.params.update.toolCallId).toBe("tc-1");
-    expect(heartbeats[0]!.params.update.title).toContain("Long build");
+    expect(heartbeats[0]!.params.update.title).toBeUndefined();
+    expect(typeof heartbeats[0]!.params.update._meta.elapsedMs).toBe("number");
 
     const countAtEnd = a.lines.length;
     await sleep(120);
@@ -1211,6 +1212,54 @@ describe("silence keepalive and active tool progress in relay process (mo-6c8iie
 
     const keepalives = a.lines.filter((l) => l.method === "session/update" && l.params?.update?._meta?.["ais/keepalive"] === true);
     expect(keepalives).toHaveLength(0);
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+  });
+
+  test("slow pollToolOutput never reopens a tool call that completed before the poll finished", async () => {
+    const script = `
+      const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+      let buf = "";
+      process.stdin.on("data", (d) => {
+        buf += d;
+        for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+          const m = JSON.parse(buf.slice(0, nl));
+          buf = buf.slice(nl + 1);
+          if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+          if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s-ka-race" } });
+          if (m.method === "session/prompt") {
+            send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-race", update: { sessionUpdate: "tool_call", toolCallId: "tc-race", title: "Build", status: "in_progress" } } });
+            setTimeout(() => send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s-ka-race", update: { sessionUpdate: "tool_call_update", toolCallId: "tc-race", status: "completed" } } }), 60);
+            setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }), 180);
+          }
+        }
+      });
+    `;
+    const a = startScriptAgent(script, {
+      keepaliveIntervalMs: 30,
+      adapter: {
+        promptStarting: () => ({}),
+        pollToolOutput: async () => {
+          await sleep(80);
+          return "delayed log line\n";
+        },
+      },
+    });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 0));
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/x", mcpServers: [] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 1));
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s-ka-race", prompt: [{ type: "text", text: "race" }] } });
+    await a.waitFor(() => a.lines.some((l) => l.id === 2));
+
+    const toolUpdates = a.lines.filter(
+      (l) => l.method === "session/update" && l.params?.update?.toolCallId === "tc-race",
+    );
+    const completedIdx = toolUpdates.findIndex((l) => l.params?.update?.status === "completed");
+    expect(completedIdx).toBeGreaterThanOrEqual(0);
+    // No tool_call_update may follow the terminal "completed" status.
+    expect(toolUpdates.slice(completedIdx + 1)).toEqual([]);
 
     a.stdin.end();
     expect(await a.exit).toBe(0);

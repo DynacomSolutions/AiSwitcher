@@ -124,10 +124,16 @@ export interface AgyTurnOptions {
   now?: () => number;
 }
 
-/** Where a prompt starts in the session log: the last step index before it (-1 for a new log) and pre-existing task log sizes. */
+/** Where a prompt starts in the session log: the last step index before it (-1 for a new log, undefined if DB unreadable) and pre-existing task log sizes. */
 interface Mark {
-  index: number;
+  index?: number;
   taskLogOffsets?: Record<string, number>;
+}
+
+interface TaskPollState {
+  offsets: Map<string, number>;
+  /** Files currently inside an oversized single line (> MAX_TASK_LOG_READ_BYTES without a newline) being discarded until the next `\n`. */
+  skipUntilNewline: Set<string>;
 }
 
 /** Snapshots sizes of existing `*.log` files under `<root>/brain/<sessionId>/.system_generated/tasks/`. */
@@ -159,7 +165,7 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
   const waitMs = opts.waitMs ?? WAIT_MS;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? (() => Date.now());
-  const taskOffsetsByMark = new WeakMap<object, Map<string, number>>();
+  const taskStateByMark = new WeakMap<object, TaskPollState>();
   const logOf = (sessionId: string): string | undefined => {
     if (!SESSION_ID.test(sessionId)) return undefined;
     for (const root of roots) {
@@ -179,7 +185,9 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
       try {
         return { index: withDb(file, lastIndex) ?? -1, ...taskField };
       } catch {
-        return { index: -1, ...taskField };
+        // DB unreadable/locked at prompt start: omit `index` so `turnOutcome` will not blame an older step on this turn,
+        // while keeping `taskLogOffsets` for live task log tailing.
+        return { ...taskField };
       }
     },
     async turnOutcome(sessionId: string, mark: unknown, expectFailure = false): Promise<TurnOutcome> {
@@ -204,11 +212,15 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     async pollToolOutput(sessionId: string, mark: unknown): Promise<string | undefined> {
       if (!SESSION_ID.test(sessionId) || typeof mark !== "object" || mark === null) return undefined;
       const m = mark as Mark;
-      let offsets = taskOffsetsByMark.get(m);
-      if (!offsets) {
-        offsets = new Map<string, number>(Object.entries(m.taskLogOffsets ?? {}));
-        taskOffsetsByMark.set(m, offsets);
+      let state = taskStateByMark.get(m);
+      if (!state) {
+        state = {
+          offsets: new Map<string, number>(Object.entries(m.taskLogOffsets ?? {})),
+          skipUntilNewline: new Set<string>(),
+        };
+        taskStateByMark.set(m, state);
       }
+      const { offsets, skipUntilNewline } = state;
       const chunks: Array<{ name: string; text: string }> = [];
       for (const root of roots) {
         const dir = join(root, "brain", sessionId, ".system_generated", "tasks");
@@ -229,7 +241,11 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
             continue;
           }
           const prev = offsets.get(fullPath) ?? 0;
-          const start = size < prev ? 0 : prev;
+          let start = prev;
+          if (size < prev) {
+            start = 0;
+            skipUntilNewline.delete(fullPath);
+          }
           if (size <= start) {
             offsets.set(fullPath, size);
             continue;
@@ -241,8 +257,37 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
             try {
               const buf = Buffer.alloc(toRead);
               const { bytesRead } = await fh.read(buf, 0, toRead, start);
-              offsets.set(fullPath, start + bytesRead);
-              if (bytesRead > 0) text = buf.subarray(0, bytesRead).toString("utf8");
+              if (bytesRead <= 0) continue;
+              let slice = buf.subarray(0, bytesRead);
+              let baseOffset = start;
+              if (skipUntilNewline.has(fullPath)) {
+                const firstNl = slice.indexOf(0x0a);
+                if (firstNl === -1) {
+                  offsets.set(fullPath, start + bytesRead);
+                  continue;
+                }
+                skipUntilNewline.delete(fullPath);
+                baseOffset = start + firstNl + 1;
+                slice = slice.subarray(firstNl + 1);
+                if (slice.length === 0) {
+                  offsets.set(fullPath, baseOffset);
+                  continue;
+                }
+              }
+              const lastNl = slice.lastIndexOf(0x0a);
+              if (lastNl === -1) {
+                // No newline in this read: if we hit the per-read cap, this single line exceeds MAX_TASK_LOG_READ_BYTES,
+                // so discard it until the next newline (prevents splitting a secret across reads). Otherwise wait for `\n`.
+                if (bytesRead === MAX_TASK_LOG_READ_BYTES) {
+                  offsets.set(fullPath, start + bytesRead);
+                  skipUntilNewline.add(fullPath);
+                } else {
+                  offsets.set(fullPath, baseOffset);
+                }
+                continue;
+              }
+              offsets.set(fullPath, baseOffset + lastNl + 1);
+              text = slice.subarray(0, lastNl + 1).toString("utf8");
             } finally {
               await fh.close();
             }

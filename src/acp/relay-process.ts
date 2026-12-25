@@ -631,12 +631,13 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     async function keepalivePass(): Promise<void> {
       keepaliveBusy = true;
       try {
-        const lines = await relay.buildKeepaliveLines();
-        if (lines.length > 0 && !done && !ending && !sealed && !recovering && relay.hasOpenPrompts()) {
-          const payload = Buffer.from(lines.map((l) => `${l}\n`).join(""), "utf8");
+        const entries = await relay.buildKeepaliveEntries();
+        if (entries.length > 0 && !done && !ending && !sealed && !recovering && relay.hasOpenPrompts()) {
           chain = chain.then(() => {
-            if (!done && !ending && !sealed && !recovering && relay.hasOpenPrompts()) return write(payload);
-            return undefined;
+            if (done || ending || sealed || recovering) return undefined;
+            const valid = relay.filterValidKeepalives(entries);
+            if (valid.length === 0) return undefined;
+            return write(Buffer.from(valid.map((l) => `${l}\n`).join(""), "utf8"));
           });
         }
       } catch {
