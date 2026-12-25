@@ -92,6 +92,25 @@ function replayHeaders(res: Response): Array<[string, string]> {
 
 const isList = (v: unknown): v is CachedList => typeof v === "object" && v !== null && typeof (v as CachedList).body === "string" && typeof (v as CachedList).contentType === "string";
 
+function extractModelIds(body: string): Set<string> | undefined {
+  try {
+    const j = JSON.parse(body) as { models?: unknown; data?: unknown; items?: unknown };
+    const arr = Array.isArray(j?.models) ? j.models : Array.isArray(j?.data) ? j.data : Array.isArray(j?.items) ? j.items : undefined;
+    if (!arr || arr.length === 0) return undefined;
+    const ids = new Set<string>();
+    for (const e of arr) {
+      if (typeof e !== "object" || e === null || Array.isArray(e)) continue;
+      const rec = e as Record<string, unknown>;
+      if (rec.visibility === "hide" || rec.visibility === "hidden" || rec.visibility === "none") continue;
+      const n = typeof rec.slug === "string" ? rec.slug : typeof rec.id === "string" ? rec.id : typeof rec.name === "string" && rec.name.startsWith("models/") ? rec.name.slice(7) : undefined;
+      if (n && n.length > 0) ids.add(n);
+    }
+    return ids.size > 0 ? ids : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function hasModels(body: string): boolean {
   try {
     const j = JSON.parse(body) as { models?: unknown; data?: unknown; items?: unknown };
@@ -131,6 +150,19 @@ export class ModelsListCache {
   /** The error of the read in flight, only for the callers that wait for it. It ends with that read. */
   private readonly flightError = new Map<string, LiveFailure>();
   private readonly retryAt = new Map<string, number>();
+  /** Latest known model ids (slug/id) advertised by each identity from its cached list, keyed with raw body to skip re-parsing on cache hits. */
+  private readonly memberModels = new Map<string, { body: string; ids: Set<string> }>();
+
+  /** Returns the cached advertised model ids for `identity`, or undefined when no list has been cached yet. */
+  modelsFor(identity: string): ReadonlySet<string> | undefined {
+    return this.memberModels.get(identity)?.ids;
+  }
+
+  private rememberModels(identity: string, body: string): void {
+    if (this.memberModels.get(identity)?.body === body) return;
+    const ids = extractModelIds(body);
+    if (ids) this.memberModels.set(identity, { body, ids });
+  }
 
   constructor(
     private readonly provider: string,
@@ -175,6 +207,7 @@ export class ModelsListCache {
         const contentType = res.headers.get("content-type") ?? "application/json";
         if (res.ok && hasModels(text)) {
           this.retryAt.delete(key);
+          this.rememberModels(identity, text);
           return { body: text, contentType };
         }
         // Never cache an error. Hand it only to the callers that wait for this read.
@@ -205,6 +238,7 @@ export class ModelsListCache {
       }
     } else value = await pending;
     if (value) {
+      this.rememberModels(identity, value.body);
       // A value read from the KV layer is in L1 now: its state after the read tells a stale one (revalidation starts in the background).
       const state = before ?? (loaded ? undefined : this.swr.freshness(key, t));
       if (state === "stale") {
