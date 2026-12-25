@@ -1735,14 +1735,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const refusedBy = afterUpstream ? identity : identityForRow;
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
-      // Only burst/cred holds are considered here: members out for proven quota exhaustion or unsupported_model stay excluded
-      // so an unsupported_model hold never masks a burst or credential hold on another member.
+      // Only burst/cred holds are considered here: exclude members with a proven-quota hold, or members whose only holds
+      // are `unsupported_model`. A member carrying both `unsupported_model` and a burst/cred hold stays eligible so the
+      // burst/cred reason is reported instead of falling through to a false usage-limit 429.
       const held = await exhaustedNames();
-      const quotaOut = new Set([...held].filter((n) => holdKeysFor(n).some((k) => {
-        const hk = holds.get(k)?.kind;
-        return hk === undefined || hk === "unsupported_model";
-      })));
+      const quotaOut = new Set([...held].filter((n) => {
+        const keys = holdKeysFor(n);
+        return keys.some((k) => holds.get(k)?.kind === undefined)
+          || (keys.length > 0 && keys.every((k) => holds.get(k)?.kind === "unsupported_model"));
+      }));
       const reasonKey = (name: string): string | undefined => holdKeysFor(name)
+        .filter((k) => holds.get(k)?.kind !== "unsupported_model")
         .sort((a, b) => (holdDeadlineFor(b) ?? 0) - (holdDeadlineFor(a) ?? 0))[0];
       const holdOf = (name: string): Hold | undefined => holds.get(reasonKey(name) ?? "");
       let free = await pickIdentity(app, deps, quotaOut, model);
