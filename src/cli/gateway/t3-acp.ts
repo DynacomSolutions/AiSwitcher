@@ -1,10 +1,13 @@
-import { browserEntryFor } from "../../acp/browser-entry.ts";
 import { adapterFor, runAcpRelay } from "../../acp/relay-process.ts";
-import { installOpencodeWebsearchPluginForRelay } from "../../t3/instances/opencode-websearch.ts";
-import { checkAcpRelay, installAcpRelay, removeAcpRelay, resolveAgentInstall, ZCODE_AGENT_ID, type AcpRelayOptions, type AcpRelayResult } from "../../identities/t3-acp-relay.ts";
+import type { AcpRelayOptions, AcpRelayResult } from "../../identities/t3-acp-relay.ts";
 import { boolFlag, type ParsedArgs } from "../args.ts";
 import { CliUsageError } from "../errors.ts";
 import type { GatewayCliDeps } from "./apps.ts";
+
+// Matches ZCODE_AGENT_ID in src/identities/t3-acp-relay.ts and RELAY_BROWSER_AGENTS in src/browser/clients.ts
+// so relay launches avoid importing those module graphs unless actually needed.
+const ZCODE_AGENT_ID = "zcode";
+const RELAY_BROWSER_AGENT_IDS = new Set(["kimi-code", ZCODE_AGENT_ID, "glm-acp-agent"]);
 
 const USAGE = "Usage: ais gateway t3-acp [--check] [--remove]";
 
@@ -24,6 +27,7 @@ function report(r: AcpRelayResult, out: (line: string) => void): void {
  */
 export async function runT3AcpCommand(args: string[], flags: ParsedArgs["flags"], deps: GatewayCliDeps, opts: AcpRelayOptions = {}): Promise<void> {
   if (args.length > 0) throw new CliUsageError(USAGE);
+  const { checkAcpRelay, installAcpRelay, removeAcpRelay } = await import("../../identities/t3-acp-relay.ts");
   if (boolFlag(flags, "check")) {
     const problems = await checkAcpRelay(opts);
     if (problems.length === 0) {
@@ -73,25 +77,48 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
     process.stderr.write("ais __acp_relay: an agent id is required\n");
     return 2;
   }
+  const profileEnabled = process.env.AIS_ACP_RELAY_PROFILE === "1";
+  const profileStartNs = profileEnabled ? process.hrtime.bigint() : undefined;
+  let profileLastNs = profileStartNs;
+  const profileMark = (event: string): void => {
+    if (!profileEnabled || profileStartNs === undefined || profileLastNs === undefined) return;
+    const now = process.hrtime.bigint();
+    const totalMs = Number(now - profileStartNs) / 1e6;
+    const deltaMs = Number(now - profileLastNs) / 1e6;
+    profileLastNs = now;
+    process.stderr.write(`acp-relay-profile: agent=${agentId} event=${event} elapsedMs=${totalMs.toFixed(2)} deltaMs=${deltaMs.toFixed(2)}\n`);
+  };
+  profileMark("entry");
   // `--binary=<path>` runs exactly that executable (the grok launcher has already chosen it); `--fallback=` is the last resort.
   const first = rest[0] ?? "";
   const binary = first.startsWith("--binary=") ? first.slice("--binary=".length) : undefined;
   const fallback = first.startsWith("--fallback=") ? first.slice("--fallback=".length) : undefined;
   const agentArgs = binary !== undefined || fallback !== undefined ? rest.slice(1) : rest;
-  const install = binary ? { agentId, version: "0", executable: binary } : ((await resolveAgentInstall(agentId, opts)) ?? (fallback ? { agentId, version: "0", executable: fallback } : undefined));
+  const install = binary
+    ? { agentId, version: "0", executable: binary }
+    : (((await (await import("../../identities/t3-acp-relay.ts")).resolveAgentInstall(agentId, opts))) ??
+      (fallback ? { agentId, version: "0", executable: fallback } : undefined));
   if (!install) {
     process.stderr.write(`ais __acp_relay: T3 Code has no install of ${agentId}\n`);
     return 127;
   }
+  profileMark("resolved");
   // As T3 Code does for its own installs: the agent's bin directory comes first on PATH.
   const env = { ...process.env };
   if (install.binDirectory) env.PATH = `${install.binDirectory}${process.platform === "win32" ? ";" : ":"}${env.PATH ?? ""}`;
   // Pods start OpenCode with an agent-runtime identity folder, not the T3 sync folder, so the relay puts the web search plugin there.
-  if (agentId === OPENCODE_AGENT_ID) await installOpencodeWebsearchPluginForRelay(env);
+  if (agentId === OPENCODE_AGENT_ID) {
+    const { installOpencodeWebsearchPluginForRelay } = await import("../../t3/instances/opencode-websearch.ts");
+    await installOpencodeWebsearchPluginForRelay(env);
+  }
   const adapter = adapterFor(agentId, env, agentArgs);
-  const browserEntry = await browserEntryFor(agentId, env).catch(() => undefined);
+  const browserEntry =
+    env.AIS_MCP_GATEWAY_ENABLED !== "1" && RELAY_BROWSER_AGENT_IDS.has(agentId)
+      ? await (await import("../../acp/browser-entry.ts")).browserEntryFor(agentId, env).catch(() => undefined)
+      : undefined;
+  profileMark("ready");
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // Native Antigravity owns quota recovery. A relay wake would resume the same prompt twice.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
-  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID || agentId === AGY_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(agentId === AGY_AGENT_ID ? { limitInMessage: true, cancelOrphanedAsks: true, recoverMidstreamInvalidArgument: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
+  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(profileStartNs !== undefined ? { profileStartNs } : {}), ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID || agentId === AGY_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(agentId === AGY_AGENT_ID ? { limitInMessage: true, cancelOrphanedAsks: true, recoverMidstreamInvalidArgument: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
 }
