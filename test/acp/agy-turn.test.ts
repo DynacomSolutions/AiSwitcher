@@ -1,6 +1,6 @@
 import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AGY_GENERIC_FAILURE, agyAdapter, agyFailureFromText, agyLogRoots, agyResetAt } from "../../src/acp/agy-turn.ts";
@@ -159,6 +159,46 @@ describe("relay: agy quota turn takes the gateway's reset from agy's session log
     expect(await relay.fromAgent(chunk(QUOTA_CHUNK))).toEqual([]);
     const answer = JSON.parse((await relay.fromAgent(line({ id: 2, result: { stopReason: "end_turn" } })))[0] as string);
     expect(answer.result).toEqual({ stopReason: "refusal", _meta: { "ais/usage_limit": { sessionId: SESSION } } });
+    g.close();
+  });
+});
+
+describe("agy live task log tailing (pollToolOutput, mo-6c8iie)", () => {
+  test("streams only new task log bytes after promptStarting without duplicates and handles truncation", async () => {
+    const g = geminiDir();
+    const tasksDir = join(g.dir, "antigravity-cli", "brain", SESSION, ".system_generated", "tasks");
+    mkdirSync(tasksDir, { recursive: true });
+    const log1 = join(tasksDir, "task-1.log");
+    writeFileSync(log1, "old output from previous turn\n", "utf8");
+
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION);
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+
+    appendFileSync(log1, "new line 1\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("new line 1\n");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+
+    const log2 = join(tasksDir, "task-2.log");
+    writeFileSync(log2, "second task output\n", "utf8");
+    appendFileSync(log1, "new line 2\n", "utf8");
+    const combined = await adapter.pollToolOutput!(SESSION, mark);
+    expect(combined).toContain("[task-1.log]\nnew line 2\n");
+    expect(combined).toContain("[task-2.log]\nsecond task output\n");
+
+    // Truncated/replaced file resets offset to 0.
+    writeFileSync(log1, "restarted\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("restarted\n");
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
+    g.close();
+  });
+
+  test("rejects unsafe session ids and returns undefined when no task log dir exists", async () => {
+    const g = geminiDir();
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const mark = adapter.promptStarting!(SESSION);
+    expect(await adapter.pollToolOutput!("../escape", mark)).toBeUndefined();
+    expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
     g.close();
   });
 });

@@ -28,7 +28,9 @@ import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
 import { agyAdapter, agyLogRoots } from "./agy-turn.ts";
-import { AcpRelay, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
+import { AcpRelay, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
+
+export { KEEPALIVE_INTERVAL_MS };
 
 /** How often the in-turn limit watch reads the agent's log while a prompt is open. */
 export const IN_TURN_WATCH_MS = 3000;
@@ -161,6 +163,8 @@ export interface RelayProcessOptions {
   maxMidstreamInvalidArgumentRetries?: number;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
+  /** Silence interval (ms) during an open `session/prompt` before sending a keepalive update. Default KEEPALIVE_INTERVAL_MS; 0 disables. */
+  keepaliveIntervalMs?: number;
   /** The agent's name in error messages. Default: the executable's file name. */
   agentName?: string;
   /** Where the agent's stderr goes. Default process.stderr. */
@@ -295,6 +299,9 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     let done = false;
     let watchTimer: ReturnType<typeof setTimeout> | undefined;
     let watchBusy = false;
+    let keepaliveTimer: ReturnType<typeof setTimeout> | undefined;
+    let keepaliveBusy = false;
+    const keepaliveMs = opts.keepaliveIntervalMs ?? KEEPALIVE_INTERVAL_MS;
     const signals: NodeJS.Signals[] = ["SIGTERM", "SIGINT", "SIGHUP"];
     let relaySignal: NodeJS.Signals | undefined;
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
@@ -343,6 +350,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       if (graceTimer !== undefined) clearTimeout(graceTimer);
       clearSettle();
       stopWatch();
+      stopKeepalive();
       relay.clearForms();
       for (const [s, h] of handlers) process.off(s, h);
       resolve(code);
@@ -449,12 +457,14 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       }
       if (changed === null) {
         scheduleWatch();
+        scheduleKeepalive();
         flushHeld();
         return; // a late answer to an ask the relay cancelled: the agent already got its answer
       }
       const wireLine = changed !== undefined ? Buffer.from(`${changed}\n`) : Buffer.concat([line, NEWLINE]);
       cacheClientLine(changed ?? text, wireLine);
       scheduleWatch(); // a prompt may have opened
+      scheduleKeepalive(); // start silence timer when a prompt opens
 
       if ((orphanCancelled && settleMs > 0) || settleQueue.length > 0) {
         settleQueue.push(wireLine);
@@ -510,8 +520,13 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         else if (out.length > 0) await write(Buffer.from(out.map((o) => `${o}\n`).join(""), "utf8"));
         // If a prior prompt finished while a steering prompt is waiting in the settle queue, flush it right away.
         if (inFlightPrompts.size < beforePrompts && settleQueue.length > 0) flushSettleQueue();
-        if (relay.hasOpenPrompts()) scheduleWatch();
-        else stopWatch(); // the last prompt was answered: no poll work
+        if (relay.hasOpenPrompts()) {
+          scheduleWatch();
+          resetKeepalive(); // real child output arrived: reset silence timer
+        } else {
+          stopWatch(); // the last prompt was answered: no poll work
+          stopKeepalive();
+        }
       });
     };
     stdout.on("error", () => {
@@ -547,6 +562,42 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       scheduleWatch();
     }
 
+    // Silence keepalive / active-tool progress heartbeat: active for all ACP agents while a prompt is open.
+    function stopKeepalive(): void {
+      if (keepaliveTimer !== undefined) {
+        clearTimeout(keepaliveTimer);
+        keepaliveTimer = undefined;
+      }
+    }
+    function scheduleKeepalive(): void {
+      if (done || ending || sealed || recovering || keepaliveBusy || keepaliveMs <= 0 || keepaliveTimer !== undefined || !relay.hasOpenPrompts()) return;
+      keepaliveTimer = setTimeout(() => {
+        keepaliveTimer = undefined;
+        if (!done && !ending && !sealed && !recovering && relay.hasOpenPrompts()) void keepalivePass();
+      }, keepaliveMs);
+    }
+    function resetKeepalive(): void {
+      stopKeepalive();
+      scheduleKeepalive();
+    }
+    async function keepalivePass(): Promise<void> {
+      keepaliveBusy = true;
+      try {
+        const lines = await relay.buildKeepaliveLines();
+        if (lines.length > 0 && !done && !ending && !sealed && !recovering && relay.hasOpenPrompts()) {
+          const payload = Buffer.from(lines.map((l) => `${l}\n`).join(""), "utf8");
+          chain = chain.then(() => {
+            if (!done && !ending && !sealed && !recovering && relay.hasOpenPrompts()) return write(payload);
+            return undefined;
+          });
+        }
+      } catch {
+        // keepalive never breaks the relay
+      }
+      keepaliveBusy = false;
+      scheduleKeepalive();
+    }
+
     /** Collects open prompt ids from both `relay` and any unparsed `session/prompt` lines still in `recoveryQueue`. */
     function allOpenPromptIds(): Array<string | number> {
       const ids = relay.openPromptIds();
@@ -576,6 +627,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       if (ending) return;
       ending = true;
       agentClosed = true; // before the wait: a line the agent writes now must not follow the answer
+      stopKeepalive();
+      stopWatch();
       clearSettle();
       await chain;
       const heldLines = relay.takeHeldLines();
@@ -604,6 +657,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       }
       recovering = true;
       stopWatch();
+      stopKeepalive();
       clearSettle();
       held = [];
 
@@ -751,6 +805,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       for (const line of queued) handleClientLine(line);
 
       scheduleWatch();
+      scheduleKeepalive();
       if (clientStdinEnded) {
         flushSettleQueue();
         const rest = fromClient.rest();

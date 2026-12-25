@@ -14,7 +14,8 @@
  * started count, and only when the last of them is an error step.
  */
 import { Database } from "bun:sqlite";
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
+import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
@@ -22,6 +23,8 @@ import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
 const SESSION_ID = /^[\w-]{1,128}$/;
 const ERROR_STEP_TYPE = 17;
 const MAX_ERROR_PAYLOAD_BYTES = 16384;
+/** Maximum bytes read per task log file on a single keepalive poll tick. */
+const MAX_TASK_LOG_READ_BYTES = 16384;
 /** How long to wait for the steps of this turn: the answer can reach the relay before the log is written. */
 const WAIT_MS = 600;
 const STEP_MS = 40;
@@ -121,15 +124,42 @@ export interface AgyTurnOptions {
   now?: () => number;
 }
 
-/** Where a prompt starts in the session log: the last step index before it (-1 for a new log). */
+/** Where a prompt starts in the session log: the last step index before it (-1 for a new log) and pre-existing task log sizes. */
 interface Mark {
   index: number;
+  taskLogOffsets?: Record<string, number>;
+}
+
+/** Snapshots sizes of existing `*.log` files under `<root>/brain/<sessionId>/.system_generated/tasks/`. */
+function snapshotTaskLogOffsets(roots: readonly string[], sessionId: string): Record<string, number> {
+  const offsets: Record<string, number> = {};
+  for (const root of roots) {
+    const dir = join(root, "brain", sessionId, ".system_generated", "tasks");
+    if (!existsSync(dir)) continue;
+    let names: string[];
+    try {
+      names = readdirSync(dir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".log")) continue;
+      const fullPath = join(dir, name);
+      try {
+        offsets[fullPath] = statSync(fullPath).size;
+      } catch {
+        // ignore disappearing or unreadable files
+      }
+    }
+  }
+  return offsets;
 }
 
 export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}): RelayAdapter {
   const waitMs = opts.waitMs ?? WAIT_MS;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? (() => Date.now());
+  const taskOffsetsByMark = new WeakMap<object, Map<string, number>>();
   const logOf = (sessionId: string): string | undefined => {
     if (!SESSION_ID.test(sessionId)) return undefined;
     for (const root of roots) {
@@ -142,12 +172,14 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     nativeQuotaRefusal: true,
     promptStarting(sessionId: string): Mark | undefined {
       if (!SESSION_ID.test(sessionId)) return undefined;
+      const offsets = snapshotTaskLogOffsets(roots, sessionId);
+      const taskField = Object.keys(offsets).length > 0 ? { taskLogOffsets: offsets } : {};
       const file = logOf(sessionId);
-      if (!file) return { index: -1 };
+      if (!file) return { index: -1, ...taskField };
       try {
-        return { index: withDb(file, lastIndex) ?? -1 };
+        return { index: withDb(file, lastIndex) ?? -1, ...taskField };
       } catch {
-        return undefined;
+        return { index: -1, ...taskField };
       }
     },
     async turnOutcome(sessionId: string, mark: unknown, expectFailure = false): Promise<TurnOutcome> {
@@ -168,6 +200,61 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
         if (now() >= deadline) return undefined;
         await sleep(STEP_MS);
       }
+    },
+    async pollToolOutput(sessionId: string, mark: unknown): Promise<string | undefined> {
+      if (!SESSION_ID.test(sessionId) || typeof mark !== "object" || mark === null) return undefined;
+      const m = mark as Mark;
+      let offsets = taskOffsetsByMark.get(m);
+      if (!offsets) {
+        offsets = new Map<string, number>(Object.entries(m.taskLogOffsets ?? {}));
+        taskOffsetsByMark.set(m, offsets);
+      }
+      const chunks: Array<{ name: string; text: string }> = [];
+      for (const root of roots) {
+        const dir = join(root, "brain", sessionId, ".system_generated", "tasks");
+        let names: string[];
+        try {
+          names = await readdir(dir);
+        } catch {
+          continue;
+        }
+        names.sort();
+        for (const name of names) {
+          if (!name.endsWith(".log")) continue;
+          const fullPath = join(dir, name);
+          let size: number;
+          try {
+            size = (await stat(fullPath)).size;
+          } catch {
+            continue;
+          }
+          const prev = offsets.get(fullPath) ?? 0;
+          const start = size < prev ? 0 : prev;
+          if (size <= start) {
+            offsets.set(fullPath, size);
+            continue;
+          }
+          const toRead = Math.min(size - start, MAX_TASK_LOG_READ_BYTES);
+          let text = "";
+          try {
+            const fh = await open(fullPath, "r");
+            try {
+              const buf = Buffer.alloc(toRead);
+              const { bytesRead } = await fh.read(buf, 0, toRead, start);
+              offsets.set(fullPath, start + bytesRead);
+              if (bytesRead > 0) text = buf.subarray(0, bytesRead).toString("utf8");
+            } finally {
+              await fh.close();
+            }
+          } catch {
+            continue;
+          }
+          if (text.trim() !== "") chunks.push({ name, text });
+        }
+      }
+      if (chunks.length === 0) return undefined;
+      if (chunks.length === 1) return chunks[0]!.text;
+      return chunks.map((c) => `[${c.name}]\n${c.text}`).join("\n");
     },
   };
 }

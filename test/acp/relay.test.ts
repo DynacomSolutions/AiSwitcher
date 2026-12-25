@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isTransientNetworkIssueError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, formatElapsed, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isTransientNetworkIssueError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
@@ -1780,5 +1780,139 @@ describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => 
     expect(await r.fromAgent(prose)).toEqual([prose]);
     expect(await r.fromAgent(endTurn(34))).toEqual([endTurn(34)]);
     expect(toAgent).toEqual([]);
+  });
+});
+
+describe("silence keepalive and active tool progress (mo-6c8iie)", () => {
+  const toolUpdate = (sessionUpdate: "tool_call" | "tool_call_update", extra: Record<string, unknown>, sessionId = "s1") =>
+    JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId, update: { sessionUpdate, ...extra } } });
+
+  test("formatElapsed formats seconds, minutes and hours cleanly", () => {
+    expect(formatElapsed(-5)).toBe("0s");
+    expect(formatElapsed(0)).toBe("0s");
+    expect(formatElapsed(950)).toBe("0s");
+    expect(formatElapsed(45_000)).toBe("45s");
+    expect(formatElapsed(60_000)).toBe("1m");
+    expect(formatElapsed(90_000)).toBe("1m 30s");
+    expect(formatElapsed(3_600_000)).toBe("1h");
+    expect(formatElapsed(3_720_000)).toBe("1h 2m");
+  });
+
+  test("returns nothing when no prompt is open or when the prompt is cancelled", async () => {
+    const now = 1_000_000;
+    const r = new AcpRelay({ now: () => now });
+    expect(await r.buildKeepaliveLines()).toEqual([]);
+
+    r.fromClient(prompt(1));
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } }));
+    expect(await r.buildKeepaliveLines()).toEqual([]);
+  });
+
+  test("emits non-polluting empty agent_thought_chunk keepalive when no tool call is open", async () => {
+    let now = 1_000_000;
+    const r = new AcpRelay({ now: () => now });
+    r.fromClient(prompt(1));
+    now += 30_000;
+    const lines = await r.buildKeepaliveLines();
+    expect(lines).toHaveLength(1);
+    const msg = JSON.parse(lines[0]!);
+    expect(msg).toEqual({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "agent_thought_chunk",
+          content: { type: "text", text: "" },
+          _meta: { "ais/keepalive": true, elapsedMs: 30_000 },
+        },
+      },
+    });
+    // Keepalive must never count as real agent output.
+    const done = await r.fromAgent(endTurn(1));
+    expect(done).toHaveLength(2);
+    expect(JSON.parse(done[0]!).params.update.content.text).toBe(EMPTY_TURN_NOTICE);
+  });
+
+  test("tracks active tool calls and emits redacted tool_call_update heartbeats with live output", async () => {
+    let now = 1_000_000;
+    let nextOutput: string | undefined;
+    const r = new AcpRelay({
+      now: () => now,
+      adapter: {
+        promptStarting: () => ({ mark: 1 }),
+        pollToolOutput: async () => nextOutput,
+      },
+    });
+    r.fromClient(prompt(1));
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Run tests", kind: "execute", status: "pending" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(1);
+
+    now += 15_000;
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-1", status: "in_progress" }));
+    now += 45_000;
+    const hb1 = JSON.parse((await r.buildKeepaliveLines())[0]!);
+    expect(hb1).toEqual({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: "tc-1",
+          status: "in_progress",
+          title: "Run tests (1m)",
+          _meta: { "ais/keepalive": true, elapsedMs: 60_000 },
+        },
+      },
+    });
+
+    // Live command output is included and secrets are redacted.
+    nextOutput = "running with Authorization: Bearer SYNTHETIC_FIXTURE_secret_token_1234567890";
+    now += 30_000;
+    const hb2 = JSON.parse((await r.buildKeepaliveLines())[0]!);
+    expect(hb2.params.update.sessionUpdate).toBe("tool_call_update");
+    expect(hb2.params.update.status).toBe("in_progress");
+    expect(hb2.params.update.title).toBe("Run tests (1m 30s)");
+    const streamed = hb2.params.update.content[0].content.text as string;
+    expect(streamed).not.toContain("SYNTHETIC_FIXTURE_secret_token_1234567890");
+    expect(streamed).toContain("running with");
+
+    // Completing the tool call removes it from active tracking.
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-1", status: "completed" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
+
+    // Completing the prompt clears any remaining tool calls.
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-2", title: "Lint", status: "in_progress" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(1);
+    await r.fromAgent(endTurn(1));
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
+    expect(await r.buildKeepaliveLines()).toEqual([]);
+  });
+
+  test("does not emit a stray keepalive if the prompt closes while pollToolOutput is awaiting", async () => {
+    let finishPoll!: (value: string | undefined) => void;
+    const r = new AcpRelay({
+      adapter: {
+        promptStarting: () => ({}),
+        pollToolOutput: () => new Promise<string | undefined>((res) => { finishPoll = res; }),
+      },
+    });
+    r.fromClient(prompt(1));
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Build", status: "in_progress" }));
+
+    const pending = r.buildKeepaliveLines();
+    await r.fromAgent(endTurn(1));
+    finishPoll("late output");
+    expect(await pending).toEqual([]);
+  });
+
+  test("resetAfterAgentRestart clears tracked active tool calls", async () => {
+    const r = new AcpRelay();
+    r.fromClient(prompt(1));
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-1", title: "Build", status: "in_progress" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(1);
+    r.resetAfterAgentRestart();
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
   });
 });
