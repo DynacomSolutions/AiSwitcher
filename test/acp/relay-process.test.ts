@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { kimiAdapter } from "../../src/acp/kimi-turn.ts";
 import { adapterFor, agentEndMessage, END_MESSAGE_MAX, runAcpRelay, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
-import { EMPTY_TURN_NOTICE, TURN_FAILED_CODE } from "../../src/acp/relay.ts";
+import { EMPTY_TURN_NOTICE, ERROR_SOURCE, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE } from "../../src/acp/relay.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
 
@@ -1052,4 +1052,215 @@ process.stdin.on("end", () => process.exit(0));
     expect(await a.exit).toBe(0);
     expect(await a.runs()).toBe(1);
   }, 30_000);
+});
+
+describe("pending: session fail-fast and bounded session/load|resume timeouts (mo-wxpkpd)", () => {
+  async function startSessionAgent(name: string, extra: Partial<RelayProcessOptions> = {}) {
+    const dir = join(root, name);
+    await mkdir(dir, { recursive: true });
+    const traceFile = join(dir, "trace.jsonl");
+    const script = join(dir, "agent.cjs");
+    const code = `
+const fs = require("node:fs");
+const trace = process.env.TRACE;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    fs.appendFileSync(trace, JSON.stringify({ method: m.method, id: m.id, sessionId: m.params && m.params.sessionId }) + "\\n");
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "session_fresh" } });
+    else if (m.method === "session/load" || m.method === "session/resume") {
+      if (m.params.sessionId === "session_fast") {
+        send({ jsonrpc: "2.0", id: m.id, result: {} });
+      } else if (m.params.sessionId === "session_hang_late") {
+        setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: {} }), 180);
+      } else if (m.params.sessionId === "session_exit0") {
+        process.exit(0);
+      }
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+    await writeFile(script, code);
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      env: { ...process.env, TRACE: traceFile },
+      stdin,
+      stdout,
+      log: (l) => notes.push(l),
+      stderr: new PassThrough(),
+      agentName: "agy",
+      limit: false,
+      ...extra,
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 5_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 20);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l));
+      read += count;
+      return out;
+    };
+    const send = (msg: Record<string, unknown>) => stdin.write(`${JSON.stringify(msg)}\n`);
+    const trace = async () => {
+      try {
+        const text = await Bun.file(traceFile).text();
+        return text.trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>);
+      } catch {
+        return [];
+      }
+    };
+    return { stdin, lines, notes, exit, next, send, trace };
+  }
+
+  test("pending: session/load and session/resume fail fast without reaching the child agent", async () => {
+    const a = await startSessionAgent("pending-failfast");
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+
+    const startMs = Date.now();
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "pending:thread:abc", cwd: "/w" } });
+    a.send({ jsonrpc: "2.0", id: 2, method: "session/resume", params: { sessionId: "pending:thread:xyz", cwd: "/w" } });
+    const [err1, err2] = await a.next(2);
+    expect(Date.now() - startMs).toBeLessThan(1_000);
+    expect(err1).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "Session not found: placeholder pending sessionId cannot be resumed",
+        data: { source: ERROR_SOURCE, reason: "pending_session_id", method: "session/load", sessionId: "pending:thread:abc" },
+      },
+    });
+    expect(err2).toEqual({
+      jsonrpc: "2.0",
+      id: 2,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "Session not found: placeholder pending sessionId cannot be resumed",
+        data: { source: ERROR_SOURCE, reason: "pending_session_id", method: "session/resume", sessionId: "pending:thread:xyz" },
+      },
+    });
+
+    // Client recovers cleanly with session/new on the same child process.
+    a.send({ jsonrpc: "2.0", id: 3, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    const [fresh] = await a.next(1);
+    expect(fresh).toEqual({ jsonrpc: "2.0", id: 3, result: { sessionId: "session_fresh" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+
+    const events = await a.trace();
+    expect(events.map((e) => e.method)).toEqual(["initialize", "session/new"]);
+  }, 15_000);
+
+  test("stale session/load times out, drops late response, and allows subsequent session/new", async () => {
+    const a = await startSessionAgent("stale-timeout", { sessionResumeTimeoutMs: 60 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 10, method: "session/load", params: { sessionId: "session_hang_late", cwd: "/w" } });
+    const [timeoutErr] = await a.next(1);
+    expect(timeoutErr!.id).toBe(10);
+    expect(timeoutErr!.error.code).toBe(SESSION_RESUME_ERROR_CODE);
+    expect(timeoutErr!.error.data).toEqual({
+      source: ERROR_SOURCE,
+      reason: "session_resume_timeout",
+      method: "session/load",
+      sessionId: "session_hang_late",
+      timeoutMs: 60,
+    });
+
+    // Wait past the child's delayed response (180 ms), then send session/new.
+    await new Promise((r) => setTimeout(r, 240));
+    a.send({ jsonrpc: "2.0", id: 11, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    const [fresh] = await a.next(1);
+    expect(fresh).toEqual({ jsonrpc: "2.0", id: 11, result: { sessionId: "session_fresh" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+
+    // Only one reply for id 10 was ever sent to the client.
+    const repliesFor10 = a.lines.map((l) => JSON.parse(l)).filter((m) => m.id === 10);
+    expect(repliesFor10).toHaveLength(1);
+    expect(a.notes.some((n) => n.includes("dropped late response"))).toBe(true);
+  }, 15_000);
+
+  test("fast session/resume passes through unchanged without synthesizing a timeout error", async () => {
+    const a = await startSessionAgent("fast-resume", { sessionResumeTimeoutMs: 80 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 20, method: "session/resume", params: { sessionId: "session_fast", cwd: "/w" } });
+    const [ok] = await a.next(1);
+    expect(ok).toEqual({ jsonrpc: "2.0", id: 20, result: {} });
+
+    await new Promise((r) => setTimeout(r, 120));
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    const repliesFor20 = a.lines.map((l) => JSON.parse(l)).filter((m) => m.id === 20);
+    expect(repliesFor20).toHaveLength(1);
+  }, 15_000);
+
+  test("child exit 0 during session/load settles the request with agent_restarted and recovers cleanly", async () => {
+    const a = await startSessionAgent("exit0-during-load", {
+      sessionResumeTimeoutMs: 1_000,
+      restartBackoffMs: 10,
+    });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 30, method: "session/load", params: { sessionId: "session_exit0", cwd: "/w" } });
+    const [err] = await a.next(1);
+    expect(err).toEqual({
+      jsonrpc: "2.0",
+      id: 30,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "session/load aborted: agent process restarted while loading session session_exit0",
+        data: { source: ERROR_SOURCE, reason: "agent_restarted", method: "session/load", sessionId: "session_exit0" },
+      },
+    });
+
+    // Recovered child handles a fresh session/new cleanly without replaying the aborted session/load.
+    a.send({ jsonrpc: "2.0", id: 31, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    const [fresh] = await a.next(1);
+    expect(fresh).toEqual({ jsonrpc: "2.0", id: 31, result: { sessionId: "session_fresh" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+
+    const repliesFor30 = a.lines.map((l) => JSON.parse(l)).filter((m) => m.id === 30);
+    expect(repliesFor30).toHaveLength(1);
+    const events = await a.trace();
+    expect(events.filter((e) => e.method === "session/load")).toHaveLength(1);
+  }, 15_000);
 });
