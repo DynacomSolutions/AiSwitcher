@@ -2080,11 +2080,32 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return key !== undefined && (sharedHoldDeadlines.get(key) ?? 0) > nowMs && holds.get(key)?.kind === "unsupported_model";
     });
     if (members.length > 0 && unsupportedHeld.length === members.length) {
-      // Every eligible member is held solely for `unsupported_model`: probe one member (oldest hold first)
-      // so plan upgrades or transient rejections recover immediately without waiting the full hold window.
+      // Every eligible member is held for `unsupported_model`: probe one member (oldest hold first)
+      // that has no active account-wide or request-quota hold and passes any explicit reserve < 100,
+      // so plan upgrades or transient rejections recover immediately without bypassing holds or reserve.
       // Other held members remain excluded during failover so this request sends at most one probe.
-      const oldest = [...unsupportedHeld].sort((a, b) => (sharedHoldDeadlines.get(scopedKey(a) ?? "") ?? 0) - (sharedHoldDeadlines.get(scopedKey(b) ?? "") ?? 0))[0];
-      if (oldest !== undefined) picked = { identity: oldest };
+      const candidates = unsupportedHeld
+        .filter((name) => {
+          const activeKeys = holdKeysFor(name).filter((k) => (holdDeadlineFor(k) ?? 0) > nowMs);
+          return activeKeys.every((k) => (requestQuotaExhausted.get(k) ?? 0) <= nowMs && holds.get(k)?.kind === "unsupported_model");
+        })
+        .sort((a, b) => (sharedHoldDeadlines.get(scopedKey(a) ?? "") ?? 0) - (sharedHoldDeadlines.get(scopedKey(b) ?? "") ?? 0));
+      if (candidates.length > 0) {
+        if (reserve < 100) {
+          const liveDeps = await freshDepsFor(candidates);
+          const recheckNowMs = deps.now().getTime();
+          for (const candidate of candidates) {
+            const current = usageForModel(await liveDeps.usageFor(app.provider, candidate).catch(() => undefined), model);
+            const currentUtil = reserveUtilisationOf(current, recheckNowMs);
+            if (currentUtil === undefined || currentUtil < reserve || creditsCoverFullWindow(app, current, recheckNowMs, candidate)) {
+              picked = { identity: candidate };
+              break;
+            }
+          }
+        } else {
+          picked = { identity: candidates[0]! };
+        }
+      }
     }
   }
   const pick = picked;
