@@ -26,10 +26,11 @@ import { parseTombstones, tombstoneCovers } from "../identities/tombstones.ts";
 import { PI_PROVIDER_FOR_TOOL } from "../identities/retire-credentials.ts";
 import { isRefreshableLogin, REPLACED_MARKER_FILE, refreshFingerprints } from "../gateway/home-mirror.ts";
 import type { IdentitiesFile, Identity, ToolConfig } from "../identities/types.ts";
-import { zaiAuthContent } from "../identities/zai-auth.ts";
+import { parseZaiApiKey, zaiAuthContent } from "../identities/zai-auth.ts";
+import { isUsableOAuthGrant, parseNativeGrokGrant, parseNativeKimiGrant } from "../identities/oauth-reconcile.ts";
 import { CliUsageError } from "../cli/errors.ts";
-import { BEDROCK_KEY_FILE, bedrockFingerprint, bedrockKeyContent, isBedrockApiKey, isBedrockIdentityName, isBedrockRegion, parseBedrockKey } from "../identities/bedrock-key.ts";
-import { GROKBUILD_KEY_FILE, grokbuildFingerprint, grokbuildKeyContent, isGrokbuildApiKey, isGrokbuildIdentityName, isGrokbuildKeyExpired, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
+import { BEDROCK_KEY_FILE, BEDROCK_PROVIDER, bedrockFingerprint, bedrockKeyContent, isBedrockApiKey, isBedrockIdentityName, isBedrockRegion, parseBedrockKey } from "../identities/bedrock-key.ts";
+import { GROKBUILD_KEY_FILE, GROKBUILD_PROVIDER, grokbuildFingerprint, grokbuildKeyContent, isGrokbuildApiKey, isGrokbuildIdentityName, isGrokbuildKeyExpired, parseGrokbuildKey } from "../identities/grokbuild-key.ts";
 import { aisBedrockRegistryPath, aisGeminiRegistryPath, aisGrokbuildRegistryPath, aisSubqRegistryPath } from "../shared/ais-home.ts";
 import { parseSubqKey, subqKeyContent, subqKeyFingerprint, subqKeyRowPath, SUBQ_PROVIDER } from "../identities/subq-key.ts";
 import { gatewayAdminConfig, type GatewayAppsDeps } from "./gateway-apps.ts";
@@ -739,28 +740,44 @@ export async function gatewayWriteBedrockKey(identityName: string, apiKey: unkno
 }
 
 /**
+ * Reads the Bedrock registry row and each live identity's key row (`api-key.json`) from the PostgreSQL gateway store.
+ * Used by both `gatewayBedrockAuthEntries` (GET /api/auth) and `bedrockCandidates` (ensureGatewayApps) in gateway mode.
+ */
+export async function readGatewayBedrockState(deps: GatewayRegistryDeps = {}): Promise<{ file: IdentitiesFile; keys: Map<string, ReturnType<typeof parseBedrockKey>> }> {
+  return withGatewayStore(deps, async (store) => {
+    const read = await readRegistry(store, BEDROCK_PROVIDER, true);
+    const names = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
+    const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.path.endsWith(`/${BEDROCK_KEY_FILE}`) && names.some((n) => m.account === `${BEDROCK_PROVIDER}/${n}`));
+    const rows = metas.length > 0 ? await store.get(metas.map((m) => m.path)) : [];
+    const keys = new Map<string, ReturnType<typeof parseBedrockKey>>();
+    for (const row of rows) {
+      const prefix = `${BEDROCK_PROVIDER}/`;
+      if (!row.account?.startsWith(prefix)) continue;
+      const parsed = parseBedrockKey(row.content.toString("utf8"));
+      if (parsed) keys.set(row.account.slice(prefix.length), parsed);
+    }
+    return { file: read.file, keys };
+  });
+}
+
+/**
  * The Auth page rows of the Bedrock accounts, from the store: one row per registry account that is not retired. `ok` when its key row holds a
  * usable key and region (the detail names the region and the key fingerprint, never the key), `missing` when the account has no key yet.
  * A store that cannot be read gives no rows (the page must still load).
  */
 export async function gatewayBedrockAuthEntries(deps: GatewayRegistryDeps = {}): Promise<AuthEntryDto[]> {
-  return withGatewayStore(deps, async (store) => {
-    try {
-      const read = await readRegistry(store, "bedrock", true);
-      const names = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
-      const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.path.endsWith(`/${BEDROCK_KEY_FILE}`) && names.some((n) => m.account === `bedrock/${n}`));
-      const rows = metas.length > 0 ? await store.get(metas.map((m) => m.path)) : [];
-      const keyOf = new Map(rows.map((r) => [r.account, parseBedrockKey(r.content.toString("utf8"))] as const));
-      return names.map((identity): AuthEntryDto => {
-        const key = keyOf.get(`bedrock/${identity}`);
-        return key
-          ? { toolName: "bedrock", identity, kind: "apikey", state: "ok", detail: `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}`, fixable: ["bedrock-key"] }
-          : { toolName: "bedrock", identity, kind: "apikey", state: "missing", detail: "no Bedrock API key yet: set the key and the AWS region", fixable: ["bedrock-key"] };
-      });
-    } catch {
-      return [];
-    }
-  });
+  try {
+    const { file, keys } = await readGatewayBedrockState(deps);
+    const names = file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
+    return names.map((identity): AuthEntryDto => {
+      const key = keys.get(identity);
+      return key
+        ? { toolName: BEDROCK_PROVIDER, identity, kind: "apikey", state: "ok", detail: `Bedrock API key ${bedrockFingerprint(key.apiKey)}, region ${key.region}`, fixable: ["bedrock-key"] }
+        : { toolName: BEDROCK_PROVIDER, identity, kind: "apikey", state: "missing", detail: "no Bedrock API key yet: set the key and the AWS region", fixable: ["bedrock-key"] };
+    });
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -791,32 +808,48 @@ export async function gatewayWriteGrokbuildKey(
 }
 
 /**
+ * Reads the Grok Build registry row and each live identity's key row (`api-key.json`) from the PostgreSQL gateway store.
+ * Used by both `gatewayGrokbuildAuthEntries` (GET /api/auth) and `grokbuildCandidates` (ensureGatewayApps) in gateway mode.
+ */
+export async function readGatewayGrokbuildState(deps: GatewayRegistryDeps = {}): Promise<{ file: IdentitiesFile; keys: Map<string, ReturnType<typeof parseGrokbuildKey>> }> {
+  return withGatewayStore(deps, async (store) => {
+    const read = await readRegistry(store, GROKBUILD_PROVIDER, true);
+    const names = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
+    const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.path.endsWith(`/${GROKBUILD_KEY_FILE}`) && names.some((n) => m.account === `${GROKBUILD_PROVIDER}/${n}`));
+    const rows = metas.length > 0 ? await store.get(metas.map((m) => m.path)) : [];
+    const keys = new Map<string, ReturnType<typeof parseGrokbuildKey>>();
+    for (const row of rows) {
+      const prefix = `${GROKBUILD_PROVIDER}/`;
+      if (!row.account?.startsWith(prefix)) continue;
+      const parsed = parseGrokbuildKey(row.content.toString("utf8"));
+      if (parsed) keys.set(row.account.slice(prefix.length), parsed);
+    }
+    return { file: read.file, keys };
+  });
+}
+
+/**
  * The Auth page rows of the Grok Build accounts, from the gateway store: one row per non-retired registry account.
  * Reports only the key fingerprint (never the key value).
  */
 export async function gatewayGrokbuildAuthEntries(deps: GatewayRegistryDeps = {}): Promise<AuthEntryDto[]> {
-  return withGatewayStore(deps, async (store) => {
-    try {
-      const read = await readRegistry(store, "grokbuild", true);
-      const names = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
-      const metas = (await store.list(0)).filter((m) => m.kind === "login" && m.path.endsWith(`/${GROKBUILD_KEY_FILE}`) && names.some((n) => m.account === `grokbuild/${n}`));
-      const rows = metas.length > 0 ? await store.get(metas.map((m) => m.path)) : [];
-      const keyOf = new Map(rows.map((r) => [r.account, parseGrokbuildKey(r.content.toString("utf8"))] as const));
-      const nowMs = Date.now();
-      return names.map((identity): AuthEntryDto => {
-        const key = keyOf.get(`grokbuild/${identity}`);
-        if (!key) {
-          return { toolName: "grokbuild", identity, kind: "apikey", state: "missing", detail: "no Grok Build API key yet: set the key", fixable: ["grokbuild-key"] };
-        }
-        if (isGrokbuildKeyExpired(key, nowMs)) {
-          return { toolName: "grokbuild", identity, kind: "apikey", state: "expired", detail: `Grok Build API key ${grokbuildFingerprint(key.apiKey)} expired`, fixable: ["grokbuild-key"] };
-        }
-        return { toolName: "grokbuild", identity, kind: "apikey", state: "ok", detail: `Grok Build API key ${grokbuildFingerprint(key.apiKey)}`, fixable: ["grokbuild-key"] };
-      });
-    } catch {
-      return [];
-    }
-  });
+  try {
+    const { file, keys } = await readGatewayGrokbuildState(deps);
+    const names = file.identities.filter((i) => !isRetired(i) && !i.swapPool).map((i) => i.name);
+    const nowMs = Date.now();
+    return names.map((identity): AuthEntryDto => {
+      const key = keys.get(identity);
+      if (!key) {
+        return { toolName: GROKBUILD_PROVIDER, identity, kind: "apikey", state: "missing", detail: "no Grok Build API key yet: set the key", fixable: ["grokbuild-key"] };
+      }
+      if (isGrokbuildKeyExpired(key, nowMs)) {
+        return { toolName: GROKBUILD_PROVIDER, identity, kind: "apikey", state: "expired", detail: `Grok Build API key ${grokbuildFingerprint(key.apiKey)} expired`, fixable: ["grokbuild-key"] };
+      }
+      return { toolName: GROKBUILD_PROVIDER, identity, kind: "apikey", state: "ok", detail: `Grok Build API key ${grokbuildFingerprint(key.apiKey)}`, fixable: ["grokbuild-key"] };
+    });
+  } catch {
+    return [];
+  }
 }
 
 /** POST /api/auth/zai-key in gateway mode: the key goes into the zai identity's `crush.json` row. Nothing is written to disk. */
@@ -893,6 +926,73 @@ export async function gatewayWriteSubqKey(identityName: string, apiKey: string, 
   const { identity } = await gatewayRegistryIdentity(SUBQ_PROVIDER, identityName, deps);
   await putGatewayCredential(SUBQ_PROVIDER, identity.name, subqKeyRowPath(identity.name), deps, () => subqKeyContent(apiKey));
   return { ok: true };
+}
+
+/**
+ * Reads the registry row and per-identity credential rows for `zai`, `kimi`, `grok` or `opencode` directly from the
+ * PostgreSQL gateway store (gateway mode). Returns the registry file and the set of live, non-pool identities that hold
+ * a usable credential row in the store.
+ */
+export async function readGatewayToolCredentials(
+  tool: "zai" | "kimi" | "grok" | "opencode",
+  deps: GatewayRegistryDeps = {},
+  nowMs: number = Date.now(),
+): Promise<{ file: IdentitiesFile; eligible: Set<string> }> {
+  return withGatewayStore(deps, async (store) => {
+    const read = await readRegistry(store, tool, true);
+    const live = read.file.identities.filter((i) => !isRetired(i) && !i.swapPool);
+    const pathsFor = (identity: Identity): string[] => {
+      switch (tool) {
+        case "zai":
+          return [credentialRowPath(identity.configDir, "crush.json")];
+        case "kimi":
+          return [credentialRowPath(identity.configDir, join("credentials", "kimi-code.json"))];
+        case "grok":
+          return [credentialRowPath(identity.configDir, "auth.json")];
+        case "opencode":
+          return [
+            credentialRowPath(identity.configDir, join("data", "opencode", "ais-gateway-key.json")),
+            credentialRowPath(identity.configDir, join("data", "opencode", "auth.json")),
+          ];
+      }
+    };
+    const allPaths = [...new Set(live.flatMap(pathsFor))];
+    const rows = allPaths.length > 0 ? await store.get(allPaths) : [];
+    const byPath = new Map(rows.filter((r) => r.kind === "login" || r.kind === "hostfile" || r.kind === "derived").map((r) => [r.path, r.content.toString("utf8")] as const));
+    const eligible = new Set<string>();
+    const parseJsonObj = (text: string | undefined): Record<string, unknown> | undefined => {
+      if (!text) return undefined;
+      try {
+        const parsed: unknown = JSON.parse(text);
+        return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : undefined;
+      } catch {
+        return undefined;
+      }
+    };
+    for (const identity of live) {
+      const [p0, p1] = pathsFor(identity);
+      let ok = false;
+      if (tool === "zai") {
+        const text = p0 ? byPath.get(p0) : undefined;
+        ok = text !== undefined && parseZaiApiKey(text) !== undefined;
+      } else if (tool === "kimi") {
+        const raw = parseJsonObj(p0 ? byPath.get(p0) : undefined);
+        const grant = raw ? parseNativeKimiGrant(raw) : undefined;
+        ok = grant !== undefined && isUsableOAuthGrant(grant, nowMs);
+      } else if (tool === "grok") {
+        const raw = parseJsonObj(p0 ? byPath.get(p0) : undefined);
+        const grant = raw ? parseNativeGrokGrant(raw)?.grant : undefined;
+        ok = grant !== undefined && isUsableOAuthGrant(grant, nowMs);
+      } else {
+        const derived = parseJsonObj(p0 ? byPath.get(p0) : undefined)?.["opencode-go"] as { key?: unknown } | undefined;
+        const legacy = parseJsonObj(p1 ? byPath.get(p1) : undefined)?.["opencode-go"] as { key?: unknown } | undefined;
+        const key = typeof derived?.key === "string" && derived.key.trim().length > 0 ? derived.key : typeof legacy?.key === "string" && legacy.key.trim().length > 0 ? legacy.key : undefined;
+        ok = key !== undefined;
+      }
+      if (ok) eligible.add(identity.name);
+    }
+    return { file: read.file, eligible };
+  });
 }
 
 /** The tools whose logins the gateway renews itself. A console in gateway mode never refreshes them: a second refresher would fork the rotating refresh token. */

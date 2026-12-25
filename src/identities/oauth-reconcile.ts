@@ -359,9 +359,7 @@ function grokEntryKey(raw: Record<string, unknown>, matchFingerprint?: string): 
   return freshest?.key;
 }
 
-async function readNativeGrok(path: string, matchFingerprint?: string): Promise<StoreCopy | undefined> {
-  const raw = await readJson(path);
-  if (!raw) return undefined;
+export function parseNativeGrokGrant(raw: Record<string, unknown>, matchFingerprint?: string): { entryKey: string; rawEntry: Record<string, unknown>; grant: OAuthGrant } | undefined {
   const key = grokEntryKey(raw, matchFingerprint);
   if (key === undefined) return undefined;
   const entry = raw[key] as Record<string, unknown>;
@@ -374,8 +372,6 @@ async function readNativeGrok(path: string, matchFingerprint?: string): Promise<
         ? Date.parse(entry.expires_at) / 1000
         : NaN;
   return {
-    side: "native",
-    path,
     entryKey: key,
     rawEntry: entry,
     grant: {
@@ -385,6 +381,14 @@ async function readNativeGrok(path: string, matchFingerprint?: string): Promise<
       ...(jwt.iat !== undefined ? { minted_at: jwt.iat } : {}),
     },
   };
+}
+
+async function readNativeGrok(path: string, matchFingerprint?: string): Promise<StoreCopy | undefined> {
+  const raw = await readJson(path);
+  if (!raw) return undefined;
+  const parsed = parseNativeGrokGrant(raw, matchFingerprint);
+  if (!parsed) return undefined;
+  return { side: "native", path, ...parsed };
 }
 
 async function writeNativeGrok(path: string, entryKey: string, grant: OAuthGrant, backups: Set<string>): Promise<void> {
@@ -410,18 +414,28 @@ async function writeNativeGrok(path: string, entryKey: string, grant: OAuthGrant
   });
 }
 
+export function parseNativeKimiGrant(raw: Record<string, unknown>): OAuthGrant | undefined {
+  if (!usableToken(raw.access_token)) return undefined;
+  return {
+    access_token: raw.access_token,
+    ...(usableToken(raw.refresh_token) ? { refresh_token: raw.refresh_token } : {}),
+    ...(typeof raw.expires_at === "number" ? { expires_at: raw.expires_at } : {}),
+  };
+}
+
+/** True when an OAuth grant is not known-dead (unexpired access token, or carries a refresh token). */
+export function isUsableOAuthGrant(grant: OAuthGrant, nowMs: number = Date.now()): boolean {
+  if (grant.refresh_token) return true;
+  if (grant.expires_at !== undefined && grant.expires_at * 1000 <= nowMs) return false;
+  return true;
+}
+
 async function readNativeKimi(path: string): Promise<StoreCopy | undefined> {
   const raw = await readJson(path);
-  if (!raw || !usableToken(raw.access_token)) return undefined;
-  return {
-    side: "native",
-    path,
-    grant: {
-      access_token: raw.access_token,
-      ...(usableToken(raw.refresh_token) ? { refresh_token: raw.refresh_token } : {}),
-      ...(typeof raw.expires_at === "number" ? { expires_at: raw.expires_at } : {}),
-    },
-  };
+  if (!raw) return undefined;
+  const grant = parseNativeKimiGrant(raw);
+  if (!grant) return undefined;
+  return { side: "native", path, grant };
 }
 
 async function writeNativeKimi(path: string, grant: OAuthGrant, backups: Set<string>): Promise<void> {

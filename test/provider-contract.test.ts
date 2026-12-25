@@ -49,10 +49,7 @@ interface Allowed {
   date: string;
   reason: string;
 }
-const NO_ENSURE = "no gateway login, no automatic apps (row 21.434)";
 export const ALLOWLIST: Allowed[] = [
-  // PR #967 (ENSURE_PROVIDERS) covers claude, codex and gemini; the rest have no gateway login to make apps from.
-  ...(["kimi", "grok", "zai", "opencode"] as const).map((provider) => ({ provider, cap: "apps-ensure" as const, date: "2026-11-29", reason: NO_ENSURE })),
   // Kimi CLI retired from cluster pod images (.cluster mo-gtpa6q); wrapper, auth, limits, usage and UI stay.
   { provider: "kimi", cap: "cli", date: "2026-12-23", reason: "Kimi CLI retired from cluster pod images (.cluster mo-gtpa6q)" },
   // SubQ (3 Dec 2026): an API-key provider with no CLI of its own, no limits or usage endpoint and no swap pools. It has automatic apps
@@ -62,12 +59,11 @@ export const ALLOWLIST: Allowed[] = [
   { provider: "subq", cap: "agent-pool", date: "2026-12-03", reason: "no swap pools: a pool app uses every non-retired login, nothing is stored to list" },
   { provider: "subq", cap: "browser", date: "2026-12-03", reason: "no SubQ client runs a browser MCP session (the CLI is OpenCode)" },
   // AWS Bedrock (3 Dec 2026): the first slice is the gateway adapter, the store-held key and the Console key dialog. These gaps are the follow-ups.
-  ...(["apps-ensure", "t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
+  ...(["t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
     provider: "bedrock",
     cap,
     date: "2026-12-03",
     reason: {
-      "apps-ensure": "no automatic apps yet: a Bedrock app is made by hand with ais gateway app",
       t3: "no T3 instance kind runs a Bedrock app yet (Claude Code with CLAUDE_CODE_USE_BEDROCK is the planned one)",
       limits: "Bedrock quotas are AWS service quotas: no per-key usage window to read",
       "page-limits": "Bedrock quotas are AWS service quotas: no per-key usage window to read",
@@ -75,13 +71,12 @@ export const ALLOWLIST: Allowed[] = [
       browser: "no browser MCP client of its own: Bedrock serves models, and the coding agents carry the browser endpoint",
     }[cap],
   })),
-  // Grok Build (7 Dec 2026): DB-first gateway provider for T3's cursor driver (@cursor/sdk). Follow-up slices wire automatic apps, T3 sync, and limits.
-  ...(["apps-ensure", "t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
+  // Grok Build (7 Dec 2026): DB-first gateway provider for T3's cursor driver (@cursor/sdk). Follow-up slices wire T3 sync and limits.
+  ...(["t3", "limits", "page-limits", "agent-pool", "browser"] as const).map((cap) => ({
     provider: "grokbuild",
     cap,
     date: "2026-12-07",
     reason: {
-      "apps-ensure": "no automatic apps yet: a Grok Build app is registered via ais gateway app",
       t3: "T3 0.1.14 manages cursor driver instances in .cluster with CURSOR_BACKEND_URL",
       limits: "Grok Build usage is read by the T3 cursor driver or Cursor dashboard, not an AIS limits poller yet",
       "page-limits": "Grok Build usage is read by the T3 cursor driver or Cursor dashboard, not an AIS limits poller yet",

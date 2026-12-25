@@ -338,13 +338,20 @@ Agent pods hold no admin token, so the console does it (`src/server/gateway-ensu
 already holds the admin credential and uses the same token delivery as `ais gateway app add` (`deliverToken`: kube Secret
 `ais-gateway-<app>` and `~/.secrets`).
 
-- One idempotent pass, `ensureGatewayApps`. Providers: claude, codex and gemini (the ones that hold a gateway login), and subq (an account with a stored API key, see "SubQ (API key)"). For
+- One idempotent pass, `ensureGatewayApps`. `ENSURE_PROVIDERS` is typed `Readonly<Record<GatewayProvider, { style: ApiStyle }>>` and covers all 12 `GATEWAY_PROVIDERS`: `claude`, `codex`, `kimi`, `grok`, `zai`, `opencode`, `gemini`, `subq`, `bedrock`, `grokbuild`, `localllm` and `basalt`. For
   each eligible identity it makes a pin app. For each provider with at least one eligible pool member it makes a pool app.
+  `localllm` and `basalt` expose only a pool app while their cluster service is active (`AIS_LOCAL_LLM_URL` / `AIS_BASALT_UPSTREAM`).
   Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
-- Eligible means live (not retired, not a swap pool, not deleted), with a login in the member store, and not dead. A claude or
-  codex login with a `login-revoked.json` marker for its current refresh token gets no app. A gemini login that is
-  `blocked` (Google block) or `needs_signin` (dead refresh token) gets none (`src/identities/gemini-eligibility.ts`). A
-  pool app needs at least one live, signed-in member; members named by an alias count as the identity they name. The pool
+- Eligible means live (not retired, not a swap pool, not deleted), with a readable login/key, and not dead:
+  - `claude`, `codex`: refreshable copy in the member store without a `login-revoked.json` marker for its current refresh token.
+  - `kimi`, `grok`: readable, usable OAuth grant (`readEffectiveGrant` locally, or the native credential row in the PostgreSQL store in gateway mode); grants expired without a refresh token are excluded. (`login-revoked.json` markers currently exist only for `claude` and `codex`.)
+  - `zai`: literal Z.ai API key in `crush.json` (`readZaiApiKey`, or PostgreSQL store in gateway mode).
+  - `opencode`: usable `opencode-go` key (v2 DB, derived `ais-gateway-key.json`, or legacy `auth.json`; PostgreSQL store in gateway mode).
+  - `gemini`: non-`blocked`, non-`needs_signin` grant (`src/identities/gemini-eligibility.ts`, or PostgreSQL store in gateway mode).
+  - `subq`, `bedrock`, `grokbuild`: stored key row in the member store (or PostgreSQL in gateway mode); `bedrock` requires a valid region, and `grokbuild` requires an unexpired key.
+  - `localllm`, `basalt`: enabled by environment (`localLlmEnabled` / `basaltEnabled`).
+  In gateway mode, `subq`, `bedrock`, `grokbuild`, `gemini`, `zai`, `kimi`, `grok` and `opencode` read directly from PostgreSQL and are exempt from the local member-store directory check. Saving keys via `/api/auth/subq-key`, `/api/auth/zai-key`, `/api/auth/bedrock-key` or `/api/auth/grokbuild-key` triggers `gatewayEnsure` immediately.
+  A pool app needs at least one live, signed-in member; members named by an alias count as the identity they name. The pool
   rule is the one the gateway uses for a pool app (`appPoolMemberNames`, `src/identities/pool/swap-pool.ts`): the allowed
   accounts of the swap pools, and every real login when the registry has no swap pool record at all.
 - Aliases: a sign-in trigger and an existing app pinned by an alias are resolved to the identity name before pins are matched.
@@ -352,7 +359,7 @@ already holds the admin credential and uses the same token delivery as `ais gate
   name counts. Revoked apps do not count. An existing app is never changed, renamed or revoked.
 - Product pool apps (`<product>-<provider>`, owner marker `ais-console-product`, made by `POST /api/gateway/apps/product`, see `docs/agents/console-web.md`) are not part of this design. The ensurer drops them before it matches anything: they never stand in for `agents-<provider>` and never set the owner or namespace of a new app. For a pool target the exact name `agents-<provider>` is checked first; only when it does not exist does the "any name counts" match apply to the other apps. A product that sorts before `agents` (for example `abc`) therefore never hides the `agents-<provider>` namespace move or its "no deliverable token" check. The route is allowed only for products in `AIS_CONSOLE_PRODUCT_APPS` and needs the console bearer in every mode.
 - New names follow `src/t3/instances/plan.ts`: pool `agents-<provider>`, pin `t3-<provider>-<identity>`. Style is fixed per
-  provider (claude anthropic, codex openai, gemini gemini). Pin app namespace and owner come from `AIS_GATEWAY_APPS_NAMESPACE` and
+  provider (`claude`/`kimi`/`zai`: `anthropic`, `codex`/`grok`/`opencode`/`subq`/`bedrock`/`localllm`/`basalt`: `openai`, `gemini`: `gemini`, `grokbuild`: `cursor`). Pin app namespace and owner come from `AIS_GATEWAY_APPS_NAMESPACE` and
   `AIS_GATEWAY_APPS_OWNER`, else from the existing apps of the provider.
 - Pool apps (`agents-<provider>`) use the namespace `AIS_GATEWAY_POOL_APPS_NAMESPACE`, default `agents`. Agent pods read the kube Secret
   `ais-gateway-agents-<provider>` there. The Secret has the keys `AIS_GATEWAY_URL`, `AIS_GATEWAY_USERNAME` and `AIS_GATEWAY_TOKEN`
@@ -592,7 +599,7 @@ back; meeting it is the app's job.
     Amazon Ergo (`amazon.ergo-1.0`, not "Ergon") is priced at input 1.00, output 3.00, cache read 0.03, cache write 1.25 USD per million
     tokens, also as `global.amazon.ergo-1.0`. The `us.amazon.ergo-1.0` profile has its own row (1.10, 3.30, 0.033, 1.375). The lookup takes
     the full id first, so a regional profile keeps its own rate before the region prefix is stripped.
-  - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): automatic apps, a T3 instance kind, limits and a pool adapter.
+  - Not yet wired (dated allowlist in `test/provider-contract.test.ts`): a T3 instance kind, limits and a pool adapter.
     Bedrock quotas are AWS service quotas, so there is no per-key window to read. A pool app uses every Bedrock account that holds a key.
   - Limit: a body over the replay cap is refused with 413 (the adapter has `prepare` and no `prepareStream`).
 - **grokbuild** (`cursor` style, T3 Grok Build `cursor` driver, `src/gateway/providers/grokbuild.ts`, added 7 Dec 2026): a DB-first gateway provider for T3 0.1.14's `@cursor/sdk` ("Grok Build") driver (`T3_PROVIDER_REGISTRY.grokbuild = null` until T3 instance sync is wired). It is separate from the xAI `grok` provider (which uses the `grok-build` ACP agent). It never translates wire formats and never reads host login files.
