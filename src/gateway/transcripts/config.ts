@@ -163,7 +163,7 @@ export function missingReaderSettings(env: Record<string, string | undefined>): 
 export function readerConfigFromEnv(env: Record<string, string | undefined>): ReaderConfig | undefined {
   if (missingReaderSettings(env).length > 0) return undefined;
   const ageIdentity = readerAgeIdentity(env);
-  if (ageIdentity && !ageIdentity.startsWith("AGE-SECRET-KEY-1")) {
+  if (ageIdentity && !ageIdentity.startsWith("AGE-SECRET-KEY-")) {
     throw new Error("AIS_TRANSCRIPT_AGE_IDENTITY is not an age identity (AGE-SECRET-KEY-1...)");
   }
   return {
