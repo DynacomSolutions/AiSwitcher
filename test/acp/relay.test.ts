@@ -1894,4 +1894,52 @@ describe("pending: session fail-fast and bounded session/load|resume timeouts (m
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(toClient).toEqual([]);
   });
+
+  test("resetAfterAgentRestart settles pending session/load with agent_restarted error and cancels timer", async () => {
+    const toClient: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toClient: (l) => toClient.push(l),
+      log: (l) => logs.push(l),
+      sessionResumeTimeoutMs: 60,
+    });
+
+    const req = JSON.stringify({ jsonrpc: "2.0", id: 55, method: "session/load", params: { sessionId: "real_sess_exit0", cwd: "/w" } });
+    expect(r.fromClient(req)).toBeUndefined();
+    r.resetAfterAgentRestart();
+
+    expect(toClient).toHaveLength(1);
+    expect(JSON.parse(toClient[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 55,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "session/load aborted: agent process restarted while loading session real_sess_exit0",
+        data: { source: ERROR_SOURCE, reason: "agent_restarted", method: "session/load", sessionId: "real_sess_exit0" },
+      },
+    });
+    expect(logs.some((l) => l.includes("agent process restarted"))).toBe(true);
+
+    // Timer was cancelled: no second error after the timeout window passes.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(toClient).toHaveLength(1);
+  });
+
+  test("reusing a JSON-RPC request id after a session/load timeout does not drop the new reply", async () => {
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toClient: (l) => toClient.push(l),
+      sessionResumeTimeoutMs: 30,
+    });
+
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "session/load", params: { sessionId: "real_sess_old", cwd: "/w" } }));
+    await new Promise((resolve) => setTimeout(resolve, 70));
+    expect(toClient).toHaveLength(1);
+
+    // Reusing id 99 for a new session/load must clear the stale timeout marker so its valid reply passes through.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 99, method: "session/load", params: { sessionId: "real_sess_new", cwd: "/w" } }));
+    const ok = JSON.stringify({ jsonrpc: "2.0", id: 99, result: {} });
+    expect(await r.fromAgent(ok)).toEqual([ok]);
+    r.clearSessionLoadTimers();
+  });
 });

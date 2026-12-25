@@ -1080,6 +1080,8 @@ process.stdin.on("data", (d) => {
         send({ jsonrpc: "2.0", id: m.id, result: {} });
       } else if (m.params.sessionId === "session_hang_late") {
         setTimeout(() => send({ jsonrpc: "2.0", id: m.id, result: {} }), 180);
+      } else if (m.params.sessionId === "session_exit0") {
+        process.exit(0);
       }
     }
   }
@@ -1226,5 +1228,39 @@ process.stdin.on("end", () => process.exit(0));
     expect(await a.exit).toBe(0);
     const repliesFor20 = a.lines.map((l) => JSON.parse(l)).filter((m) => m.id === 20);
     expect(repliesFor20).toHaveLength(1);
+  }, 15_000);
+
+  test("child exit 0 during session/load settles the request with agent_restarted and recovers cleanly", async () => {
+    const a = await startSessionAgent("exit0-during-load", {
+      sessionResumeTimeoutMs: 1_000,
+      restartBackoffMs: 10,
+    });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 30, method: "session/load", params: { sessionId: "session_exit0", cwd: "/w" } });
+    const [err] = await a.next(1);
+    expect(err).toEqual({
+      jsonrpc: "2.0",
+      id: 30,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "session/load aborted: agent process restarted while loading session session_exit0",
+        data: { source: ERROR_SOURCE, reason: "agent_restarted", method: "session/load", sessionId: "session_exit0" },
+      },
+    });
+
+    // Recovered child handles a fresh session/new cleanly without replaying the aborted session/load.
+    a.send({ jsonrpc: "2.0", id: 31, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    const [fresh] = await a.next(1);
+    expect(fresh).toEqual({ jsonrpc: "2.0", id: 31, result: { sessionId: "session_fresh" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+
+    const repliesFor30 = a.lines.map((l) => JSON.parse(l)).filter((m) => m.id === 30);
+    expect(repliesFor30).toHaveLength(1);
+    const events = await a.trace();
+    expect(events.filter((e) => e.method === "session/load")).toHaveLength(1);
   }, 15_000);
 });

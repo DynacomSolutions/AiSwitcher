@@ -578,6 +578,7 @@ export class AcpRelay {
     }
     const timeoutMs = this.opts.sessionResumeTimeoutMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS;
     if (key !== undefined && timeoutMs > 0) {
+      this.timedOutSessionLoads.delete(key);
       const prev = this.pendingSessionLoads.get(key);
       if (prev) clearTimeout(prev.timer);
       const timer = setTimeout(() => this.onSessionLoadTimeout(key, timeoutMs), timeoutMs);
@@ -891,7 +892,22 @@ export class AcpRelay {
     this.busyAlone.clear();
     this.orphanCancelled = false;
     this.continueToPrompt.clear();
-    this.clearSessionLoadTimers();
+    for (const entry of this.pendingSessionLoads.values()) {
+      clearTimeout(entry.timer);
+      this.opts.log?.(`acp-relay: ${entry.method} for session ${entry.sessionId} aborted because agent process restarted; returning error to client`);
+      this.emitToClient(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: entry.id,
+          error: {
+            code: SESSION_RESUME_ERROR_CODE,
+            message: `${entry.method} aborted: agent process restarted while loading session ${entry.sessionId}`,
+            data: { source: ERROR_SOURCE, reason: "agent_restarted", method: entry.method, sessionId: entry.sessionId },
+          },
+        }),
+      );
+    }
+    this.pendingSessionLoads.clear();
   }
 
   /** Whether any prompt is open. The process runs the in-turn limit watch only while one is. */

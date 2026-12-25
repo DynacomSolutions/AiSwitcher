@@ -496,11 +496,11 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         stdout.write(bytes, () => doneWrite());
       });
     emitToClient = (line: string): void => {
-      if (line.includes('"session_resume_timeout"') && activeSession) {
+      if ((line.includes('"session_resume_timeout"') || line.includes('"agent_restarted"')) && activeSession) {
         try {
           const parsed = asObj(JSON.parse(line));
-          const timedOutSid = asStr(asObj(asObj(parsed?.error)?.data)?.sessionId);
-          if (timedOutSid !== undefined && activeSession.sessionId === timedOutSid) activeSession = undefined;
+          const failedSid = asStr(asObj(asObj(parsed?.error)?.data)?.sessionId);
+          if (failedSid !== undefined && activeSession.sessionId === failedSid) activeSession = undefined;
         } catch {
           // ignore unparseable line
         }
