@@ -48,7 +48,7 @@ describe("enrichMomentoAskUserQuestionArgs", () => {
     });
   });
 
-  test.each(["t3-7159adaa1787", "t3-h-abc123", "  T3-H-xyz999  "])("replaces short pod slug %j and sets thread_link when null", (slug) => {
+  test.each(["t3-7159adaa1787", "t3-h-abc123", "  T3-H-deadbeef  "])("replaces short pod slug %j and sets thread_link when null", (slug) => {
     const result = enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", {
       question: "Pick one",
       thread_key: slug,
@@ -64,7 +64,7 @@ describe("enrichMomentoAskUserQuestionArgs", () => {
     });
   });
 
-  test.each([undefined, null, "", "   "])("preserves canonical thread_key and injects thread_link when %j", (threadLink) => {
+  test.each([undefined, null, "", "   "])("preserves non-slug thread_key and builds thread_link from canonical T3CODE_THREAD_ID when %j", (threadLink) => {
     const args: Record<string, unknown> = { question: "Confirm", thread_key: CANONICAL_CALLER_KEY };
     if (threadLink !== undefined) args.thread_link = threadLink;
     const result = enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", args, {
@@ -74,8 +74,50 @@ describe("enrichMomentoAskUserQuestionArgs", () => {
     expect(result).toEqual({
       question: "Confirm",
       thread_key: CANONICAL_CALLER_KEY,
-      thread_link: `t3-thread://v2/${ENV_ID}/${CANONICAL_CALLER_KEY}`,
+      thread_link: `t3-thread://v2/${ENV_ID}/${THREAD_ID}`,
     });
+  });
+
+  test.each(["proj-topic", "t3h:SYNTHETIC_FIXTURE_hash", "t3-code-migration", EXPLICIT_LINK])("preserves non-slug key %j and still builds thread_link from canonical T3CODE_THREAD_ID", (key) => {
+    const result = enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", {
+      question: "Confirm",
+      thread_key: key,
+    }, {
+      T3CODE_THREAD_ID: THREAD_ID,
+      T3CODE_ENVIRONMENT_ID: ENV_ID,
+    });
+    expect(result).toEqual({
+      question: "Confirm",
+      thread_key: key,
+      thread_link: `t3-thread://v2/${ENV_ID}/${THREAD_ID}`,
+    });
+  });
+
+  test.each([null, 42, { nested: true }])("replaces non-string thread_key %j with canonical T3CODE_THREAD_ID", (badKey) => {
+    const result = enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", {
+      question: "Confirm",
+      thread_key: badKey,
+    }, {
+      T3CODE_THREAD_ID: THREAD_ID,
+      T3CODE_ENVIRONMENT_ID: ENV_ID,
+    });
+    expect(result).toEqual({
+      question: "Confirm",
+      thread_key: THREAD_ID,
+      thread_link: `t3-thread://v2/${ENV_ID}/${THREAD_ID}`,
+    });
+  });
+
+  test("slug or free-form thread_key with no T3CODE_THREAD_ID does not synthesize thread_link", () => {
+    const slugInput = { question: "Confirm", thread_key: "t3-h-abc123" };
+    expect(enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", slugInput, {
+      T3CODE_ENVIRONMENT_ID: ENV_ID,
+    })).toBe(slugInput);
+
+    const freeFormInput = { question: "Confirm", thread_key: "proj-topic" };
+    expect(enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", freeFormInput, {
+      T3CODE_ENVIRONMENT_ID: ENV_ID,
+    })).toBe(freeFormInput);
   });
 
   test("preserves both canonical thread_key and explicit non-empty thread_link", () => {
@@ -125,7 +167,7 @@ describe("enrichMomentoAskUserQuestionArgs", () => {
     expect(result).toBe(input);
   });
 
-  test.each(["env/bad", "env?bad", "env#bad", "env bad", "env\nbad"])("invalid T3CODE_ENVIRONMENT_ID %j prevents malformed thread_link", (badEnvId) => {
+  test.each(["env/bad", "env?bad", "env#bad", "env bad", "env\nbad", ".", "..", "env)bad"])("invalid T3CODE_ENVIRONMENT_ID %j prevents malformed thread_link", (badEnvId) => {
     const result = enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", { question: "Confirm" }, {
       T3CODE_THREAD_ID: THREAD_ID,
       T3CODE_ENVIRONMENT_ID: badEnvId,
@@ -136,7 +178,7 @@ describe("enrichMomentoAskUserQuestionArgs", () => {
     });
   });
 
-  test.each(["id/bad", "id?bad", "id#bad", "id bad", "id\tbad"])("invalid T3CODE_THREAD_ID %j prevents malformed thread_link", (badThreadId) => {
+  test.each(["id/bad", "id?bad", "id#bad", "id bad", "id\tbad", ".", "..", "id)bad"])("invalid T3CODE_THREAD_ID %j prevents malformed thread_link", (badThreadId) => {
     const result = enrichMomentoAskUserQuestionArgs("momento", "ask_user_question", { question: "Confirm" }, {
       T3CODE_THREAD_ID: badThreadId,
       T3CODE_ENVIRONMENT_ID: ENV_ID,

@@ -1,13 +1,14 @@
-const SHORT_POD_SLUG = /^t3-(?:h-)?/i;
-const UNSAFE_LINK_SEGMENT = /[\s\x00-\x1f\x7f/?#]/;
+const SHORT_POD_SLUG = /^t3-(?:h-)?[0-9a-f]+$/i;
+const SAFE_LINK_SEGMENT = /^[A-Za-z0-9._:%-]+$/;
 
 function isLinkSafeSegment(value: string | undefined): value is string {
-  return value !== undefined && value.length > 0 && !UNSAFE_LINK_SEGMENT.test(value);
+  return value !== undefined && value !== "." && value !== ".." && SAFE_LINK_SEGMENT.test(value);
 }
 
 /**
  * Injects canonical T3 `thread_key` and `thread_link` into `momento__ask_user_question` arguments.
- * Uses the raw canonical T3 thread ID (never a `t3h:` browser hash). Returns a shallow copy only when changed.
+ * Uses the raw canonical T3 thread ID (never a `t3h:` browser hash, and never an arbitrary caller `thread_key`
+ * as the `thread_link` target). Returns a shallow copy only when changed.
  */
 export function enrichMomentoAskUserQuestionArgs(
   server: string,
@@ -28,15 +29,9 @@ export function enrichMomentoAskUserQuestionArgs(
   const rawThreadLink = args.thread_link;
   const threadLinkMissing = rawThreadLink === undefined || rawThreadLink === null || (typeof rawThreadLink === "string" && rawThreadLink.trim() === "");
 
-  const linkThreadId = replaceThreadKey
-    ? canonicalThreadId
-    : isLinkSafeSegment(trimmedThreadKey)
-      ? trimmedThreadKey
-      : canonicalThreadId;
-
   const nextThreadLink =
-    threadLinkMissing && isLinkSafeSegment(envId) && isLinkSafeSegment(linkThreadId)
-      ? `t3-thread://v2/${envId}/${linkThreadId}`
+    threadLinkMissing && isLinkSafeSegment(envId) && isLinkSafeSegment(canonicalThreadId)
+      ? `t3-thread://v2/${envId}/${canonicalThreadId}`
       : undefined;
 
   if (!replaceThreadKey && nextThreadLink === undefined) return args;
