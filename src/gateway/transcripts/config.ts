@@ -45,8 +45,8 @@ export interface ShipperConfig {
   databaseUrl: string;
   /** The session route (AIS_TRANSCRIPT_SESSION_DATABASE_URL), when set. The shipper holds no session state today; the route is ready for it. */
   sessionDatabaseUrl?: string;
-  /** Public age recipient (`age1...`) that every part is encrypted for. The shipper never holds the private key. */
-  recipient: string;
+  /** Public age recipient (`age1...`) when client-side age encryption is enabled (`AIS_TRANSCRIPT_ENCRYPT=1`/`true`). Undefined stores plain `.jsonl.gz` / `.sqlite.gz`. The shipper never holds the private key. */
+  recipient?: string;
   /** Seconds between two scans of the root. */
   scanSeconds: number;
   /** Files shipped at once. */
@@ -86,19 +86,30 @@ function storeConfig(env: Record<string, string | undefined>, key: { id: string;
   };
 }
 
+/** True when `AIS_TRANSCRIPT_ENCRYPT` is explicitly `"1"` or `"true"` (case-insensitive, trimmed). */
+export function transcriptEncryptEnabled(env: Record<string, string | undefined>): boolean {
+  const v = env.AIS_TRANSCRIPT_ENCRYPT?.trim().toLowerCase();
+  return v === "1" || v === "true";
+}
+
 /** Throws, naming the variable, when a required setting is missing or invalid. */
 export function shipperConfigFromEnv(env: Record<string, string | undefined>): ShipperConfig {
   const key = { id: need(env, "AIS_TRANSCRIPT_ACCESS_KEY_ID"), secret: need(env, "AIS_TRANSCRIPT_SECRET_ACCESS_KEY") };
-  const recipient = need(env, "AIS_TRANSCRIPT_AGE_RECIPIENT");
-  // Never accept a private key here: the shipper holds the public recipient only.
-  if (!/^age1[0-9a-z]{20,}$/.test(recipient)) throw new Error("AIS_TRANSCRIPT_AGE_RECIPIENT is not an age recipient (age1...)");
-  const cfg = {
+  // Default to plain `.jsonl.gz` / `.sqlite.gz` even when AIS_TRANSCRIPT_AGE_RECIPIENT is still set in the deployment manifest.
+  // Encryption is enabled only when AIS_TRANSCRIPT_ENCRYPT is "1" or "true".
+  let recipient: string | undefined;
+  if (transcriptEncryptEnabled(env)) {
+    recipient = need(env, "AIS_TRANSCRIPT_AGE_RECIPIENT");
+    // Never accept a private key here: the shipper holds the public recipient only.
+    if (!/^age1[0-9a-z]{20,}$/.test(recipient)) throw new Error("AIS_TRANSCRIPT_AGE_RECIPIENT is not an age recipient (age1...)");
+  }
+  const cfg: ShipperConfig = {
     root: need(env, "AIS_TRANSCRIPT_ROOT"),
     node: need(env, "AIS_TRANSCRIPT_NODE"),
     store: storeConfig(env, key),
     databaseUrl: need(env, "AIS_GATEWAY_DATABASE_URL"),
     ...(env.AIS_TRANSCRIPT_SESSION_DATABASE_URL?.trim() ? { sessionDatabaseUrl: env.AIS_TRANSCRIPT_SESSION_DATABASE_URL.trim() } : {}),
-    recipient,
+    ...(recipient ? { recipient } : {}),
     scanSeconds: posInt(env.AIS_TRANSCRIPT_SCAN_SECONDS, 20, 1, 3600),
     concurrency: posInt(env.AIS_TRANSCRIPT_CONCURRENCY, 3, 1, 16),
     flushGapSeconds: posInt(env.AIS_TRANSCRIPT_FLUSH_GAP_SECONDS, 30, 0, 3600),
@@ -118,18 +129,23 @@ export function shipperConfigFromEnv(env: Record<string, string | undefined>): S
 export interface ReaderConfig {
   store: ObjectStoreConfig;
   databaseUrl: string;
-  /** The private age identity (`AGE-SECRET-KEY-1...`) that decrypts parts. Never logged. */
-  ageIdentity: string;
+  /** Optional private age identity (`AGE-SECRET-KEY-1...`) that decrypts legacy encrypted parts. Never logged. */
+  ageIdentity?: string;
   /** Plain bytes of the transcript tail that one read decodes (default 4 MiB, at most 16 MiB). */
   windowBytes: number;
 }
 
 /** The age identity of the console: the archive's own variable, or the session store identity the console already holds. */
-const readerAgeIdentity = (env: Record<string, string | undefined>): string | undefined => env.AIS_TRANSCRIPT_AGE_IDENTITY?.trim() || env.AIS_SESSIONS_AGE_IDENTITY?.trim() || undefined;
+const readerAgeIdentity = (env: Record<string, string | undefined>): string | undefined => {
+  const v = env.AIS_TRANSCRIPT_AGE_IDENTITY?.trim() || env.AIS_SESSIONS_AGE_IDENTITY?.trim() || undefined;
+  return v;
+};
 
 /**
  * Names (never values) of the console reader settings that are missing. There is no fallback from the read key to the
  * shipper write key: the console must hold its own read-only key, so a leaked console cannot write the archive.
+ * `AIS_TRANSCRIPT_AGE_IDENTITY` is optional so plain `.jsonl.gz` / `.sqlite.gz` archives read without any age key; when set,
+ * legacy `encrypted = true` parts remain readable.
  */
 export function missingReaderSettings(env: Record<string, string | undefined>): string[] {
   const missing: string[] = [];
@@ -137,7 +153,6 @@ export function missingReaderSettings(env: Record<string, string | undefined>): 
   if (!env.AIS_TRANSCRIPT_STORE_URL?.trim()) missing.push("AIS_TRANSCRIPT_STORE_URL");
   if (!env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID?.trim()) missing.push("AIS_TRANSCRIPT_READ_ACCESS_KEY_ID");
   if (!env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY?.trim()) missing.push("AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY");
-  if (!readerAgeIdentity(env)) missing.push("AIS_TRANSCRIPT_AGE_IDENTITY");
   return missing;
 }
 
@@ -147,10 +162,14 @@ export function missingReaderSettings(env: Record<string, string | undefined>): 
  */
 export function readerConfigFromEnv(env: Record<string, string | undefined>): ReaderConfig | undefined {
   if (missingReaderSettings(env).length > 0) return undefined;
+  const ageIdentity = readerAgeIdentity(env);
+  if (ageIdentity && !ageIdentity.startsWith("AGE-SECRET-KEY-1")) {
+    throw new Error("AIS_TRANSCRIPT_AGE_IDENTITY is not an age identity (AGE-SECRET-KEY-1...)");
+  }
   return {
     store: storeConfig(env, { id: env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID!.trim(), secret: env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY!.trim() }),
     databaseUrl: (env.AIS_TRANSCRIPT_DATABASE_URL?.trim() || env.AIS_GATEWAY_DATABASE_URL!.trim()),
-    ageIdentity: readerAgeIdentity(env)!,
+    ...(ageIdentity ? { ageIdentity } : {}),
     windowBytes: posInt(env.AIS_TRANSCRIPT_READ_WINDOW_BYTES, 4 * 1024 * 1024, 64 * 1024, 16 * 1024 * 1024),
   };
 }

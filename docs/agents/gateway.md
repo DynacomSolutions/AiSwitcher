@@ -3509,7 +3509,7 @@ Verify the project, committed offsets and message count after enrichment complet
 
 Agent pods write transcripts under the identities root on their node. The transcript shipper copies each transcript to the HoardDB object store.
 The console reads the archive from the object store and the `ais_transcript_*` index tables (migrations `0025_transcripts`, `0026_transcript_encryption`).
-The session store uses `ais_session_*` tables. Both stores use age encryption for their parts. HoardDB keeps all transcript data and ledger rows.
+The session store uses `ais_session_*` tables (still age-encrypted). The transcript archive defaults to plain gzipped objects (`.jsonl.gz` / `.sqlite.gz`, `encrypted = false`) unless `AIS_TRANSCRIPT_ENCRYPT=1` or `true`. HoardDB keeps all transcript data and ledger rows.
 
 ### Historical ledger revisions
 
@@ -3719,8 +3719,8 @@ Shipper settings (set in `.cluster`, not here):
 
 - The mount is a read-only `hostPath` of the node identities folder. A cluster console ignores `AIS_SESSIONS_SOURCE`.
 - The load has no byte-rate limit. It is bounded by `AIS_TRANSCRIPT_CONCURRENCY` (cluster value 2), nice and idle IO class, and the container CPU limit.
-- Parts are always gzip compressed and then age encrypted before upload.
-- The console must read the same bucket that the shipper writes (the transcript bucket). The console deployment needs no other change.
+- Parts default to plain gzip (`.jsonl.gz` / `.sqlite.gz`, `encrypted = false`) even if `AIS_TRANSCRIPT_AGE_RECIPIENT` is still present in the environment. Set `AIS_TRANSCRIPT_ENCRYPT=1` (or `true`) to enable client-side age encryption.
+- The console must read the same bucket that the shipper writes (the transcript bucket). `AIS_TRANSCRIPT_AGE_IDENTITY` is optional for plain parts; keep it set while legacy `encrypted = true` parts remain in the archive.
 - Port `9464` serves `/healthz` and `/metrics`. Add the alerts below.
 
 - Read only, and symlink safe (`safe-open.ts`). The listing uses `lstat` and never lists a symlink. The open uses
@@ -3738,16 +3738,20 @@ Shipper settings (set in `.cluster`, not here):
   A new tool layout needs a new case in `classifyTranscript` and a `WALK_DIRS` entry.
 - Append only parts. A part is a byte range cut at a line end, at most `AIS_TRANSCRIPT_PART_BYTES` (4 MiB, at most 16 MiB). One longer line
   extends the part up to 32 MiB (`MAX_PART_PLAIN_BYTES`); a line without an end for 32 MiB is cut there.
-  Each part is gzip, then age encrypted for the public recipient `AIS_TRANSCRIPT_AGE_RECIPIENT` (transcripts hold secrets). The shipper never
-  holds the private key. The index row holds `sha256` (plain bytes, checked after decrypt) and `stored_sha256` (the stored encrypted bytes,
-  checked before decrypt).
-  The object key is `<tool>/<identity>/<project-key>/<session-id>/<offset>-<end>.<nonce>.jsonl.gz.age` (`g<n>/` before the range for generation n > 0;
+  Each part is gzip compressed by default (`.jsonl.gz` / `.sqlite.gz`, `encrypted = false`), even when `AIS_TRANSCRIPT_AGE_RECIPIENT` is set in the deployment manifest for zero-downtime rollout.
+  Set `AIS_TRANSCRIPT_ENCRYPT=1` (or `true`) to enable client-side age encryption for the public recipient `AIS_TRANSCRIPT_AGE_RECIPIENT`. The shipper never
+  holds the private key. The index row holds `sha256` (plain bytes, checked after gunzip/decrypt) and `stored_sha256` (the stored object bytes,
+  checked before gunzip/decrypt).
+  The object key is `<tool>/<identity>/<project-key>/<session-id>/<offset>-<end>.<nonce>.jsonl.gz` (or `.sqlite.gz`; `.age` suffix only when encrypted; `g<n>/` before the range for generation n > 0;
   a segment holds only `A-Za-z0-9._-`, every other byte is `%XX`; the nonce is 24 random hex characters). A Claude or Kimi subagent session id is
-  `<session>/<agent>`. The nonce is new for each write attempt, for two reasons. Age encryption is not deterministic, so a crashed attempt cannot be
-  verified and adopted. And Bun's S3 client cannot send `If-None-Match: *` (spike 0.2 of the session store), so a unique key is what stops a write
+  `<session>/<agent>`. The nonce is new for each write attempt, because Bun's S3 client cannot send `If-None-Match: *` (spike 0.2 of the session store), so a unique key is what stops a write
   from replacing an object (a 96 bit nonce cannot collide). The object goes first, then the index row. A crash between the two leaves an
   unreferenced object, which is harmless: the next pass ships the range again under a new key. The shipper never overwrites and never deletes
   an object (the store interface has no delete).
+- Migrating legacy `.age` parts to plain `.gz`: run `ais gateway migrate-transcripts-plain [--dry-run] [--delete-old] [--limit=<n>] [--concurrency=<n>] [--json]`.
+  It requires `AIS_GATEWAY_DATABASE_URL`, `AIS_TRANSCRIPT_STORE_URL`, `AIS_TRANSCRIPT_ACCESS_KEY_ID`, `AIS_TRANSCRIPT_SECRET_ACCESS_KEY`, and `AIS_TRANSCRIPT_AGE_IDENTITY` (falling back to `AIS_SESSIONS_AGE_IDENTITY`).
+  For each `ais_transcript_part` row with `encrypted = true` (ordered by `id ASC`), it fetches the `.age` object, verifies `stored_sha256`, decrypts with `age`, gunzips, verifies `plain_bytes` and `sha256`, uploads the plain `.gz` object (`Content-Type: application/gzip`), and updates Postgres atomically (`WHERE id = $4 AND encrypted = true`).
+  Only after the Postgres update commits does `--delete-old` remove the old `.age` object. The S3 `DELETE` helper lives in `src/gateway/transcripts/migrate-plain.ts` so `ObjectStore` in `object-store.ts` remains append-only.
 - Memory: a part is built in memory (plain, gzip, age output). Parts of the normal size (at most `AIS_TRANSCRIPT_PART_BYTES`) run in parallel on
   `AIS_TRANSCRIPT_CONCURRENCY` workers. A part that outgrows the normal size (a line longer than the part size) takes a lock, so at most one such
   part is in memory. Measured on a synthetic tree (3 workers, 4 MiB parts, 142 MB shipped): peak RSS 10 MiB above the loaded baseline; with one

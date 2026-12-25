@@ -4,7 +4,7 @@ import { getGatewayDbRoutes, releaseGatewayDbRoutes, workloadFromEnv } from "../
 import { migrate } from "../../gateway/pg-store.ts";
 import { sessionsObjectConfigFromEnv } from "../../gateway/sessions/enrich-config.ts";
 import { S3PartSource } from "../../gateway/sessions/part-reader.ts";
-import { DEFAULT_TRANSCRIPT_BUCKET } from "../../gateway/transcripts/config.ts";
+import { DEFAULT_TRANSCRIPT_BUCKET, transcriptEncryptEnabled } from "../../gateway/transcripts/config.ts";
 import { importBackupSessions, PgSessionImportSource } from "../../gateway/transcripts/import-sessions.ts";
 import { PgTranscriptIndex } from "../../gateway/transcripts/index-store.ts";
 import { S3ObjectStore } from "../../gateway/transcripts/object-store.ts";
@@ -24,7 +24,8 @@ Required environment variables:
 Optional:
   AIS_TRANSCRIPT_BUCKET (default: ${DEFAULT_TRANSCRIPT_BUCKET})
   AIS_TRANSCRIPT_REGION (default: auto)
-  AIS_TRANSCRIPT_AGE_RECIPIENT (defaults to public recipient of AIS_SESSIONS_AGE_IDENTITY)`;
+  AIS_TRANSCRIPT_ENCRYPT (default: off; set to 1 or true to encrypt imported parts with age)
+  AIS_TRANSCRIPT_AGE_RECIPIENT (only used when AIS_TRANSCRIPT_ENCRYPT=1/true; defaults to public recipient of AIS_SESSIONS_AGE_IDENTITY)`;
 
 function needEnv(env: Record<string, string | undefined>, name: string): string {
   const v = env[name]?.trim();
@@ -55,13 +56,17 @@ export async function runImportBackupSessionsCommand(
     throw new CliUsageError((err as Error).message);
   }
 
-  let recipient = process.env.AIS_TRANSCRIPT_AGE_RECIPIENT?.trim() ?? "";
-  if (recipient) {
-    if (!isAgeRecipient(recipient)) {
-      throw new CliUsageError("AIS_TRANSCRIPT_AGE_RECIPIENT is not an age recipient (age1...)");
+  let recipient: string | undefined;
+  if (transcriptEncryptEnabled(process.env)) {
+    const rawRecipient = process.env.AIS_TRANSCRIPT_AGE_RECIPIENT?.trim() ?? "";
+    if (rawRecipient) {
+      if (!isAgeRecipient(rawRecipient)) {
+        throw new CliUsageError("AIS_TRANSCRIPT_AGE_RECIPIENT is not an age recipient (age1...)");
+      }
+      recipient = rawRecipient;
+    } else {
+      recipient = await recipientOf(sessionsCfg.ageIdentity);
     }
-  } else {
-    recipient = await recipientOf(sessionsCfg.ageIdentity);
   }
 
   const transcriptStoreCfg = dryRun
@@ -95,7 +100,7 @@ export async function runImportBackupSessionsCommand(
       sessionAgeIdentity: sessionsCfg.ageIdentity,
       transcriptIndex: new PgTranscriptIndex(sql),
       transcriptStore: new S3ObjectStore(transcriptStoreCfg),
-      transcriptRecipient: recipient,
+      ...(recipient ? { transcriptRecipient: recipient } : {}),
       dryRun,
       log: (m) => console.warn(`import-backup-sessions: ${m}`),
     });

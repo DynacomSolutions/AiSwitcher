@@ -46,8 +46,8 @@ export interface ShipperOptions {
   settleMs: number;
   partBytes: number;
   retryMs: number;
-  /** Public age recipient (`age1...`). The shipper never holds the private key. */
-  recipient: string;
+  /** Optional public age recipient (`age1...`). Undefined stores plain `.jsonl.gz` / `.sqlite.gz`. The shipper never holds the private key. */
+  recipient?: string;
   /** Optional temp directory for SQLite online `VACUUM INTO` snapshots (defaults to `os.tmpdir()`). */
   snapshotTempDir?: string;
   walk?: typeof walkTranscripts;
@@ -981,7 +981,8 @@ export class TranscriptShipper {
     while (offset < size && !this.stopping) {
       const end = Math.min(offset + buffer.byteLength, size);
       const plain = await readSnapshotAt(snapshot, offset, buffer.subarray(0, end - offset));
-      const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"));
+      const encrypted = Boolean(this.o.recipient);
+      const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"), { encrypted });
       const plainHash = sha256(plain);
       const sealed = await sealPart(plain, this.o.recipient);
       await this.st(() => this.o.store.put(objectKey, sealed.stored));
@@ -994,7 +995,7 @@ export class TranscriptShipper {
         lines: 0,
         sha256: plainHash,
         storedSha256: sealed.storedSha256,
-        encrypted: true,
+        encrypted,
         tailSha256: sha256(plain.subarray(plain.byteLength - partTailLen)),
         tailLen: partTailLen,
         objectKey,
@@ -1088,7 +1089,8 @@ export class TranscriptShipper {
         try {
           if (plain === undefined) break; // an unfinished last line of a live file: wait for the line end
           const end = offset + plain.byteLength;
-          const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"));
+          const encrypted = Boolean(this.o.recipient);
+          const objectKey = partObjectKey(f, row.generation, offset, end, randomBytes(12).toString("hex"), { encrypted });
           const plainHash = sha256(plain);
           const sealed = await sealPart(plain, this.o.recipient);
           await this.st(() => this.o.store.put(objectKey, sealed.stored));
@@ -1108,7 +1110,7 @@ export class TranscriptShipper {
             lines: countLines(plain),
             sha256: plainHash,
             storedSha256: sealed.storedSha256,
-            encrypted: true,
+            encrypted,
             tailSha256: sha256(plain.subarray(plain.byteLength - tailLen)),
             tailLen,
             objectKey,

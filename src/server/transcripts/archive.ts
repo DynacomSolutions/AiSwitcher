@@ -547,6 +547,9 @@ export class TranscriptArchive {
       return await openPart(stored, p, this.opts.ageIdentity);
     } catch (err) {
       const kind = err instanceof SealError ? err.kind : "integrity";
+      if (err instanceof SealError && kind === "decrypt" && err.message.includes("AIS_TRANSCRIPT_AGE_IDENTITY")) {
+        throw new ArchiveReadError("integrity", `a part requires AIS_TRANSCRIPT_AGE_IDENTITY (${p.startOffset}-${p.endOffset})`);
+      }
       const what = kind === "decrypt" ? "could not be decrypted" : kind === "too_large" ? "is over the read limit" : "failed its checksum";
       throw new ArchiveReadError("integrity", `a part ${what} (${p.startOffset}-${p.endOffset})`);
     }
