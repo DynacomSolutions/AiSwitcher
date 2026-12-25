@@ -136,9 +136,14 @@ export interface ReaderConfig {
 }
 
 /** The age identity of the console: the archive's own variable, or the session store identity the console already holds. */
-const readerAgeIdentity = (env: Record<string, string | undefined>): string | undefined => {
-  const v = env.AIS_TRANSCRIPT_AGE_IDENTITY?.trim() || env.AIS_SESSIONS_AGE_IDENTITY?.trim() || undefined;
-  return v;
+const readerAgeIdentity = (
+  env: Record<string, string | undefined>,
+): { value: string; source: "AIS_TRANSCRIPT_AGE_IDENTITY" | "AIS_SESSIONS_AGE_IDENTITY" } | undefined => {
+  const transcriptId = env.AIS_TRANSCRIPT_AGE_IDENTITY?.trim();
+  if (transcriptId) return { value: transcriptId, source: "AIS_TRANSCRIPT_AGE_IDENTITY" };
+  const sessionId = env.AIS_SESSIONS_AGE_IDENTITY?.trim();
+  if (sessionId) return { value: sessionId, source: "AIS_SESSIONS_AGE_IDENTITY" };
+  return undefined;
 };
 
 /**
@@ -162,9 +167,14 @@ export function missingReaderSettings(env: Record<string, string | undefined>): 
  */
 export function readerConfigFromEnv(env: Record<string, string | undefined>): ReaderConfig | undefined {
   if (missingReaderSettings(env).length > 0) return undefined;
-  const ageIdentity = readerAgeIdentity(env);
-  if (ageIdentity && !ageIdentity.startsWith("AGE-SECRET-KEY-")) {
-    throw new Error("AIS_TRANSCRIPT_AGE_IDENTITY is not an age identity (AGE-SECRET-KEY-1...)");
+  const candidate = readerAgeIdentity(env);
+  let ageIdentity: string | undefined;
+  if (candidate) {
+    if (candidate.value.startsWith("AGE-SECRET-KEY-")) {
+      ageIdentity = candidate.value;
+    } else {
+      console.warn(`${candidate.source} is not a valid age identity (expected AGE-SECRET-KEY-...); ignoring it`);
+    }
   }
   return {
     store: storeConfig(env, { id: env.AIS_TRANSCRIPT_READ_ACCESS_KEY_ID!.trim(), secret: env.AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY!.trim() }),

@@ -28,9 +28,10 @@ import { MAX_PART_PLAIN_BYTES, sealPart, sha256Hex } from "./seal.ts";
  * Rules (never weaken):
  * - Local files are opened for reading only (`safe-open.ts`: no write, no symlink, no FIFO, same inode as the listing, real
  *   path under the root). The shipper never writes, renames, truncates or deletes one.
- * - A part is a byte range cut at a line end, gzip, then age encrypted for the public recipient. The object goes first, the
- *   index row second, so the index names no missing object. A crash between the two leaves an unreferenced object (its key
- *   holds a random nonce), and the next pass ships the range again under a new key.
+ * - A part is a byte range cut at a line end, gzipped (and optionally age encrypted when `recipient` is set via
+ *   `AIS_TRANSCRIPT_ENCRYPT=1`/`true`). The object goes first, the index row second, so the index names no missing object.
+ *   A crash between the two leaves an unreferenced object (its key holds a random nonce), and the next pass ships the range
+ *   again under a new key.
  * - Objects are never overwritten and never deleted: every write has a fresh random key.
  * - A file that shrank, or whose head or last shipped bytes changed, is `diverged`: the old generation stays as it is, and the
  *   new content ships as the next generation from byte 0.

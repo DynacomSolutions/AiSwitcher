@@ -2,12 +2,14 @@ import { createHash } from "node:crypto";
 import { gunzipSync, gzipSync } from "node:zlib";
 
 /**
- * Part encryption of the transcript archive. A transcript can hold secrets, so every part is gzip, then age encrypted:
- * the same age handling as the session store (`ais_session_*`, `src/gateway/sessions/part-reader.ts`). The shipper holds
- * the public recipient only (`age1...`). The console holds the private identity (`AGE-SECRET-KEY-1...`).
+ * Part compression and optional encryption of the transcript archive. By default each part is stored as plain gzip
+ * (`.jsonl.gz` / `.sqlite.gz`, `encrypted = false`). When `AIS_TRANSCRIPT_ENCRYPT=1` (or `true`), the part is gzip, then
+ * age encrypted for the public recipient (`age1...`), matching the session store (`src/gateway/sessions/part-reader.ts`).
+ * The shipper holds the public recipient only. The console holds an optional private identity (`AGE-SECRET-KEY-1...`)
+ * to read legacy encrypted parts.
  *
- * Two hashes belong to a part: `sha256` over the plain bytes (checked after decrypt) and `stored_sha256` over the stored,
- * encrypted object (checked before decrypt, so a damaged object is refused without any decode).
+ * Two hashes belong to a part: `sha256` over the plain bytes (checked after gunzip/decrypt) and `stored_sha256` over
+ * the stored object bytes (checked before gunzip/decrypt, so a damaged object is refused without any decode).
  */
 
 /** The largest plain part. The shipper never cuts a longer one, and the reader refuses a longer one. */

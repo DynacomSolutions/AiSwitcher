@@ -338,12 +338,29 @@ describe("config", () => {
     expect(readerConfigFromEnv({ AIS_TRANSCRIPT_STORE_URL: "x" })).toBeUndefined();
   });
 
-  test("the console decrypts with the session store identity when the archive has none of its own, and allows omitting both", () => {
+  test("the console decrypts with the session store identity when the archive has none of its own, allows omitting both, and warns/ignores malformed values", () => {
     const read = { ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey" };
     expect(missingReaderSettings(read)).toEqual([]);
     expect(readerConfigFromEnv(read)!.ageIdentity).toBeUndefined();
     expect(readerConfigFromEnv({ ...read, AIS_SESSIONS_AGE_IDENTITY: AGE.identity })!.ageIdentity).toBe(AGE.identity);
-    expect(() => readerConfigFromEnv({ ...read, AIS_TRANSCRIPT_AGE_IDENTITY: "not-an-age-identity" })).toThrow(/is not an age identity/);
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      const fromTranscript = readerConfigFromEnv({ ...read, AIS_TRANSCRIPT_AGE_IDENTITY: "not-an-age-identity-secret" })!;
+      expect(fromTranscript.ageIdentity).toBeUndefined();
+      expect(warnings.some((w) => w.includes("AIS_TRANSCRIPT_AGE_IDENTITY") && !w.includes("not-an-age-identity-secret"))).toBe(true);
+
+      warnings.length = 0;
+      const fromSessions = readerConfigFromEnv({ ...read, AIS_SESSIONS_AGE_IDENTITY: "bad-session-identity-secret" })!;
+      expect(fromSessions.ageIdentity).toBeUndefined();
+      expect(warnings.some((w) => w.includes("AIS_SESSIONS_AGE_IDENTITY") && !w.includes("bad-session-identity-secret"))).toBe(true);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
   test("the shipper defaults to plain gzip even when AIS_TRANSCRIPT_AGE_RECIPIENT is set, and encrypts only with AIS_TRANSCRIPT_ENCRYPT", () => {

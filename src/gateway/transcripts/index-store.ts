@@ -34,11 +34,11 @@ export interface PartRecord {
   plainBytes: number;
   objectBytes: number;
   lines: number;
-  /** SHA-256 of the plain bytes (checked after decrypt). */
+  /** SHA-256 of the plain bytes (checked after gunzip/decrypt). */
   sha256: string;
-  /** SHA-256 of the stored (encrypted) object bytes (checked before decrypt). */
+  /** SHA-256 of the stored object bytes (checked before gunzip/decrypt). */
   storedSha256: string;
-  /** True when the object is age encrypted (every new part). */
+  /** True when the object is age encrypted; false for plain `.jsonl.gz` / `.sqlite.gz` parts (default). */
   encrypted: boolean;
   tailSha256: string;
   tailLen: number;
