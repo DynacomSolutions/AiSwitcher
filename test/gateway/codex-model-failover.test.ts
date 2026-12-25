@@ -1,6 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
-import { UNSUPPORTED_MODEL_HOLD_MS, createGatewayApp, isUnsupportedModelBody, type GatewayDeps } from "../../src/gateway/app.ts";
+import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
+import {
+  MAX_UNSUPPORTED_MODEL_HOLDS,
+  MAX_UNSUPPORTED_MODEL_NAME_LEN,
+  UNSUPPORTED_MODEL_HOLD_MS,
+  createGatewayApp,
+  isUnsupportedModelBody,
+  type GatewayDeps,
+} from "../../src/gateway/app.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { noopMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
@@ -32,19 +40,25 @@ const enc = (s: string) => new TextEncoder().encode(s);
 
 describe("isUnsupportedModelBody", () => {
   test("matches Codex/OpenAI unsupported-model JSON and plain-text errors case-insensitively", () => {
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." })))).toBe(true);
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "model_not_found", message: "The model does not exist" } })))).toBe(true);
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "UNSUPPORTED_MODEL", message: "Not allowed" } })))).toBe(true);
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { message: "Your account does not have access to model gpt-6.3-astra" } })))).toBe(true);
-    expect(isUnsupportedModelBody(enc("The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."))).toBe(true);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." })), "gpt-6.3-astra")).toBe(true);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "model_not_found", param: "model", message: "The model does not exist" } })), "gpt-6.3-astra")).toBe(true);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "UNSUPPORTED_MODEL", message: "Not allowed: gpt-6.3-astra" } })), "gpt-6.3-astra")).toBe(true);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { message: "Your account does not have access to model gpt-6.3-astra" } })), "gpt-6.3-astra")).toBe(true);
+    expect(isUnsupportedModelBody(enc("The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account."), "gpt-6.3-astra")).toBe(true);
   });
 
-  test("does not match normal client validation 400s", () => {
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "invalid_request_error", message: "Invalid parameter: temperature must be between 0 and 2" } })))).toBe(false);
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "context_length_exceeded", message: "Your input exceeds the context window of this model." } })))).toBe(false);
-    expect(isUnsupportedModelBody(enc(JSON.stringify({ detail: "Malformed JSON body" })))).toBe(false);
-    expect(isUnsupportedModelBody(enc("Bad Request: missing required field input"))).toBe(false);
-    expect(isUnsupportedModelBody(enc(""))).toBe(false);
+  test("does not match normal client validation 400s, non-model Codex errors, or nested-param/other-model errors", () => {
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "invalid_request_error", message: "Invalid parameter: temperature must be between 0 and 2" } })), "gpt-6.2-sol")).toBe(false);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "context_length_exceeded", message: "Your input exceeds the context window of this model." } })), "gpt-6.2-sol")).toBe(false);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ detail: "Malformed JSON body" })), "gpt-6.2-sol")).toBe(false);
+    expect(isUnsupportedModelBody(enc("Bad Request: missing required field input"), "gpt-6.2-sol")).toBe(false);
+    expect(isUnsupportedModelBody(enc(""), "gpt-6.2-sol")).toBe(false);
+    // Non-model Codex errors must never match.
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ detail: "Tool 'image_generation' is not supported when using Codex with a ChatGPT account." })), "gpt-6.2-sol")).toBe(false);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ detail: "Parameter 'service_tier' is not supported when using Codex with a ChatGPT account." })), "gpt-6.2-sol")).toBe(false);
+    // Nested param or error naming a different model must never match.
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "model_not_found", param: "tools[0].model", message: "The model 'other-tool-model' does not exist" } })), "gpt-6.2-sol")).toBe(false);
+    expect(isUnsupportedModelBody(enc(JSON.stringify({ error: { code: "model_not_found", message: "The model 'other-model' does not exist" } })), "gpt-6.2-sol")).toBe(false);
   });
 });
 
@@ -122,11 +136,11 @@ describe("Codex pool unsupported-model failover and model-cache preference", () 
     tokens[name] = t.token;
   };
 
-  const postResponse = (app: string, model: string) =>
+  const postResponse = (app: string, model: string, extraHeaders?: Record<string, string>) =>
     gw.request(`http://gw.test/${app}/responses`, {
       method: "POST",
       body: JSON.stringify({ model, input: "hi" }),
-      headers: { authorization: `Bearer ${tokens[app]}`, "content-type": "application/json", "user-agent": "codex_cli_rs/0.167.0" },
+      headers: { authorization: `Bearer ${tokens[app]}`, "content-type": "application/json", "user-agent": "codex_cli_rs/0.167.0", ...extraHeaders },
     });
 
   const getModels = (app: string) =>
@@ -187,24 +201,166 @@ describe("Codex pool unsupported-model failover and model-cache preference", () 
     expect(calls.map((c) => c.login)).toEqual(["a"]);
   });
 
-  test("all pool members reject model as unsupported -> returns 400 cleanly without infinite retry", async () => {
+  test("all pool members reject model as unsupported -> returns 400 cleanly and probes one member for early recovery", async () => {
     await addApp("codex-pool", { kind: "pool" });
-    handler = () =>
-      Response.json(
+    let allowA = false;
+    handler = (login, _path, model) => {
+      if (allowA && login === "a") {
+        return Response.json({ id: `ok-${login}-${model}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+      }
+      return Response.json(
         { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
         { status: 400 },
       );
+    };
 
     const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
     expect(r1.status).toBe(400);
     expect(calls.map((c) => c.login)).toEqual(["a", "b"]);
     expect(await r1.text()).toContain("not supported when using Codex");
 
-    // Next request while every member holds unsupported_model also returns 400 (never 429).
+    // Next request while every member holds unsupported_model probes exactly one member (oldest hold) and returns 400 if still rejected.
     calls = [];
     const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
     expect(r2.status).toBe(400);
-    expect(calls).toHaveLength(0);
+    expect(calls).toHaveLength(1);
+
+    // Once `a` recovers (e.g. plan upgrade), the single probe succeeds and releases its hold before the 10-minute TTL expires.
+    allowA = true;
+    calls = [];
+    // Probe cycles oldest-held first; after r2 probed `a` or `b`, advancing by 2 calls at most reaches `a` (here `b` was held later so `a` is oldest on r2, then `b` on r3; let's verify recovery).
+    const r3 = await postResponse("codex-pool", "gpt-6.3-astra");
+    const r4 = r3.status === 200 ? r3 : await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r4.status).toBe(200);
+  });
+
+  test("bad-request 400 about nested param or non-model Codex feature never holds pool members for other apps", async () => {
+    await addApp("codex-app-1", { kind: "pool" });
+    await addApp("codex-app-2", { kind: "pool" });
+    let appOneBad = true;
+    handler = (login, _path, model) => {
+      if (appOneBad) {
+        return Response.json(
+          { error: { code: "model_not_found", param: "tools[0].model", message: "The model 'bad-tool-model' does not exist" } },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: `ok-${login}-${model}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    const bad1 = await postResponse("codex-app-1", "gpt-6.2-sol");
+    expect(bad1.status).toBe(400);
+    expect(calls.map((c) => c.login)).toEqual(["a"]);
+    expect(failovers).toEqual([]);
+
+    // Second app's valid request for the same model still reaches `a` with no hold.
+    appOneBad = false;
+    calls = [];
+    const ok2 = await postResponse("codex-app-2", "gpt-6.2-sol");
+    expect(ok2.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["a"]);
+  });
+
+  test("partial models cache does not treat unread member as incapable and preserves session affinity", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    await addApp("codex-pin-b", { kind: "pin", identity: "b" });
+    readings = { a: liveUsage(1), b: liveUsage(95) };
+    handler = (login, path, model) => {
+      if (path.endsWith("/models")) {
+        const slugs = ["gpt-6.2-sol", "gpt-6.3-astra"];
+        return Response.json({ models: slugs.map((slug, priority) => ({ slug, priority })) });
+      }
+      return Response.json({ id: `ok-${login}-${model}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Warm ONLY `b`'s cache via pinned app GET /models; `a`'s cache stays unread (`undefined`).
+    const listed = await getModels("codex-pin-b");
+    expect(listed.status).toBe(200);
+
+    // Usage balancing: `a` (1% usage, unread cache) must still be chosen over `b` (95% usage).
+    calls = [];
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra", { session_id: "sess-affinity-1" });
+    expect(r1.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["a"]);
+
+    // Session affinity: pinned session on `a` stays on `a` even though only `b`'s cache is populated.
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra", { session_id: "sess-affinity-1" });
+    expect(r2.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["a"]);
+  });
+
+  test("oversized model name is never stored in unsupported-model holds and hold count is bounded", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    const hugeModel = "m".repeat(MAX_UNSUPPORTED_MODEL_NAME_LEN + 50);
+    handler = (login, _path, model) => {
+      if (login === "a") {
+        return Response.json(
+          { detail: `The '${model}' model is not supported when using Codex with a ChatGPT account.` },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: `ok-${login}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Oversized model fails over in-request, but is NOT cached in the hold map so next request still tries `a` first.
+    const r1 = await postResponse("codex-pool", hugeModel);
+    expect(r1.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["a", "b"]);
+
+    calls = [];
+    const r2 = await postResponse("codex-pool", hugeModel);
+    expect(r2.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["a", "b"]);
+
+    // Cap enforcement: exceeding MAX_UNSUPPORTED_MODEL_HOLDS evicts the oldest model hold.
+    for (let i = 0; i <= MAX_UNSUPPORTED_MODEL_HOLDS; i++) {
+      clock += 1;
+      const res = await postResponse("codex-pool", `gpt-cap-${i}`);
+      expect(res.status).toBe(200);
+    }
+    calls = [];
+    // The very first model (`gpt-cap-0`) was evicted, so `a` is tried again before failing over to `b`.
+    const evicted = await postResponse("codex-pool", "gpt-cap-0");
+    expect(evicted.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["a", "b"]);
+  });
+
+  test("unsupported_model hold on member a + long credential hold on member b returns 502 credential error (never false weekly 429)", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    let failBCred = false;
+    deps.creds = {
+      get: async (_p: string, id: string) => {
+        if (id === "b" && failBCred) {
+          throw new GatewayCredentialError("login-dead", "codex", "b");
+        }
+        return { identity: id, accessToken: `tok-${id}-SYNTHETIC_FIXTURE`, accountId: `acct-${id}` };
+      },
+      refreshAfter401: async () => {
+        throw new Error("unused");
+      },
+    } as unknown as GatewayDeps["creds"];
+    gw = createGatewayApp(deps);
+
+    handler = (login, _path, model) => {
+      if (login === "a" && model === "gpt-6.3-astra") {
+        return Response.json(
+          { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: `ok-${login}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Put `a` on unsupported_model hold and `b` on long credential hold during failover.
+    failBCred = true;
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Next request: `a` is held for unsupported_model, `b` is held for cred -> must return 502 credential error, not 429 weekly limit.
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(502);
+    expect(await r2.text()).toContain("logged out");
   });
 
   test("single-identity pinned app returns 400 directly without retry", async () => {

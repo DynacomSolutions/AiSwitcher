@@ -150,17 +150,18 @@ export class ModelsListCache {
   /** The error of the read in flight, only for the callers that wait for it. It ends with that read. */
   private readonly flightError = new Map<string, LiveFailure>();
   private readonly retryAt = new Map<string, number>();
-  /** Latest known model ids (slug/id) advertised by each identity from its cached list. */
-  private readonly memberModels = new Map<string, Set<string>>();
+  /** Latest known model ids (slug/id) advertised by each identity from its cached list, keyed with raw body to skip re-parsing on cache hits. */
+  private readonly memberModels = new Map<string, { body: string; ids: Set<string> }>();
 
   /** Returns the cached advertised model ids for `identity`, or undefined when no list has been cached yet. */
   modelsFor(identity: string): ReadonlySet<string> | undefined {
-    return this.memberModels.get(identity);
+    return this.memberModels.get(identity)?.ids;
   }
 
   private rememberModels(identity: string, body: string): void {
+    if (this.memberModels.get(identity)?.body === body) return;
     const ids = extractModelIds(body);
-    if (ids) this.memberModels.set(identity, ids);
+    if (ids) this.memberModels.set(identity, { body, ids });
   }
 
   constructor(

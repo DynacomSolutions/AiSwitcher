@@ -1544,9 +1544,34 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   };
   /** Hold a member for one model after an unsupported-model 400 (for example a ChatGPT account rejecting a Pro-only Codex model). */
   const holdUnsupportedModel = (name: string, message?: string): void => {
+    if (holdScope === undefined || holdScope.length > MAX_UNSUPPORTED_MODEL_NAME_LEN) return;
     const key = scopedKey(name);
     if (key === undefined) return;
-    sharedHoldDeadlines.set(key, deps.now().getTime() + UNSUPPORTED_MODEL_HOLD_MS);
+    const nowMs = deps.now().getTime();
+    if (!holds.has(key)) {
+      let count = 0;
+      let oldestKey: string | undefined;
+      let oldestDeadline = Infinity;
+      for (const [k, h] of [...holds]) {
+        if (h.kind !== "unsupported_model") continue;
+        const deadline = sharedHoldDeadlines.get(k) ?? 0;
+        if (deadline <= nowMs) {
+          sharedHoldDeadlines.delete(k);
+          holds.delete(k);
+          continue;
+        }
+        count += 1;
+        if (deadline < oldestDeadline) {
+          oldestDeadline = deadline;
+          oldestKey = k;
+        }
+      }
+      if (count >= MAX_UNSUPPORTED_MODEL_HOLDS && oldestKey !== undefined) {
+        sharedHoldDeadlines.delete(oldestKey);
+        holds.delete(oldestKey);
+      }
+    }
+    sharedHoldDeadlines.set(key, nowMs + UNSUPPORTED_MODEL_HOLD_MS);
     holds.set(key, { kind: "unsupported_model", long: true, ...(message ? { message } : {}) });
   };
   /** Hold a member whose credential failed: ten minutes (or until its credential file changes) when only a person can fix it, else briefly. */
@@ -1710,9 +1735,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const refusedBy = afterUpstream ? identity : identityForRow;
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
-      // Only the short holds are ignored: members out for proven quota exhaustion stay excluded.
+      // Only burst/cred holds are considered here: members out for proven quota exhaustion or unsupported_model stay excluded
+      // so an unsupported_model hold never masks a burst or credential hold on another member.
       const held = await exhaustedNames();
-      const quotaOut = new Set([...held].filter((n) => holdKeysFor(n).some((k) => !holds.has(k))));
+      const quotaOut = new Set([...held].filter((n) => holdKeysFor(n).some((k) => {
+        const hk = holds.get(k)?.kind;
+        return hk === undefined || hk === "unsupported_model";
+      })));
       const reasonKey = (name: string): string | undefined => holdKeysFor(name)
         .sort((a, b) => (holdDeadlineFor(b) ?? 0) - (holdDeadlineFor(a) ?? 0))[0];
       const holdOf = (name: string): Hold | undefined => holds.get(reasonKey(name) ?? "");
@@ -1898,10 +1927,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // and individual requests of unpinned providers never bounce across accounts and thrash prompt cache.
   const rr = affinitySession !== undefined ? roundRobin : undefined;
   /**
-   * Like `pickIdentity`, but when serving a pool with a known `model` and per-member cached model lists
-   * (`models-cache.ts`), prefers members that advertise `model` up front. If the cache is cold/empty,
-   * no non-excluded member advertises `model`, or every advertised member is unavailable/over reserve,
-   * falls back cleanly to normal `pickIdentity` so a stale cache never falsely blocks a valid model.
+   * Like `pickIdentity`, but when serving a Codex pool with a known `model` and per-member cached model lists
+   * (`models-cache.ts`), excludes only members whose cached list is present and does NOT advertise `model`.
+   * Members whose model list has not been read yet (`ids === undefined`) stay eligible, and a pinned session
+   * member stays pinned unless its own cached list lacks `model`. If every remaining member lacks `model` in
+   * cache or all remaining candidates are unavailable/over reserve, falls back cleanly to normal `pickIdentity`
+   * so a stale cache never falsely blocks a valid model.
    */
   const pickCapable = async (
     targetApp: GatewayApp,
@@ -1912,21 +1943,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     prefer?: string,
     rrState?: PoolRoundRobinState,
   ): Promise<Awaited<ReturnType<typeof pickIdentity>>> => {
-    if (targetApp.target.kind === "pool" && targetModel !== undefined && !side) {
+    if (targetApp.provider === "codex" && targetApp.target.kind === "pool" && targetModel !== undefined && !side) {
       const skip = typeof exclude === "string" ? new Set([exclude]) : exclude;
       const members = await allowedMembers(targetApp, targetDeps).catch(() => [] as string[]);
       const remaining = skip && skip.size > 0 ? members.filter((n) => !skip.has(n)) : members;
-      const advertised = new Set<string>();
+      const knownIncapable = new Set<string>();
       for (const name of remaining) {
         const ids = cachedMemberModels(targetDeps, targetApp.provider, name);
-        if (ids?.has(targetModel)) advertised.add(name);
+        if (ids !== undefined && !ids.has(targetModel)) knownIncapable.add(name);
       }
-      if (advertised.size > 0 && advertised.size < remaining.length) {
-        const capableOnly = new Set(skip);
-        for (const name of remaining) {
-          if (!advertised.has(name)) capableOnly.add(name);
-        }
-        const preferred = await pickIdentity(targetApp, targetDeps, capableOnly, targetModel, allowFull, prefer, rrState);
+      if (knownIncapable.size > 0 && knownIncapable.size < remaining.length) {
+        const capableOrUnknownOnly = new Set(skip);
+        for (const name of knownIncapable) capableOrUnknownOnly.add(name);
+        const preferred = await pickIdentity(targetApp, targetDeps, capableOrUnknownOnly, targetModel, allowFull, prefer, rrState);
         if ("identity" in preferred) return preferred;
       }
     }
@@ -2043,21 +2072,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const first = members.find((name) => name === pinned) ?? members[0];
     if (first !== undefined) picked = { identity: first };
   }
+  if ("reject" in picked && picked.reject === "no-headroom" && app.provider === "codex" && app.target.kind === "pool" && holdScope !== undefined) {
+    const members = await eligibleMembers(app, deps).catch(() => [] as string[]);
+    const nowMs = deps.now().getTime();
+    const unsupportedHeld = members.filter((name) => {
+      const key = scopedKey(name);
+      return key !== undefined && (sharedHoldDeadlines.get(key) ?? 0) > nowMs && holds.get(key)?.kind === "unsupported_model";
+    });
+    if (members.length > 0 && unsupportedHeld.length === members.length) {
+      // Every eligible member is held solely for `unsupported_model`: probe one member (oldest hold first)
+      // so plan upgrades or transient rejections recover immediately without waiting the full hold window.
+      // Other held members remain excluded during failover so this request sends at most one probe.
+      const oldest = [...unsupportedHeld].sort((a, b) => (sharedHoldDeadlines.get(scopedKey(a) ?? "") ?? 0) - (sharedHoldDeadlines.get(scopedKey(b) ?? "") ?? 0))[0];
+      if (oldest !== undefined) picked = { identity: oldest };
+    }
+  }
   const pick = picked;
   if ("reject" in pick) {
     if (pick.reject === "login-dead") return allPoolLoginsDead();
-    if (app.provider === "codex" && app.target.kind === "pool" && pick.reject === "no-headroom" && holdScope !== undefined) {
-      const members = await eligibleMembers(app, deps).catch(() => [] as string[]);
-      if (members.length > 0 && members.every((name) => {
-        const key = scopedKey(name);
-        return key !== undefined && (sharedHoldDeadlines.get(key) ?? 0) > deps.now().getTime() && holds.get(key)?.kind === "unsupported_model";
-      })) {
-        const firstKey = scopedKey(members[0]!);
-        const msg = (firstKey ? holds.get(firstKey)?.message : undefined) ?? `model '${model}' is not supported by any pool member`;
-        record(identityForRow, "rejected", 400, undefined, false, undefined, model, "unsupported_model");
-        return providerError(style, 400, msg, "unsupported_model");
-      }
-    }
     if (app.provider === "gemini") {
       // No member can serve and the reason is not a limit: a native UNAVAILABLE error, never a limit error (a limit error makes the client snooze).
       record(identityForRow, "rejected", 503, undefined, false, undefined, model, pick.reject);
@@ -2781,6 +2813,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * Detects Codex/OpenAI unsupported-model HTTP 400 responses on pool requests and places a model-scoped hold
    * so other models keep using the member while this model fails over to another eligible pool member.
    * Provider parity: Gemini already handles model-not-found via `retryGeminiTransient404` / `isGeminiModelNotFound`.
+   * Other pool providers (Claude, Kimi, Grok, Z.ai, OpenCode, Bedrock, Grok Build) expose a uniform model catalogue
+   * across pool members rather than tier-divergent ChatGPT OAuth accounts, so per-member unsupported-model holds do not apply.
    */
   const checkUnsupportedModel = async (res: Response, name: string, signal?: AbortSignal): Promise<{ unsupported: boolean; res: Response }> => {
     if (app.provider !== "codex" || app.target.kind !== "pool" || model === undefined || side || !isModelCall(req.method, rest) || res.status !== 400) {
@@ -2791,7 +2825,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       void discard(p.res);
       ctrl.signal.throwIfAborted();
     }
-    if (!p.whole || !isUnsupportedModelBody(p.bytes)) return { unsupported: false, res: p.res };
+    if (!p.whole || !isUnsupportedModelBody(p.bytes, model)) return { unsupported: false, res: p.res };
     holdUnsupportedModel(name, unsupportedModelMessage(p.bytes));
     return { unsupported: true, res: p.res };
   };
@@ -3962,7 +3996,7 @@ function hasValidResetText(message: string | undefined, nowMs: number): boolean 
 
 interface Hold {
   kind: "burst" | "cred" | "unsupported_model";
-  /** Held for the long credential or unsupported-model period and released early when a credential signature changes (`cred`) or the model succeeds. */
+  /** Held for the long credential or unsupported-model period; released early when a credential signature changes (`cred`) or a probe succeeds (`unsupported_model`). */
   long: boolean;
   sig?: string | undefined;
   /** Client message for a credential or unsupported-model hold. */
@@ -3972,9 +4006,13 @@ interface Hold {
 const CREDENTIAL_HOLD_MS = 10 * 60_000;
 /** How long a pool member is skipped for a specific model after returning an unsupported-model 400. */
 export const UNSUPPORTED_MODEL_HOLD_MS = 10 * 60_000;
+/** Maximum length of a model identifier stored in a model-scoped unsupported-model hold. */
+export const MAX_UNSUPPORTED_MODEL_NAME_LEN = 300;
+/** Maximum number of active unsupported-model holds kept in memory. */
+export const MAX_UNSUPPORTED_MODEL_HOLDS = 256;
 
 const UNSUPPORTED_MODEL_CODES = /^(model_not_found|unsupported_model)$/i;
-const UNSUPPORTED_MODEL_RE = /is not supported when using codex|does not have access to model|\bmodel_not_found\b|\bunsupported_model\b/i;
+const UNSUPPORTED_MODEL_RE = /\bmodel\b[^.\n]*is not supported when using codex|is not supported when using codex[^.\n]*\bmodel\b|does not have access to model|\bmodel_not_found\b|\bunsupported_model\b/i;
 
 function unsupportedModelMessage(bytes: Uint8Array): string | undefined {
   const raw = new TextDecoder().decode(bytes).trim();
@@ -3993,22 +4031,40 @@ function unsupportedModelMessage(bytes: Uint8Array): string | undefined {
 }
 
 /**
- * True when an HTTP 400 body indicates the requested model is unsupported or inaccessible on this account
+ * True when an HTTP 400 body indicates the requested top-level `model` is unsupported or inaccessible on this account
  * (e.g. ChatGPT non-Pro Codex accounts rejecting `gpt-6.3-astra`). Never matches normal validation errors
- * such as malformed JSON, invalid parameters, or context length exceeded.
+ * such as malformed JSON, invalid parameters, non-model Codex errors (tools/parameters), or errors about another
+ * field/model (e.g. `param: "tools[0].model"`).
  */
-export function isUnsupportedModelBody(bytes: Uint8Array): boolean {
+export function isUnsupportedModelBody(bytes: Uint8Array, requestedModel?: string): boolean {
   const text = new TextDecoder().decode(bytes).trim();
   if (!text) return false;
+  const needle = requestedModel?.trim().toLowerCase();
   try {
-    const parsed = JSON.parse(text) as { code?: unknown; detail?: unknown; message?: unknown; error?: { code?: unknown; type?: unknown; message?: unknown } | string };
+    const parsed = JSON.parse(text) as {
+      code?: unknown;
+      detail?: unknown;
+      message?: unknown;
+      param?: unknown;
+      error?: { code?: unknown; type?: unknown; message?: unknown; param?: unknown } | string;
+    };
     const err = parsed && typeof parsed.error === "object" && parsed.error !== null ? parsed.error : undefined;
     const codes = [parsed?.code, err?.code, err?.type].filter((v): v is string => typeof v === "string");
-    if (codes.some((c) => UNSUPPORTED_MODEL_CODES.test(c.trim()))) return true;
     const msgs = [parsed?.detail, parsed?.message, err?.message, typeof parsed?.error === "string" ? parsed.error : undefined].filter((v): v is string => typeof v === "string");
-    return msgs.some((m) => UNSUPPORTED_MODEL_RE.test(m));
+    const matched = codes.some((c) => UNSUPPORTED_MODEL_CODES.test(c.trim())) || msgs.some((m) => UNSUPPORTED_MODEL_RE.test(m));
+    if (!matched) return false;
+    if (needle !== undefined) {
+      const rawParam = typeof err?.param === "string" ? err.param : typeof parsed?.param === "string" ? parsed.param : undefined;
+      const param = rawParam?.trim().toLowerCase();
+      if (param && param !== "model") return false;
+      if (param === "model") return true;
+      return needle.length > 0 && msgs.some((m) => m.toLowerCase().includes(needle));
+    }
+    return true;
   } catch {
-    return UNSUPPORTED_MODEL_RE.test(text);
+    if (!UNSUPPORTED_MODEL_RE.test(text)) return false;
+    if (needle !== undefined) return needle.length > 0 && text.toLowerCase().includes(needle);
+    return true;
   }
 }
 
