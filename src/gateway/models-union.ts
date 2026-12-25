@@ -135,6 +135,14 @@ function listCacheOf(deps: GatewayDeps, provider: string): ModelsListCache {
   return c;
 }
 
+/**
+ * Returns the cached advertised model ids for `identity` on `provider`, or undefined when no list has been cached yet.
+ * Callers use this as a routing hint only: a cold or empty cache must never block a request.
+ */
+export function cachedMemberModels(deps: Partial<Pick<GatewayDeps, "store">>, provider: string, identity: string): ReadonlySet<string> | undefined {
+  return listCaches.get(deps.store ?? deps)?.get(provider)?.modelsFor(identity);
+}
+
 export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const { app, deps, style, url, signal } = input;
   let names: string[];

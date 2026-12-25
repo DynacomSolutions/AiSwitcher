@@ -34,7 +34,7 @@ import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
-import { listAppModels, listUrl, poolModels } from "./models-union.ts";
+import { cachedMemberModels, listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
 import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
@@ -1542,6 +1542,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     return out;
   };
+  /** Hold a member for one model after an unsupported-model 400 (for example a ChatGPT account rejecting a Pro-only Codex model). */
+  const holdUnsupportedModel = (name: string, message?: string): void => {
+    const key = scopedKey(name);
+    if (key === undefined) return;
+    sharedHoldDeadlines.set(key, deps.now().getTime() + UNSUPPORTED_MODEL_HOLD_MS);
+    holds.set(key, { kind: "unsupported_model", long: true, ...(message ? { message } : {}) });
+  };
   /** Hold a member whose credential failed: ten minutes (or until its credential file changes) when only a person can fix it, else briefly. */
   const holdCredentialFailure = async (name: string, err: unknown): Promise<void> => {
     const long = err instanceof GatewayCredentialError && (err.loggedOut || err.code === "retired" || err.code === "unknown-identity" || err.code === "unmanaged-login");
@@ -1890,8 +1897,43 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   // Round-robin new sessions ONLY when session affinity is active for this request, so the chosen member gets pinned
   // and individual requests of unpinned providers never bounce across accounts and thrash prompt cache.
   const rr = affinitySession !== undefined ? roundRobin : undefined;
-  let picked = await pickIdentity(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned, rr);
-  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickIdentity(app, deps, await exhaustedNames(), model, false, pinned, rr);
+  /**
+   * Like `pickIdentity`, but when serving a pool with a known `model` and per-member cached model lists
+   * (`models-cache.ts`), prefers members that advertise `model` up front. If the cache is cold/empty,
+   * no non-excluded member advertises `model`, or every advertised member is unavailable/over reserve,
+   * falls back cleanly to normal `pickIdentity` so a stale cache never falsely blocks a valid model.
+   */
+  const pickCapable = async (
+    targetApp: GatewayApp,
+    targetDeps: GatewayDeps,
+    exclude?: string | ReadonlySet<string>,
+    targetModel?: string,
+    allowFull = false,
+    prefer?: string,
+    rrState?: PoolRoundRobinState,
+  ): Promise<Awaited<ReturnType<typeof pickIdentity>>> => {
+    if (targetApp.target.kind === "pool" && targetModel !== undefined && !side) {
+      const skip = typeof exclude === "string" ? new Set([exclude]) : exclude;
+      const members = await allowedMembers(targetApp, targetDeps).catch(() => [] as string[]);
+      const remaining = skip && skip.size > 0 ? members.filter((n) => !skip.has(n)) : members;
+      const advertised = new Set<string>();
+      for (const name of remaining) {
+        const ids = cachedMemberModels(targetDeps, targetApp.provider, name);
+        if (ids?.has(targetModel)) advertised.add(name);
+      }
+      if (advertised.size > 0 && advertised.size < remaining.length) {
+        const capableOnly = new Set(skip);
+        for (const name of remaining) {
+          if (!advertised.has(name)) capableOnly.add(name);
+        }
+        const preferred = await pickIdentity(targetApp, targetDeps, capableOnly, targetModel, allowFull, prefer, rrState);
+        if ("identity" in preferred) return preferred;
+      }
+    }
+    return pickIdentity(targetApp, targetDeps, exclude, targetModel, allowFull, prefer, rrState);
+  };
+  let picked = await pickCapable(app, deps, app.target.kind === "pool" ? await exhaustedNames() : undefined, model, false, pinned, rr);
+  while ("reject" in picked && picked.reject === "no-headroom" && (await waitForShortHold())) picked = await pickCapable(app, deps, await exhaustedNames(), model, false, pinned, rr);
   if (affinity && affinitySession !== undefined && pinned !== undefined && !(pinReadAt !== undefined && affinity.recentRead(pinReadAt)) && "identity" in picked && picked.identity !== pinned) {
     // The preferred member could not serve. This replica may hold an old copy of the pin (another replica can have moved it within the trust
     // time), so read the store once, within the lookup budget, and prefer the stored member when it can serve. A lookup that read the store
@@ -1900,7 +1942,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const stored = await affinity.reread(app.provider, app.name, affinitySession);
     if (stored !== undefined && stored !== pinned) {
       pinned = stored;
-      const again = await pickIdentity(app, deps, await exhaustedNames(), model, false, stored, rr);
+      const again = await pickCapable(app, deps, await exhaustedNames(), model, false, stored, rr);
       if ("identity" in again) picked = again;
     }
   }
@@ -1968,10 +2010,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       : (await eligibleMembers(app, deps)).filter((name) => !held?.has(name));
     if (candidates.length > 0) {
       const liveDeps = await freshDepsFor(candidates);
-      picked = await pickIdentity(app, liveDeps, held, model, false, pinned, rr);
+      picked = await pickCapable(app, liveDeps, held, model, false, pinned, rr);
       if ("reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve") && reserve >= 100) {
         // Default reserve (100%): never refuse from usage readings alone; ask the provider directly.
-        picked = await pickIdentity(app, liveDeps, held, model, true, pinned, rr);
+        picked = await pickCapable(app, liveDeps, held, model, true, pinned, rr);
       }
     }
   }
@@ -2004,6 +2046,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   const pick = picked;
   if ("reject" in pick) {
     if (pick.reject === "login-dead") return allPoolLoginsDead();
+    if (app.provider === "codex" && app.target.kind === "pool" && pick.reject === "no-headroom" && holdScope !== undefined) {
+      const members = await eligibleMembers(app, deps).catch(() => [] as string[]);
+      if (members.length > 0 && members.every((name) => {
+        const key = scopedKey(name);
+        return key !== undefined && (sharedHoldDeadlines.get(key) ?? 0) > deps.now().getTime() && holds.get(key)?.kind === "unsupported_model";
+      })) {
+        const firstKey = scopedKey(members[0]!);
+        const msg = (firstKey ? holds.get(firstKey)?.message : undefined) ?? `model '${model}' is not supported by any pool member`;
+        record(identityForRow, "rejected", 400, undefined, false, undefined, model, "unsupported_model");
+        return providerError(style, 400, msg, "unsupported_model");
+      }
+    }
     if (app.provider === "gemini") {
       // No member can serve and the reason is not a limit: a native UNAVAILABLE error, never a limit error (a limit error makes the client snooze).
       record(identityForRow, "rejected", 503, undefined, false, undefined, model, pick.reject);
@@ -2723,6 +2777,25 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     return { capacity: true, res: p.res, delayMs, until };
   };
 
+  /**
+   * Detects Codex/OpenAI unsupported-model HTTP 400 responses on pool requests and places a model-scoped hold
+   * so other models keep using the member while this model fails over to another eligible pool member.
+   * Provider parity: Gemini already handles model-not-found via `retryGeminiTransient404` / `isGeminiModelNotFound`.
+   */
+  const checkUnsupportedModel = async (res: Response, name: string, signal?: AbortSignal): Promise<{ unsupported: boolean; res: Response }> => {
+    if (app.provider !== "codex" || app.target.kind !== "pool" || model === undefined || side || !isModelCall(req.method, rest) || res.status !== 400) {
+      return { unsupported: false, res };
+    }
+    const p = await peek(res, ERROR_PEEK_BYTES, signal);
+    if (ctrl.signal.aborted) {
+      void discard(p.res);
+      ctrl.signal.throwIfAborted();
+    }
+    if (!p.whole || !isUnsupportedModelBody(p.bytes)) return { unsupported: false, res: p.res };
+    holdUnsupportedModel(name, unsupportedModelMessage(p.bytes));
+    return { unsupported: true, res: p.res };
+  };
+
   /** A bounded stream prefix may confirm subscription exhaustion before the client sees any response event. */
   const retryable = async (res: Response, signal?: AbortSignal): Promise<{ retry?: RetryInfo; res: Response }> => {
     if (side || !isModelCall(req.method, rest)) return { res };
@@ -3018,6 +3091,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         cur = q.res;
         if (q.quota) {
           holdQuota(servedBy, cur);
+        } else {
+          const u = await checkUnsupportedModel(cur, servedBy);
+          cur = u.res;
         }
       }
       if (cur.status === 404) {
@@ -3062,6 +3138,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       /** Set while the answer in `cur` is a long Gemini model capacity backoff (> 30 s): try another eligible member, or return 429 when none is left. */
       let capacityFailover = false;
       let capacityLongUntil: number | undefined;
+      /** Set while the answer in `cur` is a Codex unsupported-model 400: try another eligible member, or return 400 when none is left. */
+      let unsupportedModel = false;
       /** Members that answered an overload or server error: not asked again for this request, whatever a short-hold wait clears. */
       const overloaded = new Set<string>();
       const tried = new Set<string>();
@@ -3128,6 +3206,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               recordRetryAttempt(curAttempt, curStatus, identity);
               curAttempt = undefined;
               credErr = credErr ?? new Error("upstream answer unreadable");
+            } else if (!quota && !retry) {
+              const u = await checkUnsupportedModel(cur, servedBy);
+              cur = u.res;
+              unsupportedModel = u.unsupported;
             }
           }
         }
@@ -3138,24 +3220,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       let name = servedBy;
       const whileRecovering = <T>(work: () => Promise<T>): Promise<T> => recoverySignal ? untilStopped(recoverySignal, work) : work();
       try {
-        while (quota || suspended || !cur || retry || capacityFailover) {
+        while (quota || suspended || !cur || retry || capacityFailover || unsupportedModel) {
           tried.add(name);
           const next = await whileRecovering(async () => {
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
-            const candidate = await pickIdentity(app, deps, excluded, model, false, undefined, rr);
+            const candidate = await pickCapable(app, deps, excluded, model, false, undefined, rr);
             if ("identity" in candidate || candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.
             const remaining = (await eligibleMembers(app, deps)).filter((n) => !excluded.has(n));
             if (remaining.length === 0) return candidate;
             const liveDeps = await freshDepsFor(remaining);
-            const refreshed = await pickIdentity(app, liveDeps, excluded, model, false, undefined, rr);
+            const refreshed = await pickCapable(app, liveDeps, excluded, model, false, undefined, rr);
             if ("identity" in refreshed || reserve < 100) return refreshed;
-            return pickIdentity(app, liveDeps, excluded, model, true, undefined, rr);
+            return pickCapable(app, liveDeps, excluded, model, true, undefined, rr);
           });
           if (!("identity" in next)) {
             // Everyone left is only briefly held: wait for the first to free, then try the pool again from the top.
             // Gemini and Grok Build never wait for a hold: nothing persists across requests, and the provider's own refusal is the answer when no member is left.
-            if (app.provider !== "gemini" && app.provider !== "grokbuild" && next.reject !== "login-dead" && quota && !suspended && cur && !cachedQuotaProbe && !recoverySignal) {
+            if (app.provider !== "gemini" && app.provider !== "grokbuild" && next.reject !== "login-dead" && quota && !suspended && !unsupportedModel && cur && !cachedQuotaProbe && !recoverySignal) {
               const waited = await waitForShortHold();
               if (waited) {
                 tried.clear();
@@ -3274,11 +3356,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           // The new answer is read before the old one goes: a body that breaks (in `isQuota` or `classify`) leaves the old answer standing.
           let sq: Awaited<ReturnType<typeof isQuota>>;
           let o: { retry?: RetryInfo; res?: Response };
+          let secondUnsupported = false;
           const secondStatus = second.status;
           try {
             sq = await isQuota(second, name, recoverySignal);
             o = sq.quota || sq.relay ? { res: sq.res, retry: undefined } : await classify(sq.res, recoverySignal);
             if (o.retry?.quota && o.res) sq = { quota: true, res: o.res };
+            if (!sq.quota && !o.retry && o.res && o.res.status === 400) {
+              const u = await checkUnsupportedModel(o.res, name, recoverySignal);
+              o = { ...o, res: u.res };
+              secondUnsupported = u.unsupported;
+            }
           } catch (err) {
             if (req.signal.aborted || ctrl.signal.aborted) {
               if (cur) void discard(cur);
@@ -3301,12 +3389,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             if (!cur) retry = o.retry;
             continue;
           }
-          if (!sq.quota && !o.retry) {
+          if (!sq.quota && !o.retry && !secondUnsupported) {
             releaseAutoReset?.();
             recoverySignal = undefined;
           }
-          if ((quota || suspended || capacityFailover) && !sq.quota && o.res.status >= 400) {
-            // Once one member is exhausted or suspended, a real error from the next member is the useful answer.
+          if ((quota || suspended || capacityFailover || unsupportedModel) && !sq.quota && !secondUnsupported && o.res.status >= 400) {
+            // Once one member is exhausted, suspended, or unsupported for this model, a real error from the next member is the useful answer.
             // Do not hide it by trying another login or by synthesising a whole-pool limit.
             if (cur) {
               recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
@@ -3319,12 +3407,13 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             suspended = false;
             retry = undefined;
             capacityFailover = false;
+            unsupportedModel = false;
             identity = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
             servedBy = next.identity;
             break;
           }
           // Record whether this member had a burst 429 before the loop overwrites `burst`.
-          const left = burst ? "burst_rate_limit" : quota || suspended ? "quota" : capacityFailover ? "model_capacity" : retry ? retry.reason : "credential";
+          const left = burst ? "burst_rate_limit" : quota || suspended ? "quota" : capacityFailover ? "model_capacity" : unsupportedModel ? "unsupported_model" : retry ? retry.reason : "credential";
           const from = identity;
           const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
           if (cur) {
@@ -3347,6 +3436,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           suspended = sq.suspended === true;
           retry = o.retry;
           capacityFailover = false;
+          unsupportedModel = secondUnsupported;
           if (quota && !suspended) holdQuota(name, cur);
           else if (retry) overloaded.add(name);
         }
@@ -3871,15 +3961,56 @@ function hasValidResetText(message: string | undefined, nowMs: number): boolean 
 }
 
 interface Hold {
-  kind: "burst" | "cred";
-  /** Held for the long credential period and released early when the credential signature changes. */
+  kind: "burst" | "cred" | "unsupported_model";
+  /** Held for the long credential or unsupported-model period and released early when a credential signature changes (`cred`) or the model succeeds. */
   long: boolean;
   sig?: string | undefined;
-  /** Client message for a credential hold. */
+  /** Client message for a credential or unsupported-model hold. */
   message?: string;
 }
 
 const CREDENTIAL_HOLD_MS = 10 * 60_000;
+/** How long a pool member is skipped for a specific model after returning an unsupported-model 400. */
+export const UNSUPPORTED_MODEL_HOLD_MS = 10 * 60_000;
+
+const UNSUPPORTED_MODEL_CODES = /^(model_not_found|unsupported_model)$/i;
+const UNSUPPORTED_MODEL_RE = /is not supported when using codex|does not have access to model|\bmodel_not_found\b|\bunsupported_model\b/i;
+
+function unsupportedModelMessage(bytes: Uint8Array): string | undefined {
+  const raw = new TextDecoder().decode(bytes).trim();
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as { detail?: unknown; message?: unknown; error?: { message?: unknown } | string };
+    if (typeof parsed.detail === "string" && parsed.detail.trim()) return parsed.detail.trim().slice(0, 240);
+    if (typeof parsed.error === "object" && parsed.error !== null && typeof parsed.error.message === "string" && parsed.error.message.trim()) {
+      return parsed.error.message.trim().slice(0, 240);
+    }
+    if (typeof parsed.message === "string" && parsed.message.trim()) return parsed.message.trim().slice(0, 240);
+  } catch {
+    // Plain text fallback.
+  }
+  return raw.slice(0, 240);
+}
+
+/**
+ * True when an HTTP 400 body indicates the requested model is unsupported or inaccessible on this account
+ * (e.g. ChatGPT non-Pro Codex accounts rejecting `gpt-6.3-astra`). Never matches normal validation errors
+ * such as malformed JSON, invalid parameters, or context length exceeded.
+ */
+export function isUnsupportedModelBody(bytes: Uint8Array): boolean {
+  const text = new TextDecoder().decode(bytes).trim();
+  if (!text) return false;
+  try {
+    const parsed = JSON.parse(text) as { code?: unknown; detail?: unknown; message?: unknown; error?: { code?: unknown; type?: unknown; message?: unknown } | string };
+    const err = parsed && typeof parsed.error === "object" && parsed.error !== null ? parsed.error : undefined;
+    const codes = [parsed?.code, err?.code, err?.type].filter((v): v is string => typeof v === "string");
+    if (codes.some((c) => UNSUPPORTED_MODEL_CODES.test(c.trim()))) return true;
+    const msgs = [parsed?.detail, parsed?.message, err?.message, typeof parsed?.error === "string" ? parsed.error : undefined].filter((v): v is string => typeof v === "string");
+    return msgs.some((m) => UNSUPPORTED_MODEL_RE.test(m));
+  } catch {
+    return UNSUPPORTED_MODEL_RE.test(text);
+  }
+}
 
 function isCredentialFailure(err: unknown): boolean {
   return err instanceof GatewayCredentialError || err instanceof RefreshCooldownError || err instanceof NotRefreshableError || (err as { name?: string } | null)?.name === "SwapLockError";
