@@ -55,6 +55,12 @@ provider CLI --stdio--> ais mcp gateway --stdio--> donsetch, cloudwarden-secrets
 - The gateway adds no permission layer of its own in this first version. Each provider CLI still asks its own approval for
   `tool_call`, as it does for any MCP tool. The upstream servers keep their own checks (Cloudwarden `secret_request`
   approval, ais-browser tab rules).
+- For `momento__ask_user_question`, the gateway injects canonical T3 `thread_key` and `thread_link` (`t3-thread://v2/<envId>/<threadId>`)
+  from `T3CODE_THREAD_ID` (falling back to `T3CODE_ROOT_THREAD_ID`) and `T3CODE_ENVIRONMENT_ID`, without hashing to `t3h:`.
+  Missing, empty, non-string, or hex pod-slug `thread_key` values (`/^t3-(?:h-)?[0-9a-f]+$/i`) are replaced. A missing, null, or
+  empty `thread_link` is always built from the canonical thread ID (never from the caller's `thread_key`), and explicit non-empty
+  `thread_link` values are preserved. Both segments must pass an allowlist (`[A-Za-z0-9._:%-]+`, excluding `.` and `..`). Sessions
+  that connect directly to Momento MCP without `ais mcp gateway` bypass this injection.
 - One process per agent session, as for any stdio MCP server. No port, no listener, no new container.
 
 ## Scope
