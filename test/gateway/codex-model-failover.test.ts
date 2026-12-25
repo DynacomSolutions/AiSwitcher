@@ -17,7 +17,7 @@ import type { GatewayApp } from "../../src/gateway/types.ts";
 
 const T0 = new Date("2026-12-25T10:00:00.000Z");
 
-const mkApp = (name: string, target: GatewayApp["target"]): GatewayApp => ({
+const mkApp = (name: string, target: GatewayApp["target"], reservePercent?: number): GatewayApp => ({
   name,
   owner: "o",
   namespace: "agents",
@@ -25,6 +25,7 @@ const mkApp = (name: string, target: GatewayApp["target"]): GatewayApp => ({
   provider: "codex",
   style: "openai",
   target,
+  ...(reservePercent !== undefined ? { reservePercent } : {}),
   state: "active",
   createdAt: T0.toISOString(),
 });
@@ -129,8 +130,8 @@ describe("Codex pool unsupported-model failover and model-cache preference", () 
     await ledger.close();
   });
 
-  const addApp = async (name: string, target: GatewayApp["target"]) => {
-    await store.putApp(mkApp(name, target));
+  const addApp = async (name: string, target: GatewayApp["target"], reservePercent?: number) => {
+    await store.putApp(mkApp(name, target, reservePercent));
     const t = generateToken();
     await store.addToken({ app: name, prefix: t.prefix, hash: t.hash, createdAt: T0.toISOString() });
     tokens[name] = t.token;
@@ -408,5 +409,233 @@ describe("Codex pool unsupported-model failover and model-cache preference", () 
     const shared = await postResponse("codex-pool", "gpt-6.2-sol");
     expect(shared.status).toBe(200);
     expect(calls.map((c) => c.login)).toEqual(["a"]);
+  });
+
+  test("all-held probe skips a member that also has an active credential hold and probes the live member instead", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    let failACred = false;
+    deps.creds = {
+      get: async (_p: string, id: string) => {
+        if (id === "a" && failACred) {
+          throw new GatewayCredentialError("login-dead", "codex", "a");
+        }
+        return { identity: id, accessToken: `tok-${id}-SYNTHETIC_FIXTURE`, accountId: `acct-${id}` };
+      },
+      refreshAfter401: async () => {
+        throw new Error("unused");
+      },
+    } as unknown as GatewayDeps["creds"];
+    gw = createGatewayApp(deps);
+
+    let bUpgraded = false;
+    handler = (login, _path, model) => {
+      if (model === "gpt-6.3-astra" && !(login === "b" && bUpgraded)) {
+        return Response.json(
+          { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: `ok-${login}-${model}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Put both `a` (oldest) and `b` on unsupported_model hold for gpt-6.3-astra.
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Log out `a` via a request on another model so `a` gets an active credential hold.
+    failACred = true;
+    const other = await postResponse("codex-pool", "gpt-6.2-sol");
+    expect(other.status).toBe(200);
+
+    // Upgrade `b` and send gpt-6.3-astra: probe must skip logged-out `a` and succeed on `b` (never 502).
+    bUpgraded = true;
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(200);
+    expect(calls.map((c) => c.login)).toEqual(["b"]);
+  });
+
+  test("all-held probe skips a member inside a burst Retry-After hold and probes the other member instead", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    let burstA = false;
+    handler = (login, _path, model) => {
+      if (login === "a" && burstA) {
+        return new Response("slow down", { status: 429, headers: { "retry-after": "30" } });
+      }
+      if (model === "gpt-6.3-astra") {
+        return Response.json(
+          { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: `ok-${login}-${model}`, model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Put both `a` (oldest) and `b` on unsupported_model hold for gpt-6.3-astra.
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Trigger a 30s burst hold on `a` via another model (`a` fails over to `b` which succeeds).
+    burstA = true;
+    const other = await postResponse("codex-pool", "gpt-6.2-sol");
+    expect(other.status).toBe(200);
+
+    // Next gpt-6.3-astra request must skip burst-held `a` and probe `b` (returning `b`'s 400, not `a`'s 429).
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(400);
+    expect(calls.map((c) => c.login)).toEqual(["b"]);
+  });
+
+  test("all-held probe honours explicit reserve < 100 and refuses with 429 when all held members are above reserve", async () => {
+    await addApp("codex-pool", { kind: "pool" }, 80);
+    handler = (_login, _path, model) => {
+      if (model === "gpt-6.3-astra") {
+        return Response.json(
+          { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "ok", model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Put both `a` and `b` on unsupported_model hold while below reserve.
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Raise both members above the 80% reserve: probe must not send upstream and must return 429.
+    readings = { a: liveUsage(95), b: liveUsage(95) };
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(429);
+    expect(calls).toEqual([]);
+
+    // Lower `b` below reserve while keeping oldest-held `a` above reserve: probe must skip `a` and probe `b`.
+    readings = { a: liveUsage(95), b: liveUsage(40) };
+    calls = [];
+    const r3 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r3.status).toBe(400);
+    expect(calls.map((c) => c.login)).toEqual(["b"]);
+  });
+
+  test("all members held for unsupported_model and logged out returns 502 credential error (never false weekly 429)", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    let failAllCreds = false;
+    deps.creds = {
+      get: async (_p: string, id: string) => {
+        if (failAllCreds) {
+          throw new GatewayCredentialError("login-dead", "codex", id);
+        }
+        return { identity: id, accessToken: `tok-${id}-SYNTHETIC_FIXTURE`, accountId: `acct-${id}` };
+      },
+      refreshAfter401: async () => {
+        throw new Error("unused");
+      },
+    } as unknown as GatewayDeps["creds"];
+    gw = createGatewayApp(deps);
+
+    handler = (_login, _path, model) => {
+      if (model === "gpt-6.3-astra") {
+        return Response.json(
+          { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "ok", model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Put both `a` and `b` on unsupported_model hold while below usage limit (10% / 20%).
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Log out both members via another model so both carry active cred holds.
+    failAllCreds = true;
+    const other = await postResponse("codex-pool", "gpt-6.2-sol");
+    expect(other.status).toBe(502);
+
+    // Next gpt-6.3-astra request must return 502 logged-out error, never a false weekly 429.
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(502);
+    expect(await r2.text()).toContain("logged out");
+    expect(calls).toEqual([]);
+  });
+
+  test("single-member pool held for unsupported_model and logged out returns 502 credential error (never false weekly 429)", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    let failCred = false;
+    deps.poolMembers = async () => ["a"];
+    deps.creds = {
+      get: async (_p: string, id: string) => {
+        if (failCred) {
+          throw new GatewayCredentialError("login-dead", "codex", id);
+        }
+        return { identity: id, accessToken: `tok-${id}-SYNTHETIC_FIXTURE`, accountId: `acct-${id}` };
+      },
+      refreshAfter401: async () => {
+        throw new Error("unused");
+      },
+    } as unknown as GatewayDeps["creds"];
+    gw = createGatewayApp(deps);
+
+    handler = (_login, _path, model) =>
+      Response.json(
+        { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+        { status: 400 },
+      );
+
+    // Put sole member `a` on unsupported_model hold.
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Log out `a` via another model so `a` also carries a cred hold.
+    failCred = true;
+    const other = await postResponse("codex-pool", "gpt-6.2-sol");
+    expect(other.status).toBe(502);
+
+    // Next gpt-6.3-astra request must return 502 logged-out error, never a false weekly 429.
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(502);
+    expect(await r2.text()).toContain("logged out");
+    expect(calls).toEqual([]);
+  });
+
+  test("all members held for unsupported_model and in a burst hold returns short-retry 429 (never false weekly limit)", async () => {
+    await addApp("codex-pool", { kind: "pool" });
+    let burstAll = false;
+    handler = (_login, _path, model) => {
+      if (burstAll) {
+        return new Response("slow down", { status: 429, headers: { "retry-after": "30" } });
+      }
+      if (model === "gpt-6.3-astra") {
+        return Response.json(
+          { detail: "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account." },
+          { status: 400 },
+        );
+      }
+      return Response.json({ id: "ok", model, usage: { input_tokens: 1, output_tokens: 1 } });
+    };
+
+    // Put both `a` and `b` on unsupported_model hold.
+    const r1 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r1.status).toBe(400);
+
+    // Trigger a 30s burst hold on both `a` and `b` via another model.
+    burstAll = true;
+    const other = await postResponse("codex-pool", "gpt-6.2-sol");
+    expect(other.status).toBe(429);
+
+    // Next gpt-6.3-astra request must return a short-retry 429 (retry-after ~30s), not a weekly usage_limit_reached 429.
+    calls = [];
+    const r2 = await postResponse("codex-pool", "gpt-6.3-astra");
+    expect(r2.status).toBe(429);
+    expect(calls).toEqual([]);
+    const retryAfter = Number(r2.headers.get("retry-after") ?? "0");
+    expect(retryAfter).toBeGreaterThan(0);
+    expect(retryAfter).toBeLessThanOrEqual(60);
+    const bodyText = await r2.text();
+    expect(bodyText).not.toContain("usage_limit_reached");
+    expect(bodyText).not.toContain("weekly limit");
   });
 });

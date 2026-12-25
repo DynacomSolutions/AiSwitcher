@@ -1735,14 +1735,17 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     const refusedBy = afterUpstream ? identity : identityForRow;
     // When a member would be free without the short holds, the answer is about the hold, not about usage.
     if (rejectKind === "no-headroom" && app.target.kind === "pool") {
-      // Only burst/cred holds are considered here: members out for proven quota exhaustion or unsupported_model stay excluded
-      // so an unsupported_model hold never masks a burst or credential hold on another member.
+      // Only burst/cred holds are considered here: exclude members with a proven-quota hold, or members whose only holds
+      // are `unsupported_model`. A member carrying both `unsupported_model` and a burst/cred hold stays eligible so the
+      // burst/cred reason is reported instead of falling through to a false usage-limit 429.
       const held = await exhaustedNames();
-      const quotaOut = new Set([...held].filter((n) => holdKeysFor(n).some((k) => {
-        const hk = holds.get(k)?.kind;
-        return hk === undefined || hk === "unsupported_model";
-      })));
+      const quotaOut = new Set([...held].filter((n) => {
+        const keys = holdKeysFor(n);
+        return keys.some((k) => holds.get(k)?.kind === undefined)
+          || (keys.length > 0 && keys.every((k) => holds.get(k)?.kind === "unsupported_model"));
+      }));
       const reasonKey = (name: string): string | undefined => holdKeysFor(name)
+        .filter((k) => holds.get(k)?.kind !== "unsupported_model")
         .sort((a, b) => (holdDeadlineFor(b) ?? 0) - (holdDeadlineFor(a) ?? 0))[0];
       const holdOf = (name: string): Hold | undefined => holds.get(reasonKey(name) ?? "");
       let free = await pickIdentity(app, deps, quotaOut, model);
@@ -2080,11 +2083,32 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       return key !== undefined && (sharedHoldDeadlines.get(key) ?? 0) > nowMs && holds.get(key)?.kind === "unsupported_model";
     });
     if (members.length > 0 && unsupportedHeld.length === members.length) {
-      // Every eligible member is held solely for `unsupported_model`: probe one member (oldest hold first)
-      // so plan upgrades or transient rejections recover immediately without waiting the full hold window.
+      // Every eligible member is held for `unsupported_model`: probe one member (oldest hold first)
+      // that has no active account-wide or request-quota hold and passes any explicit reserve < 100,
+      // so plan upgrades or transient rejections recover immediately without bypassing holds or reserve.
       // Other held members remain excluded during failover so this request sends at most one probe.
-      const oldest = [...unsupportedHeld].sort((a, b) => (sharedHoldDeadlines.get(scopedKey(a) ?? "") ?? 0) - (sharedHoldDeadlines.get(scopedKey(b) ?? "") ?? 0))[0];
-      if (oldest !== undefined) picked = { identity: oldest };
+      const candidates = unsupportedHeld
+        .filter((name) => {
+          const activeKeys = holdKeysFor(name).filter((k) => (holdDeadlineFor(k) ?? 0) > nowMs);
+          return activeKeys.every((k) => (requestQuotaExhausted.get(k) ?? 0) <= nowMs && holds.get(k)?.kind === "unsupported_model");
+        })
+        .sort((a, b) => (sharedHoldDeadlines.get(scopedKey(a) ?? "") ?? 0) - (sharedHoldDeadlines.get(scopedKey(b) ?? "") ?? 0));
+      if (candidates.length > 0) {
+        if (reserve < 100) {
+          const liveDeps = await freshDepsFor(candidates);
+          const recheckNowMs = deps.now().getTime();
+          for (const candidate of candidates) {
+            const current = usageForModel(await liveDeps.usageFor(app.provider, candidate).catch(() => undefined), model);
+            const currentUtil = reserveUtilisationOf(current, recheckNowMs);
+            if (currentUtil === undefined || currentUtil < reserve || creditsCoverFullWindow(app, current, recheckNowMs, candidate)) {
+              picked = { identity: candidate };
+              break;
+            }
+          }
+        } else {
+          picked = { identity: candidates[0]! };
+        }
+      }
     }
   }
   const pick = picked;
