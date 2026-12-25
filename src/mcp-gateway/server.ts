@@ -1,5 +1,6 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { enrichMomentoAskUserQuestionArgs } from "./momento-thread.ts";
 import { searchTools, splitName } from "./search.ts";
 import { safeReason, type UpstreamPool } from "./upstreams.ts";
 
@@ -73,7 +74,7 @@ export function boundResult(result: CallToolResult, maxBytes: number = MAX_RESUL
 }
 
 /** Handles one call to a gateway tool. Every failure is a tool error the model can read, never a protocol error. */
-export async function handleGatewayCall(pool: UpstreamPool, name: string, args: Record<string, unknown>, signal?: AbortSignal, configErrors: readonly string[] = []): Promise<CallToolResult> {
+export async function handleGatewayCall(pool: UpstreamPool, name: string, args: Record<string, unknown>, signal?: AbortSignal, configErrors: readonly string[] = [], env: NodeJS.ProcessEnv = process.env): Promise<CallToolResult> {
   if (name === "tool_servers") {
     const { states } = await pool.catalogue();
     return json({ servers: states, ...(configErrors.length ? { configErrors } : {}) });
@@ -95,8 +96,9 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
     if (!target) return text("tool_call needs \"name\" as <server>__<tool>, from tool_search.", true);
     const callArgs = args.arguments ?? {};
     if (typeof callArgs !== "object" || callArgs === null || Array.isArray(callArgs)) return text("tool_call \"arguments\" must be an object.", true);
+    const enrichedArgs = enrichMomentoAskUserQuestionArgs(target.server, target.tool, callArgs as Record<string, unknown>, env);
     try {
-      return boundResult(await pool.call(target.server, target.tool, callArgs as Record<string, unknown>, signal));
+      return boundResult(await pool.call(target.server, target.tool, enrichedArgs, signal));
     } catch (err) {
       return text(`${target.server}__${target.tool} failed: ${safeReason(err)}`, true);
     }
@@ -105,10 +107,10 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
 }
 
 /** The MCP server with the three gateway tools, ready for a transport. */
-export function createGatewayServer(pool: UpstreamPool, version: string, configErrors: readonly string[] = []): Server {
+export function createGatewayServer(pool: UpstreamPool, version: string, configErrors: readonly string[] = [], env: NodeJS.ProcessEnv = process.env): Server {
   const server = new Server({ name: "ais-mcp", version }, { capabilities: { tools: {} }, instructions: GATEWAY_INSTRUCTIONS });
   server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: GATEWAY_TOOLS }));
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) =>
-    handleGatewayCall(pool, request.params.name, (request.params.arguments ?? {}) as Record<string, unknown>, extra.signal, configErrors));
+    handleGatewayCall(pool, request.params.name, (request.params.arguments ?? {}) as Record<string, unknown>, extra.signal, configErrors, env));
   return server;
 }
