@@ -14,7 +14,7 @@
  * started count, and only when the last of them is an error step.
  */
 import { Database } from "bun:sqlite";
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -128,17 +128,21 @@ export interface AgyTurnOptions {
 interface Mark {
   index?: number;
   taskLogOffsets?: Record<string, number>;
+  /** Task log files that ended mid-line (last byte != `\n`) when the prompt started; discard until next `\n` so a split secret tail cannot leak. */
+  taskLogMidLine?: string[];
 }
 
 interface TaskPollState {
   offsets: Map<string, number>;
-  /** Files currently inside an oversized single line (> MAX_TASK_LOG_READ_BYTES without a newline) being discarded until the next `\n`. */
+  /** Files currently inside an oversized or pre-existing partial line being discarded until the next `\n`. */
   skipUntilNewline: Set<string>;
 }
 
-/** Snapshots sizes of existing `*.log` files under `<root>/brain/<sessionId>/.system_generated/tasks/`. */
-function snapshotTaskLogOffsets(roots: readonly string[], sessionId: string): Record<string, number> {
+/** Snapshots sizes (and mid-line status) of existing `*.log` files under `<root>/brain/<sessionId>/.system_generated/tasks/`. */
+function snapshotTaskLogOffsets(roots: readonly string[], sessionId: string): { offsets: Record<string, number>; midLine: string[] } {
   const offsets: Record<string, number> = {};
+  const midLine: string[] = [];
+  const lastByte = Buffer.alloc(1);
   for (const root of roots) {
     const dir = join(root, "brain", sessionId, ".system_generated", "tasks");
     if (!existsSync(dir)) continue;
@@ -152,13 +156,23 @@ function snapshotTaskLogOffsets(roots: readonly string[], sessionId: string): Re
       if (!name.endsWith(".log")) continue;
       const fullPath = join(dir, name);
       try {
-        offsets[fullPath] = statSync(fullPath).size;
+        const size = statSync(fullPath).size;
+        offsets[fullPath] = size;
+        if (size > 0) {
+          const fd = openSync(fullPath, "r");
+          try {
+            const read = readSync(fd, lastByte, 0, 1, size - 1);
+            if (read === 1 && lastByte[0] !== 0x0a) midLine.push(fullPath);
+          } finally {
+            closeSync(fd);
+          }
+        }
       } catch {
         // ignore disappearing or unreadable files
       }
     }
   }
-  return offsets;
+  return { offsets, midLine };
 }
 
 export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}): RelayAdapter {
@@ -178,8 +192,11 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     nativeQuotaRefusal: true,
     promptStarting(sessionId: string): Mark | undefined {
       if (!SESSION_ID.test(sessionId)) return undefined;
-      const offsets = snapshotTaskLogOffsets(roots, sessionId);
-      const taskField = Object.keys(offsets).length > 0 ? { taskLogOffsets: offsets } : {};
+      const { offsets, midLine } = snapshotTaskLogOffsets(roots, sessionId);
+      const taskField = {
+        ...(Object.keys(offsets).length > 0 ? { taskLogOffsets: offsets } : {}),
+        ...(midLine.length > 0 ? { taskLogMidLine: midLine } : {}),
+      };
       const file = logOf(sessionId);
       if (!file) return { index: -1, ...taskField };
       try {
@@ -216,7 +233,7 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
       if (!state) {
         state = {
           offsets: new Map<string, number>(Object.entries(m.taskLogOffsets ?? {})),
-          skipUntilNewline: new Set<string>(),
+          skipUntilNewline: new Set<string>(m.taskLogMidLine ?? []),
         };
         taskStateByMark.set(m, state);
       }

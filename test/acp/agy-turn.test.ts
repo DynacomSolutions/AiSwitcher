@@ -226,6 +226,14 @@ describe("agy live task log tailing (pollToolOutput, mo-6c8iie)", () => {
     expect(await adapter.pollToolOutput!(SESSION, mark)).toBeUndefined();
     // Next read skips through the first newline and returns only the following normal line.
     expect(await adapter.pollToolOutput!(SESSION, mark)).toBe("after oversized\n");
+
+    // Prompt starting while a pre-existing task log ends mid-line (no trailing newline) discards the remainder of that line
+    // so the tail of a pre-existing secret cannot leak unredacted.
+    const midLineLog = join(tasksDir, "task-midline.log");
+    writeFileSync(midLineLog, "Authorization: Bearer SYNTHETIC_FIXTURE_first", "utf8");
+    const mark2 = adapter.promptStarting!(SESSION);
+    appendFileSync(midLineLog, "_tailhalf99\nnext safe line\n", "utf8");
+    expect(await adapter.pollToolOutput!(SESSION, mark2)).toBe("next safe line\n");
     g.close();
   });
 

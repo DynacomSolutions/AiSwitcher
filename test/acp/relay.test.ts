@@ -1979,6 +1979,38 @@ describe("silence keepalive and active tool progress (mo-6c8iie)", () => {
     }
   });
 
+  test("steer drops previous turn tools, late statusless update cannot reopen completed tool, and filterValidKeepalives rejects stale tool status", async () => {
+    let now = 10_000;
+    const r = new AcpRelay({ now: () => now });
+
+    // 1. Steer: prompt 1 opens tool `old`, prompt 2 steers, prompt 1 ends cancelled with no terminal update for `old`.
+    r.fromClient(prompt(1));
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "old", title: "Old Build", status: "in_progress" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(1);
+    r.fromClient(prompt(2));
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "cancelled" } }));
+    now = 40_000;
+    const afterSteer = await r.buildKeepaliveLines();
+    expect(afterSteer).toHaveLength(1);
+    expect(JSON.parse(afterSteer[0]!).params.update.sessionUpdate).toBe("agent_thought_chunk");
+
+    // 2. Late statusless tool_call_update after completed cannot reopen the finished tool card.
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-done", title: "Lint", status: "in_progress" }));
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-done", status: "completed" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-done", title: "Lint (late)" }));
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
+
+    // 3. filterValidKeepalives drops a queued `pending` keepalive after the tool transitioned to `in_progress`.
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "tc-status", title: "Deploy", status: "pending" }));
+    const entries = await r.buildKeepaliveEntries();
+    expect(entries).toHaveLength(1);
+    expect(entries[0]!.toolStatus).toBe("pending");
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "tc-status", status: "in_progress" }));
+    expect(r.filterValidKeepalives(entries)).toEqual([]);
+  });
+
   test("resetAfterAgentRestart clears tracked active tool calls", async () => {
     const r = new AcpRelay();
     r.fromClient(prompt(1));

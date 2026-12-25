@@ -174,6 +174,7 @@ export interface KeepaliveEntry {
   sessionId: string;
   promptKey: string;
   toolCallId?: string;
+  toolStatus?: string;
   line: string;
 }
 
@@ -540,6 +541,8 @@ export class AcpRelay {
   private continueSeq = 0;
   /** Active (non-terminal) tool calls per session (`${sessionId}\0${toolCallId}` -> entry). */
   private readonly activeTools = new Map<string, TrackedToolCall>();
+  /** Terminal tool call keys (`${sessionId}\0${toolCallId}`) observed in the current turn, so a late statusless update cannot reopen them. */
+  private readonly finishedTools = new Set<string>();
   /** In-flight real `session/load` and `session/resume` requests awaiting a child response within the timeout. */
   private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
   /** Ids of timed-out `session/load` / `session/resume` requests so a late child answer is dropped once. */
@@ -827,6 +830,8 @@ export class AcpRelay {
     for (const p of this.prompts.values()) {
       if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
     }
+    // A new prompt (including a steer) starts a fresh turn: previous turn's tools cannot stay open for keepalives.
+    this.dropActiveTools(sessionId);
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
@@ -943,6 +948,7 @@ export class AcpRelay {
     this.orphanCancelled = false;
     this.continueToPrompt.clear();
     this.activeTools.clear();
+    this.finishedTools.clear();
     for (const entry of this.pendingSessionLoads.values()) {
       clearTimeout(entry.timer);
       this.opts.log?.(`acp-relay: ${entry.method} for session ${entry.sessionId} aborted because agent process restarted; returning error to client`);
@@ -991,7 +997,11 @@ export class AcpRelay {
     const out: string[] = [];
     for (const entry of entries) {
       if (!this.isPromptActive(entry.promptKey, entry.sessionId)) continue;
-      if (entry.toolCallId !== undefined && !this.activeTools.has(`${entry.sessionId}\0${entry.toolCallId}`)) continue;
+      if (entry.toolCallId !== undefined) {
+        const current = this.activeTools.get(`${entry.sessionId}\0${entry.toolCallId}`);
+        if (!current) continue;
+        if (entry.toolStatus !== undefined && current.status !== entry.toolStatus) continue;
+      }
       out.push(entry.line);
     }
     return out;
@@ -1013,6 +1023,13 @@ export class AcpRelay {
     const status = str(update?.status);
     if (status !== undefined && TERMINAL_TOOL_STATUSES.has(status.toLowerCase())) {
       this.activeTools.delete(key);
+      this.finishedTools.add(key);
+      return;
+    }
+    if (kind === "tool_call") {
+      this.finishedTools.delete(key);
+    } else if (this.finishedTools.has(key)) {
+      // Ignore late statusless/non-terminal `tool_call_update` after a terminal status so a finished tool card cannot reopen.
       return;
     }
     const existing = this.activeTools.get(key);
@@ -1033,6 +1050,9 @@ export class AcpRelay {
     const prefix = `${sessionId}\0`;
     for (const key of this.activeTools.keys()) {
       if (key.startsWith(prefix)) this.activeTools.delete(key);
+    }
+    for (const key of this.finishedTools) {
+      if (key.startsWith(prefix)) this.finishedTools.delete(key);
     }
   }
 
@@ -1106,6 +1126,7 @@ export class AcpRelay {
           sessionId: p.sessionId,
           promptKey,
           toolCallId: currentTool.toolCallId,
+          toolStatus: currentTool.status,
           line: JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: p.sessionId, update } }),
         });
       } else {
