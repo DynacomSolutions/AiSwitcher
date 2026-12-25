@@ -46,6 +46,15 @@
  * `session/prompt`, up to `MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES` times per turn. Pre-model 400s and specific 400 errors fail
  * honestly without retry.
  *
+ * Fail-fast `pending:` session IDs and bounded `session/load` / `session/resume` timeouts (mo-wxpkpd):
+ * - A `session/load` or `session/resume` whose `params.sessionId` starts with `pending:` is a client placeholder that no
+ *   ACP agent can resume. The relay rejects it immediately (0 ms) with a JSON-RPC error (`-32000`, `data.reason:
+ *   "pending_session_id"`) and never forwards it to the agent, so the client falls back to `session/new` right away.
+ * - Real `session/load` and `session/resume` requests are bounded by `sessionResumeTimeoutMs` (default 45 s). If the
+ *   agent does not answer in time, the relay synthesizes a JSON-RPC error (`-32000`, `data.reason:
+ *   "session_resume_timeout"`), drops any late response for that request id so the client is never answered twice, and
+ *   leaves the child running so a subsequent `session/new` can succeed without a respawn.
+ *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
 import { redactText } from "../gateway/upstream-error.ts";
@@ -89,6 +98,14 @@ export interface RelayOptions {
   log?: (line: string) => void;
   /** Sends a line to the agent (the relay's own answer to a request the client does not get). */
   toAgent?: (line: string) => void;
+  /** Sends a synthesized line to the client (e.g. fail-fast or timeout error for `session/load` / `session/resume`). */
+  toClient?: (line: string) => void;
+  /**
+   * Maximum time (ms) to wait for a real (non-`pending:`) `session/load` or `session/resume` response before
+   * returning a synthesized JSON-RPC error to the client. Default `DEFAULT_SESSION_RESUME_TIMEOUT_MS` (45_000).
+   * Set to `0` to disable the timeout.
+   */
+  sessionResumeTimeoutMs?: number;
   /** The clock, for the time the client took to answer a permission request. */
   now?: () => number;
   /** Snoozes and resumes a thread whose turn failed on a usage limit (limit-snooze.ts). */
@@ -132,7 +149,18 @@ export interface RelayOptions {
 
 /** JSON-RPC "internal error": the code agents use for a failed provider call. */
 export const TURN_FAILED_CODE = -32603;
+/** JSON-RPC server error code for rejected `pending:` or timed-out `session/load` / `session/resume` requests. */
+export const SESSION_RESUME_ERROR_CODE = -32000;
+/** Prefix used by clients for placeholder session IDs that do not exist on the agent yet. */
+export const PENDING_SESSION_PREFIX = "pending:";
+/** Default timeout (ms) for real `session/load` and `session/resume` requests. */
+export const DEFAULT_SESSION_RESUME_TIMEOUT_MS = 45_000;
 export const ERROR_SOURCE = "ais-acp-relay";
+
+/** Whether `sessionId` is a client placeholder (`pending:...`) that cannot be loaded or resumed. */
+export function isPendingSessionId(sessionId: string): boolean {
+  return sessionId.startsWith(PENDING_SESSION_PREFIX);
+}
 export const EMPTY_TURN_NOTICE = "[No reply: the agent ended this turn without any output and gave no reason.]";
 export const BUSY_TURN_NOTICE =
   "[No reply: the agent is busy with a turn it started by itself (for example when background work ended). That turn's output does not reach this thread. Wait until it is done, then send the message again.]";
@@ -400,6 +428,15 @@ interface PendingAsk {
 
 /** Most late-answer ids kept. Older ones are forgotten. */
 const STALE_ASKS_MAX = 200;
+/** Most timed-out `session/load` / `session/resume` ids kept for late-response suppression. */
+const STALE_SESSION_LOADS_MAX = 200;
+
+interface PendingSessionLoad {
+  id: string | number;
+  method: "session/load" | "session/resume";
+  sessionId: string;
+  timer: ReturnType<typeof setTimeout>;
+}
 
 interface PermissionAsked {
   sessionId: string;
@@ -453,6 +490,12 @@ export class AcpRelay {
   /** Internal `"continue"` prompt id keys mapped back to the client prompt key (`recoverMidstreamInvalidArgument`). */
   private readonly continueToPrompt = new Map<string, string>();
   private continueSeq = 0;
+  /** In-flight real `session/load` and `session/resume` requests awaiting a child response within the timeout. */
+  private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
+  /** Ids of timed-out `session/load` / `session/resume` requests so a late child answer is dropped once. */
+  private readonly timedOutSessionLoads = new Set<string>();
+  /** Synthesized client error lines emitted when `opts.toClient` is not supplied. */
+  private readonly pendingClientLines: string[] = [];
 
   constructor(private readonly opts: RelayOptions = {}) {}
 
@@ -473,6 +516,7 @@ export class AcpRelay {
    */
   fromClient(line: string): string | null | undefined {
     if (this.noteClientAsk(line)) return null;
+    if (this.handleSessionResumeRequest(line)) return null;
     if (this.forms.size > 0) {
       if (line.includes('"result"')) {
         const answer = this.formAnswer(line);
@@ -483,6 +527,92 @@ export class AcpRelay {
     const injected = this.opts.browserEntry && /"session\/(new|load|resume)"/.test(line) ? this.injectBrowser(line, this.opts.browserEntry) : undefined;
     this.trackClient(injected ?? line);
     return injected;
+  }
+
+  /** Emits a synthesized JSON-RPC line to the client, or buffers it when `opts.toClient` is not set. */
+  private emitToClient(line: string): void {
+    if (this.opts.toClient) this.opts.toClient(line);
+    else this.pendingClientLines.push(line);
+  }
+
+  /** Returns and clears any synthesized client lines buffered without `opts.toClient`. */
+  takeClientLines(): string[] {
+    return this.pendingClientLines.splice(0);
+  }
+
+  /**
+   * Fails fast (0 ms) on `session/load` or `session/resume` with a `pending:` placeholder `sessionId`, and starts a
+   * bounded timeout timer for real `session/load` / `session/resume` requests. Returns true when the request must not
+   * be forwarded to the agent.
+   */
+  private handleSessionResumeRequest(line: string): boolean {
+    if (!line.includes('"session/load"') && !line.includes('"session/resume"')) return false;
+    let msg: Json | undefined;
+    try {
+      msg = obj(JSON.parse(line));
+    } catch {
+      return false;
+    }
+    if (!msg || (msg.method !== "session/load" && msg.method !== "session/resume")) return false;
+    const method = msg.method;
+    const sessionId = str(obj(msg.params)?.sessionId);
+    if (sessionId === undefined) return false;
+    const id = msg.id;
+    const key = idKey(id);
+    if (isPendingSessionId(sessionId)) {
+      if (key !== undefined) {
+        this.emitToClient(
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: id as string | number,
+            error: {
+              code: SESSION_RESUME_ERROR_CODE,
+              message: "Session not found: placeholder pending sessionId cannot be resumed",
+              data: { source: ERROR_SOURCE, reason: "pending_session_id", method, sessionId },
+            },
+          }),
+        );
+      }
+      this.opts.log?.(`acp-relay: rejected ${method} for placeholder sessionId ${sessionId} (0 ms fail-fast)`);
+      return true;
+    }
+    const timeoutMs = this.opts.sessionResumeTimeoutMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS;
+    if (key !== undefined && timeoutMs > 0) {
+      const prev = this.pendingSessionLoads.get(key);
+      if (prev) clearTimeout(prev.timer);
+      const timer = setTimeout(() => this.onSessionLoadTimeout(key, timeoutMs), timeoutMs);
+      this.pendingSessionLoads.set(key, { id: id as string | number, method, sessionId, timer });
+    }
+    return false;
+  }
+
+  private onSessionLoadTimeout(key: string, timeoutMs: number): void {
+    const entry = this.pendingSessionLoads.get(key);
+    if (!entry) return;
+    this.pendingSessionLoads.delete(key);
+    this.timedOutSessionLoads.add(key);
+    if (this.timedOutSessionLoads.size > STALE_SESSION_LOADS_MAX) {
+      this.timedOutSessionLoads.delete(this.timedOutSessionLoads.values().next().value as string);
+    }
+    const secs = Number((timeoutMs / 1000).toFixed(timeoutMs % 1000 === 0 ? 0 : 1));
+    this.opts.log?.(`acp-relay: ${entry.method} for session ${entry.sessionId} timed out after ${secs}s; returning error to client`);
+    this.emitToClient(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: entry.id,
+        error: {
+          code: SESSION_RESUME_ERROR_CODE,
+          message: `${entry.method} timed out after ${secs}s for session ${entry.sessionId}`,
+          data: { source: ERROR_SOURCE, reason: "session_resume_timeout", method: entry.method, sessionId: entry.sessionId, timeoutMs },
+        },
+      }),
+    );
+  }
+
+  /** Clears all pending `session/load` / `session/resume` timeout timers. */
+  clearSessionLoadTimers(): void {
+    for (const entry of this.pendingSessionLoads.values()) clearTimeout(entry.timer);
+    this.pendingSessionLoads.clear();
   }
 
   /**
@@ -761,6 +891,7 @@ export class AcpRelay {
     this.busyAlone.clear();
     this.orphanCancelled = false;
     this.continueToPrompt.clear();
+    this.clearSessionLoadTimers();
   }
 
   /** Whether any prompt is open. The process runs the in-turn limit watch only while one is. */
@@ -859,7 +990,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (this.prompts.size === 0 && this.newSessions.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
+    if (this.prompts.size === 0 && this.newSessions.size === 0 && this.pendingSessionLoads.size === 0 && this.timedOutSessionLoads.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -921,6 +1052,16 @@ export class AcpRelay {
       return [line];
     }
     if (key === undefined) return [line];
+    if (this.timedOutSessionLoads.delete(key)) {
+      this.opts.log?.(`acp-relay: dropped late response to timed-out session request ${String(msg.id)}`);
+      return [];
+    }
+    const pendingLoad = this.pendingSessionLoads.get(key);
+    if (pendingLoad) {
+      clearTimeout(pendingLoad.timer);
+      this.pendingSessionLoads.delete(key);
+      return [line];
+    }
     const mappedKey = this.continueToPrompt.get(key);
     if (mappedKey !== undefined) this.continueToPrompt.delete(key);
     const promptKey = mappedKey ?? key;

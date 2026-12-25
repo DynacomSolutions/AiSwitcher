@@ -28,7 +28,7 @@ import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
 import { agyAdapter, agyLogRoots } from "./agy-turn.ts";
-import { AcpRelay, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
+import { AcpRelay, isPendingSessionId, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
 
 /** How often the in-turn limit watch reads the agent's log while a prompt is open. */
 export const IN_TURN_WATCH_MS = 3000;
@@ -159,6 +159,8 @@ export interface RelayProcessOptions {
   recoverMidstreamInvalidArgument?: boolean;
   /** See RelayOptions.maxMidstreamInvalidArgumentRetries. */
   maxMidstreamInvalidArgumentRetries?: number;
+  /** See RelayOptions.sessionResumeTimeoutMs. */
+  sessionResumeTimeoutMs?: number;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** The agent's name in error messages. Default: the executable's file name. */
@@ -289,7 +291,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     flushHeld();
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}) });
+  let emitToClient = (_line: string): void => {};
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -344,6 +347,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       clearSettle();
       stopWatch();
       relay.clearForms();
+      relay.clearSessionLoadTimers();
       for (const [s, h] of handlers) process.off(s, h);
       resolve(code);
     };
@@ -383,7 +387,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         }
       } else if (msg.method === "session/load" || msg.method === "session/resume") {
         const sessionId = asStr(params?.sessionId);
-        if (sessionId !== undefined) {
+        if (sessionId !== undefined && !isPendingSessionId(sessionId)) {
           activeSession = {
             sessionId,
             cwd: asStr(params?.cwd) ?? activeSession?.cwd ?? process.cwd(),
@@ -491,6 +495,18 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         if (clientGone || sealed) return doneWrite();
         stdout.write(bytes, () => doneWrite());
       });
+    emitToClient = (line: string): void => {
+      if (line.includes('"session_resume_timeout"') && activeSession) {
+        try {
+          const parsed = asObj(JSON.parse(line));
+          const timedOutSid = asStr(asObj(asObj(parsed?.error)?.data)?.sessionId);
+          if (timedOutSid !== undefined && activeSession.sessionId === timedOutSid) activeSession = undefined;
+        } catch {
+          // ignore unparseable line
+        }
+      }
+      chain = chain.then(() => write(Buffer.from(`${line}\n`, "utf8")));
+    };
     const pass = (line: Buffer): void => {
       if (agentClosed) return; // the agent's end was taken: no agent line follows the error answer
       chain = chain.then(async () => {

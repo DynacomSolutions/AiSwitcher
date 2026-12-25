@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isTransientNetworkIssueError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, DEFAULT_SESSION_RESUME_TIMEOUT_MS, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isPendingSessionId, isTransientNetworkIssueError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
@@ -1780,5 +1780,118 @@ describe("mid-stream generic INVALID_ARGUMENT (code 400) recovery (agy)", () => 
     expect(await r.fromAgent(prose)).toEqual([prose]);
     expect(await r.fromAgent(endTurn(34))).toEqual([endTurn(34)]);
     expect(toAgent).toEqual([]);
+  });
+});
+
+describe("pending: session fail-fast and bounded session/load|resume timeouts (mo-wxpkpd)", () => {
+  test("isPendingSessionId matches pending: prefix only", () => {
+    expect(isPendingSessionId("pending:")).toBe(true);
+    expect(isPendingSessionId("pending:thread:abc123")).toBe(true);
+    expect(isPendingSessionId("session_real_123")).toBe(false);
+    expect(isPendingSessionId("my-pending:123")).toBe(false);
+  });
+
+  test("DEFAULT_SESSION_RESUME_TIMEOUT_MS is 45 seconds", () => {
+    expect(DEFAULT_SESSION_RESUME_TIMEOUT_MS).toBe(45_000);
+  });
+
+  test("pending: session/load and session/resume fail fast (0 ms) without forwarding to agent", () => {
+    const toClient: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({ toClient: (l) => toClient.push(l), log: (l) => logs.push(l) });
+
+    for (const [id, method, sessionId] of [
+      [1, "session/load", "pending:thread:SYNTHETIC_FIXTURE_1"],
+      ["req-2", "session/resume", "pending:SYNTHETIC_FIXTURE_2"],
+    ] as const) {
+      const req = JSON.stringify({ jsonrpc: "2.0", id, method, params: { sessionId, cwd: "/work" } });
+      expect(r.fromClient(req)).toBeNull();
+    }
+
+    expect(toClient).toHaveLength(2);
+    expect(JSON.parse(toClient[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 1,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "Session not found: placeholder pending sessionId cannot be resumed",
+        data: { source: ERROR_SOURCE, reason: "pending_session_id", method: "session/load", sessionId: "pending:thread:SYNTHETIC_FIXTURE_1" },
+      },
+    });
+    expect(JSON.parse(toClient[1]!)).toEqual({
+      jsonrpc: "2.0",
+      id: "req-2",
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "Session not found: placeholder pending sessionId cannot be resumed",
+        data: { source: ERROR_SOURCE, reason: "pending_session_id", method: "session/resume", sessionId: "pending:SYNTHETIC_FIXTURE_2" },
+      },
+    });
+    expect(logs.some((l) => l.includes("0 ms fail-fast"))).toBe(true);
+  });
+
+  test("pending: session/load does not trigger browserEntry injection or buffer leak without toClient", () => {
+    let browserCalled = false;
+    const r = new AcpRelay({
+      browserEntry: () => {
+        browserCalled = true;
+        return { name: "ais-browser", type: "http", url: "http://example.invalid/mcp" };
+      },
+    });
+    expect(r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 9, method: "session/load", params: { sessionId: "pending:thread:x", cwd: "/w" } }))).toBeNull();
+    expect(browserCalled).toBe(false);
+    const buffered = r.takeClientLines();
+    expect(buffered).toHaveLength(1);
+    expect(JSON.parse(buffered[0]!).error.data.reason).toBe("pending_session_id");
+    expect(r.takeClientLines()).toEqual([]);
+  });
+
+  test("stale session/resume times out with bounded error and suppresses late agent response", async () => {
+    const toClient: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toClient: (l) => toClient.push(l),
+      log: (l) => logs.push(l),
+      sessionResumeTimeoutMs: 40,
+    });
+
+    const req = JSON.stringify({ jsonrpc: "2.0", id: 42, method: "session/resume", params: { sessionId: "real_sess_stale", cwd: "/w" } });
+    expect(r.fromClient(req)).toBeUndefined();
+    expect(toClient).toEqual([]);
+
+    await new Promise((resolve) => setTimeout(resolve, 90));
+    expect(toClient).toHaveLength(1);
+    expect(JSON.parse(toClient[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 42,
+      error: {
+        code: SESSION_RESUME_ERROR_CODE,
+        message: "session/resume timed out after 0s for session real_sess_stale",
+        data: { source: ERROR_SOURCE, reason: "session_resume_timeout", method: "session/resume", sessionId: "real_sess_stale", timeoutMs: 40 },
+      },
+    });
+
+    // Late response from the child must be dropped (no double reply).
+    expect(await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 42, result: { sessionId: "real_sess_stale" } }))).toEqual([]);
+    expect(logs.some((l) => l.includes("dropped late response"))).toBe(true);
+    r.clearSessionLoadTimers();
+  });
+
+  test("normal fast session/load passes through unchanged and clears timeout timer", async () => {
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toClient: (l) => toClient.push(l),
+      sessionResumeTimeoutMs: 60,
+    });
+
+    const req = JSON.stringify({ jsonrpc: "2.0", id: 7, method: "session/load", params: { sessionId: "real_sess_fast", cwd: "/w" } });
+    expect(r.fromClient(req)).toBeUndefined();
+
+    // Response contains no "session/" substring, testing the fromAgent fast-path guard.
+    const resp = JSON.stringify({ jsonrpc: "2.0", id: 7, result: {} });
+    expect(await r.fromAgent(resp)).toEqual([resp]);
+
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(toClient).toEqual([]);
   });
 });
