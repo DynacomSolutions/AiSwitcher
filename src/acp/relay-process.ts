@@ -28,7 +28,7 @@ import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
 import { agyAdapter, agyLogRoots } from "./agy-turn.ts";
-import { AcpRelay, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
+import { AcpRelay, isPendingSessionId, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
 
 export { KEEPALIVE_INTERVAL_MS };
 
@@ -161,6 +161,8 @@ export interface RelayProcessOptions {
   recoverMidstreamInvalidArgument?: boolean;
   /** See RelayOptions.maxMidstreamInvalidArgumentRetries. */
   maxMidstreamInvalidArgumentRetries?: number;
+  /** See RelayOptions.sessionResumeTimeoutMs. */
+  sessionResumeTimeoutMs?: number;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** Silence interval (ms) during an open `session/prompt` before sending a keepalive update. Default KEEPALIVE_INTERVAL_MS; 0 disables. */
@@ -186,6 +188,8 @@ export interface RelayProcessOptions {
   restartBackoffMs?: number;
   /** See RECOVERY_TIMEOUT_MS. */
   recoveryTimeoutMs?: number;
+  /** Optional monotonic origin timestamp used with `AIS_ACP_RELAY_PROFILE=1`. */
+  profileStartNs?: bigint;
 }
 
 type Json = Record<string, unknown>;
@@ -224,6 +228,19 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
 
   const NEWLINE = Buffer.from("\n");
   stderr.on("error", () => {});
+
+  const profileEnabled = (opts.env ?? process.env).AIS_ACP_RELAY_PROFILE === "1";
+  const profileOriginNs = opts.profileStartNs ?? process.hrtime.bigint();
+  let profileLastNs = profileOriginNs;
+  const profilePendingRpcs = new Map<string, string>();
+  const profileMark = (event: string, extra?: string): void => {
+    if (!profileEnabled) return;
+    const now = process.hrtime.bigint();
+    const totalMs = Number(now - profileOriginNs) / 1e6;
+    const deltaMs = Number(now - profileLastNs) / 1e6;
+    profileLastNs = now;
+    stderr.write(`acp-relay-profile: agent=${agentName} event=${event} elapsedMs=${totalMs.toFixed(2)} deltaMs=${deltaMs.toFixed(2)}${extra ? ` ${extra}` : ""}\n`);
+  };
 
   // The relay's own lines to the agent go between the client's lines, never inside one.
   const fromClient = new LineSplitter();
@@ -293,7 +310,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     flushHeld();
   };
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}) });
+  let emitToClient = (_line: string): void => {};
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -352,6 +370,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       stopWatch();
       stopKeepalive();
       relay.clearForms();
+      relay.clearSessionLoadTimers();
       for (const [s, h] of handlers) process.off(s, h);
       resolve(code);
     };
@@ -370,11 +389,20 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       if (msg.method === "initialize") {
         cachedInitParams = msg.params ?? {};
         hasCachedInit = true;
+        if (profileEnabled) {
+          profileMark("rpc_initialize_req");
+          const key = idKey(msg.id);
+          if (key !== undefined) profilePendingRpcs.set(key, "initialize");
+        }
       } else if (msg.method === "authenticate") {
         cachedAuthParams = msg.params ?? {};
         hasCachedAuth = true;
       } else if (msg.method === "session/new") {
         const key = idKey(msg.id);
+        if (profileEnabled) {
+          profileMark("rpc_session_new_req");
+          if (key !== undefined) profilePendingRpcs.set(key, "session_new");
+        }
         if (key !== undefined) {
           pendingSessionSetups.set(key, {
             cwd: asStr(params?.cwd) ?? process.cwd(),
@@ -391,7 +419,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         }
       } else if (msg.method === "session/load" || msg.method === "session/resume") {
         const sessionId = asStr(params?.sessionId);
-        if (sessionId !== undefined) {
+        if (sessionId !== undefined && !isPendingSessionId(sessionId)) {
           activeSession = {
             sessionId,
             cwd: asStr(params?.cwd) ?? activeSession?.cwd ?? process.cwd(),
@@ -416,7 +444,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
 
     /** Records session ids returned by `session/new` / `session/fork` responses. */
     const cacheAgentLine = (text: string): void => {
-      if (pendingSessionSetups.size === 0 || !text.includes('"sessionId"')) return;
+      if (pendingSessionSetups.size === 0 && profilePendingRpcs.size === 0) return;
+      if (profilePendingRpcs.size === 0 ? !text.includes('"sessionId"') : !text.includes('"id"') && !text.includes('"sessionId"')) return;
       let msg: Json | undefined;
       try {
         msg = asObj(JSON.parse(text));
@@ -426,6 +455,13 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       if (!msg || msg.method !== undefined) return;
       const key = idKey(msg.id);
       if (key === undefined) return;
+      if (profileEnabled) {
+        const rpc = profilePendingRpcs.get(key);
+        if (rpc !== undefined) {
+          profilePendingRpcs.delete(key);
+          profileMark(`rpc_${rpc}_res`);
+        }
+      }
       const setup = pendingSessionSetups.get(key);
       if (!setup) return;
       pendingSessionSetups.delete(key);
@@ -501,6 +537,18 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         if (clientGone || sealed) return doneWrite();
         stdout.write(bytes, () => doneWrite());
       });
+    emitToClient = (line: string): void => {
+      if ((line.includes('"session_resume_timeout"') || line.includes('"agent_restarted"')) && activeSession) {
+        try {
+          const parsed = asObj(JSON.parse(line));
+          const failedSid = asStr(asObj(asObj(parsed?.error)?.data)?.sessionId);
+          if (failedSid !== undefined && activeSession.sessionId === failedSid) activeSession = undefined;
+        } catch {
+          // ignore unparseable line
+        }
+      }
+      chain = chain.then(() => write(Buffer.from(`${line}\n`, "utf8")));
+    };
     const pass = (line: Buffer): void => {
       if (agentClosed) return; // the agent's end was taken: no agent line follows the error answer
       chain = chain.then(async () => {
@@ -819,10 +867,12 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       // Own process group (not on Windows): a signal then reaches what the agent started too.
       const proc = spawn(opts.command, opts.args, { stdio: ["pipe", "pipe", "pipe"], env: opts.env ?? process.env, detached: process.platform !== "win32" });
       child = proc;
+      profileMark("child_spawned", `pid=${proc.pid ?? "none"}`);
       stderrTail = "";
       stderrCut = false;
       stdoutEnded = false;
       agentExited = false;
+      let sawFirstStdout = false;
       fromAgent = new LineSplitter();
 
       // The agent's stderr goes on unchanged (the client logs it); a short tail is kept for the error message.
@@ -838,6 +888,10 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
 
       proc.stdout.on("data", (chunk: Buffer) => {
         if (gen !== currentGen) return;
+        if (!sawFirstStdout && chunk.length > 0) {
+          sawFirstStdout = true;
+          profileMark("first_stdout");
+        }
         for (const line of fromAgent.push(chunk)) {
           if (recovering) recoveryLineHandler?.(line);
           else pass(line);

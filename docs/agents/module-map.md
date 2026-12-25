@@ -148,7 +148,9 @@ src/
   acp/                 the relay between T3 Code and its ACP registry agents (`ais __acp_relay`):
                           relay.ts holds the rules (a failed turn answered `end_turn` becomes a
                           JSON-RPC error with its reason, a generic error message gets the detail
-                          from `data`, an empty turn gets a notice; every other line unchanged),
+                          from `data`, an empty turn gets a notice; `pending:` `session/load|resume`
+                          fails fast in 0 ms and real `session/load|resume` calls time out after
+                          `sessionResumeTimeoutMs`, default 45 s; every other line unchanged),
                           browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,
                           limit-snooze.ts snoozes and resumes a limited thread through T3's MCP tools; relay.ts option `limitInMessage` (agy only) reads a limit shown as the final chat message (gateway.md, "Gemini (agy) usage limit"), option `cancelOrphanedAsks` (agy only) cancels asks the client never answered before the next prompt (gateway.md, "Orphaned question cards"),
