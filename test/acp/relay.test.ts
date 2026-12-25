@@ -1983,11 +1983,17 @@ describe("silence keepalive and active tool progress (mo-6c8iie)", () => {
     let now = 10_000;
     const r = new AcpRelay({ now: () => now });
 
-    // 1. Steer: prompt 1 opens tool `old`, prompt 2 steers, prompt 1 ends cancelled with no terminal update for `old`.
+    // 1. Steer: prompt 1 opens tool `old`, prompt 2 steers, late in_progress update for `old` arrives before prompt 1 cancels.
     r.fromClient(prompt(1));
     await r.fromAgent(toolUpdate("tool_call", { toolCallId: "old", title: "Old Build", status: "in_progress" }));
+    await r.fromAgent(toolUpdate("tool_call", { toolCallId: "done", title: "Old Lint", status: "in_progress" }));
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "done", status: "completed" }));
     expect(r.activeToolCalls("s1")).toHaveLength(1);
     r.fromClient(prompt(2));
+    expect(r.activeToolCalls("s1")).toHaveLength(0);
+    // Late turn-1 updates after steer must not reopen either `old` or `done`.
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "old", status: "in_progress" }));
+    await r.fromAgent(toolUpdate("tool_call_update", { toolCallId: "done", title: "Old Lint (late)" }));
     expect(r.activeToolCalls("s1")).toHaveLength(0);
     await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "cancelled" } }));
     now = 40_000;

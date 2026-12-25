@@ -830,8 +830,14 @@ export class AcpRelay {
     for (const p of this.prompts.values()) {
       if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
     }
-    // A new prompt (including a steer) starts a fresh turn: previous turn's tools cannot stay open for keepalives.
-    this.dropActiveTools(sessionId);
+    // A new prompt (including a steer) starts a fresh turn: retire the previous turn's open tools into `finishedTools`
+    // (preserving already-finished keys) so late `tool_call_update` frames from turn 1 cannot reopen old/completed cards.
+    const prefix = `${sessionId}\0`;
+    for (const toolKey of [...this.activeTools.keys()]) {
+      if (!toolKey.startsWith(prefix)) continue;
+      this.activeTools.delete(toolKey);
+      this.finishedTools.add(toolKey);
+    }
     let mark: unknown;
     try {
       mark = this.opts.adapter?.promptStarting?.(sessionId);
