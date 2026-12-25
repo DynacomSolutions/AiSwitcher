@@ -958,7 +958,7 @@ export async function readGatewayToolCredentials(
     };
     const allPaths = [...new Set(live.flatMap(pathsFor))];
     const rows = allPaths.length > 0 ? await store.get(allPaths) : [];
-    const byPath = new Map(rows.filter((r) => r.kind === "login" || r.kind === "derived").map((r) => [r.path, r.content.toString("utf8")] as const));
+    const byPath = new Map(rows.filter((r) => r.kind === "login" || r.kind === "hostfile" || r.kind === "derived").map((r) => [r.path, r.content.toString("utf8")] as const));
     const eligible = new Set<string>();
     const parseJsonObj = (text: string | undefined): Record<string, unknown> | undefined => {
       if (!text) return undefined;

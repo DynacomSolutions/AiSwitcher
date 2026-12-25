@@ -344,7 +344,7 @@ already holds the admin credential and uses the same token delivery as `ais gate
   Gemini has no swap pools, so its pool app exists when at least one eligible login exists. An eligible Gemini login is a live entry of the Gemini account registry (see "Gemini account registry").
 - Eligible means live (not retired, not a swap pool, not deleted), with a readable login/key, and not dead:
   - `claude`, `codex`: refreshable copy in the member store without a `login-revoked.json` marker for its current refresh token.
-  - `kimi`, `grok`: readable, usable OAuth grant (`readEffectiveGrant`, or PostgreSQL store in gateway mode); grants expired without a refresh token are excluded. (`login-revoked.json` markers currently exist only for `claude` and `codex`.)
+  - `kimi`, `grok`: readable, usable OAuth grant (`readEffectiveGrant` locally, or the native credential row in the PostgreSQL store in gateway mode); grants expired without a refresh token are excluded. (`login-revoked.json` markers currently exist only for `claude` and `codex`.)
   - `zai`: literal Z.ai API key in `crush.json` (`readZaiApiKey`, or PostgreSQL store in gateway mode).
   - `opencode`: usable `opencode-go` key (v2 DB, derived `ais-gateway-key.json`, or legacy `auth.json`; PostgreSQL store in gateway mode).
   - `gemini`: non-`blocked`, non-`needs_signin` grant (`src/identities/gemini-eligibility.ts`, or PostgreSQL store in gateway mode).
