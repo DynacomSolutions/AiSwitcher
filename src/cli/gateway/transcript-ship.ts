@@ -38,7 +38,7 @@ export async function runTranscriptShipCommand(): Promise<void> {
         settleMs: cfg.settleSeconds * 1000,
         partBytes: cfg.partBytes,
         retryMs: cfg.retrySeconds * 1000,
-        recipient: cfg.recipient,
+        ...(cfg.recipient ? { recipient: cfg.recipient } : {}),
       });
     },
     cfg,

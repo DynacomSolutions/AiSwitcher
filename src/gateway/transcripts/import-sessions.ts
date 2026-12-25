@@ -85,8 +85,8 @@ export interface ImportBackupSessionsOptions {
   transcriptIndex: TranscriptIndex;
   /** Target transcript object store (`ais-agent-transcripts`). */
   transcriptStore: ObjectStore;
-  /** Public age recipient (`age1...`) for encrypting imported transcript parts. */
-  transcriptRecipient: string;
+  /** Optional public age recipient (`age1...`) for encrypting imported transcript parts. Undefined stores plain `.jsonl.gz`. */
+  transcriptRecipient?: string;
   /** When true, scans and reports exact counts without writing to object storage or Postgres. */
   dryRun?: boolean;
   log?: (message: string) => void;
@@ -322,8 +322,9 @@ export async function importBackupSessions(opts: ImportBackupSessionsOptions): P
       for (const p of partsToShip) {
         const stored = await opts.sessionObjects.read(p.objectKey);
         const plain = await decodePartBytes(stored, p, opts.sessionAgeIdentity);
+        const encrypted = Boolean(opts.transcriptRecipient);
         const sealed = await sealPart(plain, opts.transcriptRecipient);
-        const objectKey = partObjectKey(ref, targetGeneration, p.startOffset, p.endOffset, randomBytes(12).toString("hex"));
+        const objectKey = partObjectKey(ref, targetGeneration, p.startOffset, p.endOffset, randomBytes(12).toString("hex"), { encrypted });
         await opts.transcriptStore.put(objectKey, sealed.stored);
 
         const times = eventTimesOfBytes(plain);
@@ -341,7 +342,7 @@ export async function importBackupSessions(opts: ImportBackupSessionsOptions): P
           lines: p.lines,
           sha256: p.plainSha256,
           storedSha256: sealed.storedSha256,
-          encrypted: true,
+          encrypted,
           tailSha256: sha256Hex(plain.subarray(plain.byteLength - tailLen)),
           tailLen,
           objectKey,

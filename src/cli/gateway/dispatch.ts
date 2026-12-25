@@ -100,6 +100,10 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     const { runImportBackupSessionsCommand } = await import("./import-backup-sessions.ts");
     return runImportBackupSessionsCommand(flags, merged.out);
   }
+  if (sub === "migrate-transcripts-plain") {
+    const { runMigrateTranscriptsPlainCommand } = await import("./migrate-transcripts-plain.ts");
+    return runMigrateTranscriptsPlainCommand(flags, merged.out);
+  }
   if (sub === "identity-tree-check") {
     const { runIdentityTreeCheckCommand } = await import("./identity-tree-check.ts");
     const code = await runIdentityTreeCheckCommand(rest, flags, merged.out);
@@ -117,7 +121,7 @@ export async function runGatewayCommand(positionals: string[], flags: ParsedArgs
     const { runCodexHomeCommand } = await import("./codex-home.ts");
     return runCodexHomeCommand(rest, flags, merged);
   }
-  if (sub !== "serve") throw new CliUsageError("Usage: ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|agy-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|import-backup-sessions|identity-tree-check|favourites-token|instances-token|pair ...  (ais gateway --help)");
+  if (sub !== "serve") throw new CliUsageError("Usage: ais gateway serve|local|app|usage|usage-history|auto-reset|store|release|claude-proxy|claude-preload|t3-proxy|t3-telemetry|agy-telemetry|t3-models|t3-claude-sync|t3-usage|t3-acp|t3-instance|t3-instances|codex-home|transcript-ship|import-backup-sessions|migrate-transcripts-plain|identity-tree-check|favourites-token|instances-token|pair ...  (ais gateway --help)");
   const databaseUrl = process.env.AIS_GATEWAY_DATABASE_URL;
   const adminToken = process.env.AIS_GATEWAY_ADMIN_TOKEN;
   if (!databaseUrl) throw new CliUsageError("AIS_GATEWAY_DATABASE_URL is required");

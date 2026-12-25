@@ -326,9 +326,11 @@ src/
                              Feature guide: docs/agents/browser.md
                            Transcript archive: src/gateway/transcripts/ (classify.ts which files, shipper.ts append-only
                              parts with resume and divergence, safe-open.ts symlink-safe read-only open, seal.ts gzip plus
-                             age encryption of parts, index-store.ts Postgres index, object-store.ts S3 client,
+                             optional age encryption of parts, index-store.ts Postgres index, object-store.ts S3 client,
+                             migrate-plain.ts two-pass `.age` to plain `.gz` migrator and guarded cleanup helper,
                              serve.ts loop plus /healthz and /metrics; run by `ais gateway transcript-ship` in
-                             src/cli/gateway/transcript-ship.ts; migrations 0025_transcripts and 0026_transcript_encryption). See gateway.md, "Transcript archive"
+                             src/cli/gateway/transcript-ship.ts and `ais gateway migrate-transcripts-plain` in
+                             src/cli/gateway/migrate-transcripts-plain.ts; migrations 0025_transcripts and 0026_transcript_encryption). See gateway.md, "Transcript archive"
                            Device pairing (QR, no tunnel or kubectl): src/pair/ (payload.ts pure QR text for LAN and remote
                              modes, crypto.ts X25519 plus HKDF plus AES-GCM seal and verification code, lan-target.ts reverse-SSRF
                              guard on top of `classifyAddress()` in gateway/connect-guard.ts, lan-push.ts), gateway side in

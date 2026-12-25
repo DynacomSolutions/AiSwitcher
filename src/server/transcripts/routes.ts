@@ -51,7 +51,7 @@ function archiveFromEnv(env: Record<string, string | undefined>): TranscriptArch
     guard: features.instrument ? createRouteGuard(databaseMetrics) : undefined,
     startOperation,
   });
-  shared = { key, archive: new TranscriptArchive(new PgArchiveReadStore(sql), new S3ObjectStore(cfg.store), { windowBytes: cfg.windowBytes, ageIdentity: cfg.ageIdentity }) };
+  shared = { key, archive: new TranscriptArchive(new PgArchiveReadStore(sql), new S3ObjectStore(cfg.store), { windowBytes: cfg.windowBytes, ...(cfg.ageIdentity ? { ageIdentity: cfg.ageIdentity } : {}) }) };
   return shared.archive;
 }
 

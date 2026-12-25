@@ -221,14 +221,22 @@ export function keySegment(value: string): string {
 }
 
 /**
- * The key of one part. Generation 0 is `tool/identity/project-key/session-id/<offset>-<end>.<nonce>.jsonl.gz.age`. A later
- * generation (after a rewrite) sits under `g<n>/`. The nonce is random for each write attempt: age encryption is not
- * deterministic, and Bun's S3 client cannot send a conditional put, so a unique key is what keeps a write from ever
- * replacing an object. A crash between the object and the index row leaves an unreferenced object, which is harmless.
+ * The key of one part. Generation 0 is `tool/identity/project-key/session-id/<offset>-<end>.<nonce>.jsonl.gz` (or `.jsonl.gz.age`
+ * when `opts.encrypted` is true). A later generation (after a rewrite) sits under `g<n>/`. The nonce is random for each write
+ * attempt so a unique key keeps a write from ever replacing an object (Bun's S3 client cannot send a conditional put). A crash
+ * between the object and the index row leaves an unreferenced object, which is harmless.
  */
-export function partObjectKey(ref: TranscriptRef, generation: number, start: number, end: number, nonce: string): string {
+export function partObjectKey(
+  ref: TranscriptRef,
+  generation: number,
+  start: number,
+  end: number,
+  nonce: string,
+  opts?: { encrypted?: boolean },
+): string {
   const base = [ref.tool, ref.identity, ref.projectKey, ref.sessionId].map(keySegment).join("/");
-  const ext = isSqliteTranscript(ref) ? "sqlite.gz.age" : "jsonl.gz.age";
+  const extBase = isSqliteTranscript(ref) ? "sqlite.gz" : "jsonl.gz";
+  const ext = opts?.encrypted ? `${extBase}.age` : extBase;
   return `${base}/${generation > 0 ? `g${generation}/` : ""}${start}-${end}.${keySegment(nonce)}.${ext}`;
 }
 

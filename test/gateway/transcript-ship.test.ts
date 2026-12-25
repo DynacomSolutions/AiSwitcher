@@ -283,8 +283,10 @@ describe("classifyTranscript", () => {
 
   test("object keys follow tool/identity/project-key/session-id/offset-end", () => {
     const ref = { tool: "claude", identity: "alpha", projectKey: "-srv-p", sessionId: "s1" };
-    expect(partObjectKey(ref, 0, 0, 120, "ab12")).toBe("claude/alpha/-srv-p/s1/0-120.ab12.jsonl.gz.age");
-    expect(partObjectKey(ref, 2, 120, 300, "ab12")).toBe("claude/alpha/-srv-p/s1/g2/120-300.ab12.jsonl.gz.age");
+    expect(partObjectKey(ref, 0, 0, 120, "ab12")).toBe("claude/alpha/-srv-p/s1/0-120.ab12.jsonl.gz");
+    expect(partObjectKey(ref, 2, 120, 300, "ab12")).toBe("claude/alpha/-srv-p/s1/g2/120-300.ab12.jsonl.gz");
+    expect(partObjectKey(ref, 0, 0, 120, "ab12", { encrypted: true })).toBe("claude/alpha/-srv-p/s1/0-120.ab12.jsonl.gz.age");
+    expect(partObjectKey(ref, 2, 120, 300, "ab12", { encrypted: true })).toBe("claude/alpha/-srv-p/s1/g2/120-300.ab12.jsonl.gz.age");
     expect(keySegment("a/b")).toBe("a%2Fb");
     expect(keySegment("..")).toBe("%2E%2E");
   });
@@ -336,18 +338,43 @@ describe("config", () => {
     expect(readerConfigFromEnv({ AIS_TRANSCRIPT_STORE_URL: "x" })).toBeUndefined();
   });
 
-  test("the console decrypts with the session store identity when the archive has none of its own", () => {
+  test("the console decrypts with the session store identity when the archive has none of its own, allows omitting both, and warns/ignores malformed values", () => {
     const read = { ...env, AIS_TRANSCRIPT_READ_ACCESS_KEY_ID: "SYNTHETIC_FIXTURE_ro", AIS_TRANSCRIPT_READ_SECRET_ACCESS_KEY: "SYNTHETIC_FIXTURE_rokey" };
-    expect(missingReaderSettings(read)).toEqual(["AIS_TRANSCRIPT_AGE_IDENTITY"]);
+    expect(missingReaderSettings(read)).toEqual([]);
+    expect(readerConfigFromEnv(read)!.ageIdentity).toBeUndefined();
     expect(readerConfigFromEnv({ ...read, AIS_SESSIONS_AGE_IDENTITY: AGE.identity })!.ageIdentity).toBe(AGE.identity);
+
+    const warnings: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => {
+      warnings.push(args.map(String).join(" "));
+    };
+    try {
+      const fromTranscript = readerConfigFromEnv({ ...read, AIS_TRANSCRIPT_AGE_IDENTITY: "not-an-age-identity-secret" })!;
+      expect(fromTranscript.ageIdentity).toBeUndefined();
+      expect(warnings.some((w) => w.includes("AIS_TRANSCRIPT_AGE_IDENTITY") && !w.includes("not-an-age-identity-secret"))).toBe(true);
+
+      warnings.length = 0;
+      const fromSessions = readerConfigFromEnv({ ...read, AIS_SESSIONS_AGE_IDENTITY: "bad-session-identity-secret" })!;
+      expect(fromSessions.ageIdentity).toBeUndefined();
+      expect(warnings.some((w) => w.includes("AIS_SESSIONS_AGE_IDENTITY") && !w.includes("bad-session-identity-secret"))).toBe(true);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
-  test("the shipper needs a public age recipient and refuses a private key", () => {
+  test("the shipper defaults to plain gzip even when AIS_TRANSCRIPT_AGE_RECIPIENT is set, and encrypts only with AIS_TRANSCRIPT_ENCRYPT", () => {
     const { AIS_TRANSCRIPT_AGE_RECIPIENT: _omit, ...rest } = env;
-    expect(() => shipperConfigFromEnv(rest)).toThrow("AIS_TRANSCRIPT_AGE_RECIPIENT is not set");
-    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity })).toThrow(/is not an age recipient/);
+    expect(shipperConfigFromEnv(rest).recipient).toBeUndefined();
+    expect(shipperConfigFromEnv(env).recipient).toBeUndefined();
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ENCRYPT: "1" }).recipient).toBe(AGE.recipient);
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ENCRYPT: " true " }).recipient).toBe(AGE.recipient);
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ENCRYPT: "TRUE" }).recipient).toBe(AGE.recipient);
+    expect(shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ENCRYPT: "false" }).recipient).toBeUndefined();
+    expect(() => shipperConfigFromEnv({ ...rest, AIS_TRANSCRIPT_ENCRYPT: "1" })).toThrow("AIS_TRANSCRIPT_AGE_RECIPIENT is not set");
+    expect(() => shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ENCRYPT: "1", AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity })).toThrow(/is not an age recipient/);
     try {
-      shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity });
+      shipperConfigFromEnv({ ...env, AIS_TRANSCRIPT_ENCRYPT: "1", AIS_TRANSCRIPT_AGE_RECIPIENT: AGE.identity });
     } catch (err) {
       expect((err as Error).message).not.toContain(AGE.identity);
     }

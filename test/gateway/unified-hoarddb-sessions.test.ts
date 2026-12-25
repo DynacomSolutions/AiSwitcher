@@ -118,11 +118,13 @@ describe("all-provider SQLite + JSONL classification and online snapshot shippin
     // Existing JSONL formats remain intact and non-sqlite.
     const claudeRef = classifyTranscript(CLAUDE_A)!;
     expect(isSqliteTranscript(claudeRef)).toBe(false);
-    expect(partObjectKey(claudeRef, 0, 0, 100, "a1b2")).toEndWith(".jsonl.gz.age");
+    expect(partObjectKey(claudeRef, 0, 0, 100, "a1b2")).toEndWith(".jsonl.gz");
+    expect(partObjectKey(claudeRef, 0, 0, 100, "a1b2", { encrypted: true })).toEndWith(".jsonl.gz.age");
 
     const sqliteRef = classifyTranscript("opencode/oc1/data/opencode/opencode.db")!;
     expect(isSqliteTranscript(sqliteRef)).toBe(true);
-    expect(partObjectKey(sqliteRef, 0, 0, 4096, "a1b2")).toBe("opencode/oc1/_/opencode.db/0-4096.a1b2.sqlite.gz.age");
+    expect(partObjectKey(sqliteRef, 0, 0, 4096, "a1b2")).toBe("opencode/oc1/_/opencode.db/0-4096.a1b2.sqlite.gz");
+    expect(partObjectKey(sqliteRef, 0, 0, 4096, "a1b2", { encrypted: true })).toBe("opencode/oc1/_/opencode.db/0-4096.a1b2.sqlite.gz.age");
   });
 
   test("walks all SQLite stores alongside JSONL transcripts under one identities root", async () => {

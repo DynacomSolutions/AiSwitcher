@@ -25,7 +25,7 @@ export type ArchiveMiss = "no_archive" | "cap_exceeded" | "gap" | "diverged" | "
 export type ArchiveRead = { steps: KimiStep[] } | { miss: ArchiveMiss };
 
 export class KimiUsageArchive {
-  constructor(private readonly sql: SQL, private readonly objects: Pick<ObjectStore, "get">, private readonly ageIdentity: string) {}
+  constructor(private readonly sql: SQL, private readonly objects: Pick<ObjectStore, "get">, private readonly ageIdentity?: string) {}
 
   /** Read every current agent journal of this exact Kimi session. A gap or a cap makes the session unsafe. */
   async steps(session: string): Promise<KimiStep[] | undefined> {

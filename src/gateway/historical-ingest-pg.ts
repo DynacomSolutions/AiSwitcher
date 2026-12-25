@@ -68,7 +68,7 @@ export const HISTORICAL_INGEST_OBJECT_TIMEOUT_MS = 12_000;
 
 export interface HistoricalIngestArchive {
   objects: Pick<ObjectStore, "get">;
-  ageIdentity: string;
+  ageIdentity?: string;
 }
 
 /** The session archive (`ais_session_file` parts): the console's sessions object store reader and age identity. */

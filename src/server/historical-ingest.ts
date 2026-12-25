@@ -31,8 +31,8 @@ export const CONSOLE_HISTORICAL_INGEST_ROLLUP_EVERY = 10;
 export interface ConsoleHistoricalIngestConfig {
   databaseUrl: string;
   store: ObjectStoreConfig;
-  /** Private age identity for decrypting transcript parts. Never logged. */
-  ageIdentity: string;
+  /** Optional private age identity for decrypting legacy encrypted transcript parts. Never logged. */
+  ageIdentity?: string;
   /**
    * The sessions object store and age settings of the console session reader. When present, the pass also ingests
    * `ais_session_file` sessions that the transcript archive lacks (April to November). Absent: transcripts only.
@@ -55,7 +55,7 @@ export function historicalIngestConfigFromEnv(
   return {
     databaseUrl,
     store: cfg.store,
-    ageIdentity: cfg.ageIdentity,
+    ...(cfg.ageIdentity ? { ageIdentity: cfg.ageIdentity } : {}),
     sessions: sessionsReaderConfigFromEnv({ ...env, AIS_SESSIONS_DATABASE_URL: env.AIS_SESSIONS_DATABASE_URL?.trim() || databaseUrl }),
   };
 }
@@ -274,7 +274,7 @@ export function startConsoleHistoricalIngestFromEnv(
 
   const archive: HistoricalIngestArchive = {
     objects: new S3ObjectStore(cfg.store),
-    ageIdentity: cfg.ageIdentity,
+    ...(cfg.ageIdentity ? { ageIdentity: cfg.ageIdentity } : {}),
   };
   const sessionsArchive = sessionsArchiveFromConfig(cfg);
   const maxFiles = deps.maxFiles ?? CONSOLE_HISTORICAL_INGEST_MAX_FILES;
