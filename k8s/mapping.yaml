@@ -7,4 +7,4 @@ spec:
   hostname: ${AIS_PUBLIC_HOSTNAME}
   prefix: /
   service: ${PROJECT}.${AIS_NAMESPACE}:80
-  timeout_ms: 120000
+  timeout_ms: 660000

@@ -3,10 +3,12 @@ import {
   createGatewayApp,
   DEFAULT_STREAM_IDLE_TIMEOUT_MS,
   DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS,
+  REPLAY_LIMIT_BYTES,
   streamIdleTimeoutFromEnv,
   upstreamHeadersTimeoutFromEnv,
   type GatewayDeps,
 } from "../../src/gateway/app.ts";
+import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { GATEWAY_ERROR_HEADER } from "../../src/gateway/errors.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
@@ -77,7 +79,13 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
   async function setup(
     app: GatewayApp,
     fetchImpl: typeof fetch,
-    opts: { upstreamHeadersTimeoutMs?: number; streamIdleTimeoutMs?: number; poolMembers?: string[] } = {},
+    opts: {
+      upstreamHeadersTimeoutMs?: number;
+      streamIdleTimeoutMs?: number;
+      poolMembers?: string[];
+      credFailFor?: string[];
+      usageFor?: GatewayDeps["usageFor"];
+    } = {},
   ) {
     const store = new MemoryGatewayStore();
     await store.putApp(app);
@@ -85,30 +93,42 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: T0.toISOString() });
     const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
     ledgers.push(ledger);
-    const rows: Array<{ status: string; httpStatus: number; provider: string; identity: string }> = [];
+    const rows: Array<{ status: string; httpStatus: number; provider: string; identity: string; attemptKey?: string }> = [];
     const origPush = ledger.push.bind(ledger);
-    ledger.push = ((r: { status: string; httpStatus: number; provider: string; identity: string }) => {
-      rows.push({ status: r.status, httpStatus: r.httpStatus, provider: r.provider, identity: r.identity });
+    ledger.push = ((r: { status: string; httpStatus: number; provider: string; identity: string; attemptKey?: string }) => {
+      rows.push({
+        status: r.status,
+        httpStatus: r.httpStatus,
+        provider: r.provider,
+        identity: r.identity,
+        ...(r.attemptKey ? { attemptKey: r.attemptKey } : {}),
+      });
       return origPush(r as never);
     }) as typeof ledger.push;
     const logs: string[] = [];
     const metrics = makeMetrics();
     const members = opts.poolMembers ?? ["acct-a"];
+    const failSet = new Set(opts.credFailFor ?? []);
     const deps: GatewayDeps = {
       store,
       ledger,
       creds: {
-        get: async (_p: string, id: string) => ({
-          identity: id,
-          accessToken: `tok-${id}`,
-          ...(app.provider === "gemini" ? { projectId: "proj-test", geminiRoute: "antigravity" as const } : {}),
-        }),
+        get: async (_p: string, id: string) => {
+          if (failSet.has(id)) {
+            throw new GatewayCredentialError("no-credential", app.provider, id);
+          }
+          return {
+            identity: id,
+            accessToken: `tok-${id}`,
+            ...(app.provider === "gemini" ? { projectId: "proj-test", geminiRoute: "antigravity" as const } : {}),
+          };
+        },
         refreshAfter401: async () => {
           throw new Error("unused");
         },
         ...(app.provider === "gemini" ? { geminiRouteOf: async () => "antigravity" as const } : {}),
       } as unknown as GatewayDeps["creds"],
-      usageFor: async () => undefined,
+      usageFor: opts.usageFor ?? (async () => undefined),
       poolMembers: async () => members,
       fetch: fetchImpl,
       now: () => T0,
@@ -209,7 +229,9 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(reqLogs[0]?.http).toBe(504);
     expect(typeof reqLogs[0]?.durationMs).toBe("number");
     expect((reqLogs[0]?.durationMs as number) >= 40).toBe(true);
-    expect(rows).toEqual([{ status: "upstream_headers_timeout", httpStatus: 504, provider: "claude", identity: "acct-a" }]);
+    expect(rows.map(({ status, httpStatus, provider, identity }) => ({ status, httpStatus, provider, identity }))).toEqual([
+      { status: "upstream_headers_timeout", httpStatus: 504, provider: "claude", identity: "acct-a" },
+    ]);
   });
 
   test("mid-stream chunk idle timeout aborts upstream, cancels reader, errors downstream, logs idleMs/durationMs, and increments metric", async () => {
@@ -273,7 +295,9 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(typeof reqLogs[0]?.durationMs).toBe("number");
     expect(typeof reqLogs[0]?.idleMs).toBe("number");
     expect((reqLogs[0]?.idleMs as number) >= 50).toBe(true);
-    expect(rows).toEqual([{ status: "stream_idle_timeout", httpStatus: 200, provider: "claude", identity: "acct-a" }]);
+    expect(rows.map(({ status, httpStatus, provider, identity }) => ({ status, httpStatus, provider, identity }))).toEqual([
+      { status: "stream_idle_timeout", httpStatus: 200, provider: "claude", identity: "acct-a" },
+    ]);
   });
 
   test("streaming request emitting chunks within the idle window succeeds even when total duration exceeds both timeouts", async () => {
@@ -578,7 +602,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     }
   });
 
-  test("pool failover on upstream headers timeout succeeds on second healthy member (Gemini, Claude, Codex parity)", async () => {
+  test("pool failover on upstream headers timeout succeeds on second healthy member (Gemini, Claude, Codex, Kimi, Z.ai, Grok parity)", async () => {
     const cases: Array<{
       name: string;
       app: GatewayApp;
@@ -614,6 +638,63 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         body: JSON.stringify({ model: "gpt-5.3-codex", stream: true, input: [] }),
         okBody: 'event: response.created\ndata: {"type":"response.created"}\n\ndata: recovered-codex\n\n',
         okText: "recovered-codex",
+      },
+      {
+        name: "kimi",
+        app: {
+          name: "kimi-pool",
+          owner: "o",
+          namespace: "agents",
+          consumer: "agents",
+          provider: "kimi",
+          style: "anthropic",
+          target: { kind: "pool" },
+          state: "active",
+          createdAt: T0.toISOString(),
+        },
+        url: "http://gw.test/kimi-pool/v1/messages",
+        userAgent: "kimi-cli/1.0.0",
+        body: JSON.stringify({ model: "kimi-k2", stream: true, messages: [] }),
+        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\ndata: recovered-kimi\n\n',
+        okText: "recovered-kimi",
+      },
+      {
+        name: "zai",
+        app: {
+          name: "zai-pool",
+          owner: "o",
+          namespace: "agents",
+          consumer: "agents",
+          provider: "zai",
+          style: "anthropic",
+          target: { kind: "pool" },
+          state: "active",
+          createdAt: T0.toISOString(),
+        },
+        url: "http://gw.test/zai-pool/v1/messages",
+        userAgent: "crush/1.0.0",
+        body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
+        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\ndata: recovered-zai\n\n',
+        okText: "recovered-zai",
+      },
+      {
+        name: "grok",
+        app: {
+          name: "grok-pool",
+          owner: "o",
+          namespace: "agents",
+          consumer: "agents",
+          provider: "grok",
+          style: "openai",
+          target: { kind: "pool" },
+          state: "active",
+          createdAt: T0.toISOString(),
+        },
+        url: "http://gw.test/grok-pool/v1/chat/completions",
+        userAgent: "grok-cli/1.0.0",
+        body: JSON.stringify({ model: "grok-3", stream: true, messages: [] }),
+        okBody: 'data: {"choices":[{"delta":{"content":"recovered-grok"}}]}\n\n',
+        okText: "recovered-grok",
       },
     ];
 
@@ -715,7 +796,284 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(reqLogs).toHaveLength(1);
     expect(reqLogs[0]?.status).toBe("upstream_headers_timeout");
     expect(reqLogs[0]?.http).toBe(504);
+    expect(rows).toHaveLength(2);
+    expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 504)).toBe(true);
     expect(rows.some((r) => r.status === "upstream_headers_timeout" && r.httpStatus === 504)).toBe(true);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
     expect(rows.some((r) => r.httpStatus === 500)).toBe(false);
+  });
+
+  test("single-member pool stall writes exactly 1 ledger row with unique attemptKey", async () => {
+    const { gw, token, metrics, rows } = await setup(
+      { ...claudeApp("claude-single-pool"), target: { kind: "pool" } },
+      ((_input, init) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        })) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-single-pool/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("upstream_headers_timeout");
+    expect(rows[0]?.httpStatus).toBe(504);
+    expect(rows[0]?.attemptKey).toBeTruthy();
+  });
+
+  test("quota 429 followed by headers timeout returns 504 upstream_headers_timeout, never a false 429", async () => {
+    let calls = 0;
+    const { gw, token, metrics } = await setup(
+      { ...claudeApp("claude-quota-then-stall"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached" } }),
+              { status: 429, headers: { "content-type": "application/json", "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": String(Math.floor(T0.getTime() / 1000) + 3600) } },
+            ),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-quota-then-stall/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toBe(3); // 1 quota + 2 stalled attempts (bounded by MAX_HEADERS_TIMEOUT_FAILOVERS = 1)
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
+  });
+
+  test("headers timeout followed by quota 429 returns 504 upstream_headers_timeout, never a false 429", async () => {
+    let calls = 0;
+    const { gw, token, metrics } = await setup(
+      { ...claudeApp("claude-stall-then-quota"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ type: "error", error: { type: "rate_limit_error", message: "usage limit reached" } }),
+            { status: 429, headers: { "content-type": "application/json", "anthropic-ratelimit-unified-5h-status": "rejected", "anthropic-ratelimit-unified-5h-reset": String(Math.floor(T0.getTime() / 1000) + 3600) } },
+          ),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-stall-then-quota/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toBe(2);
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
+  });
+
+  test("headers timeout followed by provider 500 passes the 500 through", async () => {
+    let calls = 0;
+    const { gw, token, metrics } = await setup(
+      { ...claudeApp("claude-stall-then-500"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ type: "error", error: { type: "api_error", message: "boom" } }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-stall-then-500/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(500);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBeNull();
+    expect(calls).toBe(2);
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(0);
+  });
+
+  test("credential failure on A, headers timeout on B, healthy C succeeds on C", async () => {
+    let calls = 0;
+    const { gw, token, metrics } = await setup(
+      { ...claudeApp("claude-cred-stall-ok"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response('event: message_start\ndata: {"type":"message_start"}\n\n', {
+            status: 200,
+            headers: { "content-type": "text/event-stream" },
+          }),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+        credFailFor: ["acct-a"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-cred-stall-ok/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(200);
+    expect(calls).toBe(2);
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(0);
+  });
+
+  test("client abort during second failover attempt returns 499", async () => {
+    const reqCtrl = new AbortController();
+    let calls = 0;
+    const { gw, token, rows } = await setup(
+      { ...claudeApp("claude-abort-second"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 2) {
+          setTimeout(() => reqCtrl.abort(), 15);
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 60,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-abort-second/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+      signal: reqCtrl.signal,
+    });
+
+    expect(res.status).toBe(499);
+    expect(calls).toBe(2);
+    expect(rows.some((r) => r.status === "client_aborted" && r.httpStatus === 499)).toBe(true);
+  });
+
+  test("non-replayable body returns 504 with 1 attempt", async () => {
+    let calls = 0;
+    const { gw, token, metrics } = await setup(
+      { ...claudeApp("claude-non-replayable"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const streamBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(ENC.encode(JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [{ role: "user", content: "hi" }] })));
+        controller.close();
+      },
+    });
+    const res = await gw.request("http://gw.test/claude-non-replayable/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "content-length": String(REPLAY_LIMIT_BYTES + 1),
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: streamBody,
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toBe(1);
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
   });
 });
