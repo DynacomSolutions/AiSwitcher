@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { buildRunningAgentsByProject } from "../../apps/web/src/lib/running-agents-projects.ts";
+import { buildRunningAgentsByProject, NOT_LISTED_BY_GATEWAY_LABEL } from "../../apps/web/src/lib/running-agents-projects.ts";
 import { NO_PROJECT_LABEL } from "../../apps/web/src/lib/usage-projects.ts";
 import type { GatewayAgents } from "../../apps/web/src/types/api.ts";
 
@@ -105,22 +105,51 @@ describe("buildRunningAgentsByProject", () => {
     ]);
   });
 
-  test("adds truncated remainder honestly under unattributed so sum always matches total", () => {
+  test("adds truncated remainder honestly under a separate not-listed-by-gateway row so sum always matches total", () => {
     const model = buildRunningAgentsByProject(base({
       total: 12,
       truncated: true,
       projects: [
         { project: "example-org/one", total: 3, working: 2, waiting: 1, idle: 0 },
         { project: "example-org/two", total: 2, working: 0, waiting: 2, idle: 0 },
+        { project: null, total: 1, working: 0, waiting: 1, idle: 0 },
       ],
     }));
     expect(model.sumOfRows).toBe(12);
-    expect(model.rows[model.rows.length - 1]).toMatchObject({
+    expect(model.rows[model.rows.length - 2]).toMatchObject({
       project: null,
       label: NO_PROJECT_LABEL,
-      total: 7,
-      waiting: 7,
+      total: 1,
+      waiting: 1,
       isUnattributed: true,
+      isUnlisted: false,
     });
+    expect(model.rows[model.rows.length - 1]).toMatchObject({
+      project: null,
+      label: NOT_LISTED_BY_GATEWAY_LABEL,
+      total: 6,
+      working: 0,
+      waiting: 0,
+      idle: 0,
+      isUnattributed: false,
+      isUnlisted: true,
+    });
+
+    // Server-provided unlisted entry is preserved directly and sorted last.
+    const fromServer = buildRunningAgentsByProject(base({
+      total: 10,
+      truncated: true,
+      projects: [
+        { project: "example-org/one", total: 3, working: 2, waiting: 1, idle: 0 },
+        { project: null, total: 2, working: 1, waiting: 1, idle: 0 },
+        { project: null, unlisted: true, total: 5, working: 0, waiting: 0, idle: 0 },
+      ],
+    }));
+    expect(fromServer.sumOfRows).toBe(10);
+    expect(fromServer.rows.map((r) => [r.label, r.total, r.isUnattributed, r.isUnlisted])).toEqual([
+      ["example-org/one", 3, false, false],
+      [NO_PROJECT_LABEL, 2, true, false],
+      [NOT_LISTED_BY_GATEWAY_LABEL, 5, false, true],
+    ]);
   });
 });

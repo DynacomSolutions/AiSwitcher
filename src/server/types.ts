@@ -140,11 +140,13 @@ export interface GatewayAgentIdleDto {
   project?: string | null;
 }
 
-/** Per-project count of running agents. Every distinct project appears individually; unattributed agents use `project: null`. */
+/** Per-project count of running agents. Every distinct project appears individually; unattributed agents use `project: null`, and agents omitted by a truncated gateway session list use `project: null, unlisted: true`. */
 export interface GatewayAgentProjectDto {
-  /** Normalized project label (`org/repo`), or null for unattributed running agents. */
+  /** Normalized project label (`org/repo`), or null for unattributed / unlisted running agents. */
   project: string | null;
-  /** Total running agents attributed to this project (`working + waiting + idle`). */
+  /** True when this bucket holds agents not returned by the gateway because its session list was truncated. Their project and state are unknown. */
+  unlisted?: boolean;
+  /** Total running agents attributed to this project (`working + waiting + idle`, or unknown state when `unlisted` is true). */
   total: number;
   working: number;
   waiting: number;

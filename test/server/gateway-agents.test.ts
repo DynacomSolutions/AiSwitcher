@@ -999,13 +999,25 @@ describe("live in-flight request tracking (mo-frnft9)", () => {
     expect(merged.projects.reduce((n, p) => n + p.total, 0)).toBe(merged.total!);
     expect(merged.projects[merged.projects.length - 1]).toEqual({ project: null, total: 4, working: 0, waiting: 2, idle: 2 });
 
-    // Truncated session list remainder is accounted under project: null so sum === total.
-    const truncated = buildAgentProjectBreakdown(10, [
+    // Non-truncated remainder is accounted under project: null waiting so sum === total.
+    const remainder = buildAgentProjectBreakdown(10, [
       { project: "example-org/alpha", state: "working" },
       { project: "example-org/beta", state: "waiting" },
     ], []);
+    expect(remainder.reduce((n, p) => n + p.total, 0)).toBe(10);
+    expect(remainder[remainder.length - 1]).toEqual({ project: null, total: 8, working: 0, waiting: 8, idle: 0 });
+
+    // Truncated session list remainder uses a separate unlisted row with unknown project and state.
+    const truncated = buildAgentProjectBreakdown(10, [
+      { project: "example-org/alpha", state: "working" },
+      { project: null, state: "waiting" },
+    ], [], true);
     expect(truncated.reduce((n, p) => n + p.total, 0)).toBe(10);
-    expect(truncated[truncated.length - 1]).toEqual({ project: null, total: 8, working: 0, waiting: 8, idle: 0 });
+    expect(truncated).toEqual([
+      { project: "example-org/alpha", total: 1, working: 1, waiting: 0, idle: 0 },
+      { project: null, total: 1, working: 0, waiting: 1, idle: 0 },
+      { project: null, unlisted: true, total: 8, working: 0, waiting: 0, idle: 0 },
+    ]);
 
     // Error / zero states return empty arrays.
     expect(buildAgentProjectBreakdown(null, [], [])).toEqual([]);

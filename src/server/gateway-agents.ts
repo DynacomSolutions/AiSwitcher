@@ -108,14 +108,18 @@ function normalizeAgentProject(value: string | null | undefined): string | null 
  *   sum(projects.map(p => p.total)) === total (when total !== null).
  *
  * Every distinct project is listed individually (never grouped into an "Other" bucket).
- * Unattributed agents (and any unreturned tail when the gateway truncated its session list)
- * are counted honestly under `project: null`.
- * Named projects sort by count descending then alphabetically; `project: null` sorts last.
+ * Unattributed agents are counted honestly under `project: null`. When the gateway truncated
+ * its session list (`truncated`), agents not listed by the gateway have unknown project and
+ * state and are placed in a separate `{ project: null, unlisted: true, working: 0, waiting: 0, idle: 0 }`
+ * row rather than being mixed into unattributed waiting agents.
+ * Named projects sort by count descending then alphabetically; `project: null` sorts next,
+ * and `unlisted: true` sorts last.
  */
 export function buildAgentProjectBreakdown(
   total: number | null,
   sessions: readonly Pick<GatewayAgentSessionDto, "project" | "state">[],
   idle: readonly Pick<GatewayAgentIdleDto, "project">[],
+  truncated = false,
 ): GatewayAgentProjectDto[] {
   if (total === null || total <= 0) return [];
   const buckets = new Map<string, GatewayAgentProjectDto>();
@@ -141,15 +145,21 @@ export function buildAgentProjectBreakdown(
   }
   const unaccounted = total - accounted;
   if (unaccounted > 0) {
-    let entry = buckets.get("");
-    if (!entry) {
-      entry = { project: null, total: 0, working: 0, waiting: 0, idle: 0 };
-      buckets.set("", entry);
+    if (truncated) {
+      buckets.set("__unlisted__", { project: null, unlisted: true, total: unaccounted, working: 0, waiting: 0, idle: 0 });
+    } else {
+      let entry = buckets.get("");
+      if (!entry) {
+        entry = { project: null, total: 0, working: 0, waiting: 0, idle: 0 };
+        buckets.set("", entry);
+      }
+      entry.total += unaccounted;
+      entry.waiting += unaccounted;
     }
-    entry.total += unaccounted;
-    entry.waiting += unaccounted;
   }
   return [...buckets.values()].sort((a, b) => {
+    if (a.unlisted && !b.unlisted) return 1;
+    if (!a.unlisted && b.unlisted) return -1;
     if (a.project === null && b.project !== null) return 1;
     if (a.project !== null && b.project === null) return -1;
     return b.total - a.total || (a.project ?? "").localeCompare(b.project ?? "");
@@ -428,7 +438,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   if (apps !== undefined && (!apps.configured || apps.error !== undefined)) notes.push(APPS_UNREADABLE_NOTE);
   if (inflight?.unsupported) notes.push(INFLIGHT_UNSUPPORTED_NOTE);
   else if (inflight?.error !== undefined) notes.push(`in-flight requests unreadable: ${inflight.error}`);
-  const projects = buildAgentProjectBreakdown(total, sessions, []);
+  const projects = buildAgentProjectBreakdown(total, sessions, [], truncated);
   return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, idle: [], projects, notes, error: null };
 }
 
@@ -529,7 +539,7 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
   }
   groups.sort((a, b) => b.sessions - a.sessions || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider));
   const total = dto.total + idle.length;
-  const projects = buildAgentProjectBreakdown(total, dto.sessions, idle);
+  const projects = buildAgentProjectBreakdown(total, dto.sessions, idle, dto.truncated);
   return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, total, groups, idle, projects, notes };
 }
 

@@ -37,6 +37,7 @@ function ProjectIcon({ row }: { row: RunningAgentsProjectRow }) {
 }
 
 function stateSummary(row: RunningAgentsProjectRow): string {
+  if (row.isUnlisted) return "state unknown";
   const parts: string[] = [];
   if (row.working > 0) parts.push(`${row.working} working`);
   if (row.waiting > 0) parts.push(`${row.waiting} waiting`);
@@ -51,13 +52,14 @@ function ProjectRow({ row, total }: { row: RunningAgentsProjectRow; total: numbe
   const knownBreakdown = row.working + row.waiting + row.idle;
   const pctOther = total > 0 && row.total > knownBreakdown ? ((row.total - knownBreakdown) / total) * 100 : 0;
   const summary = stateSummary(row);
+  const isSpecial = row.isUnattributed || row.isUnlisted;
 
   return (
     <li
-      data-testid={row.isUnattributed ? "running-project-unattributed" : "running-project-row"}
+      data-testid={row.isUnlisted ? "running-project-unlisted" : (row.isUnattributed ? "running-project-unattributed" : "running-project-row")}
       className={cn(
         "min-w-0 space-y-1.5 py-2",
-        row.isUnattributed && "border-t border-dashed pt-2.5",
+        isSpecial && "border-t border-dashed pt-2.5",
       )}
     >
       <div className="flex min-w-0 items-center justify-between gap-2">
@@ -66,7 +68,7 @@ function ProjectRow({ row, total }: { row: RunningAgentsProjectRow; total: numbe
           <span
             className={cn(
               "min-w-0 truncate text-xs",
-              row.isUnattributed ? "italic text-muted-foreground" : "font-mono font-medium text-foreground",
+              isSpecial ? "italic text-muted-foreground" : "font-mono font-medium text-foreground",
             )}
             title={row.label}
           >
@@ -168,7 +170,7 @@ export function RunningAgentsByProjectCard({
               data-testid="running-projects-list"
             >
               {model.rows.map((row) => (
-                <ProjectRow key={row.project ?? "__unattributed__"} row={row} total={model.total!} />
+                <ProjectRow key={row.isUnlisted ? "__unlisted__" : (row.project ?? "__unattributed__")} row={row} total={model.total!} />
               ))}
             </ul>
             <div

@@ -1,14 +1,16 @@
 import { NO_PROJECT_LABEL } from "./usage-projects";
 import type { GatewayAgentProject, GatewayAgents } from "../types/api";
 
+export const NOT_LISTED_BY_GATEWAY_LABEL = "(not listed by gateway)";
+
 export interface RunningAgentsProjectRow {
-  /** Normalized project label (`org/repo`), or null for unattributed running agents. */
+  /** Normalized project label (`org/repo`), or null for unattributed / unlisted running agents. */
   project: string | null;
-  /** Display label: the project string, or `NO_PROJECT_LABEL` when unattributed. */
+  /** Display label: the project string, `NO_PROJECT_LABEL` when unattributed, or `NOT_LISTED_BY_GATEWAY_LABEL` when omitted due to truncation. */
   label: string;
   /** GitHub owner/org extracted from `org/repo` for icon lookup, or null. */
   org: string | null;
-  /** Total running agents attributed to this project (`working + waiting + idle`). */
+  /** Total running agents attributed to this project (`working + waiting + idle`, or unknown state when `isUnlisted` is true). */
   total: number;
   working: number;
   waiting: number;
@@ -16,6 +18,7 @@ export interface RunningAgentsProjectRow {
   /** Share of all running agents in `[0, 1]`. */
   share: number;
   isUnattributed: boolean;
+  isUnlisted: boolean;
 }
 
 export interface RunningAgentsByProjectModel {
@@ -47,9 +50,10 @@ function mergeBucket(
   working: number,
   waiting: number,
   idle: number,
+  unlisted = false,
 ): void {
-  const project = normalizeProject(rawProject);
-  const key = project ?? "";
+  const project = unlisted ? null : normalizeProject(rawProject);
+  const key = unlisted ? "__unlisted__" : (project ?? "");
   const existing = buckets.get(key);
   if (existing) {
     existing.total += total;
@@ -57,7 +61,7 @@ function mergeBucket(
     existing.waiting += waiting;
     existing.idle += idle;
   } else {
-    buckets.set(key, { project, total, working, waiting, idle });
+    buckets.set(key, unlisted ? { project: null, unlisted: true, total, working, waiting, idle } : { project, total, working, waiting, idle });
   }
 }
 
@@ -66,8 +70,10 @@ function mergeBucket(
  *
  * Strict invariants:
  * - Every distinct project is listed individually (NEVER grouped into an "Other" bucket).
- * - Unattributed agents (and any unreturned remainder from truncated or older payloads)
- *   are counted honestly under `NO_PROJECT_LABEL` (`"(no project reported)"`).
+ * - Unattributed agents are counted honestly under `NO_PROJECT_LABEL` (`"(no project reported)"`).
+ * - Agents omitted when the gateway truncated its session list (`truncated`) have unknown
+ *   project and state and are counted separately under `NOT_LISTED_BY_GATEWAY_LABEL`
+ *   (`"(not listed by gateway)"`).
  * - Whenever `gateway.total !== null`, `sumOfRows === gateway.total`.
  */
 export function buildRunningAgentsByProject(
@@ -97,7 +103,7 @@ export function buildRunningAgentsByProject(
       const working = Number.isFinite(entry.working) && entry.working > 0 ? Math.trunc(entry.working) : 0;
       const waiting = Number.isFinite(entry.waiting) && entry.waiting > 0 ? Math.trunc(entry.waiting) : 0;
       const idle = Number.isFinite(entry.idle) && entry.idle > 0 ? Math.trunc(entry.idle) : 0;
-      mergeBucket(buckets, entry.project, count, working, waiting, idle);
+      mergeBucket(buckets, entry.project, count, working, waiting, idle, entry.unlisted === true);
     }
   } else {
     for (const s of gateway.sessions ?? []) {
@@ -114,27 +120,38 @@ export function buildRunningAgentsByProject(
   for (const b of buckets.values()) sum += b.total;
   const remainder = total - sum;
   if (remainder > 0) {
-    mergeBucket(buckets, null, remainder, 0, remainder, 0);
+    if (gateway.truncated) {
+      mergeBucket(buckets, null, remainder, 0, 0, 0, true);
+    } else {
+      mergeBucket(buckets, null, remainder, 0, remainder, 0);
+    }
     sum += remainder;
   }
 
   const rows: RunningAgentsProjectRow[] = [...buckets.values()]
     .sort((a, b) => {
+      if (a.unlisted && !b.unlisted) return 1;
+      if (!a.unlisted && b.unlisted) return -1;
       if (a.project === null && b.project !== null) return 1;
       if (a.project !== null && b.project === null) return -1;
       return b.total - a.total || b.working - a.working || (a.project ?? "").localeCompare(b.project ?? "");
     })
-    .map((b) => ({
-      project: b.project,
-      label: b.project ?? NO_PROJECT_LABEL,
-      org: orgOfProject(b.project),
-      total: b.total,
-      working: b.working,
-      waiting: b.waiting,
-      idle: b.idle,
-      share: total > 0 ? b.total / total : 0,
-      isUnattributed: b.project === null,
-    }));
+    .map((b) => {
+      const isUnlisted = b.unlisted === true;
+      const isUnattributed = !isUnlisted && b.project === null;
+      return {
+        project: b.project,
+        label: isUnlisted ? NOT_LISTED_BY_GATEWAY_LABEL : (b.project ?? NO_PROJECT_LABEL),
+        org: orgOfProject(b.project),
+        total: b.total,
+        working: b.working,
+        waiting: b.waiting,
+        idle: b.idle,
+        share: total > 0 ? b.total / total : 0,
+        isUnattributed,
+        isUnlisted,
+      };
+    });
 
   return { total, rows, sumOfRows: sum, error: null };
 }
