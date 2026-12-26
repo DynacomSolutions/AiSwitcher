@@ -282,8 +282,16 @@ export function arcLabelLayout(
   if (radialRoom < fontSize + 2) return null;
   const midR = (arc.inner + arc.outer) / 2;
   const arcLen = (arc.end - arc.start) * midR;
-  const charW = fontSize * 0.58;
-  const maxChars = Math.floor((arcLen - 5) / charW);
+  // Straight tangent text curves away from midR toward arc.outer at its ends.
+  // Cap width by both the curved arc length and the chord that keeps all four
+  // corners inside arc.outer with 1 unit of margin.
+  const safeOuter = arc.outer - 1;
+  const topR = midR + fontSize / 2;
+  if (safeOuter <= topR) return null;
+  const chordLimit = 2 * Math.sqrt(safeOuter * safeOuter - topR * topR);
+  const availWidth = Math.min(arcLen - 5, chordLimit - 2);
+  const charW = fontSize * 0.64;
+  const maxChars = Math.floor(availWidth / charW);
   if (maxChars < 3) return null;
   const text = clip(trimmed, maxChars);
   const mid = (arc.start + arc.end) / 2;

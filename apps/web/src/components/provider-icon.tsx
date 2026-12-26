@@ -58,11 +58,14 @@ export function ProviderIcon({
   size = 14,
   className,
   bare = false,
+  decorative = false,
 }: {
   provider: string;
   size?: number;
   className?: string;
   bare?: boolean;
+  /** Suppress native title/role when wrapped inside an already-labelled interactive control. */
+  decorative?: boolean;
 }) {
   const { key, entry } = entryFor(provider);
   const path = entry?.icon?.path ?? entry?.path;
@@ -78,7 +81,8 @@ export function ProviderIcon({
         <span
           className={`inline-flex shrink-0 items-center justify-center font-bold leading-none ${color ? "" : "text-foreground"} ${className ?? ""}`}
           style={{ width: size, height: size, fontSize: Math.round(size * 0.85), ...(color ? { color } : {}) }}
-          title={provider}
+          aria-hidden={decorative ? "true" : undefined}
+          title={decorative ? undefined : provider}
         >
           {letter}
         </span>
@@ -88,7 +92,8 @@ export function ProviderIcon({
       <span
         className={`inline-flex shrink-0 items-center justify-center rounded-full border border-border/60 font-semibold ${color ? "text-muted-foreground" : "text-foreground"} ${className ?? ""}`}
         style={{ width: size + 4, height: size + 4, fontSize: size - 3 }}
-        title={provider}
+        aria-hidden={decorative ? "true" : undefined}
+        title={decorative ? undefined : provider}
       >
         {letter}
       </span>
@@ -97,8 +102,9 @@ export function ProviderIcon({
 
   return (
     <svg
-      role="img"
-      aria-label={entry?.icon?.title ?? key}
+      role={decorative ? undefined : "img"}
+      aria-hidden={decorative ? "true" : undefined}
+      aria-label={decorative ? undefined : (entry?.icon?.title ?? key)}
       viewBox="0 0 24 24"
       width={size}
       height={size}
@@ -106,7 +112,7 @@ export function ProviderIcon({
       style={color ? { color } : undefined}
       fill="currentColor"
     >
-      <title>{entry?.icon?.title ?? key}</title>
+      {decorative ? null : <title>{entry?.icon?.title ?? key}</title>}
       <path d={path} />
     </svg>
   );

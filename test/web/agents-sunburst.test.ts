@@ -524,6 +524,37 @@ test("groupIdlePods groups unassigned idle pods by pool, app, and provider (B1)"
   ]);
 });
 
+test("arcLabelLayout keeps straight tangent text inside the ring outer edge on wide arcs", () => {
+  // Real Ring 1 and Ring 2 radii from layoutNodeArcs(nodes, RADIUS=96)
+  const rings = [
+    { name: "ring1", inner: 46.8, outer: 62.4, fontSize: 6.8 },
+    { name: "ring2", inner: 63.1, outer: 78.7, fontSize: 6.2 },
+  ];
+  const longLabels = [
+    "Direct Identity",
+    "Pool not reported",
+    "Identity not reported",
+    "engineering-team-one",
+    "claude-account-long-name-01",
+  ];
+  const spans = [Math.PI, Math.PI * 2]; // half-circle and full-circle
+
+  for (const ring of rings) {
+    const midR = (ring.inner + ring.outer) / 2;
+    const topR = midR + ring.fontSize / 2;
+    for (const span of spans) {
+      for (const label of longLabels) {
+        const layout = arcLabelLayout({ inner: ring.inner, outer: ring.outer, start: 0, end: span }, label, ring.fontSize);
+        expect(layout).not.toBeNull();
+        // Even with conservative bold glyph width (0.70 * fontSize), all 4 corners must stay inside ring.outer.
+        const halfW = (layout!.text.length * ring.fontSize * 0.7) / 2;
+        const cornerR = Math.hypot(topR, halfW);
+        expect(cornerR).toBeLessThan(ring.outer);
+      }
+    }
+  }
+});
+
 /* --- Component markup contract checks --- */
 
 test("AgentsSunburst keeps accessible group role, aria-pressed, ring labels, and no double tooltips", () => {
@@ -534,7 +565,9 @@ test("AgentsSunburst keeps accessible group role, aria-pressed, ring labels, and
   expect(src).toContain('role="group"');
   expect(src).not.toContain('role="img"');
   expect(src).not.toContain("<title>");
-  expect(src).toContain("aria-pressed={activePicked ===");
+  expect(src).toContain("aria-pressed={activePicked === id}");
+  expect(src).toContain("aria-pressed={activePicked === nodeId}");
+  expect(src).toContain("bare decorative");
   expect(src).toContain("data-slot={`agents-sunburst-label-");
   expect(src).toContain('data-slot="agents-sunburst-idle-list"');
   expect(src).toContain('data-slot="agents-sunburst-unlisted"');

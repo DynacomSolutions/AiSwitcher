@@ -190,9 +190,9 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
       </div>
     ) : null;
 
-  const warnings = (
+  const renderDetails = (showCaption: boolean) => (
     <div className="min-w-0 space-y-1.5">
-      {caption ? (
+      {showCaption && caption ? (
         <p className="text-xs text-muted-foreground" data-slot="agents-sunburst-caption">
           {caption}
         </p>
@@ -247,7 +247,7 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
     return (
       <div className="min-w-0 space-y-2 overflow-x-clip" data-slot="agents-sunburst-empty">
         <p className="text-sm text-muted-foreground">{emptyText}</p>
-        {idleGroups.length > 0 || notes.length > 0 || gateway.truncated ? warnings : null}
+        {idleGroups.length > 0 || notes.length > 0 || gateway.truncated ? renderDetails(false) : null}
       </div>
     );
   }
@@ -267,9 +267,7 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
     ? shownArc.kind === "node"
       ? `${percent(share(shownArc.value))} of drawn`
       : `${clip(shownArc.nodeLabel, 11)} · ${percent(share(shownArc.value))}`
-    : totalRunning === 1
-      ? "running"
-      : "running";
+    : "running";
 
   const ariaSummary = `Agents: ${totalRunning} running, ${model.drawn} drawn across ${nodes.length} ${
     nodes.length === 1 ? "pool" : "pools"
@@ -348,6 +346,7 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
                 data-dim={dim ? "true" : undefined}
                 role="button"
                 tabIndex={0}
+                aria-pressed={activePicked === id}
                 aria-label={label}
                 style={{ cursor: "pointer", outline: "none", transition: "opacity 120ms ease" }}
                 onClick={() => togglePick(id)}
@@ -417,7 +416,7 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
                 style={{ pointerEvents: "none", opacity: dim ? 0.35 : 1 }}
               >
                 <div className="flex size-3.5 items-center justify-center rounded-full bg-background/90 text-foreground shadow-xs">
-                  <ProviderIcon provider={iconKey} size={9} bare />
+                  <ProviderIcon provider={iconKey} size={9} bare decorative />
                 </div>
               </foreignObject>
             );
@@ -555,7 +554,7 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
                               className="mt-1 size-2 shrink-0 rounded-[2px]"
                               style={{ backgroundColor: kidPaint?.fill }}
                             />
-                            {iconKey ? <ProviderIcon provider={iconKey} size={11} bare className="mt-0.5" /> : null}
+                            {iconKey ? <ProviderIcon provider={iconKey} size={11} bare decorative className="mt-0.5" /> : null}
                             <span className="min-w-0 flex-1 break-words">{k.label}</span>
                             <span className="shrink-0 tabular-nums">{k.value}</span>
                             <span className="w-10 shrink-0 text-right tabular-nums">
@@ -573,7 +572,7 @@ export function AgentsSunburst({ gateway, isLoading = false, compact = false }: 
         </ul>
       </div>
 
-      {warnings}
+      {renderDetails(true)}
     </div>
   );
 }
