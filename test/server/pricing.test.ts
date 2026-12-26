@@ -589,6 +589,119 @@ describe("GET /api/pricing", () => {
     expect(zaiGlm?.inputPer1M).toBe(0.15);
     expect(opencodeGlm?.inputPer1M).toBe(0.15);
   });
+
+  test("agrees with ledger precedence and labels Bedrock/OpenCode sources accurately", () => {
+    const res = buildPricingResponse(
+      {
+        fetchedAt: Date.UTC(2026, 11, 27, 0, 0, 0),
+        prices: {
+          "deepseek-v4.1-flash": [0.3, 1.2, 0.006, 0.3],
+          "glm-4.7-flash": [9.9, 9.9, 9.9, 9.9],
+        },
+        sources: {
+          "deepseek-v4.1-flash": "litellm",
+          "glm-4.7-flash": "models-dev",
+        },
+        bedrockPrices: {
+          "us.amazon.mdev-only": [0.5, 1.5, 0.05, 0.5],
+          "us.amazon.ll-only": [1, 3, 0.1, 1],
+        },
+        bedrockSources: {
+          "us.amazon.mdev-only": "models-dev",
+          "us.amazon.ll-only": "litellm",
+        },
+        opencodePrices: {
+          "deepseek-v4.1-flash": [0.05, 0.1, 0.001, 0.05],
+          "mdev-go-only": [0.2, 0.8, 0.02, 0.2],
+          "live-go-only": [0.1, 0.4, 0.01, 0.1],
+        },
+        opencodeSources: {
+          "deepseek-v4.1-flash": "opencode-go",
+          "mdev-go-only": "models-dev",
+          "live-go-only": "opencode-go",
+        },
+      },
+      [
+        { provider: "opencode", model: "deepseek-v4.1-flash" },
+        { provider: "opencode", model: "mdev-go-only" },
+        { provider: "opencode", model: "live-go-only" },
+        { provider: "opencode", model: "longcat-2.5-free" },
+        { provider: "zai", model: "glm-4.7-flash" },
+      ],
+    );
+    // OpenCode row uses vendor list price (litellm) over cheaper OpenCode Go rate.
+    const ds = res.models.find((m) => m.provider === "opencode" && m.model === "deepseek-v4.1-flash");
+    expect(ds?.inputPer1M).toBe(0.3);
+    expect(ds?.source).toBe("litellm");
+    // OpenCode Go fallback rows report their real winning source.
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "mdev-go-only")?.source).toBe("models-dev");
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "live-go-only")?.source).toBe("opencode-go");
+    // Unpriced free-suffixed model is unpriced (not $0).
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "longcat-2.5-free")?.source).toBe("unpriced");
+    // Z.AI keeps authoritative ZAI_MODEL_PRICES (0.07/0.4) to match estimateCost("zai", ...).
+    const zaiFlash = res.models.find((m) => m.provider === "zai" && m.model === "glm-4.7-flash");
+    expect(zaiFlash?.inputPer1M).toBe(0.07);
+    expect(zaiFlash?.outputPer1M).toBe(0.4);
+    // Bedrock rows report their real winning source.
+    expect(res.models.find((m) => m.provider === "bedrock" && m.model === "us.amazon.mdev-only")?.source).toBe("models-dev");
+    expect(res.models.find((m) => m.provider === "bedrock" && m.model === "us.amazon.ll-only")?.source).toBe("litellm");
+  });
+
+  test("HA snapshot times out one hung pricing source independently while healthy sources succeed", async () => {
+    const clock = testClock();
+    const path = "console/pricing/snapshot-v1.json";
+    let revision: HomeFileRow | undefined;
+    const store = {
+      list: async () => [],
+      close: async () => {},
+      get: async (paths: string[]) => (revision && paths.includes(path) ? [revision] : []),
+      put: async (name: string, content: Buffer, meta: Pick<HomeFileRow, "account" | "kind"> & { expectedVersion?: number | null }) => {
+        if (meta.expectedVersion !== (revision?.version ?? null)) return { ok: false } as const;
+        const version = (revision?.version ?? 0) + 1;
+        revision = { path: name, content, account: meta.account, kind: meta.kind, version, sha256: "" };
+        return { ok: true, version } as const;
+      },
+    };
+    let litellmAbortedAt: number | undefined;
+    const logs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      const doFetch = (async (input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/models-check") return Response.json(catalogue(catalogueModel, new Date(clock.now()).toISOString()));
+        if (url.pathname === "/usage/models") return Response.json({ models: [] });
+        if (url.pathname === "/usage/models/daily") return Response.json({ days: [] });
+        if (url.pathname.endsWith("model_prices_and_context_window.json")) {
+          return new Promise<Response>((_, reject) => init?.signal?.addEventListener("abort", () => {
+            litellmAbortedAt = clock.elapsed;
+            reject(init.signal?.reason);
+          }, { once: true }));
+        }
+        if (url.hostname === "models.dev") {
+          return Response.json({ openai: { models: { "gpt-SYNTHETIC_FIXTURE-ok": { cost: { input: 2, output: 8 } } } } });
+        }
+        return Response.json({ data: [] });
+      }) as typeof fetch;
+      const app = pricingApp(false, {
+        pricing: { sharedSnapshot: createSharedPricingReader({ adminConfig: gatewayAdmin, store, fetch: doFetch, zone: "Asia/Bangkok", now: clock.now, timeout: clock.timeout }) },
+      });
+      const pending = app.request("/api/pricing", { headers });
+      await clock.advance(4_000);
+      const res = await pending;
+      expect(res.status).toBe(200);
+      expect(litellmAbortedAt).toBe(4_000);
+      const body = (await res.json()) as PricingResponse;
+      expect(body.models.find((m) => m.model === "gpt-synthetic_fixture-ok")?.source).toBe("models-dev");
+      const saved = JSON.parse(revision!.content.toString());
+      // Partial refresh retries in 1 hour (3_600_000ms), NOT 24 hours.
+      expect(saved.snapshot.pricesRefreshAfter - saved.snapshot.prices.fetchedAt).toBe(3_600_000);
+      expect(logs.join("")).toContain("pricing_partial_refresh");
+      expect(logs.join("")).toContain("litellm");
+    } finally {
+      console.warn = origWarn;
+    }
+  }, 1_000);
 });
 
 describe("used models from the gateway ledger", () => {

@@ -4,7 +4,6 @@ import { aisHome } from "../shared/ais-home.ts";
 import {
   type ListModelPrice,
   normaliseBedrockModelId,
-  normaliseChatModelId,
   setFetchedBedrockPriceLookup,
   setFetchedChatPriceLookup,
   setFetchedOpencodePriceLookup,
@@ -32,15 +31,20 @@ export interface DynamicPriceSnapshot {
   prices: Readonly<Record<string, readonly [number, number, number, number]>>;
   sources?: Readonly<Record<string, DynamicPricingSource>>;
   bedrockPrices?: Readonly<Record<string, readonly [number, number, number, number]>>;
+  bedrockSources?: Readonly<Record<string, DynamicPricingSource>>;
   opencodePrices?: Readonly<Record<string, readonly [number, number, number, number]>>;
+  opencodeSources?: Readonly<Record<string, DynamicPricingSource>>;
 }
 
 interface CacheFile {
   fetchedAt: number;
+  nextRefreshAt?: number;
   prices: Record<string, PriceTuple>;
   sources?: Record<string, DynamicPricingSource>;
   bedrockPrices?: Record<string, PriceTuple>;
+  bedrockSources?: Record<string, DynamicPricingSource>;
   opencodePrices?: Record<string, PriceTuple>;
+  opencodeSources?: Record<string, DynamicPricingSource>;
 }
 
 const LITELLM_VENDOR_PREFIX_RE = /^(anthropic|openai|gemini|xai|moonshot|zai|zhipu|zhipuai|dashscope|deepseek|minimax|mistral|cohere)\//;
@@ -61,6 +65,26 @@ const MODELS_DEV_FIRST_PARTY_PROVIDERS: ReadonlySet<string> = new Set([
 const ALLOWED_LITELLM_MODES = new Set(["chat", "responses", "completion", "image_generation"]);
 const BEDROCK_KEY_RE = /^(?:bedrock\/)?(?:(?:us|eu|apac|global|ca)\.)?(?:openai|anthropic|meta|amazon|cohere|mistral|deepseek|qwen|zai|moonshotai)\./i;
 
+function nullProto<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>;
+}
+
+function toNullProto<T>(src: unknown): Record<string, T> {
+  const out = nullProto<T>();
+  if (!src || typeof src !== "object" || Array.isArray(src)) return out;
+  for (const [k, v] of Object.entries(src as Record<string, T>)) {
+    if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function normaliseCatalogKey(model: string): string {
+  const trimmed = model.trim();
+  const slash = trimmed.indexOf("/");
+  return (slash === -1 ? trimmed : trimmed.slice(slash + 1)).toLowerCase();
+}
+
 function roundRate(v: number): number {
   return Math.round(v * 1e6) / 1e6;
 }
@@ -70,11 +94,8 @@ function isPositiveTuple(t: PriceTuple | undefined): boolean {
 }
 
 function shouldReplaceTuple(existing: PriceTuple | undefined, next: PriceTuple, higherPriority: boolean): boolean {
-  if (!existing) return true;
-  const existingPos = isPositiveTuple(existing);
-  const nextPos = isPositiveTuple(next);
-  if (nextPos && !existingPos) return true;
-  if (!nextPos && existingPos) return false;
+  if (!isPositiveTuple(next)) return false;
+  if (!existing || !isPositiveTuple(existing)) return true;
   return higherPriority;
 }
 
@@ -85,10 +106,11 @@ function resolveLitellmEntry(doc: Record<string, unknown>, key: string): Record<
   for (let depth = 0; depth < 10; depth++) {
     if (seen.has(cur)) return undefined;
     seen.add(cur);
+    if (!Object.hasOwn(doc, cur)) return undefined;
     const raw = doc[cur];
     if (!raw || typeof raw !== "object") return undefined;
     const entry = raw as Record<string, unknown>;
-    if (typeof entry.alias_of === "string" && entry.alias_of in doc) {
+    if (typeof entry.alias_of === "string" && Object.hasOwn(doc, entry.alias_of)) {
       cur = entry.alias_of;
       continue;
     }
@@ -119,16 +141,17 @@ function litellmEntryToTuple(e: Record<string, unknown>): PriceTuple | undefined
   return [roundRate(inp * 1e6), roundRate(outp * 1e6), roundRate(cr * 1e6), roundRate(cw * 1e6)];
 }
 
-/** Reduces the LiteLLM document to per-million prices keyed by normalised id.
+/** Reduces the LiteLLM document to per-million prices keyed by exact
+ * lowercased model id (vendor prefix stripped, no suffix stripping).
  * Follows `alias_of` links and accepts bare ids plus first-party vendor
  * prefixes (`anthropic/`, `openai/`, `gemini/`, `xai/`, `moonshot/`, `zai/`,
  * `zhipu/`, `zhipuai/`, `dashscope/`, `deepseek/`, `minimax/`, `mistral/`,
- * `cohere/`). Bare ids win over prefixed ids, and non-zero prices beat `$0`
- * placeholders. */
+ * `cohere/`). Bare ids win over prefixed ids, and `$0` placeholder tuples are
+ * dropped. */
 export function parseLitellmPrices(doc: unknown): Record<string, PriceTuple> {
-  const out: Record<string, PriceTuple> = {};
+  const out = nullProto<PriceTuple>();
   const fromBare = new Set<string>();
-  if (!doc || typeof doc !== "object") return out;
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return out;
   const record = doc as Record<string, unknown>;
   for (const key of Object.keys(record)) {
     const slash = key.indexOf("/");
@@ -137,8 +160,9 @@ export function parseLitellmPrices(doc: unknown): Record<string, PriceTuple> {
     const e = resolveLitellmEntry(record, key);
     if (!e) continue;
     const tuple = litellmEntryToTuple(e);
-    if (!tuple) continue;
-    const id = normaliseChatModelId(key);
+    if (!tuple || !isPositiveTuple(tuple)) continue;
+    const id = normaliseCatalogKey(key);
+    if (!id || id === "__proto__" || id === "constructor" || id === "prototype") continue;
     const existing = out[id];
     const higher = isBare && !fromBare.has(id);
     if (!shouldReplaceTuple(existing, tuple, higher)) continue;
@@ -149,18 +173,20 @@ export function parseLitellmPrices(doc: unknown): Record<string, PriceTuple> {
 }
 
 /** Extracts Bedrock-specific regional/inference-profile entries from LiteLLM,
- * preserving full lowercased ids such as `us.amazon.ergo-1.0`. */
+ * preserving full lowercased ids such as `us.amazon.ergo-1.0`. Drops `$0`
+ * placeholder tuples. */
 export function parseLitellmBedrockPrices(doc: unknown): Record<string, PriceTuple> {
-  const out: Record<string, PriceTuple> = {};
-  if (!doc || typeof doc !== "object") return out;
+  const out = nullProto<PriceTuple>();
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return out;
   const record = doc as Record<string, unknown>;
   for (const key of Object.keys(record)) {
     if (!BEDROCK_KEY_RE.test(key)) continue;
     const e = resolveLitellmEntry(record, key);
     if (!e) continue;
     const tuple = litellmEntryToTuple(e);
-    if (!tuple) continue;
+    if (!tuple || !isPositiveTuple(tuple)) continue;
     const id = key.replace(/^bedrock\//i, "").trim().toLowerCase();
+    if (!id || id === "__proto__" || id === "constructor" || id === "prototype") continue;
     if (!shouldReplaceTuple(out[id], tuple, false)) continue;
     out[id] = tuple;
   }
@@ -174,12 +200,13 @@ export interface ParsedModelsDevCatalog {
 }
 
 /** Parses `https://models.dev/api.json` into first-party chat prices,
- * `amazon-bedrock` regional prices, and `opencode-go` prices (USD / 1M). */
+ * `amazon-bedrock` regional prices, and `opencode-go` prices (USD / 1M).
+ * Keyed by exact lowercased model id; drops `$0` placeholder tuples. */
 export function parseModelsDevPrices(doc: unknown): ParsedModelsDevCatalog {
-  const chat: Record<string, PriceTuple> = {};
-  const bedrock: Record<string, PriceTuple> = {};
-  const opencode: Record<string, PriceTuple> = {};
-  if (!doc || typeof doc !== "object") return { chat, bedrock, opencode };
+  const chat = nullProto<PriceTuple>();
+  const bedrock = nullProto<PriceTuple>();
+  const opencode = nullProto<PriceTuple>();
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return { chat, bedrock, opencode };
 
   for (const [providerId, rawProvider] of Object.entries(doc as Record<string, unknown>)) {
     const isChat = MODELS_DEV_FIRST_PARTY_PROVIDERS.has(providerId);
@@ -203,16 +230,23 @@ export function parseModelsDevPrices(doc: unknown): ParsedModelsDevCatalog {
       const cr = typeof c.cache_read === "number" && Number.isFinite(c.cache_read) && c.cache_read >= 0 ? c.cache_read : inp;
       const cw = typeof c.cache_write === "number" && Number.isFinite(c.cache_write) && c.cache_write > 0 ? c.cache_write : inp;
       const tuple: PriceTuple = [roundRate(inp), roundRate(outp), roundRate(cr), roundRate(cw)];
+      if (!isPositiveTuple(tuple)) continue;
 
       if (isBedrock) {
         const id = modelKey.trim().toLowerCase();
-        if (shouldReplaceTuple(bedrock[id], tuple, false)) bedrock[id] = tuple;
+        if (id && id !== "__proto__" && id !== "constructor" && id !== "prototype" && shouldReplaceTuple(bedrock[id], tuple, false)) {
+          bedrock[id] = tuple;
+        }
       } else if (isOpencode) {
-        const id = normaliseChatModelId(modelKey);
-        if (shouldReplaceTuple(opencode[id], tuple, false)) opencode[id] = tuple;
+        const id = normaliseCatalogKey(modelKey);
+        if (id && id !== "__proto__" && id !== "constructor" && id !== "prototype" && shouldReplaceTuple(opencode[id], tuple, false)) {
+          opencode[id] = tuple;
+        }
       } else {
-        const id = normaliseChatModelId(modelKey);
-        if (shouldReplaceTuple(chat[id], tuple, false)) chat[id] = tuple;
+        const id = normaliseCatalogKey(modelKey);
+        if (id && id !== "__proto__" && id !== "constructor" && id !== "prototype" && shouldReplaceTuple(chat[id], tuple, false)) {
+          chat[id] = tuple;
+        }
       }
     }
   }
@@ -234,10 +268,11 @@ function parseOpencodeCacheWrite(raw: unknown, fallback: number): number {
   return fallback;
 }
 
-/** Parses `https://opencode.ai/inference/go/v1/models` into USD / 1M tuples. */
+/** Parses `https://opencode.ai/inference/go/v1/models` into USD / 1M tuples.
+ * Keyed by exact lowercased model id; drops `$0` placeholder tuples. */
 export function parseOpencodeGoPrices(doc: unknown): Record<string, PriceTuple> {
-  const out: Record<string, PriceTuple> = {};
-  if (!doc || typeof doc !== "object") return out;
+  const out = nullProto<PriceTuple>();
+  if (!doc || typeof doc !== "object" || Array.isArray(doc)) return out;
   const record = doc as Record<string, unknown>;
   const list = Array.isArray(record.data) ? record.data : Array.isArray(record.models) ? record.models : [];
   for (const raw of list) {
@@ -266,7 +301,9 @@ export function parseOpencodeGoPrices(doc: unknown): Record<string, PriceTuple> 
       ? parseOpencodeCacheWrite((cache as Record<string, unknown>).write, inp)
       : inp;
     const tuple: PriceTuple = [roundRate(inp), roundRate(outp), roundRate(cr), roundRate(cw)];
-    const id = normaliseChatModelId(item.id);
+    if (!isPositiveTuple(tuple)) continue;
+    const id = normaliseCatalogKey(item.id);
+    if (!id || id === "__proto__" || id === "constructor" || id === "prototype") continue;
     if (shouldReplaceTuple(out[id], tuple, false)) out[id] = tuple;
   }
   return out;
@@ -276,26 +313,31 @@ export interface MergedDynamicPrices {
   prices: Record<string, PriceTuple>;
   sources: Record<string, DynamicPricingSource>;
   bedrockPrices: Record<string, PriceTuple>;
+  bedrockSources: Record<string, DynamicPricingSource>;
   opencodePrices: Record<string, PriceTuple>;
+  opencodeSources: Record<string, DynamicPricingSource>;
 }
 
 /** Merges LiteLLM, models.dev, and OpenCode Go catalogs with deterministic
  * first-party priority: LiteLLM > models.dev first-party > OpenCode Go >
- * models.dev opencode-go. A non-zero price always beats a `$0` placeholder. */
+ * models.dev opencode-go. Drops `$0` placeholder tuples everywhere. */
 export function mergeDynamicPrices(input: {
   litellm?: Record<string, PriceTuple>;
   litellmBedrock?: Record<string, PriceTuple>;
   modelsDev?: ParsedModelsDevCatalog;
   opencodeGo?: Record<string, PriceTuple>;
 }): MergedDynamicPrices {
-  const prices: Record<string, PriceTuple> = {};
-  const sources: Record<string, DynamicPricingSource> = {};
-  const bedrockPrices: Record<string, PriceTuple> = {};
-  const opencodePrices: Record<string, PriceTuple> = {};
+  const prices = nullProto<PriceTuple>();
+  const sources = nullProto<DynamicPricingSource>();
+  const bedrockPrices = nullProto<PriceTuple>();
+  const bedrockSources = nullProto<DynamicPricingSource>();
+  const opencodePrices = nullProto<PriceTuple>();
+  const opencodeSources = nullProto<DynamicPricingSource>();
 
   const applyChat = (table: Record<string, PriceTuple> | undefined, source: DynamicPricingSource) => {
     if (!table) return;
     for (const [id, tuple] of Object.entries(table)) {
+      if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
       if (!shouldReplaceTuple(prices[id], tuple, false)) continue;
       prices[id] = tuple;
       sources[id] = source;
@@ -307,25 +349,92 @@ export function mergeDynamicPrices(input: {
   applyChat(input.opencodeGo, "opencode-go");
   applyChat(input.modelsDev?.opencode, "models-dev");
 
-  const applyBedrock = (table: Record<string, PriceTuple> | undefined) => {
+  const applyBedrock = (table: Record<string, PriceTuple> | undefined, source: DynamicPricingSource) => {
     if (!table) return;
     for (const [id, tuple] of Object.entries(table)) {
-      if (shouldReplaceTuple(bedrockPrices[id], tuple, false)) bedrockPrices[id] = tuple;
+      if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
+      if (!shouldReplaceTuple(bedrockPrices[id], tuple, false)) continue;
+      bedrockPrices[id] = tuple;
+      bedrockSources[id] = source;
     }
   };
-  applyBedrock(input.litellmBedrock);
-  applyBedrock(input.modelsDev?.bedrock);
+  applyBedrock(input.litellmBedrock, "litellm");
+  applyBedrock(input.modelsDev?.bedrock, "models-dev");
 
-  const applyOpencode = (table: Record<string, PriceTuple> | undefined) => {
+  const applyOpencode = (table: Record<string, PriceTuple> | undefined, source: DynamicPricingSource) => {
     if (!table) return;
     for (const [id, tuple] of Object.entries(table)) {
-      if (shouldReplaceTuple(opencodePrices[id], tuple, false)) opencodePrices[id] = tuple;
+      if (id === "__proto__" || id === "constructor" || id === "prototype") continue;
+      if (!shouldReplaceTuple(opencodePrices[id], tuple, false)) continue;
+      opencodePrices[id] = tuple;
+      opencodeSources[id] = source;
     }
   };
-  applyOpencode(input.opencodeGo);
-  applyOpencode(input.modelsDev?.opencode);
+  applyOpencode(input.opencodeGo, "opencode-go");
+  applyOpencode(input.modelsDev?.opencode, "models-dev");
 
-  return { prices, sources, bedrockPrices, opencodePrices };
+  return { prices, sources, bedrockPrices, bedrockSources, opencodePrices, opencodeSources };
+}
+
+/** Preserves previous good entries for any source that failed in a partial
+ * refresh, without overriding newly-fetched entries from healthy sources. */
+export function preserveFailedSourcePrices(
+  previous: DynamicPriceSnapshot | undefined,
+  failedSources: ReadonlySet<DynamicPricingSource>,
+  fresh: {
+    litellm?: Record<string, PriceTuple>;
+    litellmBedrock?: Record<string, PriceTuple>;
+    modelsDev?: ParsedModelsDevCatalog;
+    opencodeGo?: Record<string, PriceTuple>;
+  },
+): MergedDynamicPrices {
+  const prevChat = (source: DynamicPricingSource): Record<string, PriceTuple> => {
+    const out = nullProto<PriceTuple>();
+    if (!previous || !failedSources.has(source)) return out;
+    for (const [id, tuple] of Object.entries(previous.prices)) {
+      if ((previous.sources && Object.hasOwn(previous.sources, id) ? previous.sources[id] : "litellm") === source) {
+        out[id] = [tuple[0], tuple[1], tuple[2], tuple[3]];
+      }
+    }
+    return out;
+  };
+  const prevBedrock = (source: DynamicPricingSource): Record<string, PriceTuple> => {
+    const out = nullProto<PriceTuple>();
+    if (!previous?.bedrockPrices || !failedSources.has(source)) return out;
+    for (const [id, tuple] of Object.entries(previous.bedrockPrices)) {
+      const src = previous.bedrockSources && Object.hasOwn(previous.bedrockSources, id)
+        ? previous.bedrockSources[id]
+        : previous.sources && Object.hasOwn(previous.sources, id)
+          ? previous.sources[id]
+          : "litellm";
+      if (src === source) out[id] = [tuple[0], tuple[1], tuple[2], tuple[3]];
+    }
+    return out;
+  };
+  const prevOpencode = (source: DynamicPricingSource): Record<string, PriceTuple> => {
+    const out = nullProto<PriceTuple>();
+    if (!previous?.opencodePrices || !failedSources.has(source)) return out;
+    for (const [id, tuple] of Object.entries(previous.opencodePrices)) {
+      const src = previous.opencodeSources && Object.hasOwn(previous.opencodeSources, id)
+        ? previous.opencodeSources[id]
+        : "opencode-go";
+      if (src === source) out[id] = [tuple[0], tuple[1], tuple[2], tuple[3]];
+    }
+    return out;
+  };
+
+  return mergeDynamicPrices({
+    litellm: failedSources.has("litellm") ? prevChat("litellm") : fresh.litellm,
+    litellmBedrock: failedSources.has("litellm") ? prevBedrock("litellm") : fresh.litellmBedrock,
+    modelsDev: failedSources.has("models-dev")
+      ? {
+          chat: prevChat("models-dev"),
+          bedrock: prevBedrock("models-dev"),
+          opencode: prevOpencode("models-dev"),
+        }
+      : fresh.modelsDev,
+    opencodeGo: failedSources.has("opencode-go") ? prevOpencode("opencode-go") : fresh.opencodeGo,
+  });
 }
 
 export interface FetchDynamicPricesUrls {
@@ -334,19 +443,32 @@ export interface FetchDynamicPricesUrls {
   opencodeGoUrl?: string;
 }
 
+export interface FetchDynamicPricesOptions {
+  /** Previous snapshot whose per-source entries are preserved when that source fails. */
+  previous?: DynamicPriceSnapshot;
+  /** Builds an independent AbortSignal per source so one hung catalogue cannot cancel healthy sources. */
+  perSourceSignal?: () => AbortSignal;
+}
+
 /** Fetches all configured dynamic pricing sources in parallel and merges them.
- * Succeeds if at least one source yields valid rates. */
+ * Isolates parse errors per source, preserves previous good prices for any
+ * failed source, and succeeds if at least one source yields valid rates. */
 export async function fetchMergedDynamicPrices(
   doFetch: typeof fetch,
   urls: FetchDynamicPricesUrls = {},
   init?: RequestInit,
-): Promise<{ merged: MergedDynamicPrices; errors: string[] }> {
+  options?: FetchDynamicPricesOptions,
+): Promise<{ merged: MergedDynamicPrices; errors: string[]; failedSources: DynamicPricingSource[] }> {
   const litellmUrl = urls.litellmUrl ?? MODEL_PRICES_URL;
   const modelsDevUrl = urls.modelsDevUrl ?? MODELS_DEV_URL;
   const opencodeGoUrl = urls.opencodeGoUrl ?? OPENCODE_GO_MODELS_URL;
 
   const fetchJson = async (url: string): Promise<unknown> => {
-    const res = await doFetch(url, init);
+    const sourceSignal = options?.perSourceSignal?.();
+    const signal = sourceSignal && init?.signal
+      ? AbortSignal.any([init.signal, sourceSignal])
+      : sourceSignal ?? init?.signal;
+    const res = await doFetch(url, signal ? { ...init, signal } : init);
     if (!res.ok) throw new Error(`http ${res.status}`);
     return res.json();
   };
@@ -358,35 +480,66 @@ export async function fetchMergedDynamicPrices(
   ]);
 
   const errors: string[] = [];
+  const failedSources: DynamicPricingSource[] = [];
   let litellm: Record<string, PriceTuple> | undefined;
   let litellmBedrock: Record<string, PriceTuple> | undefined;
   let modelsDev: ParsedModelsDevCatalog | undefined;
   let opencodeGo: Record<string, PriceTuple> | undefined;
 
   if (litellmRes.status === "fulfilled" && litellmRes.value !== undefined) {
-    litellm = parseLitellmPrices(litellmRes.value);
-    litellmBedrock = parseLitellmBedrockPrices(litellmRes.value);
+    try {
+      litellm = parseLitellmPrices(litellmRes.value);
+      litellmBedrock = parseLitellmBedrockPrices(litellmRes.value);
+    } catch (e) {
+      litellm = undefined;
+      litellmBedrock = undefined;
+      failedSources.push("litellm");
+      errors.push(`litellm: parse error: ${e instanceof Error ? e.message : "error"}`);
+    }
   } else if (litellmRes.status === "rejected") {
+    failedSources.push("litellm");
     errors.push(`litellm: ${litellmRes.reason instanceof Error ? litellmRes.reason.message : "error"}`);
   }
 
   if (modelsDevRes.status === "fulfilled" && modelsDevRes.value !== undefined) {
-    modelsDev = parseModelsDevPrices(modelsDevRes.value);
+    try {
+      modelsDev = parseModelsDevPrices(modelsDevRes.value);
+    } catch (e) {
+      modelsDev = undefined;
+      failedSources.push("models-dev");
+      errors.push(`models-dev: parse error: ${e instanceof Error ? e.message : "error"}`);
+    }
   } else if (modelsDevRes.status === "rejected") {
+    failedSources.push("models-dev");
     errors.push(`models-dev: ${modelsDevRes.reason instanceof Error ? modelsDevRes.reason.message : "error"}`);
   }
 
   if (opencodeRes.status === "fulfilled" && opencodeRes.value !== undefined) {
-    opencodeGo = parseOpencodeGoPrices(opencodeRes.value);
+    try {
+      opencodeGo = parseOpencodeGoPrices(opencodeRes.value);
+    } catch (e) {
+      opencodeGo = undefined;
+      failedSources.push("opencode-go");
+      errors.push(`opencode-go: parse error: ${e instanceof Error ? e.message : "error"}`);
+    }
   } else if (opencodeRes.status === "rejected") {
+    failedSources.push("opencode-go");
     errors.push(`opencode-go: ${opencodeRes.reason instanceof Error ? opencodeRes.reason.message : "error"}`);
   }
 
-  const merged = mergeDynamicPrices({ litellm, litellmBedrock, modelsDev, opencodeGo });
+  const configuredCount = 1 + (modelsDevUrl ? 1 : 0) + (opencodeGoUrl ? 1 : 0);
+  if (failedSources.length >= configuredCount) {
+    throw new Error(errors.length > 0 ? errors.join("; ") : "all price sources failed");
+  }
+
+  const merged = failedSources.length > 0 && options?.previous
+    ? preserveFailedSourcePrices(options.previous, new Set(failedSources), { litellm, litellmBedrock, modelsDev, opencodeGo })
+    : mergeDynamicPrices({ litellm, litellmBedrock, modelsDev, opencodeGo });
+
   if (Object.keys(merged.prices).length === 0) {
     throw new Error(errors.length > 0 ? errors.join("; ") : "empty price list");
   }
-  return { merged, errors };
+  return { merged, errors, failedSources };
 }
 
 export interface PriceSourceDeps {
@@ -403,11 +556,14 @@ export interface PriceSourceDeps {
 }
 
 export class ModelPriceSource {
-  private prices: Record<string, PriceTuple> = {};
-  private sources: Record<string, DynamicPricingSource> = {};
-  private bedrockPrices: Record<string, PriceTuple> = {};
-  private opencodePrices: Record<string, PriceTuple> = {};
+  private prices: Record<string, PriceTuple> = nullProto<PriceTuple>();
+  private sources: Record<string, DynamicPricingSource> = nullProto<DynamicPricingSource>();
+  private bedrockPrices: Record<string, PriceTuple> = nullProto<PriceTuple>();
+  private bedrockSources: Record<string, DynamicPricingSource> = nullProto<DynamicPricingSource>();
+  private opencodePrices: Record<string, PriceTuple> = nullProto<PriceTuple>();
+  private opencodeSources: Record<string, DynamicPricingSource> = nullProto<DynamicPricingSource>();
   private fetchedAt = 0;
+  private nextRefreshAt = 0;
   private lastAttempt = 0;
   private inflight: Promise<void> | undefined;
   private loaded = false;
@@ -448,11 +604,14 @@ export class ModelPriceSource {
     try {
       const c = JSON.parse(readFileSync(this.cachePath, "utf8")) as Partial<CacheFile>;
       if (c && typeof c.fetchedAt === "number" && c.prices && typeof c.prices === "object") {
-        this.prices = c.prices;
-        this.sources = c.sources && typeof c.sources === "object" ? c.sources : {};
-        this.bedrockPrices = c.bedrockPrices && typeof c.bedrockPrices === "object" ? c.bedrockPrices : {};
-        this.opencodePrices = c.opencodePrices && typeof c.opencodePrices === "object" ? c.opencodePrices : {};
+        this.prices = toNullProto<PriceTuple>(c.prices);
+        this.sources = toNullProto<DynamicPricingSource>(c.sources);
+        this.bedrockPrices = toNullProto<PriceTuple>(c.bedrockPrices);
+        this.bedrockSources = toNullProto<DynamicPricingSource>(c.bedrockSources);
+        this.opencodePrices = toNullProto<PriceTuple>(c.opencodePrices);
+        this.opencodeSources = toNullProto<DynamicPricingSource>(c.opencodeSources);
         this.fetchedAt = c.fetchedAt;
+        this.nextRefreshAt = typeof c.nextRefreshAt === "number" && Number.isFinite(c.nextRefreshAt) ? c.nextRefreshAt : 0;
       }
     } catch {
       // No or unreadable cache: start empty; the hand table covers lookups.
@@ -460,23 +619,26 @@ export class ModelPriceSource {
   }
 
   private toPrice(p: PriceTuple | undefined): ListModelPrice | undefined {
-    return p ? { usdPer1mInput: p[0], usdPer1mOutput: p[1], usdPer1mCacheRead: p[2], usdPer1mCacheWrite: p[3] } : undefined;
+    return p && isPositiveTuple(p)
+      ? { usdPer1mInput: p[0], usdPer1mOutput: p[1], usdPer1mCacheRead: p[2], usdPer1mCacheWrite: p[3] }
+      : undefined;
   }
 
   /** Synchronous, network-free lookup by normalised id. Schedules a background refresh when the list is stale. */
   lookup(normalisedId: string): ListModelPrice | undefined {
     this.load();
     if (this.background) this.refreshIfStale();
-    return this.toPrice(this.prices[normalisedId]);
+    return this.toPrice(Object.hasOwn(this.prices, normalisedId) ? this.prices[normalisedId] : undefined);
   }
 
   /** Synchronous lookup returning both the rate and the dynamic source that supplied it. */
   lookupWithSource(normalisedId: string): { price: ListModelPrice; source: DynamicPricingSource } | undefined {
     this.load();
     if (this.background) this.refreshIfStale();
-    const price = this.toPrice(this.prices[normalisedId]);
+    const price = this.toPrice(Object.hasOwn(this.prices, normalisedId) ? this.prices[normalisedId] : undefined);
     if (!price) return undefined;
-    return { price, source: this.sources[normalisedId] ?? "litellm" };
+    const source = Object.hasOwn(this.sources, normalisedId) ? this.sources[normalisedId]! : "litellm";
+    return { price, source };
   }
 
   /** Synchronous lookup for AWS Bedrock regional/inference-profile model ids. */
@@ -486,18 +648,15 @@ export class ModelPriceSource {
     const full = model.trim().toLowerCase();
     const strippedRegion = normaliseBedrockModelId(model);
     const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
-    return this.toPrice(
-      this.bedrockPrices[full] ??
-      this.bedrockPrices[strippedRegion] ??
-      this.bedrockPrices[strippedVendor],
-    );
+    const get = (k: string): PriceTuple | undefined => Object.hasOwn(this.bedrockPrices, k) ? this.bedrockPrices[k] : undefined;
+    return this.toPrice(get(full)) ?? this.toPrice(get(strippedRegion)) ?? this.toPrice(get(strippedVendor));
   }
 
   /** Synchronous lookup for OpenCode Go live catalog rates. */
   lookupOpencode(normalisedId: string): ListModelPrice | undefined {
     this.load();
     if (this.background) this.refreshIfStale();
-    return this.toPrice(this.opencodePrices[normalisedId]);
+    return this.toPrice(Object.hasOwn(this.opencodePrices, normalisedId) ? this.opencodePrices[normalisedId] : undefined);
   }
 
   /** Read-only snapshot of the loaded dynamic price tables and fetch timestamp (0 when not fetched). */
@@ -509,15 +668,18 @@ export class ModelPriceSource {
       prices: this.prices,
       sources: this.sources,
       bedrockPrices: this.bedrockPrices,
+      bedrockSources: this.bedrockSources,
       opencodePrices: this.opencodePrices,
+      opencodeSources: this.opencodeSources,
     };
   }
 
-  /** Starts a background refresh when the list is older than a day (and no recent attempt failed). Never throws. */
+  /** Starts a background refresh when the list is older than a day (or 1 hour after a partial failure). Never throws. */
   refreshIfStale(): void {
     this.load();
     const t = this.now();
-    if (this.inflight || t - this.fetchedAt < REFRESH_INTERVAL_MS || t - this.lastAttempt < RETRY_INTERVAL_MS) return;
+    const due = this.nextRefreshAt > 0 ? t >= this.nextRefreshAt : t - this.fetchedAt >= REFRESH_INTERVAL_MS;
+    if (this.inflight || !due || t - this.lastAttempt < RETRY_INTERVAL_MS) return;
     this.lastAttempt = t;
     this.inflight = this.refresh().finally(() => {
       this.inflight = undefined;
@@ -531,19 +693,35 @@ export class ModelPriceSource {
 
   private async refresh(): Promise<void> {
     try {
-      const { merged, errors } = await fetchMergedDynamicPrices(
+      const previous: DynamicPriceSnapshot | undefined = Object.keys(this.prices).length > 0
+        ? {
+            fetchedAt: this.fetchedAt,
+            prices: this.prices,
+            sources: this.sources,
+            bedrockPrices: this.bedrockPrices,
+            bedrockSources: this.bedrockSources,
+            opencodePrices: this.opencodePrices,
+            opencodeSources: this.opencodeSources,
+          }
+        : undefined;
+      const { merged, errors, failedSources } = await fetchMergedDynamicPrices(
         this.doFetch,
         { litellmUrl: this.url, modelsDevUrl: this.modelsDevUrl, opencodeGoUrl: this.opencodeGoUrl },
-        { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) },
+        undefined,
+        { previous, perSourceSignal: () => AbortSignal.timeout(FETCH_TIMEOUT_MS) },
       );
       if (errors.length > 0) {
-        this.log(JSON.stringify({ event: "model_prices_partial_refresh", errors }));
+        this.log(JSON.stringify({ event: "model_prices_partial_refresh", failedSources, errors }));
       }
       this.prices = merged.prices;
       this.sources = merged.sources;
       this.bedrockPrices = merged.bedrockPrices;
+      this.bedrockSources = merged.bedrockSources;
       this.opencodePrices = merged.opencodePrices;
-      this.fetchedAt = this.now();
+      this.opencodeSources = merged.opencodeSources;
+      const t = this.now();
+      this.fetchedAt = t;
+      this.nextRefreshAt = t + (errors.length > 0 ? RETRY_INTERVAL_MS : REFRESH_INTERVAL_MS);
       this.persist();
     } catch (e) {
       this.log(JSON.stringify({ event: "model_prices_refresh_failed", reason: e instanceof Error ? e.message : "error" }));
@@ -556,10 +734,13 @@ export class ModelPriceSource {
       const tmp = `${this.cachePath}.${process.pid}.tmp`;
       const body: CacheFile = {
         fetchedAt: this.fetchedAt,
+        nextRefreshAt: this.nextRefreshAt,
         prices: this.prices,
         sources: this.sources,
         bedrockPrices: this.bedrockPrices,
+        bedrockSources: this.bedrockSources,
         opencodePrices: this.opencodePrices,
+        opencodeSources: this.opencodeSources,
       };
       writeFileSync(tmp, JSON.stringify(body));
       renameSync(tmp, this.cachePath);
@@ -575,11 +756,11 @@ export class ModelPriceSource {
 export const modelPriceSource: ModelPriceSource | undefined =
   process.env.NODE_ENV === "test" || process.env.AIS_MODEL_PRICES === "off" ? undefined : new ModelPriceSource({ background: false });
 
-if (modelPriceSource) {
+if (modelPriceSource && process.env.AIS_CONSOLE_HA !== "1") {
   setFetchedChatPriceLookup((id) => modelPriceSource.lookup(id));
   setFetchedBedrockPriceLookup((model) => modelPriceSource.lookupBedrock(model));
   setFetchedOpencodePriceLookup((id) => modelPriceSource.lookupOpencode(id));
-  if (process.env.AIS_CONSOLE_HA !== "1") modelPriceSource.preload();
+  modelPriceSource.preload();
 }
 
 /** Enables the once-a-day background refresh (gateway, usage collector). */

@@ -96,7 +96,7 @@ export const OPENCODE_GO_MODEL_ALIASES: Record<string, string> = {
  * own normalizer strips (same rule, same source). */
 export function normaliseOpencodeGoModelId(model: string): string {
   const base = normaliseModelId(model).replace(/(-free|:free|:global)+$/, "");
-  return OPENCODE_GO_MODEL_ALIASES[base] ?? base;
+  return hasOwn(OPENCODE_GO_MODEL_ALIASES, base) ?? base;
 }
 
 const PROVIDER_PRICES = {
@@ -119,7 +119,7 @@ function normaliseModelId(model: string): string {
  * the discounted cached-input rate here would falsely imply that split. */
 export function estimateModelTokenCost(provider: "zai", model: string, inputTokens: number, outputTokens: number): number | undefined {
   const prices = ZAI_MODEL_PRICES;
-  const price = prices[normaliseModelId(model)];
+  const price = hasOwn(prices, normaliseModelId(model));
   if (!price) return undefined;
   return (inputTokens * price.cost_per_1m_in + outputTokens * price.cost_per_1m_out) / 1_000_000;
 }
@@ -173,11 +173,14 @@ export function estimateBedrockTokenCost(
   cacheWriteTokens: number,
 ): number | undefined {
   // Dynamic fetched Bedrock catalog first (full id preserves regional rates like `us.amazon.ergo-1.0`).
+  const full = model.trim().toLowerCase();
+  const strippedRegion = normaliseBedrockModelId(model);
+  const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
   const price =
     fetchedBedrockPriceLookup?.(model) ??
-    AWS_BEDROCK_MODEL_PRICES[model.trim().toLowerCase()] ??
-    AWS_BEDROCK_MODEL_PRICES[normaliseBedrockModelId(model)] ??
-    AWS_BEDROCK_MODEL_PRICES[normaliseBedrockModelId(model).replace(/^(openai|anthropic|meta|amazon)\./, "")];
+    hasOwn(AWS_BEDROCK_MODEL_PRICES, full) ??
+    hasOwn(AWS_BEDROCK_MODEL_PRICES, strippedRegion) ??
+    hasOwn(AWS_BEDROCK_MODEL_PRICES, strippedVendor);
   if (!price) return undefined;
   return (
     inputTokens * price.usdPer1mInput +
@@ -332,7 +335,7 @@ export function isClaudeModelLabel(model: string): boolean {
 
 /** The upstream model of a Claude-named request on a route that remaps it; every other model returns unchanged. */
 export function routeUpstreamModel(provider: string, model: string): string {
-  const target = ROUTE_MODEL_ALIASES[provider]?.claude;
+  const target = hasOwn(ROUTE_MODEL_ALIASES, provider)?.claude;
   if (!target) return model;
   return isClaudeModelLabel(model) ? target : model;
 }
@@ -390,32 +393,34 @@ export const CHAT_MODEL_ALIASES: Record<string, string> = {
   ...Object.fromEntries(MODEL_PRICE_ALIASES.map((a) => [a.alias, a.target])),
 };
 
+function hasOwn<T>(obj: Record<string, T> | Readonly<Record<string, T>>, key: string): T | undefined {
+  return Object.hasOwn(obj, key) ? obj[key] : undefined;
+}
+
 function hasChatModelPrice(id: string): boolean {
-  return (fetchedChatPriceLookup?.(id) ?? CHAT_MODEL_PRICES[id]) !== undefined;
+  return (fetchedChatPriceLookup?.(id) ?? hasOwn(CHAT_MODEL_PRICES, id)) !== undefined;
 }
 
 /** Dated snapshot ids (`claude-opus-4-8-20260101`) price like their base
  * entry; provider path prefixes (`openai/`, `anthropic/`, `gemini/`) are
- * dropped. Code Assist and Antigravity Gemini variants map to their base
- * priced model, and effort/tier/thinking/control suffixes (`-low`, `-medium`,
- * `-high`, `-xhigh`, `-tiered-high`, `-thinking`, `-control`) are stripped
- * when the unsuffixed model exists. */
+ * dropped. Exact model ids are ALWAYS checked before stripping effort, tier,
+ * thinking, control, or variant suffixes (`-low`, `-medium`, `-high`, `-xhigh`,
+ * `-tiered-high`, `-thinking`, `-control`, `-free`, `:free`, `:global`, etc.). */
 export function normaliseChatModelId(model: string): string {
   const base = normaliseModelId(model).replace(/(?:-\d{8}|@\d{8})$/, "");
-  const aliased = CHAT_MODEL_ALIASES[base] ?? base;
+  const aliased = hasOwn(CHAT_MODEL_ALIASES, base) ?? base;
+  if (hasChatModelPrice(aliased)) return aliased;
   if (aliased.startsWith("gemini-")) {
     const unsuffixed = aliased.replace(/(?:-(?:minimal|low|medium|high|xhigh|max|thinking|tiered|control))+$/, "");
     if (unsuffixed !== aliased) {
-      const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
+      const target = hasOwn(CHAT_MODEL_ALIASES, unsuffixed) ?? unsuffixed;
       if (hasChatModelPrice(target)) return target;
     }
   }
-  if (!hasChatModelPrice(aliased)) {
-    const stripped = aliased.replace(/(?:\[1m\]|-latest|-free|:free|:global)+$/, "");
-    if (stripped !== aliased) {
-      const target = CHAT_MODEL_ALIASES[stripped] ?? stripped;
-      if (hasChatModelPrice(target)) return target;
-    }
+  const stripped = aliased.replace(/(?:\[1m\]|-latest|-free|:free|:global)+$/, "");
+  if (stripped !== aliased) {
+    const target = hasOwn(CHAT_MODEL_ALIASES, stripped) ?? stripped;
+    if (hasChatModelPrice(target)) return target;
   }
   return aliased;
 }
@@ -485,7 +490,7 @@ export function estimateChatModelTokenCost(
   cacheWrite1hTokens?: number,
 ): number | undefined {
   const id = normaliseChatModelId(model);
-  const price = fetchedChatPriceLookup?.(id) ?? CHAT_MODEL_PRICES[id];
+  const price = fetchedChatPriceLookup?.(id) ?? hasOwn(CHAT_MODEL_PRICES, id);
   if (!price) return undefined;
 
   let usdPer1mInput = price.usdPer1mInput;
@@ -539,7 +544,32 @@ export function estimateDetailedModelTokenCost(
 ): number | undefined {
   const prices = PROVIDER_PRICES[provider];
   const modelId = provider === "opencode-go" ? normaliseOpencodeGoModelId(model) : normaliseModelId(model);
+  // Owner rule (5 Dec 2026): price OpenCode requests at the vendor's API list
+  // price (including long-context tiers) first; OpenCode Go is fallback only.
+  if (provider === "opencode" && hasChatModelPrice(normaliseChatModelId(model))) {
+    return undefined;
+  }
+  const useTable = provider !== "opencode" || modelId.startsWith("glm-");
+  let price = useTable && Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
+  if (!price && provider === "zai") {
+    const stripped = modelId.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
+    if (Object.hasOwn(prices, stripped)) price = prices[stripped];
+  }
+  if (!price && provider === "opencode") {
+    const target = normaliseOpencodeGoModelId(model);
+    if (GATEWAY_GO_VARIANT_TARGETS.has(target) && Object.hasOwn(prices, target)) price = prices[target];
+  }
+  if (price) {
+    return (
+      (inputTokens + cacheWriteTokens) * price.cost_per_1m_in +
+      outputTokens * price.cost_per_1m_out +
+      cacheReadTokens * price.cost_per_1m_in_cached
+    ) / 1_000_000;
+  }
   if (provider === "opencode-go" || provider === "opencode") {
+    if (provider === "opencode-go" && hasChatModelPrice(normaliseChatModelId(model))) {
+      return undefined;
+    }
     const target = normaliseOpencodeGoModelId(model);
     const dynamic = fetchedOpencodePriceLookup?.(target);
     if (dynamic) {
@@ -551,20 +581,5 @@ export function estimateDetailedModelTokenCost(
       ) / 1_000_000;
     }
   }
-  const useTable = provider !== "opencode" || modelId.startsWith("glm-");
-  let price = useTable && Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
-  if (!price && provider === "zai") {
-    const stripped = modelId.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
-    if (Object.hasOwn(prices, stripped)) price = prices[stripped];
-  }
-  if (!price && provider === "opencode") {
-    const target = normaliseOpencodeGoModelId(model);
-    if (GATEWAY_GO_VARIANT_TARGETS.has(target)) price = prices[target];
-  }
-  if (!price) return undefined;
-  return (
-    (inputTokens + cacheWriteTokens) * price.cost_per_1m_in +
-    outputTokens * price.cost_per_1m_out +
-    cacheReadTokens * price.cost_per_1m_in_cached
-  ) / 1_000_000;
+  return undefined;
 }

@@ -2,19 +2,29 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { estimateChatModelTokenCost, normaliseChatModelId, setFetchedChatPriceLookup } from "../../src/identities/model-pricing.ts";
+import {
+  estimateBedrockTokenCost,
+  estimateChatModelTokenCost,
+  estimateDetailedModelTokenCost,
+  normaliseChatModelId,
+  setFetchedBedrockPriceLookup,
+  setFetchedChatPriceLookup,
+  setFetchedOpencodePriceLookup,
+} from "../../src/identities/model-pricing.ts";
 import {
   ModelPriceSource,
+  fetchMergedDynamicPrices,
   mergeDynamicPrices,
   parseLitellmBedrockPrices,
   parseLitellmPrices,
   parseModelsDevPrices,
   parseOpencodeGoPrices,
   REFRESH_INTERVAL_MS,
+  RETRY_INTERVAL_MS,
 } from "../../src/identities/model-price-source.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import type { UsageRow } from "../../src/gateway/types.ts";
-import { estimateCostWarn } from "../../src/gateway/usage.ts";
+import { estimateCost, estimateCostWarn } from "../../src/gateway/usage.ts";
 
 const FIXTURE = {
   sample_spec: { mode: "chat" },
@@ -32,7 +42,11 @@ const okFetch = (doc: unknown, calls?: { n: number }): typeof fetch =>
     return new Response(JSON.stringify(doc), { status: 200 });
   }) as unknown as typeof fetch;
 
-afterEach(() => setFetchedChatPriceLookup(undefined));
+afterEach(() => {
+  setFetchedChatPriceLookup(undefined);
+  setFetchedBedrockPriceLookup(undefined);
+  setFetchedOpencodePriceLookup(undefined);
+});
 
 describe("parseLitellmPrices", () => {
   test("keeps first-party chat entries per million and drops other providers and modes", () => {
@@ -294,5 +308,200 @@ describe("read-time pricing and warnings", () => {
     const other = { ...c, model: "other-unknown" };
     estimateCostWarn("claude", other, (l) => lines.push(l));
     expect(lines).toHaveLength(2);
+  });
+});
+
+describe("security review #1 fixes (mo-wmra4j)", () => {
+  test("OpenCode uses vendor list price and long-context tiers before OpenCode Go rates", () => {
+    // OpenCode Go returns cheaper/different rates than vendor list price.
+    setFetchedOpencodePriceLookup((id) => {
+      if (id === "deepseek-v4.1-flash") return { usdPer1mInput: 0.05, usdPer1mOutput: 0.1, usdPer1mCacheRead: 0.001, usdPer1mCacheWrite: 0.05 };
+      if (id === "gpt-5.6-luna") return { usdPer1mInput: 0.01, usdPer1mOutput: 0.02, usdPer1mCacheRead: 0.001, usdPer1mCacheWrite: 0.01 };
+      if (id === "synth-go-only") return { usdPer1mInput: 0.12, usdPer1mOutput: 0.48, usdPer1mCacheRead: 0.01, usdPer1mCacheWrite: 0.12 };
+      return undefined;
+    });
+    // deepseek-v4.1-flash is in VENDOR_CHAT_PRICES: 0.3 / 1.2 / 0.006 / 0.3.
+    const ds = estimateCost("opencode", { model: "deepseek-v4.1-flash", inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(ds).toBeCloseTo(1.5, 6);
+    // gpt-5.6-luna at 300k prompt crosses 272k OpenAI long-context tier (2x input, 1.5x output).
+    const lunaLong = estimateCost("opencode", { model: "gpt-5.6-luna", inputTokens: 300_000, outputTokens: 100_000, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(lunaLong).toBeCloseTo((300_000 * 0.4 + 100_000 * 1.8) / 1_000_000, 6);
+    // Go-only model still falls back to OpenCode Go live catalog.
+    const goOnly = estimateCost("opencode", { model: "synth-go-only", inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0 });
+    expect(goOnly).toBeCloseTo(0.6, 6);
+    // Direct opencode-go call does not override vendor price either.
+    expect(estimateDetailedModelTokenCost("opencode-go", "deepseek-v4.1-flash", 1_000_000, 0, 0, 0)).toBeUndefined();
+  });
+
+  test("drops $0 placeholder tuples from models.dev, opencode-go, litellm, and bedrock", () => {
+    const md = parseModelsDevPrices({
+      openai: { models: { "iceman-contributor-free": { cost: { input: 0, output: 0 } }, "beam-contributor": { cost: { input: 0, output: 0 } } } },
+      "opencode-go": { models: { "crouton-alpha-free": { cost: { input: 0, output: 0 } }, "cat-jam-free": { cost: { input: 0, output: 0 } } } },
+      "amazon-bedrock": { models: { "us.amazon.free-placeholder": { cost: { input: 0, output: 0 } } } },
+    });
+    expect(md.chat["iceman-contributor-free"]).toBeUndefined();
+    expect(md.chat["beam-contributor"]).toBeUndefined();
+    expect(md.opencode["crouton-alpha-free"]).toBeUndefined();
+    expect(md.opencode["cat-jam-free"]).toBeUndefined();
+    expect(md.bedrock["us.amazon.free-placeholder"]).toBeUndefined();
+
+    const go = parseOpencodeGoPrices({
+      data: [{ id: "longcat-2.5-free", type: "chat", cost: { text: { input: { price: 0 }, output: { price: 0 } } } }],
+    });
+    expect(go["longcat-2.5-free"]).toBeUndefined();
+
+    const ll = parseLitellmPrices({
+      "free-placeholder": { input_cost_per_token: 0, output_cost_per_token: 0, mode: "chat" },
+    });
+    expect(ll["free-placeholder"]).toBeUndefined();
+
+    const merged = mergeDynamicPrices({
+      litellm: { "zero-only": [0, 0, 0, 0] },
+      litellmBedrock: { "us.amazon.zero": [0, 0, 0, 0] },
+      opencodeGo: { "zero-go": [0, 0, 0, 0] },
+    });
+    expect(merged.prices["zero-only"]).toBeUndefined();
+    expect(merged.bedrockPrices["us.amazon.zero"]).toBeUndefined();
+    expect(merged.opencodePrices["zero-go"]).toBeUndefined();
+    expect(merged.bedrockSources).toEqual({});
+    expect(merged.opencodeSources).toEqual({});
+
+    // Bedrock lookup must return undefined (never 0) for unknown/zero models.
+    expect(estimateBedrockTokenCost("us.amazon.free-placeholder", 1000, 1000, 0, 0)).toBeUndefined();
+  });
+
+  test("preserves previous good prices for failed source and retries in 1 hour on partial failure", async () => {
+    const path = join(dir(), "p.json");
+    const logs: string[] = [];
+    let t = 1_700_000_000_000;
+    let litellmUp = true;
+    const doFetch = (async (input: Parameters<typeof fetch>[0]) => {
+      const url = String(input);
+      if (url.includes("litellm")) {
+        if (!litellmUp) return new Response("", { status: 503 });
+        return Response.json({ "ll-only-model": { input_cost_per_token: 2e-6, output_cost_per_token: 8e-6, mode: "chat" } });
+      }
+      if (url.includes("models.dev")) {
+        return Response.json({
+          openai: { models: { "md-only-model": { cost: { input: 3, output: 12 } } } },
+        });
+      }
+      return Response.json({
+        data: [{ id: "go-only-model", type: "chat", cost: { text: { input: { price: 0.5 }, output: { price: 2 } } } }],
+      });
+    }) as typeof fetch;
+
+    let calls = 0;
+    const countingFetch = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
+      calls += 1;
+      return doFetch(input, init);
+    }) as typeof fetch;
+
+    const first = new ModelPriceSource({
+      fetch: countingFetch,
+      cachePath: path,
+      url: "https://example.invalid/litellm.json",
+      modelsDevUrl: "https://example.invalid/models.dev.json",
+      opencodeGoUrl: "https://example.invalid/opencode.json",
+      now: () => t,
+      log: (l) => logs.push(l),
+    });
+    first.lookup("x");
+    await first.idle();
+    expect(calls).toBe(3);
+    expect(first.lookup("ll-only-model")?.usdPer1mInput).toBe(2);
+
+    // 24h later: litellm fails, models.dev & opencode succeed.
+    t += REFRESH_INTERVAL_MS + 1;
+    litellmUp = false;
+    first.lookup("x");
+    await first.idle();
+    expect(calls).toBe(6);
+    // Preserved previous good litellm entry!
+    expect(first.lookup("ll-only-model")?.usdPer1mInput).toBe(2);
+    expect(first.lookup("md-only-model")?.usdPer1mInput).toBe(3);
+    expect(logs.join("")).toContain("model_prices_partial_refresh");
+    expect(logs.join("")).toContain("litellm");
+
+    // 30m later: still within 1-hour backoff.
+    t += RETRY_INTERVAL_MS / 2;
+    first.lookup("x");
+    await first.idle();
+    expect(calls).toBe(6);
+
+    // 1h later: retries (does NOT wait 24h!).
+    t += RETRY_INTERVAL_MS / 2 + 1;
+    litellmUp = true;
+    first.lookup("x");
+    await first.idle();
+    expect(calls).toBe(9);
+  });
+
+  test("isolates parse errors per source and guards against prototype keys like constructor", async () => {
+    // Direct lookup & normalisation with prototype keys must never throw or read Object.prototype.
+    expect(normaliseChatModelId("constructor")).toBe("constructor");
+    expect(normaliseChatModelId("__proto__")).toBe("__proto__");
+    expect(normaliseChatModelId("toString")).toBe("tostring");
+    expect(estimateChatModelTokenCost("constructor", 1000, 1000, 0, 0)).toBeUndefined();
+    expect(estimateDetailedModelTokenCost("opencode", "constructor", 1000, 1000, 0, 0)).toBeUndefined();
+    expect(estimateBedrockTokenCost("constructor", 1000, 1000, 0, 0)).toBeUndefined();
+
+    // Prototype keys in catalogue JSON are ignored cleanly.
+    const parsed = parseLitellmPrices({
+      constructor: { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, mode: "chat" },
+      toString: { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, mode: "chat" },
+      "safe-model": { input_cost_per_token: 1e-6, output_cost_per_token: 2e-6, mode: "chat" },
+    });
+    expect(parsed["safe-model"]).toEqual([1, 2, 1, 1]);
+    expect(Object.hasOwn(parsed, "constructor")).toBe(false);
+    expect(Object.hasOwn(parsed, "toString")).toBe(false);
+
+    // Malformed source (throwing getter during parse) does not discard healthy sources.
+    const badDoc = Object.defineProperty({}, "constructor", {
+      enumerable: true,
+      get() { throw new TypeError("boom"); },
+    });
+    const { merged, errors, failedSources } = await fetchMergedDynamicPrices(
+      (async (input: Parameters<typeof fetch>[0]) => {
+        const url = String(input);
+        if (url.includes("litellm")) {
+          return { ok: true, json: async () => badDoc } as unknown as Response;
+        }
+        if (url.includes("models.dev")) {
+          return Response.json({ openai: { models: { "healthy-md": { cost: { input: 2, output: 6 } } } } });
+        }
+        return Response.json({ data: [{ id: "healthy-go", type: "chat", cost: { text: { input: { price: 0.4 }, output: { price: 1.6 } } } }] });
+      }) as typeof fetch,
+      {
+        litellmUrl: "https://example.invalid/litellm.json",
+        modelsDevUrl: "https://example.invalid/models.dev.json",
+        opencodeGoUrl: "https://example.invalid/opencode.json",
+      },
+    );
+    expect(failedSources).toEqual(["litellm"]);
+    expect(errors[0]).toContain("litellm");
+    expect(merged.prices["healthy-md"]).toEqual([2, 6, 2, 2]);
+    expect(merged.prices["healthy-go"]).toEqual([0.4, 1.6, 0.4, 0.4]);
+  });
+
+  test("preserves exact model ids at parse time and checks exact id before suffix stripping", () => {
+    const parsed = parseLitellmPrices({
+      "gemini/gemini-synth": { input_cost_per_token: 1e-6, output_cost_per_token: 1e-6, mode: "chat" },
+      "gemini/gemini-synth-thinking": { input_cost_per_token: 5e-6, output_cost_per_token: 5e-6, mode: "chat" },
+    });
+    expect(parsed["gemini-synth"]).toEqual([1, 1, 1, 1]);
+    expect(parsed["gemini-synth-thinking"]).toEqual([5, 5, 5, 5]);
+
+    setFetchedChatPriceLookup((id) => {
+      if (id === "gemini-synth") return { usdPer1mInput: 1, usdPer1mOutput: 1, usdPer1mCacheRead: 1, usdPer1mCacheWrite: 1 };
+      if (id === "gemini-synth-thinking") return { usdPer1mInput: 5, usdPer1mOutput: 5, usdPer1mCacheRead: 5, usdPer1mCacheWrite: 5 };
+      return undefined;
+    });
+    expect(normaliseChatModelId("gemini-synth-thinking")).toBe("gemini-synth-thinking");
+    expect(estimateChatModelTokenCost("gemini-synth-thinking", 1_000_000, 0, 0, 0)).toBeCloseTo(5, 6);
+    expect(estimateChatModelTokenCost("gemini-synth", 1_000_000, 0, 0, 0)).toBeCloseTo(1, 6);
+    // Suffixed model with no exact entry still falls back to its base.
+    expect(normaliseChatModelId("gemini-synth-high")).toBe("gemini-synth");
+    expect(estimateChatModelTokenCost("gemini-synth-high", 1_000_000, 0, 0, 0)).toBeCloseTo(1, 6);
   });
 });
