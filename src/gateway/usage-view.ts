@@ -306,6 +306,7 @@ export interface FailedOnlyGroup {
   provider: string;
   app: string;
   identity: string;
+  project?: string;
   failedRequests: number;
   firstTs: string;
   lastTs: string;
@@ -322,7 +323,7 @@ export function mapFailedOnly(json: unknown): FailedOnlyGroup[] {
     if (typeof r.lastTs !== "string" || !Number.isFinite(Date.parse(r.lastTs))) continue;
     const failed = Number(r.failedRequests);
     if (!Number.isFinite(failed) || failed <= 0) continue;
-    out.push({ sessionKey: r.sessionKey, provider: r.provider, app: typeof r.app === "string" ? r.app : "", identity: r.identity, failedRequests: failed, firstTs: typeof r.firstTs === "string" ? r.firstTs : r.lastTs, lastTs: r.lastTs });
+    out.push({ sessionKey: r.sessionKey, provider: r.provider, app: typeof r.app === "string" ? r.app : "", identity: r.identity, ...(typeof r.project === "string" && r.project.trim() !== "" ? { project: r.project.trim() } : {}), failedRequests: failed, firstTs: typeof r.firstTs === "string" ? r.firstTs : r.lastTs, lastTs: r.lastTs });
   }
   return out;
 }
@@ -366,6 +367,7 @@ export function mapGatewaySessions(json: unknown): SessionUsage[] {
       provider: r.provider,
       app: typeof r.app === "string" ? r.app : "",
       client: typeof r.client === "string" && r.client !== "" ? r.client : null,
+      ...(typeof r.project === "string" && r.project.trim() !== "" ? { project: r.project.trim() } : {}),
       ...(typeof r.node === "string" && r.node !== "" ? { node: r.node } : {}),
       // The first entry is the newest, as the admin sorts them; the field is re-derived so a stray value never disagrees with the list.
       activeIdentity: identities[0]!.identity,
@@ -460,6 +462,7 @@ export function mapGatewayInflight(json: unknown): InflightRequestRow[] {
       identity: r.identity,
       sessionKey: typeof r.sessionKey === "string" && r.sessionKey !== "" ? r.sessionKey : null,
       model: typeof r.model === "string" && r.model !== "" ? r.model : null,
+      ...(typeof r.project === "string" && r.project.trim() !== "" ? { project: r.project.trim() } : {}),
       startedAt: r.startedAt,
       heartbeatAt,
     });

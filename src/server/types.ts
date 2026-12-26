@@ -94,6 +94,8 @@ export interface GatewayAgentSessionDto {
   state?: GatewayAgentState;
   /** Number of live in-flight model requests for this agent (0 when waiting, >= 1 when working). */
   inFlight?: number;
+  /** Validated project label (`org/repo`) when known, or null when unattributed. */
+  project?: string | null;
   /**
    * How the gateway routed this agent. "pool": the app serves an AIS pool, so `pool` is the name of that pool (not the app name:
    * apps of two providers that serve one pool name give one `pool` value). "pin": the app is pinned to one login, so `pool` is null
@@ -134,6 +136,19 @@ export interface GatewayAgentIdleDto {
   state?: GatewayAgentState;
   /** Always 0 for a pod with no active in-flight request. */
   inFlight?: number;
+  /** Validated project label (`org/repo`) when known, or null when unattributed. */
+  project?: string | null;
+}
+
+/** Per-project count of running agents. Every distinct project appears individually; unattributed agents use `project: null`. */
+export interface GatewayAgentProjectDto {
+  /** Normalized project label (`org/repo`), or null for unattributed running agents. */
+  project: string | null;
+  /** Total running agents attributed to this project (`working + waiting + idle`). */
+  total: number;
+  working: number;
+  waiting: number;
+  idle: number;
 }
 
 /**
@@ -160,6 +175,8 @@ export interface GatewayAgentsDto {
   truncated: boolean;
   /** Running agent pods with no request in the window. Counted in `total` and `groups`, not in `sessions`. Empty when the pods were not read. */
   idle: GatewayAgentIdleDto[];
+  /** Live breakdown of running agents by project (`sum(projects.total) === total` whenever `total !== null`). Never uses an "Other" catch-all bucket. */
+  projects: GatewayAgentProjectDto[];
   /** Short facts that limit the count, for example a failed pod list or an unreadable app list. Empty when nothing limits it. */
   notes: string[];
   error: string | null;

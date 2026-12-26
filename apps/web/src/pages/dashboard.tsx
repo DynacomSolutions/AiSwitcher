@@ -1,6 +1,7 @@
 
 import { Link } from "react-router-dom";
 import { AgentsSunburst } from "@/components/agents-sunburst/AgentsSunburst";
+import { RunningAgentsByProjectCard } from "@/components/running-agents-by-project";
 import { ToolBadge } from "@/components/badges";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
 import { ErrorBanner, PageHeader } from "@/components/page-header";
@@ -210,7 +211,7 @@ export function DashboardPage() {
   const binariesFound = tools.filter((t) => t.binaryPath !== null).length;
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5 overflow-x-clip">
       <PageHeader
         title="Dashboard"
         description="Server health and running agents."
@@ -244,30 +245,37 @@ export function DashboardPage() {
 
       {active === "overview" ? (
         <>
-          <Card className="gap-4 overflow-x-clip">
-            <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
-              <div className="min-w-0 space-y-1">
-                <CardTitle className="text-base">Running agents</CardTitle>
-                <CardDescription>
-                  Live gateway sessions by pool, identity, and provider.
-                  {processes.data?.gateway?.asOf ? (
-                    <>
-                      {" "}Read <RelativeTime iso={processes.data.gateway.asOf} />.
-                    </>
-                  ) : null}
-                </CardDescription>
-              </div>
-              <Link
-                to="/dashboard/processes"
-                className="shrink-0 text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
-              >
-                View breakdown
-              </Link>
-            </CardHeader>
-            <CardContent>
-              <AgentsSunburst gateway={processes.data?.gateway} isLoading={processes.isLoading} compact />
-            </CardContent>
-          </Card>
+          <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-12">
+            <Card className="min-w-0 gap-4 overflow-x-clip lg:col-span-7 xl:col-span-8">
+              <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
+                <div className="min-w-0 space-y-1">
+                  <CardTitle className="text-base">Running agents</CardTitle>
+                  <CardDescription>
+                    Live gateway sessions by pool, identity, and provider.
+                    {processes.data?.gateway?.asOf ? (
+                      <>
+                        {" "}Read <RelativeTime iso={processes.data.gateway.asOf} />.
+                      </>
+                    ) : null}
+                  </CardDescription>
+                </div>
+                <Link
+                  to="/dashboard/processes"
+                  className="shrink-0 text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+                >
+                  View breakdown
+                </Link>
+              </CardHeader>
+              <CardContent className="min-w-0 overflow-x-clip">
+                <AgentsSunburst gateway={processes.data?.gateway} isLoading={processes.isLoading} compact />
+              </CardContent>
+            </Card>
+            <RunningAgentsByProjectCard
+              gateway={processes.data?.gateway}
+              isLoading={processes.isLoading}
+              className="lg:col-span-5 xl:col-span-4"
+            />
+          </div>
 
           <GlobalUsageCards />
 
@@ -314,24 +322,29 @@ export function DashboardPage() {
       ) : null}
 
       {active === "processes" ? (
-      <>
-      <Card className="gap-4">
-        <CardHeader>
-          <CardTitle className="text-base">Running agents</CardTitle>
-          <CardDescription>
-            Counted from the gateway session ledger, so agents in every pod are included.
-            {processes.data?.gateway?.asOf ? (
-              <>
-                {" "}Read <RelativeTime iso={processes.data.gateway.asOf} />.
-              </>
-            ) : null}
-          </CardDescription>
-        </CardHeader>
-        <CardContent>
-          <GatewayAgentsCard query={processes} />
-        </CardContent>
-      </Card>
-      </>
+      <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-12">
+        <Card className="min-w-0 gap-4 overflow-x-clip lg:col-span-7 xl:col-span-8">
+          <CardHeader>
+            <CardTitle className="text-base">Running agents</CardTitle>
+            <CardDescription>
+              Counted from the gateway session ledger, so agents in every pod are included.
+              {processes.data?.gateway?.asOf ? (
+                <>
+                  {" "}Read <RelativeTime iso={processes.data.gateway.asOf} />.
+                </>
+              ) : null}
+            </CardDescription>
+          </CardHeader>
+          <CardContent className="min-w-0 overflow-x-clip">
+            <GatewayAgentsCard query={processes} />
+          </CardContent>
+        </Card>
+        <RunningAgentsByProjectCard
+          gateway={processes.data?.gateway}
+          isLoading={processes.isLoading}
+          className="lg:col-span-5 xl:col-span-4"
+        />
+      </div>
       ) : null}
     </div>
   );

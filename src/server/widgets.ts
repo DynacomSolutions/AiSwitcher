@@ -381,7 +381,7 @@ function accountsText(list: AgentIdentityLike[]): string {
 async function agentsPanel(sources: WidgetSources, now: Date): Promise<PanelBody> {
   const gateway = await sources
     .gatewayAgents()
-    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], notes: [], error: "gateway sessions unreadable", asOf: now.toISOString() }));
+    .catch((): GatewayAgentsDto => ({ source: "gateway-sessions", rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], projects: [], notes: [], error: "gateway sessions unreadable", asOf: now.toISOString() }));
   if (gateway.total === null) {
     return {
       status: "crit",
