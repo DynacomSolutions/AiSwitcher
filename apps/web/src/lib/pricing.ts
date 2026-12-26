@@ -68,6 +68,8 @@ const PROVIDER_LABELS: Record<string, string> = {
 
 export const SOURCE_LABELS: Record<PricingSource, string> = {
   litellm: "LiteLLM",
+  "models-dev": "models.dev",
+  "opencode-go": "OpenCode Go",
   fallback: "Fallback",
   alias: "Alias",
   unpriced: "Unpriced",
@@ -76,8 +78,10 @@ export const SOURCE_LABELS: Record<PricingSource, string> = {
 const SOURCE_ORDER: Record<PricingSource, number> = {
   unpriced: 0,
   litellm: 1,
-  fallback: 2,
-  alias: 3,
+  "models-dev": 2,
+  "opencode-go": 3,
+  fallback: 4,
+  alias: 5,
 };
 
 export function providerDisplayLabel(provider: string): string {

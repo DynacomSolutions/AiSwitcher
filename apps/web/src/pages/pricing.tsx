@@ -46,6 +46,10 @@ function SourceBadge({ row }: { row: PricingModelRow }) {
   switch (row.source) {
     case "litellm":
       return <Badge variant="success">{SOURCE_LABELS.litellm}</Badge>;
+    case "models-dev":
+      return <Badge variant="success">{SOURCE_LABELS["models-dev"]}</Badge>;
+    case "opencode-go":
+      return <Badge variant="success">{SOURCE_LABELS["opencode-go"]}</Badge>;
     case "fallback":
       return <Badge variant="secondary">{SOURCE_LABELS.fallback}</Badge>;
     case "alias":

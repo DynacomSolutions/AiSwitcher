@@ -287,10 +287,25 @@ column and never mixes with them. The rules:
 - Vendor of a model, not of the route: `kimi-*` is Moonshot, `grok-*` is xAI, `glm-*` is Z.ai, `qwen*` is Alibaba, `deepseek-*` is
   DeepSeek. `kimi-k3.1-pro` served by OpenCode Go uses the Moonshot price.
   OpenCode Go allowance rates for `glm-5.2`, `glm-5.3` and `glm-5.3-flash` equal the Z.ai rates. [OpenCode Go in the gateway guide](gateway.md#per-provider-notes)
-- The vendor table is `VENDOR_PRICE_ROWS` in `src/identities/model-pricing.ts`. Each row has vendor, source (URL or the vendor-prefixed
-  LiteLLM key; the generic LiteLLM fetch skips vendor-prefixed keys) and the date it was read. `MODEL_PRICE_ALIASES` holds the names that
-  the vendor does not list. Each alias has a reason, and the owner confirms it. An alias is a last resort. Z.ai-only rates stay in
-  `ZAI_MODEL_PRICES`. Check a row against its source page before you change a number.
+- **Dynamic multi-source pricing enumeration (`src/identities/model-price-source.ts`, `src/server/pricing-snapshot.ts`).**
+  Do not add new hardcoded per-model prices. At runtime, `ModelPriceSource` and the HA snapshot reader fetch three public
+  catalogues in parallel (`Promise.allSettled`, once every 24 hours, 1 hour retry on total failure):
+  1. LiteLLM (`MODEL_PRICES_URL`): bare ids and first-party vendor prefixes (`anthropic/`, `openai/`, `gemini/`, `xai/`,
+     `moonshot/`, `zai/`, `zhipu/`, `zhipuai/`, `dashscope/`, `deepseek/`, `minimax/`, `mistral/`, `cohere/`), resolving
+     `alias_of` chains (cycle-protected, e.g. `gemini/gemini-4-helium` -> `gemini/gemini-helium`), `image_generation`
+     modality rates, and separate Bedrock regional entries (`parseLitellmBedrockPrices`).
+  2. models.dev (`MODELS_DEV_URL`): first-party vendor buckets (`anthropic`, `openai`, `google`, `xai`, `moonshotai`, `zai`,
+     `zhipuai`, `alibaba`, `deepseek`, `minimax`, `mistral`, `meta`), `amazon-bedrock`, and `opencode-go`.
+  3. OpenCode Go live catalogue (`OPENCODE_GO_MODELS_URL`): nested `cost.text` rates (including object `cache.write` tiers).
+  Priority is `litellm` > `models-dev` (first-party) > `opencode-go` > `models-dev` (`opencode-go`); a non-zero price
+  always beats a `$0` placeholder. Dynamic lookups run first for chat, Bedrock (`lookupBedrock`), and OpenCode Go
+  (`lookupOpencode`). `normaliseChatModelId` strips dated stamps, `[1m]`/`-latest`/`-free`/`:free`/`:global`, and chained
+  Gemini effort/tier/thinking/control suffixes when the unsuffixed model has a price. Models with no dynamic price and no
+  offline fallback stay `unpriced` honestly. `PricingSource` reports `"litellm" | "models-dev" | "opencode-go" | "fallback" | "alias" | "unpriced"`.
+- The legacy offline fallback table (`VENDOR_PRICE_ROWS`, `ZAI_MODEL_PRICES`, `OPENCODE_GO_MODEL_PRICES`,
+  `AWS_BEDROCK_MODEL_PRICES`) stays only for offline unit tests and static Crush config generation (`zai-auth.ts`).
+  Each row has vendor, source and the date it was read. `MODEL_PRICE_ALIASES` holds structural client names that the vendor
+  does not list. Each alias has a reason, and the owner confirms it.
 - A Claude name sent to the Z.ai or Kimi route is what the client sent, not what ran (`ROUTE_MODEL_ALIASES`, `routeUpstreamModel`). The
   gateway forwards the body unchanged, so the route maps the name. Z.ai maps it to a GLM model (default GLM-5.3-Flash on
   docs.z.ai/devpack/tool/claude; the same page sample uses glm-5.4 for sonnet and opus). The Z.ai estimate applies to the

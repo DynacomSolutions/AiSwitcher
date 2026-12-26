@@ -172,8 +172,9 @@ export function estimateBedrockTokenCost(
   cacheReadTokens: number,
   cacheWriteTokens: number,
 ): number | undefined {
-  // The full id first: a region profile may have its own rate (`us.amazon.ergo-1.0`). Then the id without its region prefix.
+  // Dynamic fetched Bedrock catalog first (full id preserves regional rates like `us.amazon.ergo-1.0`).
   const price =
+    fetchedBedrockPriceLookup?.(model) ??
     AWS_BEDROCK_MODEL_PRICES[model.trim().toLowerCase()] ??
     AWS_BEDROCK_MODEL_PRICES[normaliseBedrockModelId(model)] ??
     AWS_BEDROCK_MODEL_PRICES[normaliseBedrockModelId(model).replace(/^(openai|anthropic|meta|amazon)\./, "")];
@@ -396,20 +397,21 @@ function hasChatModelPrice(id: string): boolean {
 /** Dated snapshot ids (`claude-opus-4-8-20260101`) price like their base
  * entry; provider path prefixes (`openai/`, `anthropic/`, `gemini/`) are
  * dropped. Code Assist and Antigravity Gemini variants map to their base
- * priced model, and Gemini effort suffixes (`-low`, `-medium`, `-high`) are
- * stripped when the unsuffixed model exists. */
+ * priced model, and effort/tier/thinking/control suffixes (`-low`, `-medium`,
+ * `-high`, `-xhigh`, `-tiered-high`, `-thinking`, `-control`) are stripped
+ * when the unsuffixed model exists. */
 export function normaliseChatModelId(model: string): string {
   const base = normaliseModelId(model).replace(/(?:-\d{8}|@\d{8})$/, "");
   const aliased = CHAT_MODEL_ALIASES[base] ?? base;
   if (aliased.startsWith("gemini-")) {
-    const unsuffixed = aliased.replace(/-(minimal|low|medium|high|xhigh|max)$/, "");
+    const unsuffixed = aliased.replace(/(?:-(?:minimal|low|medium|high|xhigh|max|thinking|tiered|control))+$/, "");
     if (unsuffixed !== aliased) {
       const target = CHAT_MODEL_ALIASES[unsuffixed] ?? unsuffixed;
       if (hasChatModelPrice(target)) return target;
     }
   }
   if (!hasChatModelPrice(aliased)) {
-    const stripped = aliased.replace(/(?:\[1m\]|-latest)$/, "");
+    const stripped = aliased.replace(/(?:\[1m\]|-latest|-free|:free|:global)+$/, "");
     if (stripped !== aliased) {
       const target = CHAT_MODEL_ALIASES[stripped] ?? stripped;
       if (hasChatModelPrice(target)) return target;
@@ -419,11 +421,25 @@ export function normaliseChatModelId(model: string): string {
 }
 
 let fetchedChatPriceLookup: ((normalisedId: string) => ListModelPrice | undefined) | undefined;
+let fetchedBedrockPriceLookup: ((model: string) => BedrockModelPrice | undefined) | undefined;
+let fetchedOpencodePriceLookup: ((normalisedId: string) => ListModelPrice | undefined) | undefined;
 
 /** Installs the fetched price list (see model-price-source.ts) as the first
- * lookup for chat models; CHAT_MODEL_PRICES stays the fallback. */
+ * lookup for chat models; CHAT_MODEL_PRICES stays the offline fallback. */
 export function setFetchedChatPriceLookup(fn: ((normalisedId: string) => ListModelPrice | undefined) | undefined): void {
   fetchedChatPriceLookup = fn;
+}
+
+/** Installs the fetched Bedrock price table (see model-price-source.ts) as the
+ * first lookup for Bedrock regional/inference-profile ids. */
+export function setFetchedBedrockPriceLookup(fn: ((model: string) => BedrockModelPrice | undefined) | undefined): void {
+  fetchedBedrockPriceLookup = fn;
+}
+
+/** Installs the fetched OpenCode Go live catalog (see model-price-source.ts)
+ * as the first lookup for OpenCode Go models. */
+export function setFetchedOpencodePriceLookup(fn: ((normalisedId: string) => ListModelPrice | undefined) | undefined): void {
+  fetchedOpencodePriceLookup = fn;
 }
 
 const OPENAI_LONG_CONTEXT_MODELS = new Set([
@@ -523,6 +539,18 @@ export function estimateDetailedModelTokenCost(
 ): number | undefined {
   const prices = PROVIDER_PRICES[provider];
   const modelId = provider === "opencode-go" ? normaliseOpencodeGoModelId(model) : normaliseModelId(model);
+  if (provider === "opencode-go" || provider === "opencode") {
+    const target = normaliseOpencodeGoModelId(model);
+    const dynamic = fetchedOpencodePriceLookup?.(target);
+    if (dynamic) {
+      return (
+        inputTokens * dynamic.usdPer1mInput +
+        cacheWriteTokens * dynamic.usdPer1mCacheWrite +
+        outputTokens * dynamic.usdPer1mOutput +
+        cacheReadTokens * dynamic.usdPer1mCacheRead
+      ) / 1_000_000;
+    }
+  }
   const useTable = provider !== "opencode" || modelId.startsWith("glm-");
   let price = useTable && Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
   if (!price && provider === "zai") {

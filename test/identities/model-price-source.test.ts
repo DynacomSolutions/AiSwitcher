@@ -3,7 +3,15 @@ import { mkdtempSync, readFileSync, writeFileSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { estimateChatModelTokenCost, normaliseChatModelId, setFetchedChatPriceLookup } from "../../src/identities/model-pricing.ts";
-import { ModelPriceSource, parseLitellmPrices, REFRESH_INTERVAL_MS } from "../../src/identities/model-price-source.ts";
+import {
+  ModelPriceSource,
+  mergeDynamicPrices,
+  parseLitellmBedrockPrices,
+  parseLitellmPrices,
+  parseModelsDevPrices,
+  parseOpencodeGoPrices,
+  REFRESH_INTERVAL_MS,
+} from "../../src/identities/model-price-source.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import type { UsageRow } from "../../src/gateway/types.ts";
 import { estimateCostWarn } from "../../src/gateway/usage.ts";
@@ -45,6 +53,113 @@ describe("parseLitellmPrices", () => {
     expect(p["gemini-2.5-pro"]).toEqual([1.25, 10, 0.125, 1.25]);
     expect(p["gemini-2.5-flash"]).toEqual([0.3, 2.5, 0.03, 0.3]);
     expect(p["gemini-2.5-flash-lite"]).toBeUndefined();
+  });
+
+  test("follows LiteLLM alias_of chains, guards cycles, and accepts first-party vendor prefixes", () => {
+    const p = parseLitellmPrices({
+      "gemini/gemini-4-helium": { alias_of: "gemini/gemini-helium" },
+      "gemini/gemini-helium": { input_cost_per_token: 1.5e-6, output_cost_per_token: 7.5e-6, cache_read_input_token_cost: 7.5e-8, mode: "chat" },
+      "gemini/loop-a": { alias_of: "gemini/loop-b" },
+      "gemini/loop-b": { alias_of: "gemini/loop-a" },
+      "xai/grok-4.7": { input_cost_per_token: 2e-6, output_cost_per_token: 6e-6, cache_read_input_token_cost: 5e-7, mode: "chat" },
+      "moonshot/kimi-k2.7-code": { input_cost_per_token: 9.5e-7, output_cost_per_token: 4e-6, cache_read_input_token_cost: 1.9e-7, mode: "chat" },
+      "zai/glm-5.4": { input_cost_per_token: 1.4e-6, output_cost_per_token: 4.4e-6, cache_read_input_token_cost: 2.6e-7, cache_creation_input_token_cost: 0, mode: "chat" },
+      "dashscope/qwen4-max": { input_cost_per_token: 1.5e-6, output_cost_per_token: 4.5e-6, cache_read_input_token_cost: 7.5e-8, cache_creation_input_token_cost: 1.875e-6, mode: "chat" },
+      "deepseek/deepseek-v4-flash": { input_cost_per_token: 3e-7, output_cost_per_token: 1.2e-6, cache_read_input_token_cost: 6e-9, mode: "chat" },
+      "reseller/grok-4.7": { input_cost_per_token: 99e-6, output_cost_per_token: 99e-6, mode: "chat" },
+      "gpt-image-2": { mode: "image_generation", input_cost_per_token: 5e-6, input_cost_per_image_token: 8e-6, output_cost_per_image_token: 3e-5, cache_read_input_token_cost: 2e-6 },
+    });
+    expect(p["gemini-4-helium"]).toEqual([1.5, 7.5, 0.075, 1.5]);
+    expect(p["gemini-helium"]).toEqual([1.5, 7.5, 0.075, 1.5]);
+    expect(p["loop-a"]).toBeUndefined();
+    expect(p["grok-4.7"]).toEqual([2, 6, 0.5, 2]);
+    expect(p["kimi-k2.7-code"]).toEqual([0.95, 4, 0.19, 0.95]);
+    expect(p["glm-5.4"]).toEqual([1.4, 4.4, 0.26, 1.4]);
+    expect(p["qwen4-max"]).toEqual([1.5, 4.5, 0.075, 1.875]);
+    expect(p["deepseek-v4-flash"]).toEqual([0.3, 1.2, 0.006, 0.3]);
+    expect(p["gpt-image-2"]).toEqual([8, 30, 2, 8]);
+  });
+
+  test("extracts Bedrock regional entries preserving region prefixes", () => {
+    const b = parseLitellmBedrockPrices({
+      "global.amazon.ergo-1.0": { input_cost_per_token: 1e-6, output_cost_per_token: 3e-6, cache_read_input_token_cost: 3e-8, cache_creation_input_token_cost: 1.25e-6, mode: "chat" },
+      "us.amazon.ergo-1.0": { input_cost_per_token: 1.1e-6, output_cost_per_token: 3.3e-6, cache_read_input_token_cost: 3.3e-8, cache_creation_input_token_cost: 1.375e-6, mode: "chat" },
+      "bedrock/openai.gpt-6-astra": { input_cost_per_token: 1.1e-5, output_cost_per_token: 5.5e-5, mode: "chat" },
+      "openai/gpt-6-astra": { input_cost_per_token: 1e-5, output_cost_per_token: 5e-5, mode: "chat" },
+    });
+    expect(b["global.amazon.ergo-1.0"]).toEqual([1, 3, 0.03, 1.25]);
+    expect(b["us.amazon.ergo-1.0"]).toEqual([1.1, 3.3, 0.033, 1.375]);
+    expect(b["openai.gpt-6-astra"]).toEqual([11, 55, 11, 11]);
+    expect(b["gpt-6-astra"]).toBeUndefined();
+  });
+});
+
+describe("dynamic multi-source parsers and merge priority", () => {
+  test("parses models.dev first-party, bedrock, and opencode-go catalogs", () => {
+    const parsed = parseModelsDevPrices({
+      anthropic: { models: { "claude-opus-5-6": { cost: { input: 4, output: 20, cache_read: 0.2, cache_write: 5 } } } },
+      moonshotai: { models: { "kimi-k2.7-code": { cost: { input: 0.95, output: 4, cache_read: 0.19 } } } },
+      "amazon-bedrock": { models: { "us.amazon.nova-lite-v1:0": { cost: { input: 0.06, output: 0.24, cache_read: 0.015, cache_write: 0 } } } },
+      "opencode-go": { models: { "minimax-m4": { cost: { input: 0.8, output: 3.1, cache_read: 0.05 } } } },
+      "noisy-reseller": { models: { "claude-opus-5-6": { cost: { input: 99, output: 99 } } } },
+    });
+    expect(parsed.chat["claude-opus-5-6"]).toEqual([4, 20, 0.2, 5]);
+    expect(parsed.chat["kimi-k2.7-code"]).toEqual([0.95, 4, 0.19, 0.95]);
+    expect(parsed.bedrock["us.amazon.nova-lite-v1:0"]).toEqual([0.06, 0.24, 0.015, 0.06]);
+    expect(parsed.opencode["minimax-m4"]).toEqual([0.8, 3.1, 0.05, 0.8]);
+  });
+
+  test("parses OpenCode Go live model list including nested cache.write tiers", () => {
+    const parsed = parseOpencodeGoPrices({
+      data: [
+        { id: "kimi-k3.2-flash", type: "chat", cost: { text: { input: { price: 0.3, cache: { read: 0.006, write: 0.3 } }, output: { price: 1.2 } } } },
+        { id: "qwen4-max", type: "chat", cost: { text: { input: { price: 1.5, cache: { read: 0.075, write: { "5m": 1.875, "1h": 3 } } }, output: { price: 4.5 } } } },
+        { id: "text-embedding-3-small", type: "embedding", cost: { text: { input: { price: 0.02 }, output: { price: 0 } } } },
+      ],
+    });
+    expect(parsed["kimi-k3.2-flash"]).toEqual([0.3, 1.2, 0.006, 0.3]);
+    expect(parsed["qwen4-max"]).toEqual([1.5, 4.5, 0.075, 1.875]);
+    expect(parsed["text-embedding-3-small"]).toBeUndefined();
+  });
+
+  test("merges with priority litellm > models-dev > opencode-go and lets non-zero beat $0 placeholders", () => {
+    const merged = mergeDynamicPrices({
+      litellm: {
+        "shared-model": [1, 2, 0.1, 1],
+        "zero-placeholder": [0, 0, 0, 0],
+      },
+      modelsDev: {
+        chat: {
+          "shared-model": [9, 9, 9, 9],
+          "modelsdev-only": [2, 8, 0.2, 2],
+        },
+        bedrock: {},
+        opencode: {},
+      },
+      opencodeGo: {
+        "zero-placeholder": [0.3, 1.2, 0.006, 0.3],
+        "go-only": [0.1, 0.5, 0.01, 0.1],
+      },
+    });
+    expect(merged.prices["shared-model"]).toEqual([1, 2, 0.1, 1]);
+    expect(merged.sources["shared-model"]).toBe("litellm");
+    expect(merged.prices["modelsdev-only"]).toEqual([2, 8, 0.2, 2]);
+    expect(merged.sources["modelsdev-only"]).toBe("models-dev");
+    expect(merged.prices["zero-placeholder"]).toEqual([0.3, 1.2, 0.006, 0.3]);
+    expect(merged.sources["zero-placeholder"]).toBe("opencode-go");
+    expect(merged.prices["go-only"]).toEqual([0.1, 0.5, 0.01, 0.1]);
+    expect(merged.sources["go-only"]).toBe("opencode-go");
+  });
+
+  test("normalises chained Gemini tier/thinking/control suffixes when base exists", () => {
+    setFetchedChatPriceLookup((id) =>
+      id === "gemini-helium"
+        ? { usdPer1mInput: 1.5, usdPer1mOutput: 7.5, usdPer1mCacheRead: 0.075, usdPer1mCacheWrite: 1.5 }
+        : undefined
+    );
+    expect(normaliseChatModelId("gemini-helium-tiered-high")).toBe("gemini-helium");
+    expect(normaliseChatModelId("gemini-4-neon-control")).toBe("gemini-4-neon");
+    expect(normaliseChatModelId("gemini-4-hydrogen-tiered-high")).toBe("gemini-4-hydrogen");
   });
 });
 
@@ -113,17 +228,17 @@ describe("ModelPriceSource", () => {
     const a = new ModelPriceSource({ fetch: okFetch(FIXTURE, calls), cachePath: path, now: () => t });
     a.lookup("x");
     await a.idle();
-    expect(calls.n).toBe(1);
+    expect(calls.n).toBe(3);
     t += 3_600_000;
     a.lookup("x");
     const b = new ModelPriceSource({ fetch: okFetch(FIXTURE, calls), cachePath: path, now: () => t });
     b.lookup("x");
     await Promise.all([a.idle(), b.idle()]);
-    expect(calls.n).toBe(1);
+    expect(calls.n).toBe(3);
     t += REFRESH_INTERVAL_MS;
     a.lookup("x");
     await a.idle();
-    expect(calls.n).toBe(2);
+    expect(calls.n).toBe(6);
   });
 
   test("a corrupt cache and a failing fetch leave lookups empty without throwing", async () => {
@@ -150,7 +265,7 @@ describe("background flag", () => {
     expect(calls.n).toBe(0);
     cli.enableBackgroundRefresh();
     await cli.idle();
-    expect(calls.n).toBe(1);
+    expect(calls.n).toBe(3);
   });
 });
 

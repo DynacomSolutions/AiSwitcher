@@ -1516,7 +1516,7 @@ export interface ArchiveTranscriptResponse {
   archive: { node: string; generation: number; bytes: number; parts: number; windowStart: number; windowed: boolean; lastShippedAt: string | null; ledger: ArchiveLedger | null };
 }
 
-export type PricingSource = "litellm" | "fallback" | "alias" | "unpriced";
+export type PricingSource = "litellm" | "models-dev" | "opencode-go" | "fallback" | "alias" | "unpriced";
 
 export interface PricingModelRow {
   model: string;
@@ -1538,7 +1538,11 @@ export interface PricingModelRow {
 export interface PricingResponse {
   fetchedAt: string | null;
   litellmUrl: string;
+  modelsDevUrl?: string;
+  opencodeGoUrl?: string;
   litellmCount: number;
+  modelsDevCount?: number;
+  opencodeGoCount?: number;
   fallbackCount: number;
   aliasCount: number;
   unpricedCount: number;

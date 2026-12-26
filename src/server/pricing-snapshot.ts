@@ -1,7 +1,7 @@
 import { HttpHomeStore } from "../gateway/home-store-http.ts";
 import { parseStoreKey } from "../gateway/home-store.ts";
 import { loadGatewayModelUsage } from "../gateway/usage-view.ts";
-import { MODEL_PRICES_URL, parseLitellmPrices, REFRESH_INTERVAL_MS, RETRY_INTERVAL_MS } from "../identities/model-price-source.ts";
+import { fetchMergedDynamicPrices, REFRESH_INTERVAL_MS, RETRY_INTERVAL_MS } from "../identities/model-price-source.ts";
 import { HttpError } from "./types.ts";
 import { createGatewayModelsReader, type GatewayModelsDeps } from "./gateway-models.ts";
 import { GATEWAY_USAGE_WINDOW_DAYS, gatewayUsageAnswered } from "./gateway-usage.ts";
@@ -57,14 +57,21 @@ function validModels(source: PricingSnapshot["catalogue"]): boolean {
     source.models.every((model) => typeof model?.provider === "string" && typeof model.model === "string");
 }
 
+function validRateTable(table: unknown): boolean {
+  return !!table && typeof table === "object" && !Array.isArray(table) &&
+    Object.values(table as Record<string, unknown>).every((rates) =>
+      Array.isArray(rates) && rates.length === 4 && rates.every((rate) => Number.isFinite(rate) && rate >= 0));
+}
+
 function validSnapshot(snapshot: PricingSnapshot): boolean {
-  const { fetchedAt, prices } = snapshot.prices;
+  const { fetchedAt, prices, sources, bedrockPrices, opencodePrices } = snapshot.prices;
   return validModels(snapshot.catalogue) && validModels(snapshot.usage) &&
     typeof snapshot.usage.zone === "string" && Number.isFinite(snapshot.pricesRefreshAfter) &&
     typeof fetchedAt === "number" && Number.isFinite(new Date(fetchedAt).getTime()) &&
-    !!prices && typeof prices === "object" && !Array.isArray(prices) &&
-    Object.values(prices).every((rates) =>
-      Array.isArray(rates) && rates.length === 4 && rates.every((rate) => Number.isFinite(rate) && rate >= 0));
+    validRateTable(prices) &&
+    (sources === undefined || (!!sources && typeof sources === "object" && !Array.isArray(sources))) &&
+    (bedrockPrices === undefined || validRateTable(bedrockPrices)) &&
+    (opencodePrices === undefined || validRateTable(opencodePrices));
 }
 
 function readRow(content: Buffer | undefined): SnapshotRow {
@@ -97,12 +104,19 @@ export async function readSharedInputRate(store: Pick<HttpHomeStore, "get">, pro
 }
 
 async function readPrices(doFetch: typeof fetch, now: () => number): Promise<PricingSnapshot["prices"]> {
-  const response = await doFetch(MODEL_PRICES_URL, { redirect: "error" });
-  if (!response.ok) throw new Error("Price list request failed");
-  const prices = Object.fromEntries(Object.entries(parseLitellmPrices(await response.json()))
-    .filter(([, rates]) => rates.every((rate) => Number.isFinite(rate) && rate >= 0)));
+  const { merged, errors } = await fetchMergedDynamicPrices(doFetch, undefined, { redirect: "error" });
+  if (errors.length > 0) logFailure("pricing_partial_refresh", new Error(errors.join("; ")));
+  const cleanTable = (table: Record<string, [number, number, number, number]>) =>
+    Object.fromEntries(Object.entries(table).filter(([, rates]) => rates.every((rate) => Number.isFinite(rate) && rate >= 0)));
+  const prices = cleanTable(merged.prices);
   if (Object.keys(prices).length === 0) throw new Error("Price list has no valid rates");
-  return { fetchedAt: now(), prices };
+  return {
+    fetchedAt: now(),
+    prices,
+    sources: merged.sources,
+    bedrockPrices: cleanTable(merged.bedrockPrices),
+    opencodePrices: cleanTable(merged.opencodePrices),
+  };
 }
 
 async function refreshPrices(doFetch: typeof fetch, snapshot: PricingSnapshot | undefined, now: () => number) {

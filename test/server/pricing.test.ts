@@ -152,6 +152,16 @@ function sharedPricingFixture(clock?: ReturnType<typeof testClock>) {
       return Response.json({ days: [] });
     }
     expect(init?.headers).toBeUndefined();
+    if (url.hostname === "models.dev") {
+      return Response.json({
+        openai: { models: { "gpt-SYNTHETIC_FIXTURE-mdev": { cost: { input: 2, output: 8, cache_read: 0.2 } } } },
+      });
+    }
+    if (url.hostname === "opencode.ai") {
+      return Response.json({
+        data: [{ id: "kimi-SYNTHETIC_FIXTURE-go", type: "chat", cost: { text: { input: { price: 0.3, cache: { read: 0.01 } }, output: { price: 1.2 } } } }],
+      });
+    }
     expect(url.pathname).toEndWith("model_prices_and_context_window.json");
     return Response.json({ "grok-SYNTHETIC_FIXTURE-priced": { input_cost_per_token: 0.000001, output_cost_per_token: 0.000002 } });
   }) as typeof fetch;
@@ -500,7 +510,43 @@ describe("GET /api/pricing", () => {
     expect(body.usageAvailable).toBe(true);
 
     expect(body.unpricedCount).toBe(3);
-    expect(body.litellmCount + body.fallbackCount + body.aliasCount + body.unpricedCount).toBe(body.models.length);
+    expect(body.litellmCount + (body.modelsDevCount ?? 0) + (body.opencodeGoCount ?? 0) + body.fallbackCount + body.aliasCount + body.unpricedCount).toBe(body.models.length);
+  });
+
+  test("reports models-dev and opencode-go dynamic sources accurately", () => {
+    const res = buildPricingResponse(
+      {
+        fetchedAt: Date.UTC(2026, 11, 27, 0, 0, 0),
+        prices: {
+          "gemini-4-helium": [1.5, 7.5, 0.075, 1.5],
+          "synthetic-modelsdev-chat": [2, 8, 0.2, 2],
+          "kimi-k3.2-flash": [0.3, 1.2, 0.006, 0.3],
+        },
+        sources: {
+          "gemini-4-helium": "litellm",
+          "synthetic-modelsdev-chat": "models-dev",
+          "kimi-k3.2-flash": "opencode-go",
+        },
+        opencodePrices: {
+          "kimi-k3.2-flash": [0.3, 1.2, 0.006, 0.3],
+          "subq-savant-1.5": [0.1, 0.5, 0.01, 0.1],
+        },
+      },
+      [
+        { provider: "gemini", model: "gemini-4-helium" },
+        { provider: "gemini", model: "gemini-helium-tiered-high" },
+        { provider: "opencode", model: "kimi-k3.2-flash" },
+        { provider: "subq", model: "subq-savant-1.5" },
+      ],
+    );
+    expect(res.models.find((m) => m.model === "gemini-4-helium")?.source).toBe("litellm");
+    expect(res.models.find((m) => m.model === "synthetic-modelsdev-chat")?.source).toBe("models-dev");
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "kimi-k3.2-flash")?.source).toBe("opencode-go");
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "subq-savant-1.5")?.source).toBe("opencode-go");
+    expect(res.litellmCount).toBeGreaterThanOrEqual(1);
+    expect(res.modelsDevCount).toBe(1);
+    expect(res.opencodeGoCount).toBeGreaterThanOrEqual(2);
+    expect(res.litellmCount + (res.modelsDevCount ?? 0) + (res.opencodeGoCount ?? 0) + res.fallbackCount + res.aliasCount + res.unpricedCount).toBe(res.models.length);
   });
 
   test("degrades cleanly when live usage or catalogue sources fail", async () => {
