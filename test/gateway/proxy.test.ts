@@ -1429,6 +1429,138 @@ describe("client abort", () => {
     }
     expect(r.length).toBe(1);
     expect(r[0]).toMatchObject({ status: "client_aborted", inputTokens: 9, streamed: true });
+    const reqLog = logs.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "request");
+    expect(reqLog).toMatchObject({ status: "client_aborted", tap: "aborted" });
+  });
+
+  test("client abort right after response.completed before EOF records ok and tap ok", async () => {
+    const t = await addApp(baseApp({ name: "cx-abort-after", provider: "codex", style: "openai", target: { kind: "pin", identity: "id1" } }));
+    let upstreamAborted!: () => void;
+    const aborted = new Promise<void>((r) => (upstreamAborted = r));
+    handler = (req) => {
+      req.signal.addEventListener("abort", () => upstreamAborted());
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(enc.encode('event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-5","status":"completed","usage":{"input_tokens":12,"output_tokens":5}}}\n\n'));
+        },
+        cancel() {
+          upstreamAborted();
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+    const gw = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: createGatewayApp(deps).fetch });
+    servers.push(gw);
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${gw.port}/cx-abort-after/v1/responses`, {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${t}`, "user-agent": "codex_cli_rs/0.167.0" },
+      signal: ac.signal,
+    });
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.value?.length).toBeGreaterThan(0);
+    ac.abort();
+    await reader.read().catch(() => undefined);
+    await Promise.race([aborted, new Promise((_, rej) => setTimeout(() => rej(new Error("upstream not aborted")), 3000))]);
+    let r: UsageRow[] = [];
+    for (let i = 0; i < 50 && r.length === 0; i++) {
+      r = await rows();
+      if (r.length === 0) await new Promise((x) => setTimeout(x, 40));
+    }
+    expect(r.length).toBe(1);
+    expect(r[0]).toMatchObject({ status: "ok", inputTokens: 12, outputTokens: 5, streamed: true });
+    const reqLog = logs.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "request");
+    expect(reqLog).toMatchObject({ status: "ok", tap: "ok" });
+  });
+
+  test("client abort mid-stream before response.completed records client_aborted and tap aborted", async () => {
+    const t = await addApp(baseApp({ name: "cx-abort-mid", provider: "codex", style: "openai", target: { kind: "pin", identity: "id1" } }));
+    let upstreamAborted!: () => void;
+    const aborted = new Promise<void>((r) => (upstreamAborted = r));
+    handler = (req) => {
+      req.signal.addEventListener("abort", () => upstreamAborted());
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(enc.encode('event: response.in_progress\ndata: {"type":"response.in_progress","response":{"status":"in_progress"}}\n\n'));
+        },
+        cancel() {
+          upstreamAborted();
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+    const gw = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: createGatewayApp(deps).fetch });
+    servers.push(gw);
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${gw.port}/cx-abort-mid/v1/responses`, {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${t}`, "user-agent": "codex_cli_rs/0.167.0" },
+      signal: ac.signal,
+    });
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.value?.length).toBeGreaterThan(0);
+    ac.abort();
+    await reader.read().catch(() => undefined);
+    await Promise.race([aborted, new Promise((_, rej) => setTimeout(() => rej(new Error("upstream not aborted")), 3000))]);
+    let r: UsageRow[] = [];
+    for (let i = 0; i < 50 && r.length === 0; i++) {
+      r = await rows();
+      if (r.length === 0) await new Promise((x) => setTimeout(x, 40));
+    }
+    expect(r.length).toBe(1);
+    expect(r[0]).toMatchObject({ status: "client_aborted", streamed: true });
+    const reqLog = logs.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "request");
+    expect(reqLog).toMatchObject({ status: "client_aborted", tap: "aborted" });
+  });
+
+  test("client abort right after Anthropic message_stop before EOF records ok and tap ok", async () => {
+    const t = await addApp(baseApp({}));
+    let upstreamAborted!: () => void;
+    const aborted = new Promise<void>((r) => (upstreamAborted = r));
+    handler = (req) => {
+      req.signal.addEventListener("abort", () => upstreamAborted());
+      const body = new ReadableStream({
+        start(c) {
+          c.enqueue(enc.encode(
+            'event: message_start\ndata: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":9,"output_tokens":1}}}\n\n' +
+            'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":7}}\n\n' +
+            'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+          ));
+        },
+        cancel() {
+          upstreamAborted();
+        },
+      });
+      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+    };
+    const gw = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: createGatewayApp(deps).fetch });
+    servers.push(gw);
+    const ac = new AbortController();
+    const res = await fetch(`http://127.0.0.1:${gw.port}/pin/v1/messages`, {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" },
+      signal: ac.signal,
+    });
+    const reader = res.body!.getReader();
+    const first = await reader.read();
+    expect(first.value?.length).toBeGreaterThan(0);
+    ac.abort();
+    await reader.read().catch(() => undefined);
+    await Promise.race([aborted, new Promise((_, rej) => setTimeout(() => rej(new Error("upstream not aborted")), 3000))]);
+    let r: UsageRow[] = [];
+    for (let i = 0; i < 50 && r.length === 0; i++) {
+      r = await rows();
+      if (r.length === 0) await new Promise((x) => setTimeout(x, 40));
+    }
+    expect(r.length).toBe(1);
+    expect(r[0]).toMatchObject({ status: "ok", inputTokens: 9, outputTokens: 7, streamed: true });
+    const reqLog = logs.map((l) => JSON.parse(l) as Record<string, unknown>).find((l) => l.event === "request");
+    expect(reqLog).toMatchObject({ status: "ok", tap: "ok" });
   });
 });
 

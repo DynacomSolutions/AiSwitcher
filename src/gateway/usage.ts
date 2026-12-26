@@ -382,6 +382,7 @@ export class UsageTap {
   private jsonDecoder: TextDecoder | undefined;
   private overflow = false;
   private found = false;
+  private terminal = false;
   private bad = false;
   // SSE mode
   private line = "";
@@ -529,6 +530,18 @@ export class UsageTap {
     return this.bad ? "unparseable" : "none";
   }
 
+  /**
+   * True when the response has already carried a terminal completion event,
+   * distinguishing post-completion disconnects from mid-stream aborts where
+   * incremental usage arrived early (Anthropic `message_start`, Gemini
+   * intermediate `usageMetadata`, Bedrock InvokeModel `message_start`, or
+   * Cursor `tokenDelta`).
+   */
+  isComplete(): boolean {
+    this.result();
+    return this.terminal;
+  }
+
   result(): UsageCounts {
     try {
       if (this.sse) {
@@ -596,6 +609,7 @@ export class UsageTap {
         continue;
       }
       const isEndStream = (flags & CONNECT_FLAG_END_STREAM) !== 0;
+      if (isEndStream) this.terminal = true;
       if (isEndStream || this.connectJson) {
         try {
           const parsed: unknown = JSON.parse(new TextDecoder().decode(payload));
@@ -752,6 +766,7 @@ export class UsageTap {
       return;
     }
     this.noteStop(root.stopReason);
+    if (cleanLabel(root.stopReason, MAX_STOP_REASON_CHARS)) this.terminal = true;
     if (isObj(root.start) && isObj(root.start.toolUse)) this.noteTool(root.start.toolUse.name, `b:${text(root.start.toolUse.toolUseId) ?? this.toolCalls}`);
     if (isObj(root.usage)) this.applyBedrock(root);
   }
@@ -920,7 +935,10 @@ export class UsageTap {
     }
     if (skip || data.length === 0) return;
     const joined = data.join("\n");
-    if (joined === "[DONE]") return;
+    if (joined === "[DONE]") {
+      if (this.style === "openai-chat") this.terminal = true;
+      return;
+    }
     let parsed: unknown;
     if (this.observeShape !== "shape") {
       try {
@@ -1021,6 +1039,7 @@ export class UsageTap {
     }
     if (!isObj(u)) return root.type === undefined && Array.isArray(root.choices) ? this.applyChat(root) : this.applyAnthropic(root);
     this.noteStop(root.stopReason);
+    if (cleanLabel(root.stopReason, MAX_STOP_REASON_CHARS)) this.terminal = true;
     const message = isObj(root.output) && isObj(root.output.message) ? root.output.message : undefined;
     if (Array.isArray(message?.content)) for (const b of message.content) if (isObj(b) && isObj(b.toolUse)) this.noteTool(b.toolUse.name, `b:${text(b.toolUse.toolUseId) ?? this.toolCalls}`);
     const c = this.counts;
@@ -1067,6 +1086,7 @@ export class UsageTap {
     const msg = isObj(root.message) ? root.message : root;
     this.setModel(msg.model);
     this.noteAnthropicMeta(root, msg);
+    if (root.type === "message_stop") this.terminal = true;
     const u = anthropicUsage(root, msg);
     if (!u) return;
     const input = num(u.input_tokens);
@@ -1122,6 +1142,7 @@ export class UsageTap {
     for (const candidate of root.candidates) {
       if (!isObj(candidate)) continue;
       this.noteStop(candidate.finishReason);
+      if (cleanLabel(candidate.finishReason, MAX_STOP_REASON_CHARS)) this.terminal = true;
       const parts = isObj(candidate.content) && Array.isArray(candidate.content.parts) ? candidate.content.parts : [];
       for (const part of parts) if (isObj(part) && isObj(part.functionCall)) this.noteTool(part.functionCall.name);
     }
@@ -1201,6 +1222,9 @@ export class UsageTap {
    */
   private noteResponsesMeta(root: Obj, r: Obj): void {
     const status = text(r.status);
+    if (root.type === "response.completed" || root.type === "response.incomplete" || status === "completed" || status === "incomplete") {
+      this.terminal = true;
+    }
     if (status === "completed" || status === "incomplete" || status === "failed" || status === "cancelled") {
       const reason = status === "incomplete" && isObj(r.incomplete_details) ? text(r.incomplete_details.reason) : undefined;
       this.noteStop(reason ?? status);
@@ -1223,6 +1247,7 @@ export class UsageTap {
     root.choices.forEach((choice, ci) => {
       if (!isObj(choice)) return;
       this.noteStop(choice.finish_reason);
+      if (cleanLabel(choice.finish_reason, MAX_STOP_REASON_CHARS)) this.terminal = true;
       const m = isObj(choice.delta) ? choice.delta : isObj(choice.message) ? choice.message : undefined;
       if (!m || !Array.isArray(m.tool_calls)) return;
       const choiceIndex = num(choice.index) ?? ci;
