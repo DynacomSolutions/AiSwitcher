@@ -276,4 +276,79 @@ base_url = "http://127.0.0.1:47140/codex"
       rmSync(bundle, { force: true });
     }
   });
+
+  test("chatgptBase overrides only chatgpt_base_url while preserving in-cluster base_url and skipping loopback", async () => {
+    const inCluster = [
+      'model_provider = "ais-gateway"',
+      "",
+      "[model_providers.ais-gateway]",
+      'name = "AIS Gateway"',
+      'base_url = "http://user:pass@in-cluster.example:47130/agents-codex" # keep comment',
+      'env_key = "AIS_GATEWAY_KEY"',
+      'wire_api = "responses"',
+      "",
+    ].join("\n");
+
+    const dir = home(inCluster);
+    const opts = { chatgptBase: "https://u:p@example.test/gateway/" };
+    expect(await codexGatewayHomeProblem(dir, opts)).toContain("credentials");
+    expect(await configureCodexGatewayHome(dir, TOKEN, opts)).toEqual({
+      app: "agents-codex",
+      configChanged: true,
+    });
+    const updated = readFileSync(join(dir, "config.toml"), "utf8");
+    expect(updated).toContain(
+      'base_url = "http://in-cluster.example:47130/agents-codex" # keep comment',
+    );
+    expect(updated).toContain(
+      'chatgpt_base_url = "https://example.test/gateway/agents-codex/backend-api"',
+    );
+    expect(updated).not.toContain("user:pass");
+    expect(updated).not.toContain("u:p@");
+    expect(await codexGatewayHomeProblem(dir, { chatgptBase: "https://example.test/gateway" })).toBeUndefined();
+
+    // Loopback base_url must NOT be redirected to the remote chatgptBase.
+    const loopbackDir = home(LOCAL);
+    await configureCodexGatewayHome(loopbackDir, TOKEN, {
+      chatgptBase: "https://example.test/gateway",
+    });
+    const loopbackOut = readFileSync(join(loopbackDir, "config.toml"), "utf8");
+    expect(loopbackOut).toContain('base_url = "https://localhost:47141/codex"');
+    expect(loopbackOut).toContain('chatgpt_base_url = "https://localhost:47141/codex/backend-api"');
+    expect(loopbackOut).not.toContain("example.test");
+    expect(await codexGatewayHomeProblem(loopbackDir, { chatgptBase: "https://example.test/gateway" })).toBeUndefined();
+  });
+
+  test("strips embedded credentials from quoted and dotted TOML base_url forms", () => {
+    const quoted = [
+      'model_provider = "ais-gateway"',
+      "[model_providers.ais-gateway]",
+      '"base_url" = "https://tok:sec@example.test/gateway/agents-codex"',
+      "",
+    ].join("\n");
+    const quotedOut = setCodexGatewayBaseUrl(quoted, stripUrlCredentials("https://tok:sec@example.test/gateway/agents-codex"));
+    expect(quotedOut).toContain("https://example.test/gateway/agents-codex");
+    expect(quotedOut).not.toContain("tok:sec");
+
+    const dotted = [
+      'model_provider = "ais-gateway"',
+      'model_providers.ais-gateway.base_url = "https://tok:sec@example.test/gateway/agents-codex"',
+      "",
+    ].join("\n");
+    const dottedOut = setCodexGatewayBaseUrl(dotted, stripUrlCredentials("https://tok:sec@example.test/gateway/agents-codex"));
+    expect(dottedOut).toContain("https://example.test/gateway/agents-codex");
+    expect(dottedOut).not.toContain("tok:sec");
+  });
+
+  test("transformCodexGatewayConfig honours chatgptBase and strips credentials", () => {
+    const out = transformCodexGatewayConfig(
+      CONFIG,
+      "http://in-cluster.internal:47130",
+      "agents-codex",
+      "agents-codex",
+      "https://u:p@example.test/gateway/",
+    );
+    expect(out).toContain('chatgpt_base_url = "https://example.test/gateway/agents-codex/backend-api"');
+    expect(out).not.toContain("u:p@");
+  });
 });
