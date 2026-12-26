@@ -842,6 +842,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       identity: activeIdentity,
       sessionKey: sessionKey ?? null,
       model: model ?? null,
+      project: project ?? validProjectLabel(app.defaultProject) ?? null,
       startedAt: nowIso,
       heartbeatAt: nowIso,
     }).catch((err: unknown) => {

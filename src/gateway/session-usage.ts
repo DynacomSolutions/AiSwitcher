@@ -11,12 +11,19 @@ export const validSessionText = (v: string): boolean => v.length <= 128 && !/[\u
  */
 export function foldSessionUsage(rows: SessionIdentityUsageRow[]): SessionUsage[] {
   const by = new Map<string, SessionUsage>();
+  const projectAt = new Map<string, number>();
   for (const r of rows) {
     const key = `${r.provider}\u0000${r.sessionKey}`;
     let s = by.get(key);
     if (!s) {
       s = { sessionKey: r.sessionKey, provider: r.provider, app: r.app, client: r.client, activeIdentity: r.identity, identities: [], turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: [], firstTs: r.firstTs, lastTs: r.lastTs };
       by.set(key, s);
+    }
+    const rowProject = typeof r.project === "string" && r.project.trim() !== "" ? r.project.trim() : undefined;
+    const rowLastMs = Date.parse(r.lastTs);
+    if (rowProject && rowLastMs >= (projectAt.get(key) ?? -Infinity)) {
+      s.project = rowProject;
+      projectAt.set(key, rowLastMs);
     }
     s.identities.push({ identity: r.identity, turns: r.turns, inputTokens: r.inputTokens, outputTokens: r.outputTokens, cacheReadTokens: r.cacheReadTokens, cacheWriteTokens: r.cacheWriteTokens, estCostUsd: r.estCostUsd, unpricedRequests: r.unpricedRequests, failedRequests: r.failedRequests, toolCalls: r.toolCalls, toolErrors: r.toolErrors, models: r.models, firstTs: r.firstTs, lastTs: r.lastTs });
     s.turns += r.turns;

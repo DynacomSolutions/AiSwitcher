@@ -397,7 +397,8 @@ export class MemoryGatewayStore implements GatewayStore {
     const to = until?.getTime() ?? Infinity;
     const keys = filter.sessionKeys && filter.sessionKeys.length > 0 ? new Set(filter.sessionKeys) : undefined;
     const by = new Map<string, SessionIdentityUsageRow>();
-    const failed = new Map<string, { n: number; first: number; last: number; firstTs: string; lastTs: string; app: string }>();
+    const projectAt = new Map<string, number>();
+    const failed = new Map<string, { n: number; first: number; last: number; firstTs: string; lastTs: string; app: string; project?: string; projectAt: number }>();
     for (const r of this.usage) {
       if (r.app === HISTORICAL_INGEST_APP) continue;
       const t = Date.parse(r.ts);
@@ -407,8 +408,9 @@ export class MemoryGatewayStore implements GatewayStore {
       if ((filter.provider && r.provider !== filter.provider) || (filter.app && r.app !== filter.app) || (keys && !keys.has(r.sessionKey))) continue;
       if (filter.sessionPrefix && !r.sessionKey.startsWith(filter.sessionPrefix)) continue;
       const key = `${r.sessionKey}\u0000${r.provider}\u0000${r.app}\u0000${r.identity}`;
+      const rowProject = typeof r.project === "string" && r.project.trim() !== "" ? r.project.trim() : undefined;
       if (r.status !== "ok") {
-        const f = failed.get(key) ?? { n: 0, first: t, last: t, firstTs: r.ts, lastTs: r.ts, app: r.app };
+        const f = failed.get(key) ?? { n: 0, first: t, last: t, firstTs: r.ts, lastTs: r.ts, app: r.app, projectAt: -Infinity };
         f.n += 1;
         if (t < f.first) {
           f.first = t;
@@ -418,6 +420,10 @@ export class MemoryGatewayStore implements GatewayStore {
           f.last = t;
           f.lastTs = r.ts;
         }
+        if (rowProject && t >= f.projectAt) {
+          f.project = rowProject;
+          f.projectAt = t;
+        }
         failed.set(key, f);
         continue;
       }
@@ -425,6 +431,10 @@ export class MemoryGatewayStore implements GatewayStore {
       if (!a) {
         a = { sessionKey: r.sessionKey, provider: r.provider, app: r.app, client: r.client ?? null, identity: r.identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: [], firstTs: r.ts, lastTs: r.ts };
         by.set(key, a);
+      }
+      if (rowProject && t >= (projectAt.get(key) ?? -Infinity)) {
+        a.project = rowProject;
+        projectAt.set(key, t);
       }
       a.turns += 1;
       a.inputTokens += r.inputTokens;
@@ -452,7 +462,7 @@ export class MemoryGatewayStore implements GatewayStore {
       if (a) a.failedRequests = f.n;
       else if (filter.includeFailedOnly) {
         const [sessionKey, provider, app, identity] = key.split("\u0000") as [string, string, string, string];
-        by.set(key, { sessionKey, provider, app, client: null, identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: f.n, toolCalls: 0, toolErrors: 0, models: [], firstTs: f.firstTs, lastTs: f.lastTs });
+        by.set(key, { sessionKey, provider, app, client: null, ...(f.project ? { project: f.project } : {}), identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0, unpricedRequests: 0, failedRequests: f.n, toolCalls: 0, toolErrors: 0, models: [], firstTs: f.firstTs, lastTs: f.lastTs });
       }
     }
     for (const a of by.values()) a.models.sort();

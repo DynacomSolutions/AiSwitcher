@@ -138,6 +138,8 @@ export interface GatewayAgentSession {
   state?: GatewayAgentState;
   /** Number of live in-flight model requests for this agent. */
   inFlight?: number;
+  /** Validated project label (`org/repo`) when known, or null when unattributed. */
+  project?: string | null;
   /** How the gateway routed this agent. */
   route: "pool" | "pin" | "unknown";
   /** The AIS pool name when `route` is "pool" (null when unknown), else null. */
@@ -165,6 +167,18 @@ export interface GatewayAgentIdle {
   startedAt: string;
   state?: GatewayAgentState;
   inFlight?: number;
+  /** Validated project label (`org/repo`) when known, or null when unattributed. */
+  project?: string | null;
+}
+
+/** Per-project count of running agents. Every distinct project appears individually; unattributed agents use `project: null`. */
+export interface GatewayAgentProject {
+  /** Normalized project label (`org/repo`), or null for unattributed running agents. */
+  project: string | null;
+  total: number;
+  working: number;
+  waiting: number;
+  idle: number;
 }
 
 /** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
@@ -185,6 +199,8 @@ export interface GatewayAgents {
   truncated: boolean;
   /** Running agent pods with no request in the window. They are in `total` and `groups`. */
   idle?: GatewayAgentIdle[];
+  /** Live breakdown of running agents by project (`sum(projects.total) === total`). Optional for older API responses. */
+  projects?: GatewayAgentProject[];
   /** Short facts that limit the count, for example a failed pod list. */
   notes?: string[];
   error: string | null;

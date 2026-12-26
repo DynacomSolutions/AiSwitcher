@@ -147,6 +147,8 @@ export interface SessionIdentityUsageRow {
   app: string;
   /** The client tool family, or null when no request named one. */
   client: string | null;
+  /** The newest validated project label (`org/repo`) reported by this session/account, if any. */
+  project?: string | null;
   identity: string;
   turns: number;
   inputTokens: number;
@@ -195,6 +197,8 @@ export interface SessionUsage {
   provider: string;
   app: string;
   client: string | null;
+  /** The newest validated project label (`org/repo`) reported by this session, if any. */
+  project?: string | null;
   /** The node of the agent pod, when the admin reports one. Today it does not, so this is usually absent. */
   node?: string;
   /** The account that served the session's latest request. */
@@ -328,6 +332,8 @@ export interface InflightRequestRow {
   identity: string;
   sessionKey: string | null;
   model: string | null;
+  /** The validated project label (`org/repo`) reported for this in-flight request, if any. */
+  project?: string | null;
   startedAt: string;
   heartbeatAt: string;
 }
