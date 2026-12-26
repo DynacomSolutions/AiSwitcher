@@ -3897,14 +3897,28 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // Code Assist probes, file uploads and binary audio responses do not report token usage.
     const tapStatus = plainCall || fileUpload || !tap ? undefined : tap.status();
+    // Clients such as one-shot `codex exec --json --ephemeral` close the TCP socket right after reading the
+    // terminal SSE event without draining chunked EOF (`0\r\n\r\n`). When a 2xx response has no in-body error
+    // and the tap has both captured usage AND seen a style-specific terminal event (not mid-stream usage like
+    // Anthropic `message_start`, Gemini intermediate `usageMetadata`, Bedrock InvokeModel `message_start`, or
+    // Cursor `tokenDelta`), record `okStatus` instead of `client_aborted`.
+    const effectiveStatus =
+      status === "client_aborted" &&
+      okStatus === "ok" &&
+      httpStatus < 400 &&
+      !inBody &&
+      tapStatus === "ok" &&
+      (tap?.isComplete() ?? false)
+        ? okStatus
+        : status;
     const zeroUsage = !metaCall && tapStatus === "ok" && counts !== undefined && !hasUsageTokens(counts);
-    if (!recorded && requestFlags && upstreamContentType && status === "ok" && !inBody &&
+    if (!recorded && requestFlags && upstreamContentType && effectiveStatus === "ok" && !inBody &&
       (tapStatus === "none" || tapStatus === "unparseable" || (zeroUsage && allowZeroUsageDiagnostic(app)))) {
       rawShapeTap?.status();
       if (rawShapeTap || tap) tapDiagnostic = { ...requestFlags, upstreamContentType, responseShape: (rawShapeTap ?? tap)!.shape() };
     }
     // Input counted but no output: log the key names of the usage object (never values) so a missing output counter shows its wire name.
-    if (!metaCall && tap && tapStatus === "ok" && counts !== undefined && counts.outputTokens === 0 && counts.inputTokens + counts.cacheReadTokens > 0 && status === "ok" && !inBody && allowZeroUsageDiagnostic(app)) {
+    if (!metaCall && tap && tapStatus === "ok" && counts !== undefined && counts.outputTokens === 0 && counts.inputTokens + counts.cacheReadTokens > 0 && effectiveStatus === "ok" && !inBody && allowZeroUsageDiagnostic(app)) {
       try {
         log(JSON.stringify({ event: "usage_output_missing", app: app.name, provider: app.provider, style: usageStyle, streamed: tap.isSse(), usageKeys: tap.usageKeys() ?? [] }));
       } catch {
@@ -3913,7 +3927,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = !plainCall && httpStatus < 400 && tap && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && status === "ok" ? "stream_error" : status, httpStatus, counts, tap?.isSse() ?? false, tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta, diag);
+    record(identity, inBody && effectiveStatus === "ok" ? "stream_error" : effectiveStatus, httpStatus, counts, tap?.isSse() ?? false, tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta, diag);
   };
 
   if (!up.body) {

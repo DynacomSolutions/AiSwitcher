@@ -414,3 +414,111 @@ describe("anthropic 1-hour ephemeral cache write parsing and pricing", () => {
     expect("cacheWrite1hTokens" in counts).toBe(false);
   });
 });
+
+describe("UsageTap.isComplete() across all usage styles", () => {
+  const encoder = new TextEncoder();
+  const enc = (s: string): Uint8Array => encoder.encode(s);
+  const connectFrame = (flags: number, payload: string): Uint8Array => {
+    const body = Buffer.from(payload, "utf8");
+    const out = new Uint8Array(5 + body.length);
+    out[0] = flags;
+    new DataView(out.buffer).setUint32(1, body.length, false);
+    out.set(body, 5);
+    return out;
+  };
+
+  const bedrockFrame = (payload: string): Uint8Array => {
+    const body = Buffer.from(payload, "utf8");
+    const total = 16 + body.length;
+    const out = Buffer.alloc(total);
+    out.writeUInt32BE(total, 0);
+    out.writeUInt32BE(0, 4);
+    body.copy(out, 12);
+    return out;
+  };
+
+  test("anthropic: message_start sets status ok but not complete; message_stop completes", () => {
+    const t = new UsageTap("anthropic", "text/event-stream");
+    t.write(enc('event: message_start\ndata: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":9,"output_tokens":1}}}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(false);
+    t.write(enc('event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(false);
+    t.write(enc('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(true);
+  });
+
+  test("openai-responses: incomplete mid-stream is false; response.completed and response.incomplete complete", () => {
+    const t1 = new UsageTap("openai-responses", "text/event-stream");
+    t1.write(enc('event: response.in_progress\ndata: {"type":"response.in_progress","response":{"status":"in_progress"}}\n\n'));
+    expect(t1.status()).toBe("none");
+    expect(t1.isComplete()).toBe(false);
+    t1.write(enc('event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-5","status":"completed","usage":{"input_tokens":10,"output_tokens":4}}}\n\n'));
+    expect(t1.status()).toBe("ok");
+    expect(t1.isComplete()).toBe(true);
+
+    const t2 = new UsageTap("openai-responses", "text/event-stream");
+    t2.write(enc('event: response.incomplete\ndata: {"type":"response.incomplete","response":{"model":"gpt-5","status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":10,"output_tokens":4}}}\n\n'));
+    expect(t2.status()).toBe("ok");
+    expect(t2.isComplete()).toBe(true);
+  });
+
+  test("openai-chat: mid-stream usage without finish_reason or [DONE] is not complete", () => {
+    const t = new UsageTap("openai-chat", "text/event-stream");
+    t.write(enc('data: {"model":"m","choices":[{"index":0,"delta":{"content":"hi"}}],"usage":{"prompt_tokens":5,"completion_tokens":1}}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(false);
+    t.write(enc('data: {"model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(true);
+
+    const tDone = new UsageTap("openai-chat", "text/event-stream");
+    tDone.write(enc('data: {"model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":2}}\n\n'));
+    expect(tDone.isComplete()).toBe(false);
+    tDone.write(enc("data: [DONE]\n\n"));
+    expect(tDone.status()).toBe("ok");
+    expect(tDone.isComplete()).toBe(true);
+  });
+
+  test("gemini: intermediate usageMetadata chunk is not complete; finishReason completes", () => {
+    const t = new UsageTap("gemini", "text/event-stream");
+    t.write(enc('data: {"response":{"modelVersion":"gemini-2.5","candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(false);
+    t.write(enc('data: {"response":{"modelVersion":"gemini-2.5","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4}}}\n\n'));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(true);
+  });
+
+  test("bedrock: InvokeModel message_start is not complete until message_stop; Converse completes on stopReason + usage", () => {
+    const tInvoke = new UsageTap("bedrock", "application/vnd.amazon.eventstream");
+    const startB64 = Buffer.from('{"type":"message_start","message":{"model":"claude","usage":{"input_tokens":7,"output_tokens":1}}}', "utf8").toString("base64");
+    const stopB64 = Buffer.from('{"type":"message_stop"}', "utf8").toString("base64");
+    tInvoke.write(bedrockFrame(JSON.stringify({ bytes: startB64 })));
+    expect(tInvoke.status()).toBe("ok");
+    expect(tInvoke.isComplete()).toBe(false);
+    tInvoke.write(bedrockFrame(JSON.stringify({ bytes: stopB64 })));
+    expect(tInvoke.status()).toBe("ok");
+    expect(tInvoke.isComplete()).toBe(true);
+
+    const tConverse = new UsageTap("bedrock", "application/vnd.amazon.eventstream");
+    tConverse.write(bedrockFrame(JSON.stringify({ stopReason: "end_turn" })));
+    expect(tConverse.isComplete()).toBe(true);
+    expect(tConverse.status()).toBe("none");
+    tConverse.write(bedrockFrame(JSON.stringify({ usage: { inputTokens: 10, outputTokens: 3, cacheReadInputTokens: 0, cacheWriteInputTokens: 0 } })));
+    expect(tConverse.status()).toBe("ok");
+    expect(tConverse.isComplete()).toBe(true);
+  });
+
+  test("cursor: mid-stream tokenDelta is not complete; END_STREAM frame completes", () => {
+    const t = new UsageTap("cursor", "application/connect+json");
+    t.write(connectFrame(0x00, JSON.stringify({ model: "cursor-model", usage: { inputTokens: 6, outputTokens: 2 } })));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(false);
+    t.write(connectFrame(0x02, JSON.stringify({})));
+    expect(t.status()).toBe("ok");
+    expect(t.isComplete()).toBe(true);
+  });
+});
