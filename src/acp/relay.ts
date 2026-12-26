@@ -55,6 +55,14 @@
  *   "session_resume_timeout"`), drops any late response for that request id so the client is never answered twice, and
  *   leaves the child running so a subsequent `session/new` can succeed without a respawn.
  *
+ * Transient `turn.agent_busy` retry on `session/prompt` (mo-1dbrbp):
+ * - When a new `session/prompt` arrives immediately after the prior turn completed, an ACP child may reject it at entry
+ *   with JSON-RPC error `data.code: "turn.agent_busy"` or message `"another turn is already in progress"` while its
+ *   previous driver settles. For all ACP children whenever `toAgent` is wired, the relay suppresses that transient error
+ *   and retries with bounded backoff (`DEFAULT_TURN_BUSY_RETRY_DELAYS_MS`) using a fresh internal request id mapped back
+ *   to the client prompt key, preserving the original prompt params. Cancel, steer, child exit, or restart clears the
+ *   pending timer cleanly; retry exhaustion surfaces the final error honestly.
+ *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
 import { redactText } from "../gateway/upstream-error.ts";
@@ -150,6 +158,12 @@ export interface RelayOptions {
   recoverMidstreamInvalidArgument?: boolean;
   /** Maximum in-place `"continue"` retries per turn for mid-stream generic 400 recovery. Default `MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES`. */
   maxMidstreamInvalidArgumentRetries?: number;
+  /**
+   * Backoff delays (ms) for retrying transient `turn.agent_busy` (`"another turn is already in progress"`) JSON-RPC
+   * errors on `session/prompt` across all ACP children whenever `toAgent` is wired. Default
+   * `DEFAULT_TURN_BUSY_RETRY_DELAYS_MS`. Pass `[]` to disable retries.
+   */
+  turnBusyRetryDelaysMs?: readonly number[];
 }
 
 /** Default silence interval (ms) during an open `session/prompt` before emitting an ACP keepalive update. */
@@ -223,6 +237,10 @@ export function inTurnLimitNotice(resetIso: string, snoozeError?: string): strin
 export const AUTO_ANSWER_MS = 250;
 /** Maximum in-place `"continue"` retries per turn after a mid-stream generic INVALID_ARGUMENT (code 400). */
 export const MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES = 3;
+/** Default backoff delays (ms) for retrying transient `turn.agent_busy` errors on `session/prompt` (5 retries, ~5.25 s total). */
+export const DEFAULT_TURN_BUSY_RETRY_DELAYS_MS: readonly number[] = [250, 500, 1000, 1500, 2000];
+const TURN_AGENT_BUSY_CODE = "turn.agent_busy";
+const TURN_AGENT_BUSY_MSG = "another turn is already in progress";
 const GENERIC_INVALID_ARGUMENT_MSG = /\brequest contains an invalid argument\b(?!\s*:)/i;
 const GENERIC_INVALID_ARGUMENT_CODE = /\binvalid_argument\b|\bcode\s*400\b/i;
 const INVALID_ARG_TEXT = "Request contains an invalid argument.";
@@ -433,6 +451,33 @@ interface Prompt {
   cancelled?: boolean;
   /** Number of in-place `"continue"` retries sent for mid-stream generic 400 errors in this turn. */
   midstream400Retries?: number;
+  /** Original JSON-RPC `session/prompt` line as sent to the agent (for `turn.agent_busy` retries). */
+  rawLine?: string;
+  /** Number of `turn.agent_busy` retries scheduled so far for this prompt. */
+  turnBusyRetries?: number;
+  /** Active backoff timer while waiting to retry a `turn.agent_busy` error. */
+  turnBusyTimer?: ReturnType<typeof setTimeout>;
+  /** Source JSON-RPC line being retried on `turn.agent_busy` (original prompt or mid-stream `"continue"`). */
+  turnBusyRetryLine?: string;
+  /** Whether the pending `turn.agent_busy` retry is for a mid-stream `"continue"` prompt. */
+  turnBusyIsContinue?: boolean;
+}
+
+/**
+ * Whether a JSON-RPC `error` object on a `session/prompt` response is a transient `turn.agent_busy` rejection
+ * (`data.code === "turn.agent_busy"` or `"another turn is already in progress"` in `message`/`data`).
+ * Unrelated `-32600` invalid-request errors and permission-wait errors return false.
+ */
+export function isTurnAgentBusyError(error: unknown): boolean {
+  const e = obj(error);
+  if (!e) return false;
+  const data = obj(e.data);
+  if (typeof data?.code === "string" && data.code.trim().toLowerCase() === TURN_AGENT_BUSY_CODE) return true;
+  const message = str(e.message);
+  if (message !== undefined && message.toLowerCase().includes(TURN_AGENT_BUSY_MSG)) return true;
+  const detail = errorDetail(e.data);
+  if (detail !== undefined && detail.toLowerCase().includes(TURN_AGENT_BUSY_MSG)) return true;
+  return false;
 }
 
 /** The detail an agent put in a JSON-RPC error's `data`: a string, or an object's message, details, detail or error text. */
@@ -539,6 +584,9 @@ export class AcpRelay {
   /** Internal `"continue"` prompt id keys mapped back to the client prompt key (`recoverMidstreamInvalidArgument`). */
   private readonly continueToPrompt = new Map<string, string>();
   private continueSeq = 0;
+  /** Internal `turn.agent_busy` retry prompt id keys mapped back to the client prompt key. */
+  private readonly busyRetryToPrompt = new Map<string, string>();
+  private busyRetrySeq = 0;
   /** Active (non-terminal) tool calls per session (`${sessionId}\0${toolCallId}` -> entry). */
   private readonly activeTools = new Map<string, TrackedToolCall>();
   /** Terminal tool call keys (`${sessionId}\0${toolCallId}`) observed in the current turn, so a late statusless update cannot reopen them. */
@@ -827,8 +875,8 @@ export class AcpRelay {
     const sessionId = str(obj(msg.params)?.sessionId);
     if (key === undefined || sessionId === undefined) return;
     this.cancelOrphans(sessionId);
-    for (const p of this.prompts.values()) {
-      if (p.sessionId === sessionId) p.cancelled = true; // a steer ends the open prompt
+    for (const [pk, p] of this.prompts) {
+      if (p.sessionId === sessionId) this.cancelPrompt(pk, p); // a steer ends the open prompt
     }
     // A new prompt (including a steer) starts a fresh turn: retire the previous turn's open tools into `finishedTools`
     // (preserving already-finished keys) so late `tool_call_update` frames from turn 1 cannot reopen old/completed cards.
@@ -845,7 +893,59 @@ export class AcpRelay {
       mark = undefined;
     }
     this.messageTail.delete(sessionId);
-    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0, startedAt: this.now() });
+    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0, startedAt: this.now(), rawLine: line });
+  }
+
+  private dropBusyRetryMappings(promptKey: string): void {
+    for (const [rk, pk] of this.busyRetryToPrompt) {
+      if (pk === promptKey) this.busyRetryToPrompt.delete(rk);
+    }
+  }
+
+  private clearPromptBusyRetry(promptKey: string, p: Prompt): void {
+    if (p.turnBusyTimer !== undefined) {
+      clearTimeout(p.turnBusyTimer);
+      p.turnBusyTimer = undefined;
+    }
+    p.turnBusyRetryLine = undefined;
+    p.turnBusyIsContinue = undefined;
+    this.dropBusyRetryMappings(promptKey);
+  }
+
+  /**
+   * Marks an open prompt cancelled. If the prompt is currently waiting in `turn.agent_busy` backoff (already rejected by
+   * the child), the timer is cancelled and a synthetic `stopReason: "cancelled"` response is emitted immediately so the
+   * client does not hang waiting for a child that will never answer.
+   */
+  private cancelPrompt(promptKey: string, p: Prompt): void {
+    p.cancelled = true;
+    if (p.turnBusyTimer !== undefined) {
+      clearTimeout(p.turnBusyTimer);
+      p.turnBusyTimer = undefined;
+      p.turnBusyRetryLine = undefined;
+      p.turnBusyIsContinue = undefined;
+      this.dropBusyRetryMappings(promptKey);
+      this.prompts.delete(promptKey);
+      if (!this.promptOpen(p.sessionId)) {
+        this.dropPendingAsks(p.sessionId);
+        this.dropActiveTools(p.sessionId);
+      }
+      this.emitToClient(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }));
+      this.opts.log?.("acp-relay: cancelled pending turn.agent_busy retry on session/prompt");
+    }
+  }
+
+  /** Clears all pending `turn.agent_busy` retry timers and synthetic retry id mappings. */
+  clearTurnBusyTimers(): void {
+    for (const p of this.prompts.values()) {
+      if (p.turnBusyTimer !== undefined) {
+        clearTimeout(p.turnBusyTimer);
+        p.turnBusyTimer = undefined;
+      }
+      p.turnBusyRetryLine = undefined;
+      p.turnBusyIsContinue = undefined;
+    }
+    this.busyRetryToPrompt.clear();
   }
 
   /** `session/cancel` or `$/cancelRequest` from the client: the matching open prompts are marked cancelled. */
@@ -859,11 +959,13 @@ export class AcpRelay {
     const params = obj(msg?.params);
     if (msg?.method === "session/cancel") {
       const sessionId = str(params?.sessionId);
-      for (const p of this.prompts.values()) if (sessionId !== undefined && p.sessionId === sessionId) p.cancelled = true;
+      for (const [pk, p] of this.prompts) {
+        if (sessionId !== undefined && p.sessionId === sessionId) this.cancelPrompt(pk, p);
+      }
     } else if (msg?.method === "$/cancelRequest") {
       const key = idKey(params?.id);
       const p = key !== undefined ? this.prompts.get(key) : undefined;
-      if (p) p.cancelled = true;
+      if (p) this.cancelPrompt(key!, p);
     }
   }
 
@@ -930,6 +1032,7 @@ export class AcpRelay {
     const ids: Array<string | number> = [];
     for (const [key, p] of this.prompts) {
       if (!p.cancelled) continue;
+      this.clearPromptBusyRetry(key, p);
       ids.push(p.id);
       this.prompts.delete(key);
     }
@@ -953,6 +1056,7 @@ export class AcpRelay {
     this.busyAlone.clear();
     this.orphanCancelled = false;
     this.continueToPrompt.clear();
+    this.clearTurnBusyTimers();
     this.activeTools.clear();
     this.finishedTools.clear();
     for (const entry of this.pendingSessionLoads.values()) {
@@ -1321,13 +1425,27 @@ export class AcpRelay {
       this.pendingSessionLoads.delete(key);
       return [line];
     }
-    const mappedKey = this.continueToPrompt.get(key);
-    if (mappedKey !== undefined) this.continueToPrompt.delete(key);
-    const promptKey = mappedKey ?? key;
+    const continueMappedKey = this.continueToPrompt.get(key);
+    if (continueMappedKey !== undefined) this.continueToPrompt.delete(key);
+    const busyMappedKey = continueMappedKey === undefined ? this.busyRetryToPrompt.get(key) : undefined;
+    if (busyMappedKey !== undefined) this.busyRetryToPrompt.delete(key);
+    const promptKey = continueMappedKey ?? busyMappedKey ?? key;
+    const isSyntheticRetry = continueMappedKey !== undefined || busyMappedKey !== undefined;
     const prompt = this.prompts.get(promptKey);
-    if (!prompt) return mappedKey !== undefined ? [] : [line];
-    const clientMsg = mappedKey !== undefined ? { ...msg, id: prompt.id } : msg;
-    const clientLine = mappedKey !== undefined ? JSON.stringify(clientMsg) : line;
+    if (!prompt) return isSyntheticRetry ? [] : [line];
+    const clientMsg = isSyntheticRetry ? { ...msg, id: prompt.id } : msg;
+    const clientLine = isSyntheticRetry ? JSON.stringify(clientMsg) : line;
+
+    const busyIsContinue = continueMappedKey !== undefined || (busyMappedKey !== undefined && prompt.turnBusyIsContinue === true);
+    const busySourceLine =
+      continueMappedKey !== undefined
+        ? prompt.turnBusyRetryLine
+        : busyMappedKey !== undefined
+          ? prompt.turnBusyRetryLine ?? prompt.rawLine
+          : prompt.rawLine;
+    if (this.maybeRetryTurnBusy(clientMsg, prompt, promptKey, busySourceLine, busyIsContinue)) {
+      return [];
+    }
 
     const held = this.held.get(prompt.sessionId);
     this.held.delete(prompt.sessionId);
@@ -1338,6 +1456,7 @@ export class AcpRelay {
       return held && !dropHeld ? held.lines : [];
     }
 
+    this.clearPromptBusyRetry(promptKey, prompt);
     this.prompts.delete(promptKey);
     if (!this.promptOpen(prompt.sessionId)) {
       this.dropPendingAsks(prompt.sessionId);
@@ -1353,6 +1472,58 @@ export class AcpRelay {
     for (const p of this.prompts.values()) {
       if (p.sessionId === sessionId) p.hadRealOutput = true;
     }
+  }
+
+  /**
+   * Retries a transient `turn.agent_busy` (`"another turn is already in progress"`) rejection on `session/prompt`
+   * with bounded backoff across all ACP children whenever `toAgent` is wired. Uses a fresh internal request id
+   * mapped back to `promptKey` while preserving the original prompt params.
+   */
+  private maybeRetryTurnBusy(
+    msg: Json,
+    prompt: Prompt,
+    promptKey: string,
+    sourceLine: string | undefined,
+    isContinue: boolean,
+  ): boolean {
+    if (!this.opts.toAgent || prompt.cancelled || msg.error === undefined) return false;
+    if (!isContinue && prompt.hadRealOutput) return false;
+    if (!isTurnAgentBusyError(msg.error)) return false;
+    if (sourceLine === undefined) return false;
+    const delays = this.opts.turnBusyRetryDelaysMs ?? DEFAULT_TURN_BUSY_RETRY_DELAYS_MS;
+    const retries = prompt.turnBusyRetries ?? 0;
+    if (retries >= delays.length) {
+      if (retries > 0) this.opts.log?.(`acp-relay: turn.agent_busy persisted after ${retries} retries; failing turn`);
+      return false;
+    }
+    let parsed: Json | undefined;
+    try {
+      parsed = obj(JSON.parse(sourceLine));
+    } catch {
+      return false;
+    }
+    if (!parsed) return false;
+    const delayMs = Math.max(0, delays[retries]!);
+    const attempt = retries + 1;
+    prompt.turnBusyRetries = attempt;
+    prompt.turnBusyRetryLine = sourceLine;
+    prompt.turnBusyIsContinue = isContinue;
+    if (prompt.turnBusyTimer !== undefined) {
+      clearTimeout(prompt.turnBusyTimer);
+      prompt.turnBusyTimer = undefined;
+    }
+    this.opts.log?.(`acp-relay: turn.agent_busy on session/prompt; retrying in ${delayMs}ms (attempt ${attempt}/${delays.length})`);
+    prompt.turnBusyTimer = setTimeout(() => {
+      prompt.turnBusyTimer = undefined;
+      const current = this.prompts.get(promptKey);
+      if (!current || current !== prompt || current.cancelled || !this.opts.toAgent) return;
+      const retryId = `__ais_relay_busy_${++this.busyRetrySeq}`;
+      const retryKey = idKey(retryId);
+      if (retryKey === undefined) return;
+      this.busyRetryToPrompt.set(retryKey, promptKey);
+      this.opts.toAgent(JSON.stringify({ ...parsed, id: retryId }));
+    }, delayMs);
+    return true;
   }
 
   /**
@@ -1387,17 +1558,18 @@ export class AcpRelay {
     const retryId = `__ais_relay_continue_${++this.continueSeq}`;
     const retryKey = idKey(retryId);
     if (retryKey === undefined) return false;
+    const continueLine = JSON.stringify({
+      jsonrpc: "2.0",
+      id: retryId,
+      method: "session/prompt",
+      params: { sessionId: prompt.sessionId, prompt: [{ type: "text", text: "continue" }] },
+    });
     this.continueToPrompt.set(retryKey, promptKey);
+    prompt.turnBusyRetryLine = continueLine;
+    prompt.turnBusyIsContinue = true;
     this.messageTail.delete(prompt.sessionId);
     this.opts.log?.(`acp-relay: mid-stream ${label} after model output; retrying in-place with "continue" (attempt ${prompt.midstream400Retries}/${maxRetries})`);
-    this.opts.toAgent(
-      JSON.stringify({
-        jsonrpc: "2.0",
-        id: retryId,
-        method: "session/prompt",
-        params: { sessionId: prompt.sessionId, prompt: [{ type: "text", text: "continue" }] },
-      }),
-    );
+    this.opts.toAgent(continueLine);
     return true;
   }
 

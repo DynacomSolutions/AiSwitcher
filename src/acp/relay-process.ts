@@ -163,6 +163,8 @@ export interface RelayProcessOptions {
   maxMidstreamInvalidArgumentRetries?: number;
   /** See RelayOptions.sessionResumeTimeoutMs. */
   sessionResumeTimeoutMs?: number;
+  /** See RelayOptions.turnBusyRetryDelaysMs. */
+  turnBusyRetryDelaysMs?: readonly number[];
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** Silence interval (ms) during an open `session/prompt` before sending a keepalive update. Default KEEPALIVE_INTERVAL_MS; 0 disables. */
@@ -209,6 +211,17 @@ interface ActiveSession extends SessionSetup {
 interface InFlightPrompt {
   id: string | number;
   line: Buffer;
+}
+
+/** Parses `AIS_ACP_RELAY_TURN_BUSY_RETRY_MS` (comma-separated non-negative ms delays, or `off`/`none` to disable). */
+function parseTurnBusyRetryDelays(raw: string | undefined): readonly number[] | undefined {
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "") return undefined;
+  if (trimmed === "off" || trimmed === "none") return [];
+  const parts = trimmed.split(",").map((p) => Number(p.trim()));
+  if (parts.length === 0 || parts.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
+  return parts.map((n) => Math.floor(n));
 }
 
 /** Starts the agent and relays until it exits. Resolves with the exit code this process should end with. */
@@ -309,9 +322,11 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     held.push(line);
     flushHeld();
   };
+  const envTurnBusyDelays = parseTurnBusyRetryDelays((opts.env ?? process.env).AIS_ACP_RELAY_TURN_BUSY_RETRY_MS);
+  const turnBusyRetryDelaysMs = opts.turnBusyRetryDelaysMs ?? envTurnBusyDelays;
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
   let emitToClient = (_line: string): void => {};
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}), ...(turnBusyRetryDelaysMs !== undefined ? { turnBusyRetryDelaysMs } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -371,6 +386,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       stopKeepalive();
       relay.clearForms();
       relay.clearSessionLoadTimers();
+      relay.clearTurnBusyTimers();
       for (const [s, h] of handlers) process.off(s, h);
       resolve(code);
     };
@@ -499,8 +515,16 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       }
       const wireLine = changed !== undefined ? Buffer.from(`${changed}\n`) : Buffer.concat([line, NEWLINE]);
       cacheClientLine(changed ?? text, wireLine);
-      scheduleWatch(); // a prompt may have opened
-      scheduleKeepalive(); // start silence timer when a prompt opens
+      for (const [key, entry] of inFlightPrompts) {
+        if (!relay.hasPrompt(entry.id)) inFlightPrompts.delete(key);
+      }
+      if (relay.hasOpenPrompts()) {
+        scheduleWatch(); // a prompt may have opened
+        scheduleKeepalive(); // start silence timer when a prompt opens
+      } else {
+        stopWatch();
+        stopKeepalive();
+      }
 
       if ((orphanCancelled && settleMs > 0) || settleQueue.length > 0) {
         settleQueue.push(wireLine);
@@ -679,6 +703,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       stopKeepalive();
       stopWatch();
       clearSettle();
+      relay.clearTurnBusyTimers();
       await chain;
       const heldLines = relay.takeHeldLines();
       if (heldLines.length > 0) await write(Buffer.from(heldLines.map((l) => `${l}\n`).join(""), "utf8"));

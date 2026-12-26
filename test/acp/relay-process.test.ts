@@ -1476,3 +1476,188 @@ process.stdin.on("end", () => process.exit(0));
     expect(events.filter((e) => e.method === "session/load")).toHaveLength(1);
   }, 15_000);
 });
+
+describe("turn.agent_busy retry on session/prompt (end to end, mo-1dbrbp)", () => {
+  const BUSY_AGENT = `
+const fs = require("node:fs");
+const traceFile = process.env.FAKE_TRACE;
+const countFile = process.env.FAKE_COUNT;
+const mode = process.env.FAKE_MODE;
+const run = (fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, "utf8")) : 0) + 1;
+fs.writeFileSync(countFile, String(run));
+const record = (ev) => fs.appendFileSync(traceFile, JSON.stringify({ run, ...ev }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let promptAttempts = 0;
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (line.trim() === "") continue;
+    const m = JSON.parse(line);
+    record({ method: m.method ?? null, id: m.id ?? null });
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "session_busy" } });
+    else if (m.method === "session/load") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: m.params.sessionId } });
+    else if (m.method === "session/prompt") {
+      promptAttempts += 1;
+      if (mode === "flaky-busy") {
+        if (promptAttempts <= 2) {
+          send({ jsonrpc: "2.0", id: m.id, error: { code: -32600, message: "Invalid request", data: { code: "turn.agent_busy", message: "another turn is already in progress" } } });
+        } else {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "session_busy", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "recovered" } } } });
+          send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        }
+      } else if (mode === "always-busy") {
+        send({ jsonrpc: "2.0", id: m.id, error: { code: -32600, message: "Invalid request", data: { code: "turn.agent_busy", message: "another turn is already in progress" } } });
+      } else if (mode === "busy-then-exit0") {
+        if (run === 1) {
+          send({ jsonrpc: "2.0", id: m.id, error: { code: -32600, message: "Invalid request", data: { code: "turn.agent_busy", message: "another turn is already in progress" } } });
+          setTimeout(() => process.exit(0), 15);
+        } else {
+          send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "session_busy", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after-restart" } } } });
+          send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+        }
+      }
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`;
+
+  async function startBusyAgent(name: string, mode: string, extra: Partial<RelayProcessOptions> = {}, env: Record<string, string> = {}) {
+    const dir = join(root, `busy-${name}`);
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    const traceFile = join(dir, "trace.jsonl");
+    const countFile = join(dir, "count.txt");
+    await writeFile(script, BUSY_AGENT);
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      env: { ...process.env, FAKE_TRACE: traceFile, FAKE_COUNT: countFile, FAKE_MODE: mode, ...env },
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: (l) => notes.push(l),
+      limit: false,
+      agentName: "opencode",
+      ...extra,
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+    const trace = async () => {
+      const f = Bun.file(traceFile);
+      if (!(await f.exists())) return [];
+      return (await f.text())
+        .trim()
+        .split("\n")
+        .filter((l) => l !== "")
+        .map((l) => JSON.parse(l) as Record<string, any>);
+    };
+    return { stdin, send, next, exit, notes, lines, trace };
+  }
+
+  test("retries transient turn.agent_busy end-to-end with no agent-specific adapter and returns only end_turn", async () => {
+    const a = await startBusyAgent("happy", "flaky-busy", {}, { AIS_ACP_RELAY_TURN_BUSY_RETRY_MS: "10,10,10" });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 42, method: "session/prompt", params: { sessionId: "session_busy", prompt: [{ type: "text", text: "hi" }] } });
+    const [chunk, done] = await a.next(2);
+    expect(chunk!.params.update.content.text).toBe("recovered");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 42, result: { stopReason: "end_turn" } });
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    const events = await a.trace();
+    expect(events.filter((e) => e.method === "session/prompt")).toHaveLength(3);
+  }, 15_000);
+
+  test("exhausted turn.agent_busy surfaces final JSON-RPC error honestly", async () => {
+    const a = await startBusyAgent("exhaust", "always-busy", { turnBusyRetryDelaysMs: [5, 5] });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 7, method: "session/prompt", params: { sessionId: "session_busy", prompt: [{ type: "text", text: "hi" }] } });
+    const [err] = await a.next(1);
+    expect(err!.id).toBe(7);
+    expect(err!.error.code).toBe(-32600);
+    expect(err!.error.data.code).toBe("turn.agent_busy");
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+  }, 15_000);
+
+  test("session/cancel during pending retry backoff settles immediately without hanging", async () => {
+    const a = await startBusyAgent("cancel", "always-busy", { turnBusyRetryDelaysMs: [200] });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await a.next(1);
+
+    const t0 = Date.now();
+    a.send({ jsonrpc: "2.0", id: 9, method: "session/prompt", params: { sessionId: "session_busy", prompt: [{ type: "text", text: "hi" }] } });
+    await new Promise((r) => setTimeout(r, 30));
+    a.send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session_busy" } });
+    const [cancelled] = await a.next(1);
+    expect(cancelled).toEqual({ jsonrpc: "2.0", id: 9, result: { stopReason: "cancelled" } });
+    expect(Date.now() - t0).toBeLessThan(150);
+
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    const events = await a.trace();
+    expect(events.filter((e) => e.method === "session/prompt")).toHaveLength(1);
+  }, 15_000);
+
+  test("child exit 0 during pending retry backoff clears old timer and replays prompt once on recovery", async () => {
+    const a = await startBusyAgent("exit0-busy", "busy-then-exit0", { turnBusyRetryDelaysMs: [120], restartBackoffMs: 10 });
+    a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await a.next(1);
+    a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await a.next(1);
+
+    a.send({ jsonrpc: "2.0", id: 21, method: "session/prompt", params: { sessionId: "session_busy", prompt: [{ type: "text", text: "hi" }] } });
+    const [chunk, done] = await a.next(2);
+    expect(chunk!.params.update.content.text).toBe("after-restart");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 21, result: { stopReason: "end_turn" } });
+
+    await new Promise((r) => setTimeout(r, 150));
+    a.stdin.end();
+    expect(await a.exit).toBe(0);
+    const events = await a.trace();
+    expect(events.filter((e) => e.run === 2 && e.method === "session/prompt")).toHaveLength(1);
+  }, 15_000);
+});
