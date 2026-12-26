@@ -43,6 +43,24 @@ function requestLogs(lines: string[]): Array<Record<string, unknown>> {
     .filter((obj): obj is Record<string, unknown> => obj !== undefined && obj.event === "request");
 }
 
+function failoverLogs(lines: string[]): Array<Record<string, unknown>> {
+  return lines
+    .map((line) => {
+      try {
+        return JSON.parse(line) as Record<string, unknown>;
+      } catch {
+        return undefined;
+      }
+    })
+    .filter((obj): obj is Record<string, unknown> => obj !== undefined && obj.event === "failover");
+}
+
+function failoverMetricValue(text: string, app: string, reason: string): number {
+  const re = new RegExp(`^ais_gateway_failovers_total\\{app="${app}",reason="${reason}"\\}\\s+(\\d+(?:\\.\\d+)?)$`, "m");
+  const m = re.exec(text);
+  return m ? Number(m[1]) : 0;
+}
+
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -59,7 +77,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
   async function setup(
     app: GatewayApp,
     fetchImpl: typeof fetch,
-    opts: { upstreamHeadersTimeoutMs?: number; streamIdleTimeoutMs?: number } = {},
+    opts: { upstreamHeadersTimeoutMs?: number; streamIdleTimeoutMs?: number; poolMembers?: string[] } = {},
   ) {
     const store = new MemoryGatewayStore();
     await store.putApp(app);
@@ -67,14 +85,15 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: T0.toISOString() });
     const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
     ledgers.push(ledger);
-    const rows: Array<{ status: string; httpStatus: number; provider: string }> = [];
+    const rows: Array<{ status: string; httpStatus: number; provider: string; identity: string }> = [];
     const origPush = ledger.push.bind(ledger);
-    ledger.push = ((r: { status: string; httpStatus: number; provider: string }) => {
-      rows.push({ status: r.status, httpStatus: r.httpStatus, provider: r.provider });
+    ledger.push = ((r: { status: string; httpStatus: number; provider: string; identity: string }) => {
+      rows.push({ status: r.status, httpStatus: r.httpStatus, provider: r.provider, identity: r.identity });
       return origPush(r as never);
     }) as typeof ledger.push;
     const logs: string[] = [];
     const metrics = makeMetrics();
+    const members = opts.poolMembers ?? ["acct-a"];
     const deps: GatewayDeps = {
       store,
       ledger,
@@ -90,12 +109,13 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         ...(app.provider === "gemini" ? { geminiRouteOf: async () => "antigravity" as const } : {}),
       } as unknown as GatewayDeps["creds"],
       usageFor: async () => undefined,
-      poolMembers: async () => ["acct-a"],
+      poolMembers: async () => members,
       fetch: fetchImpl,
       now: () => T0,
       metrics,
       log: (line) => logs.push(line),
-      ...opts,
+      upstreamHeadersTimeoutMs: opts.upstreamHeadersTimeoutMs,
+      streamIdleTimeoutMs: opts.streamIdleTimeoutMs,
     };
     return { gw: createGatewayApp(deps), token: t.token, logs, metrics, rows };
   }
@@ -142,8 +162,9 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     };
   }
 
-  test("env parsers return defaults, accept 0 to disable, and ignore invalid values", () => {
-    expect(upstreamHeadersTimeoutFromEnv({})).toBe(DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS);
+  test("env parsers return defaults (300s headers), accept 0 to disable, and ignore invalid values", () => {
+    expect(DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS).toBe(300_000);
+    expect(upstreamHeadersTimeoutFromEnv({})).toBe(300_000);
     expect(streamIdleTimeoutFromEnv({})).toBe(DEFAULT_STREAM_IDLE_TIMEOUT_MS);
     expect(upstreamHeadersTimeoutFromEnv({ AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS: "0" })).toBe(0);
     expect(streamIdleTimeoutFromEnv({ AIS_GATEWAY_STREAM_IDLE_TIMEOUT_MS: "0" })).toBe(0);
@@ -188,7 +209,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(reqLogs[0]?.http).toBe(504);
     expect(typeof reqLogs[0]?.durationMs).toBe("number");
     expect((reqLogs[0]?.durationMs as number) >= 40).toBe(true);
-    expect(rows).toEqual([{ status: "upstream_headers_timeout", httpStatus: 504, provider: "claude" }]);
+    expect(rows).toEqual([{ status: "upstream_headers_timeout", httpStatus: 504, provider: "claude", identity: "acct-a" }]);
   });
 
   test("mid-stream chunk idle timeout aborts upstream, cancels reader, errors downstream, logs idleMs/durationMs, and increments metric", async () => {
@@ -252,7 +273,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(typeof reqLogs[0]?.durationMs).toBe("number");
     expect(typeof reqLogs[0]?.idleMs).toBe("number");
     expect((reqLogs[0]?.idleMs as number) >= 50).toBe(true);
-    expect(rows).toEqual([{ status: "stream_idle_timeout", httpStatus: 200, provider: "claude" }]);
+    expect(rows).toEqual([{ status: "stream_idle_timeout", httpStatus: 200, provider: "claude", identity: "acct-a" }]);
   });
 
   test("streaming request emitting chunks within the idle window succeeds even when total duration exceeds both timeouts", async () => {
@@ -555,5 +576,146 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
       expect(requestLogs(logs)[0]?.status).toBe("stream_idle_timeout");
       expect(typeof requestLogs(logs)[0]?.idleMs).toBe("number");
     }
+  });
+
+  test("pool failover on upstream headers timeout succeeds on second healthy member (Gemini, Claude, Codex parity)", async () => {
+    const cases: Array<{
+      name: string;
+      app: GatewayApp;
+      url: string;
+      userAgent: string;
+      body: string;
+      okBody: string;
+      okText: string;
+    }> = [
+      {
+        name: "gemini",
+        app: { ...geminiApp("gemini-pool"), target: { kind: "pool" } },
+        url: "http://gw.test/gemini-pool/v1internal:streamGenerateContent?alt=sse",
+        userAgent: "antigravity/1.5.20",
+        body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+        okBody: 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"recovered-gemini"}]}}]}}\n\n',
+        okText: "recovered-gemini",
+      },
+      {
+        name: "claude",
+        app: { ...claudeApp("claude-pool"), target: { kind: "pool" } },
+        url: "http://gw.test/claude-pool/v1/messages",
+        userAgent: "claude-cli/2.1.321",
+        body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"recovered-claude"}}\n\n',
+        okText: "recovered-claude",
+      },
+      {
+        name: "codex",
+        app: { ...codexApp("codex-pool"), target: { kind: "pool" } },
+        url: "http://gw.test/codex-pool/v1/responses",
+        userAgent: "codex_cli_rs/0.114.0",
+        body: JSON.stringify({ model: "gpt-5.3-codex", stream: true, input: [] }),
+        okBody: 'event: response.created\ndata: {"type":"response.created"}\n\ndata: recovered-codex\n\n',
+        okText: "recovered-codex",
+      },
+    ];
+
+    for (const c of cases) {
+      const signals: AbortSignal[] = [];
+      const authHeaders: string[] = [];
+      const { gw, token, logs, metrics, rows } = await setup(
+        c.app,
+        ((_input, init) => {
+          const auth = new Headers(init?.headers).get("authorization") ?? "";
+          authHeaders.push(auth);
+          const signal = init?.signal ?? undefined;
+          if (signal) signals.push(signal);
+          if (authHeaders.length === 1) {
+            return new Promise<Response>((_resolve, reject) => {
+              signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+            });
+          }
+          return Promise.resolve(
+            new Response(c.okBody, { status: 200, headers: { "content-type": "text/event-stream" } }),
+          );
+        }) as typeof fetch,
+        {
+          upstreamHeadersTimeoutMs: 50,
+          streamIdleTimeoutMs: 200,
+          poolMembers: ["acct-a", "acct-b"],
+        },
+      );
+
+      const res = await gw.request(c.url, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "user-agent": c.userAgent,
+        },
+        body: c.body,
+      });
+
+      expect(res.status, `${c.name} should recover with 200`).toBe(200);
+      expect(await res.text(), `${c.name} body`).toContain(c.okText);
+      expect(authHeaders.length, `${c.name} attempts`).toBe(2);
+      expect(authHeaders[0], `${c.name} first member`).not.toBe(authHeaders[1]);
+      expect(signals.length).toBe(2);
+      expect(signals[0]?.aborted, `${c.name} first stalled fetch aborted`).toBe(true);
+      expect(signals[1]?.aborted, `${c.name} failover fetch stays alive`).toBe(false);
+
+      const foLogs = failoverLogs(logs);
+      expect(foLogs.length, `${c.name} failover log`).toBe(1);
+      expect(foLogs[0]?.reason).toBe("upstream_headers_timeout");
+      expect(foLogs[0]?.from).not.toBe(foLogs[0]?.to);
+      expect(failoverMetricValue(metrics.render(), c.app.name, "upstream_headers_timeout")).toBe(1);
+      expect(metricValue(metrics.render(), c.app.provider, "headers")).toBe(0);
+
+      expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 504)).toBe(true);
+      expect(rows.some((r) => r.status === "ok" && r.httpStatus === 200)).toBe(true);
+    }
+  });
+
+  test("pool failover on upstream headers timeout is bounded to 1 retry (2 total attempts) and returns 504, never 500", async () => {
+    const signals: AbortSignal[] = [];
+    const { gw, token, logs, metrics, rows } = await setup(
+      { ...geminiApp("gemini-pool-all-stall"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const signal = init?.signal ?? undefined;
+        if (signal) signals.push(signal);
+        return new Promise<Response>((_resolve, reject) => {
+          signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-pool-all-stall/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    const json = (await res.json()) as { error?: { code?: number; status?: string } };
+    expect(json.error?.code).toBe(504);
+    expect(json.error?.status).toBe("DEADLINE_EXCEEDED");
+    // Bounded to 1 failover retry = 2 total attempts even though 3 members exist.
+    expect(signals.length).toBe(2);
+    expect(signals[0]?.aborted).toBe(true);
+    expect(signals[1]?.aborted).toBe(true);
+    expect(metricValue(metrics.render(), "gemini", "headers")).toBe(1);
+    const reqLogs = requestLogs(logs);
+    expect(reqLogs).toHaveLength(1);
+    expect(reqLogs[0]?.status).toBe("upstream_headers_timeout");
+    expect(reqLogs[0]?.http).toBe(504);
+    expect(rows.some((r) => r.status === "upstream_headers_timeout" && r.httpStatus === 504)).toBe(true);
+    expect(rows.some((r) => r.httpStatus === 500)).toBe(false);
   });
 });
