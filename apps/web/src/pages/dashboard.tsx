@@ -1,6 +1,7 @@
 
 import { Link } from "react-router-dom";
 import { AgentsSunburst } from "@/components/agents-sunburst/AgentsSunburst";
+import { PeakConcurrencyChart } from "@/components/peak-concurrency-chart";
 import { ToolBadge } from "@/components/badges";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
 import { ErrorBanner, PageHeader } from "@/components/page-header";
@@ -315,7 +316,8 @@ export function DashboardPage() {
 
       {active === "processes" ? (
       <>
-      <Card className="gap-4">
+      <PeakConcurrencyChart currentRunningFallback={processes.data?.gateway?.total ?? null} />
+      <Card className="min-w-0 gap-4 overflow-x-clip">
         <CardHeader>
           <CardTitle className="text-base">Running agents</CardTitle>
           <CardDescription>
@@ -327,7 +329,7 @@ export function DashboardPage() {
             ) : null}
           </CardDescription>
         </CardHeader>
-        <CardContent>
+        <CardContent className="min-w-0 overflow-x-clip">
           <GatewayAgentsCard query={processes} />
         </CardContent>
       </Card>

@@ -10,6 +10,7 @@ import { projectLabelFromSession, PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS, PROJEC
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
+import type { SessionActivityInterval } from "./concurrency.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -181,6 +182,16 @@ export interface GatewayStore {
   recordInflightEnd(requestId: string): Promise<void>;
   /** Lists live in-flight requests (`heartbeatAt >= staleBefore`) and opportunistically deletes stale rows older than `staleBefore`. */
   listInflight(staleBefore: Date): Promise<InflightRequestRow[]>;
+  /**
+   * Reads bounded session activity intervals `[startedAt, lastSeenAt]` in `[since, until)` for
+   * peak concurrency sweep-line calculation. Uses `SET LOCAL statement_timeout` on Postgres and
+   * stays transaction-pooler safe.
+   */
+  sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts?: { provider?: string; maxRows?: number },
+  ): Promise<{ intervals: SessionActivityInterval[]; truncated: boolean }>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -1068,5 +1079,35 @@ export class MemoryGatewayStore implements GatewayStore {
       live.push({ ...row });
     }
     return live.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || a.requestId.localeCompare(b.requestId));
+  }
+
+  async sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts: { provider?: string; maxRows?: number } = {},
+  ): Promise<{ intervals: SessionActivityInterval[]; truncated: boolean }> {
+    const sinceMs = since.getTime();
+    const untilMs = until.getTime();
+    const maxRows = Math.max(1, Math.min(opts.maxRows ?? 50_000, 100_000));
+    const bySession = new Map<string, SessionActivityInterval>();
+    for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
+      if (!r.sessionKey || r.identity === "-") continue;
+      if (r.routeKind && r.routeKind !== "model") continue;
+      if (opts.provider && r.provider !== opts.provider) continue;
+      const ts = Date.parse(r.ts);
+      if (!Number.isFinite(ts) || ts < sinceMs || ts >= untilMs) continue;
+      const key = `${r.provider}\u0000${r.sessionKey}`;
+      const existing = bySession.get(key);
+      if (!existing) {
+        bySession.set(key, { sessionKey: key, startMs: ts, endMs: ts });
+      } else {
+        if (ts < existing.startMs) existing.startMs = ts;
+        if (ts > existing.endMs) existing.endMs = ts;
+      }
+    }
+    const all = [...bySession.values()].sort((a, b) => a.startMs - b.startMs);
+    const truncated = all.length > maxRows;
+    return { intervals: truncated ? all.slice(0, maxRows) : all, truncated };
   }
 }

@@ -93,6 +93,7 @@ import agyTelemetryIngest0087 from "./migrations/0087_agy_telemetry_ingest.sql" 
 import usageThoughtLevel0088 from "./migrations/0088_usage_thought_level.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
+import type { SessionActivityInterval } from "./concurrency.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -1566,5 +1567,50 @@ export class PgGatewayStore implements GatewayStore {
       startedAt: iso(r.started_at),
       heartbeatAt: iso(r.heartbeat_at),
     }));
+  }
+
+  async sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts: { provider?: string; maxRows?: number } = {},
+  ): Promise<{ intervals: SessionActivityInterval[]; truncated: boolean }> {
+    const from = since.toISOString();
+    const to = until.toISOString();
+    const provider = opts.provider ?? null;
+    const maxRows = Math.max(1, Math.min(Math.trunc(opts.maxRows ?? 50_000), 100_000));
+    const limitPlusOne = maxRows + 1;
+    // Transaction-pooler safe: SET LOCAL statement_timeout is scoped to this single read-only tx.
+    const rows = await this.sql.begin(async (tx: TransactionSQL) => {
+      await tx.unsafe("SET LOCAL statement_timeout = 10000");
+      return await tx`
+        SELECT provider, session_key,
+          MIN(ts) AS first_ts,
+          MAX(ts) AS last_ts
+        FROM gateway_usage
+        WHERE ts >= ${from}::timestamptz AND ts < ${to}::timestamptz
+          AND app <> ${HISTORICAL_INGEST_APP}
+          AND session_key IS NOT NULL
+          AND identity <> '-'
+          AND (route_kind IS NULL OR route_kind = 'model')
+          AND (${provider}::text IS NULL OR provider = ${provider}::text)
+        GROUP BY provider, session_key
+        ORDER BY first_ts ASC
+        LIMIT ${limitPlusOne}`;
+    });
+    const list = rows as Row[];
+    const truncated = list.length > maxRows;
+    const bounded = truncated ? list.slice(0, maxRows) : list;
+    const intervals: SessionActivityInterval[] = [];
+    for (const r of bounded) {
+      const startMs = new Date(r.first_ts as string | Date).getTime();
+      const endMs = new Date(r.last_ts as string | Date).getTime();
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+      intervals.push({
+        sessionKey: `${String(r.provider)}\u0000${String(r.session_key)}`,
+        startMs,
+        endMs,
+      });
+    }
+    return { intervals, truncated };
   }
 }
