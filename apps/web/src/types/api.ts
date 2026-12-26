@@ -107,6 +107,66 @@ export interface GatewayAgentGroup {
   lastSeen: string | null;
 }
 
+/** Activity state of a running gateway agent. */
+export type GatewayAgentState = "working" | "waiting" | "idle";
+
+/** One account used by a running agent session. */
+export interface GatewayAgentAccount {
+  identity: string;
+  turns: number;
+  inputTokens: number;
+  outputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  firstSeen: string;
+  lastSeen: string;
+}
+
+/** One running agent session from the gateway session ledger. */
+export interface GatewayAgentSession {
+  /** The client session id, or null for an agent with no session id (then `noSessionId` is true). */
+  sessionId: string | null;
+  /** True only for an agent with no session id. */
+  noSessionId?: true;
+  app: string;
+  provider: string;
+  identity: string;
+  startedAt: string;
+  lastRequestAt: string;
+  requests: number;
+  /** Whether this agent currently has a model request in flight (`working`) or is between turns (`waiting`). */
+  state?: GatewayAgentState;
+  /** Number of live in-flight model requests for this agent. */
+  inFlight?: number;
+  /** How the gateway routed this agent. */
+  route: "pool" | "pin" | "unknown";
+  /** The AIS pool name when `route` is "pool" (null when unknown), else null. */
+  pool: string | null;
+  /** Every account the session used with its turns and tokens, newest first. */
+  accounts: GatewayAgentAccount[];
+}
+
+/** A request group not explained by any listed session when the session list is truncated. */
+export interface GatewayAgentUnlisted {
+  app: string;
+  provider: string;
+  identity: string;
+  requests: number;
+  lastRequestAt: string;
+}
+
+/** A running agent pod with no request in the window. */
+export interface GatewayAgentIdle {
+  app: string;
+  provider: string;
+  identity: string;
+  route: "pool" | "pin" | "unknown";
+  pool: string | null;
+  startedAt: string;
+  state?: GatewayAgentState;
+  inFlight?: number;
+}
+
 /** The count of running agents from the gateway session ledger. `total` is null exactly when `error` is set. */
 export interface GatewayAgents {
   source: "gateway-sessions";
@@ -117,12 +177,14 @@ export interface GatewayAgents {
   /** How many of `total` are agents with no session id (one per app, provider and account). */
   noSessionId: number;
   groups: GatewayAgentGroup[];
+  /** Every running agent session, newest request first. Optional for tolerance of older API responses. */
+  sessions?: GatewayAgentSession[];
   /** Only when `truncated`: request groups that no listed session names. They are not in `total`. */
-  unlisted?: Array<{ app: string; provider: string; identity: string; requests: number; lastRequestAt: string }>;
+  unlisted?: GatewayAgentUnlisted[];
   /** True when the gateway cut its session list: `total` is complete, `groups` cover the newest sessions. */
   truncated: boolean;
   /** Running agent pods with no request in the window. They are in `total` and `groups`. */
-  idle?: Array<{ app: string; provider: string; identity: string; route: "pool" | "pin" | "unknown"; pool: string | null; startedAt: string }>;
+  idle?: GatewayAgentIdle[];
   /** Short facts that limit the count, for example a failed pod list. */
   notes?: string[];
   error: string | null;

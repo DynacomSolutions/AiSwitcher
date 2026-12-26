@@ -1,4 +1,6 @@
 
+import { Link } from "react-router-dom";
+import { AgentsSunburst } from "@/components/agents-sunburst/AgentsSunburst";
 import { ToolBadge } from "@/components/badges";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
 import { ErrorBanner, PageHeader } from "@/components/page-header";
@@ -26,56 +28,57 @@ import { useProcessesQuery, useSpendGuardQuery, useStatusQuery } from "@/hooks/q
 import { clampPercent, formatMoney, formatUptime } from "@/lib/format";
 import type { SpendGuardAccountState, SpendGuardKillRecord } from "@/types/api";
 
-/** The count of running agents: the gateway's live sessions, grouped per app and provider. An unreadable gateway is an error, never 0. */
+/** The count of running agents: live 3-ring sunburst plus the gateway session breakdown table. An unreadable gateway is an error, never 0. */
 function GatewayAgentsCard({ query }: { query: ReturnType<typeof useProcessesQuery> }) {
   const gateway = query.data?.gateway;
-  if (query.isLoading) return <div className="h-16 animate-pulse rounded-md bg-muted" />;
+  if (query.isLoading) return <AgentsSunburst gateway={undefined} isLoading />;
   if (!gateway) return <ErrorBanner message="The agent count is unavailable: the console API did not answer." />;
   if (gateway.total === null) {
     return <ErrorBanner message={`The agent count is unavailable: ${gateway.error ?? "the gateway sessions cannot be read"}.`} />;
   }
   return (
-    <div className="space-y-3">
-      <p className="text-sm">
-        <span className="text-2xl font-semibold tabular-nums">{gateway.total}</span>{" "}
-        {gateway.total === 1 ? "agent" : "agents"} running{" "}
-        <span className="text-muted-foreground">({gateway.rule})</span>
-      </p>
-      {gateway.groups.length === 0 ? (
-        <p className="text-sm text-muted-foreground">No gateway session sent a request in that time.</p>
-      ) : (
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>App</TableHead>
-              <TableHead className="w-28">Provider</TableHead>
-              <TableHead>Identities</TableHead>
-              <TableHead className="w-24 text-right">Sessions</TableHead>
-              <TableHead className="w-32">Last request</TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {gateway.groups.map((g) => (
-              <TableRow key={`${g.app}/${g.provider}`}>
-                <TableCell className="font-mono text-xs">{g.app || "-"}</TableCell>
-                <TableCell>{g.provider || "-"}</TableCell>
-                <TableCell className="text-xs">
-                  {g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ")}
-                  {g.noSessionId > 0 ? <span className="text-muted-foreground"> ({g.noSessionId} with no session id)</span> : null}
-                </TableCell>
-                <TableCell className="text-right tabular-nums">{g.sessions}</TableCell>
-                <TableCell className="text-xs">
-                  {g.lastSeen ? <RelativeTime iso={g.lastSeen} /> : "-"}
-                </TableCell>
-              </TableRow>
-            ))}
-          </TableBody>
-        </Table>
-      )}
-      {(gateway.notes ?? []).length > 0 ? <p className="text-xs text-muted-foreground">{(gateway.notes ?? []).join("; ")}</p> : null}
-      {gateway.truncated ? (
-        <p className="text-xs text-muted-foreground">The gateway cut its session list. The total is complete; the table shows the newest sessions.</p>
-      ) : null}
+    <div className="min-w-0 space-y-5 overflow-x-clip">
+      <AgentsSunburst gateway={gateway} />
+      <div className="border-t pt-4">
+        <p className="mb-3 text-sm">
+          <span className="text-2xl font-semibold tabular-nums">{gateway.total}</span>{" "}
+          {gateway.total === 1 ? "agent" : "agents"} running{" "}
+          <span className="text-muted-foreground">({gateway.rule})</span>
+        </p>
+        {gateway.groups.length === 0 ? (
+          <p className="text-sm text-muted-foreground">No gateway session sent a request in that time.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>App</TableHead>
+                  <TableHead className="w-28">Provider</TableHead>
+                  <TableHead>Identities</TableHead>
+                  <TableHead className="w-24 text-right">Sessions</TableHead>
+                  <TableHead className="w-32">Last request</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {gateway.groups.map((g) => (
+                  <TableRow key={`${g.app}/${g.provider}`}>
+                    <TableCell className="font-mono text-xs">{g.app || "-"}</TableCell>
+                    <TableCell>{g.provider || "-"}</TableCell>
+                    <TableCell className="text-xs">
+                      {g.identities.map((i) => `${i.identity} ${i.sessions}`).join(", ")}
+                      {g.noSessionId > 0 ? <span className="text-muted-foreground"> ({g.noSessionId} with no session id)</span> : null}
+                    </TableCell>
+                    <TableCell className="text-right tabular-nums">{g.sessions}</TableCell>
+                    <TableCell className="text-xs">
+                      {g.lastSeen ? <RelativeTime iso={g.lastSeen} /> : "-"}
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </div>
+        )}
+      </div>
     </div>
   );
 }
@@ -241,6 +244,31 @@ export function DashboardPage() {
 
       {active === "overview" ? (
         <>
+          <Card className="gap-4 overflow-x-clip">
+            <CardHeader className="flex flex-row items-start justify-between gap-3 space-y-0">
+              <div className="min-w-0 space-y-1">
+                <CardTitle className="text-base">Running agents</CardTitle>
+                <CardDescription>
+                  Live gateway sessions by pool, identity, and provider.
+                  {processes.data?.gateway?.asOf ? (
+                    <>
+                      {" "}Read <RelativeTime iso={processes.data.gateway.asOf} />.
+                    </>
+                  ) : null}
+                </CardDescription>
+              </div>
+              <Link
+                to="/dashboard/processes"
+                className="shrink-0 text-xs font-medium text-muted-foreground underline-offset-4 hover:text-foreground hover:underline"
+              >
+                View breakdown
+              </Link>
+            </CardHeader>
+            <CardContent>
+              <AgentsSunburst gateway={processes.data?.gateway} isLoading={processes.isLoading} compact />
+            </CardContent>
+          </Card>
+
           <GlobalUsageCards />
 
           <SpendGuardCard />
