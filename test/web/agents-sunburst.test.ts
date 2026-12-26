@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
 import {
   agentCaption,
   agentPaint,
@@ -10,23 +11,30 @@ import {
   DIRECT_KEY,
   displayName,
   gatewayAgentsToSunburst,
+  groupIdlePods,
   IDENTITY_NOT_REPORTED,
   IDENTITY_NOT_REPORTED_KEY,
   identityShade,
   inkOn,
   mixColour,
+  nodeArcId,
   placeGatewayAgent,
   POOL_NOT_REPORTED,
   POOL_NOT_REPORTED_KEY,
+  POOL_SLOTS,
   PROVIDER_NOT_REPORTED,
+  PROVIDER_ORDER,
   providerColour,
   providerIconKey,
   providerOfTool,
+  resolveSunburstSelection,
 } from "../../apps/web/src/components/agents-sunburst/rings.ts";
 import {
+  arcLabelLayout,
   arcPath,
   CATEGORY_RING_END,
   CENTRE,
+  clampTooltipPosition,
   fitCentreText,
   iconFitsArc,
   layoutNodeArcs,
@@ -113,17 +121,32 @@ test("placeGatewayAgent maps pool, pin, unknown, and missing fields honestly", (
     provider: PROVIDER_NOT_REPORTED,
   });
 
-  // activeIdentity overrides identity when present.
-  expect(placeGatewayAgent(session({ identity: "old", activeIdentity: "new-active", provider: "kimi" }))).toEqual({
-    poolKey: "main-pool",
-    identityKey: "new-active",
-    provider: "Kimi",
-  });
-
   expect(displayName(DIRECT_KEY)).toBe(DIRECT);
   expect(displayName(POOL_NOT_REPORTED_KEY)).toBe(POOL_NOT_REPORTED);
   expect(displayName(IDENTITY_NOT_REPORTED_KEY)).toBe(IDENTITY_NOT_REPORTED);
   expect(displayName("real-pool")).toBe("real-pool");
+});
+
+test("prototype keys (constructor, __proto__, toString) are handled safely", () => {
+  expect(displayName("constructor")).toBe("constructor");
+  expect(displayName("__proto__")).toBe("__proto__");
+  expect(providerOfTool("constructor")).toBe("constructor");
+  expect(providerOfTool("toString")).toBe("toString");
+  expect(providerIconKey("constructor")).toBe("constructor");
+  expect(providerColour("constructor", ["constructor", "Anthropic"], "dark")).toMatch(/^(#|hsl\()/);
+
+  const model = gatewayAgentsToSunburst(
+    gateway({
+      total: 2,
+      sessions: [
+        session({ sessionId: "s1", pool: "constructor", identity: "__proto__", provider: "toString" }),
+        session({ sessionId: "s2", pool: "hasOwnProperty", identity: "constructor", provider: "claude" }),
+      ],
+    })
+  );
+  expect(model.drawn).toBe(2);
+  const nodes = model.data.nodes!;
+  expect(nodes.map((n) => n.label).sort()).toEqual(["constructor", "hasOwnProperty"]);
 });
 
 test("providerOfTool and providerIconKey cover all providers and blank values", () => {
@@ -136,6 +159,7 @@ test("providerOfTool and providerIconKey cover all providers and blank values", 
   expect(providerOfTool("zcode")).toBe("Z.ai");
   expect(providerOfTool("kimi")).toBe("Kimi");
   expect(providerOfTool("opencode")).toBe("OpenCode");
+  expect(providerOfTool("opencodego")).toBe("OpenCode Go");
   expect(providerOfTool("pi")).toBe("Pi");
   expect(providerOfTool("bedrock")).toBe("Bedrock");
   expect(providerOfTool("subq")).toBe("SubQ");
@@ -149,7 +173,7 @@ test("providerOfTool and providerIconKey cover all providers and blank values", 
   expect(providerIconKey(PROVIDER_NOT_REPORTED)).toBeNull();
 });
 
-test("gatewayAgentsToSunburst handles error, empty, idle pods, and multi-account notes", () => {
+test("gatewayAgentsToSunburst draws pinned idle pods under Direct Identity and keeps unassigned idle separate (B1)", () => {
   // Error state: total === null never produces fake zeros or nodes.
   const errModel = gatewayAgentsToSunburst(gateway({ total: null, error: "ledger down" }));
   expect(errModel.running).toBeNull();
@@ -157,9 +181,8 @@ test("gatewayAgentsToSunburst handles error, empty, idle pods, and multi-account
   expect(errModel.data.nodes).toEqual([]);
   expect(agentCaption(errModel.running, errModel.drawn, errModel.notDrawn)).toBe("");
 
-  // Populated with idle pods excluded from rings and honestly counted in caption.
   const g = gateway({
-    total: 5,
+    total: 6,
     sessions: [
       session({
         sessionId: "s1",
@@ -178,29 +201,39 @@ test("gatewayAgentsToSunburst handles error, empty, idle pods, and multi-account
       session({ sessionId: null, noSessionId: true, route: "pin", pool: null, identity: "solo", provider: "gemini" }),
     ],
     idle: [
-      { app: "agents-claude", provider: "anthropic", identity: "idle-pod-1", route: "pool", pool: "main-pool", startedAt: "2026-12-26T09:00:00Z" },
-      { app: "agents-codex", provider: "openai", identity: "idle-pod-2", route: "pool", pool: "main-pool", startedAt: "2026-12-26T09:05:00Z" },
+      // Pinned idle with known identity MUST be drawn under Direct Identity with "idle" note.
+      { app: "agents-grok", provider: "grok", identity: "pinned-idle", route: "pin", pool: null, startedAt: "2026-12-26T09:00:00Z", state: "idle", inFlight: 0 },
+      // Pool idle pods cannot be placed on a real account so stay unassigned.
+      { app: "agents-claude", provider: "anthropic", identity: "main-pool", route: "pool", pool: "main-pool", startedAt: "2026-12-26T09:00:00Z" },
+      { app: "agents-codex", provider: "openai", identity: "main-pool", route: "pool", pool: "main-pool", startedAt: "2026-12-26T09:05:00Z" },
     ],
   });
 
   const model = gatewayAgentsToSunburst(g);
-  expect(model.running).toBe(5);
-  expect(model.drawn).toBe(3);
+  expect(model.running).toBe(6);
+  expect(model.drawn).toBe(4);
+  expect(model.pinnedIdleCount).toBe(1);
   expect(model.idleCount).toBe(2);
+  expect(model.unassignedIdle).toHaveLength(2);
   expect(model.notDrawn).toBe(2);
-  expect(agentCaption(model.running, model.drawn, model.notDrawn)).toBe(
-    "5 agents running, 3 drawn (2 idle or without a login)"
+  expect(agentCaption(model.running, model.drawn, model.notDrawn, { idleCount: model.idleCount, hasSessions: model.hasSessions })).toBe(
+    "6 agents running, 4 drawn (2 idle)"
   );
-  expect(agentCaption(3, 3, 0)).toBe("3 agents running");
-  expect(agentCaption(1, 1, 0)).toBe("1 agent running");
 
   const nodes = model.data.nodes!;
   expect(nodes.map((n) => [n.label, n.used])).toEqual([
+    [DIRECT, 2],
     ["main-pool", 2],
-    [DIRECT, 1],
   ]);
 
-  const alphaCat = nodes[0]!.categories[0]!;
+  const directNode = nodes.find((n) => n.key === DIRECT_KEY)!;
+  const pinnedIdleCat = directNode.categories.find((c) => c.key === "pinned-idle")!;
+  expect(pinnedIdleCat.detail).toContain("1 idle");
+  expect(pinnedIdleCat.children?.[0]?.label).toBe("xAI");
+  expect(pinnedIdleCat.children?.[0]?.detail).toContain("1 idle");
+
+  const mainNode = nodes.find((n) => n.key === "main-pool")!;
+  const alphaCat = mainNode.categories[0]!;
   expect(alphaCat.label).toBe("alpha");
   expect(alphaCat.detail).toContain("1 working");
   expect(alphaCat.detail).toContain("2 accounts: alpha 1.2M, beta 300K");
@@ -209,13 +242,28 @@ test("gatewayAgentsToSunburst handles error, empty, idle pods, and multi-account
     ["OpenAI", 1],
   ]);
 
-  const directCat = nodes[1]!.categories[0]!;
-  expect(directCat.detail).toContain("1 without session id");
+  const soloCat = directNode.categories.find((c) => c.key === "solo")!;
+  expect(soloCat.detail).toContain("1 without session id");
   expect(compactTokens(1_200_000)).toBe("1.2M");
   expect(compactTokens(431)).toBe("431");
 });
 
-/* --- Geometry --- */
+test("agentCaption distinguishes idle pods, truncated remainder, and missing sessions (B2)", () => {
+  expect(agentCaption(3, 3, 0)).toBe("3 agents running");
+  expect(agentCaption(1, 1, 0)).toBe("1 agent running");
+  expect(agentCaption(10, 6, 4, { idleCount: 2, hasSessions: true })).toBe(
+    "10 agents running, 6 drawn (2 idle, 2 not listed by the gateway)"
+  );
+  expect(agentCaption(5, 3, 2, { idleCount: 0, hasSessions: true })).toBe(
+    "5 agents running, 3 drawn (2 not listed by the gateway)"
+  );
+  expect(agentCaption(4, 0, 4, { idleCount: 0, hasSessions: false })).toBe(
+    "4 agents running (session detail not provided)"
+  );
+  expect(agentCaption(10, 6, 4, { idleCount: 2, hasSessions: true })).not.toContain("without a login");
+});
+
+/* --- Geometry & tooltip clamping --- */
 
 test("nodeAngles enforces minimum-arc floor and sums to TAU", () => {
   expect(nodeAngles([])).toEqual([]);
@@ -225,19 +273,17 @@ test("nodeAngles enforces minimum-arc floor and sums to TAU", () => {
   expect(single).toHaveLength(1);
   expect(single[0]!).toBeCloseTo(TAU, 9);
 
-  // Small node gets bumped up to MIN_NODE_ANGLE while sum remains TAU.
   const skewed = nodeAngles([100, 1]);
   expect(skewed[1]!).toBeCloseTo(MIN_NODE_ANGLE, 9);
   expect(skewed[0]! + skewed[1]!).toBeCloseTo(TAU, 9);
 
-  // Many nodes shrink the floor proportionally so they still sum to TAU.
   const many = nodeAngles(Array.from({ length: 30 }, (_, i) => (i === 0 ? 100 : 1)));
   const sumMany = many.reduce((s, a) => s + a, 0);
   expect(sumMany).toBeCloseTo(TAU, 9);
   for (const a of many) expect(a).toBeGreaterThan(0);
 });
 
-test("layoutNodeArcs produces valid concentric rings and paths", () => {
+test("layoutNodeArcs produces valid concentric rings, labels, and paths", () => {
   expect(layoutNodeArcs([], RADIUS)).toEqual([]);
 
   const arcs = layoutNodeArcs(
@@ -280,7 +326,10 @@ test("layoutNodeArcs produces valid concentric rings and paths", () => {
   expect(childArcs[0]!.inner).toBeCloseTo(RADIUS * CATEGORY_RING_END + 1, 6);
   expect(childArcs[0]!.outer).toBeCloseTo(RADIUS, 6);
 
-  // Full-circle path emits two arcs; degenerate paths return empty string.
+  // Label fits on full-circle node arc and vanishes on tiny arcs.
+  expect(arcLabelLayout(nodeArc, "pool-a", 6.8)?.text).toBe("pool-a");
+  expect(arcLabelLayout({ inner: 48, outer: 62, start: 0, end: 0.05 }, "pool-a", 6.8)).toBeNull();
+
   const full = arcPath(nodeArc.inner, nodeArc.outer, 0, TAU);
   expect(full).toContain("A ");
   expect(arcPath(10, 10, 0, 1)).toBe("");
@@ -292,6 +341,51 @@ test("layoutNodeArcs produces valid concentric rings and paths", () => {
   expect(percent(0.0005)).toBe("<0.1%");
   expect(percent(0.25)).toBe("25%");
   expect(percent(0.042)).toBe("4.2%");
+});
+
+test("clampTooltipPosition keeps tooltips inside right/left/bottom edges and narrow mobile widths (B4)", () => {
+  // Desktop pointer near the right edge flips left and never overflows containerWidth.
+  const rightEdge = clampTooltipPosition({
+    pointer: { x: 620, y: 80 },
+    containerWidth: 640,
+    containerHeight: 320,
+    tooltipWidth: 240,
+    tooltipHeight: 52,
+  });
+  expect(rightEdge.left).toBeGreaterThanOrEqual(8);
+  expect(rightEdge.left + 240).toBeLessThanOrEqual(632);
+
+  // Pointer near bottom flips up.
+  const bottomEdge = clampTooltipPosition({
+    pointer: { x: 100, y: 310 },
+    containerWidth: 640,
+    containerHeight: 320,
+    tooltipWidth: 200,
+    tooltipHeight: 60,
+  });
+  expect(bottomEdge.top).toBeGreaterThanOrEqual(8);
+  expect(bottomEdge.top + 60).toBeLessThanOrEqual(312);
+
+  // Narrow mobile viewport (320px) clamps cleanly inside [8, 312].
+  const mobile = clampTooltipPosition({
+    pointer: { x: 300, y: 20 },
+    containerWidth: 320,
+    containerHeight: 400,
+    tooltipWidth: 260,
+    tooltipHeight: 56,
+  });
+  expect(mobile.left).toBeGreaterThanOrEqual(8);
+  expect(mobile.left + 260).toBeLessThanOrEqual(312);
+
+  // Keyboard focus (null pointer) centres horizontally.
+  const centred = clampTooltipPosition({
+    pointer: null,
+    containerWidth: 390,
+    containerHeight: 400,
+    tooltipWidth: 200,
+    tooltipHeight: 48,
+  });
+  expect(centred).toEqual({ left: 95, top: 8 });
 });
 
 /* --- Colours & contrast --- */
@@ -311,6 +405,31 @@ test("inkOn maintains readable contrast on all palette colours and identity shad
   expect(brightness("#000000")).toBe(0);
   expect(brightness("#ffffff")).toBeCloseTo(1, 6);
   expect(mixColour("#000000", "#ffffff", 50)).toBe("#808080");
+});
+
+test("pool palette slots do not collide with provider slots, and opencodego is distinct from opencode", () => {
+  const providerSlots = new Set(PROVIDER_ORDER.map((_, i) => i));
+  for (const slot of POOL_SLOTS) {
+    expect(providerSlots.has(slot)).toBe(false);
+  }
+
+  for (const mode of ["dark", "light"] as const) {
+    const opencode = providerColour("OpenCode", ["OpenCode", "OpenCode Go"], mode);
+    const opencodeGo = providerColour("OpenCode Go", ["OpenCode", "OpenCode Go"], mode);
+    expect(opencodeGo).not.toBe(opencode);
+
+    const poolNodes = [
+      { key: "pool-1", label: "pool-1", capacity: 1, used: 1, categories: [] },
+      { key: "pool-2", label: "pool-2", capacity: 1, used: 1, categories: [] },
+    ];
+    const paint = agentPaint(poolNodes, mode);
+    const poolColours = new Set(
+      poolNodes.map((n) => paint({ kind: "node", nodeKey: n.key, categoryKey: "", key: n.key })?.fill)
+    );
+    for (const prov of ["Anthropic", "OpenAI", "xAI", "Z.ai", "OpenCode", "Alibaba", "Google", "Kimi", "OpenCode Go"]) {
+      expect(poolColours.has(providerColour(prov, [prov], mode))).toBe(false);
+    }
+  }
 });
 
 test("agentPaint assigns stable colours independent of pool ordering", () => {
@@ -361,4 +480,67 @@ test("agentPaint assigns stable colours independent of pool ordering", () => {
   expect(info.path).toBe("main-pool > alpha > Anthropic");
   expect(info.figure).toBe("2 agents (50%)");
   expect(info.text).toBe("main-pool > alpha > Anthropic: 2 agents (50%), 1 working");
+});
+
+/* --- Selection stability & idle grouping --- */
+
+test("resolveSunburstSelection clears stale picked/hovered state when a poll removes an arc (B3)", () => {
+  const arcs = layoutNodeArcs(
+    [
+      {
+        key: "main-pool",
+        label: "main-pool",
+        capacity: 1,
+        used: 1,
+        categories: [{ key: "alpha", label: "alpha", value: 1 }],
+      },
+    ],
+    RADIUS
+  );
+  const liveId = nodeArcId("main-pool");
+  const goneId = nodeArcId("removed-pool");
+
+  const active = resolveSunburstSelection(arcs, liveId, null);
+  expect(active.activePicked).toBe(liveId);
+  expect(active.activeId).toBe(liveId);
+  expect(active.shownArc?.nodeKey).toBe("main-pool");
+
+  // When the selected pool disappears, activeId and shownArc become null/undefined so nothing dims.
+  const stale = resolveSunburstSelection(arcs, goneId, goneId);
+  expect(stale.activePicked).toBeNull();
+  expect(stale.activeId).toBeNull();
+  expect(stale.shownArc).toBeUndefined();
+});
+
+test("groupIdlePods groups unassigned idle pods by pool, app, and provider (B1)", () => {
+  const groups = groupIdlePods([
+    { app: "agents-claude", provider: "claude", identity: "main-pool", route: "pool", pool: "main-pool", startedAt: "2026-12-26T09:00:00Z" },
+    { app: "agents-claude", provider: "anthropic", identity: "main-pool", route: "pool", pool: "main-pool", startedAt: "2026-12-26T09:01:00Z" },
+    { app: "agents-codex", provider: "codex", identity: "", route: "unknown", pool: null, startedAt: "2026-12-26T09:02:00Z" },
+  ]);
+  expect(groups).toEqual([
+    { key: "main-pool\u0000agents-claude\u0000Anthropic", pool: "main-pool", app: "agents-claude", provider: "Anthropic", count: 2 },
+    { key: `${POOL_NOT_REPORTED}\u0000agents-codex\u0000OpenAI`, pool: POOL_NOT_REPORTED, app: "agents-codex", provider: "OpenAI", count: 1 },
+  ]);
+});
+
+/* --- Component markup contract checks --- */
+
+test("AgentsSunburst keeps accessible group role, aria-pressed, ring labels, and no double tooltips", () => {
+  const src = readFileSync(
+    new URL("../../apps/web/src/components/agents-sunburst/AgentsSunburst.tsx", import.meta.url),
+    "utf8"
+  );
+  expect(src).toContain('role="group"');
+  expect(src).not.toContain('role="img"');
+  expect(src).not.toContain("<title>");
+  expect(src).toContain("aria-pressed={activePicked ===");
+  expect(src).toContain("data-slot={`agents-sunburst-label-");
+  expect(src).toContain('data-slot="agents-sunburst-idle-list"');
+  expect(src).toContain('data-slot="agents-sunburst-unlisted"');
+  expect(src).toContain("focus-visible:stroke-ring");
+  expect(src).not.toContain("without a login");
+  expect(src).toContain("const totalRunning = model.running ?? model.drawn;");
+  expect(src).toContain('width: "max-content"');
+  expect(src).toContain("min(260px, calc(100% - 16px))");
 });

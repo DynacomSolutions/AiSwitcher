@@ -131,8 +131,6 @@ export interface GatewayAgentSession {
   app: string;
   provider: string;
   identity: string;
-  /** Optional explicit active account override from newer feeds. */
-  activeIdentity?: string | null;
   startedAt: string;
   lastRequestAt: string;
   requests: number;

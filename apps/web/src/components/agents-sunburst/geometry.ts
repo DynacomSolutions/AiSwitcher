@@ -259,3 +259,82 @@ export function iconFitsArc(arc: Pick<NodeArcShape, "inner" | "outer" | "start" 
   const arcRoom = (arc.end - arc.start) * midR;
   return radialRoom >= size + 2 && arcRoom >= size + 3;
 }
+
+export interface ArcLabelLayout {
+  x: number;
+  y: number;
+  rotate: number;
+  text: string;
+}
+
+/**
+ * Compute tangent-rotated label placement for Ring 1 (`node`) and Ring 2 (`category`) arcs.
+ * Returns `null` when the wedge is too narrow for at least 3 characters.
+ */
+export function arcLabelLayout(
+  arc: Pick<NodeArcShape, "inner" | "outer" | "start" | "end">,
+  label: string,
+  fontSize: number
+): ArcLabelLayout | null {
+  const trimmed = label.trim();
+  if (!trimmed) return null;
+  const radialRoom = arc.outer - arc.inner;
+  if (radialRoom < fontSize + 2) return null;
+  const midR = (arc.inner + arc.outer) / 2;
+  const arcLen = (arc.end - arc.start) * midR;
+  const charW = fontSize * 0.58;
+  const maxChars = Math.floor((arcLen - 5) / charW);
+  if (maxChars < 3) return null;
+  const text = clip(trimmed, maxChars);
+  const mid = (arc.start + arc.end) / 2;
+  const [x, y] = pt(midR, mid);
+  // Keep text upright around the circle: flip orientation on the bottom half.
+  let deg = (mid * 180) / Math.PI;
+  if (deg > 90 && deg < 270) deg += 180;
+  return { x, y, rotate: deg, text };
+}
+
+export interface TooltipClampInput {
+  pointer: { x: number; y: number } | null;
+  containerWidth: number;
+  containerHeight: number;
+  tooltipWidth: number;
+  tooltipHeight: number;
+  margin?: number;
+  offset?: number;
+}
+
+/**
+ * Clamp a floating tooltip inside its container without CSS `translate(-100%)`
+ * so it never collapses near the right edge or clips on narrow mobile viewports.
+ */
+export function clampTooltipPosition({
+  pointer,
+  containerWidth,
+  containerHeight,
+  tooltipWidth,
+  tooltipHeight,
+  margin = 8,
+  offset = 14,
+}: TooltipClampInput): { left: number; top: number } {
+  const maxLeft = Math.max(margin, containerWidth - tooltipWidth - margin);
+  const maxTop = Math.max(margin, containerHeight - tooltipHeight - margin);
+  if (!pointer) {
+    return {
+      left: Math.round(Math.min(maxLeft, Math.max(margin, (containerWidth - tooltipWidth) / 2))),
+      top: margin,
+    };
+  }
+  let left = pointer.x + offset;
+  if (left + tooltipWidth > containerWidth - margin) {
+    left = pointer.x - tooltipWidth - offset;
+  }
+  let top = pointer.y + offset;
+  if (top + tooltipHeight > containerHeight - margin) {
+    top = pointer.y - tooltipHeight - offset;
+  }
+  return {
+    left: Math.round(Math.min(maxLeft, Math.max(margin, left))),
+    top: Math.round(Math.min(maxTop, Math.max(margin, top))),
+  };
+}

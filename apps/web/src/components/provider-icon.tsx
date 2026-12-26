@@ -66,15 +66,18 @@ export function ProviderIcon({
 }) {
   const { key, entry } = entryFor(provider);
   const path = entry?.icon?.path ?? entry?.path;
-  const color = entry?.color ?? MONOGRAM_COLOR;
+  // Neutral near-white marks (xAI, Grok Build, Ollama) disappear on light surfaces;
+  // inherit text-foreground instead so they remain legible in both themes.
+  const rawColor = entry?.color ?? MONOGRAM_COLOR;
+  const color = rawColor.toLowerCase() === "#e4e4e7" ? undefined : rawColor;
 
   if (!path) {
     const letter = (entry?.monogram ?? key.charAt(0) ?? "?").toUpperCase();
     if (bare) {
       return (
         <span
-          className={`inline-flex shrink-0 items-center justify-center font-bold leading-none ${className ?? ""}`}
-          style={{ width: size, height: size, fontSize: Math.round(size * 0.85), color }}
+          className={`inline-flex shrink-0 items-center justify-center font-bold leading-none ${color ? "" : "text-foreground"} ${className ?? ""}`}
+          style={{ width: size, height: size, fontSize: Math.round(size * 0.85), ...(color ? { color } : {}) }}
           title={provider}
         >
           {letter}
@@ -83,7 +86,7 @@ export function ProviderIcon({
     }
     return (
       <span
-        className={`inline-flex shrink-0 items-center justify-center rounded-full border border-border/60 font-semibold text-muted-foreground ${className ?? ""}`}
+        className={`inline-flex shrink-0 items-center justify-center rounded-full border border-border/60 font-semibold ${color ? "text-muted-foreground" : "text-foreground"} ${className ?? ""}`}
         style={{ width: size + 4, height: size + 4, fontSize: size - 3 }}
         title={provider}
       >
@@ -99,8 +102,8 @@ export function ProviderIcon({
       viewBox="0 0 24 24"
       width={size}
       height={size}
-      className={`shrink-0 ${className ?? ""}`}
-      style={{ color }}
+      className={`shrink-0 ${color ? "" : "text-foreground"} ${className ?? ""}`}
+      style={color ? { color } : undefined}
       fill="currentColor"
     >
       <title>{entry?.icon?.title ?? key}</title>
