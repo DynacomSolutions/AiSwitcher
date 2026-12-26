@@ -1892,6 +1892,21 @@ stopping on prompt end, cancel, in-place recovery, or exit:
   `glm-acp-agent`, `zcode`, `opencode`) do not write per-command task log files to a documented local directory — they stream tool output
   over ACP directly and still receive the shared silence keepalives and active tool-call heartbeats.
 
+**Transient `turn.agent_busy` retry on `session/prompt` (`mo-1dbrbp`, 26 Dec 2026).** When a wakeup or follow-up dispatches
+`session/prompt` `<1s` after the prior turn completed, an ACP child (first observed on `kimi-code`: `AcpSession.assertNoActiveTurn()`)
+can reject the prompt at entry with JSON-RPC error `data.code: "turn.agent_busy"` or message `"another turn is already in progress"`
+while its previous driver settles. With full provider parity, `ais __acp_relay` enables bounded retry across all six ACP children
+(`kimi-code`, `agy`, `zcode`, `glm-acp-agent`, `opencode`, `grok-build`) whenever `toAgent` is wired:
+- Detects `error.data.code === "turn.agent_busy"` (case-insensitive) or `"another turn is already in progress"` in `error.message` /
+  `error.data`. Unrelated `-32600` invalid-request errors and permission-wait errors pass through without retry.
+- Suppresses the transient error and retries with bounded backoff (`DEFAULT_TURN_BUSY_RETRY_DELAYS_MS = [250, 500, 1000, 1500, 2000]`,
+  configurable via `turnBusyRetryDelaysMs` or `AIS_ACP_RELAY_TURN_BUSY_RETRY_MS`) using a fresh internal request id mapped back to the
+  client prompt key, preserving the original prompt params.
+- Cancelling (`session/cancel` / `$/cancelRequest`) or steering during a pending retry cancels the timer immediately and synthesizes
+  `stopReason: "cancelled"` without waiting for the child. Child exit or in-place restart clears all pending retry timers cleanly so
+  replayed prompts never double-send. Retry exhaustion surfaces the final JSON-RPC error honestly to the client.
+- Mid-stream `"continue"` retries that hit `turn.agent_busy` are retried using the same bounded backoff.
+
 ### Codex credits per identity (`src/gateway/codex-settings.ts`, 13 Dec 2026)
 
 Owner request (13 Dec 2026): named Codex identities may spend their purchased ChatGPT credits when a plan window is full.

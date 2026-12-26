@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { AcpRelay, AUTO_ANSWER_MS, DEFAULT_SESSION_RESUME_TIMEOUT_MS, formatElapsed, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isPendingSessionId, isTransientNetworkIssueError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
+import { AcpRelay, AUTO_ANSWER_MS, DEFAULT_SESSION_RESUME_TIMEOUT_MS, DEFAULT_TURN_BUSY_RETRY_DELAYS_MS, formatElapsed, mayBeInvalidArgMessage, mayBeLimitMessage, mayBeNetworkIssueMessage, BUSY_TURN_NOTICE, describeError, EMPTY_TURN_NOTICE, ERROR_SOURCE, failureMessage, inTurnLimitNotice, isGenericMidstreamInvalidArgument, isInvalidArgWarningLine, isNetworkIssueWarningLine, isPendingSessionId, isTransientNetworkIssueError, isTurnAgentBusyError, limitTextAtEnd, MAX_MIDSTREAM_INVALID_ARGUMENT_RETRIES, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE, type TurnFailure, type TurnOutcome } from "../../src/acp/relay.ts";
 import { LineSplitter } from "../../src/acp/relay-process.ts";
 import { LimitSnoozer, mcpCaller, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { limitMessage } from "../../src/gateway/native-limit.ts";
@@ -2185,5 +2185,402 @@ describe("pending: session fail-fast and bounded session/load|resume timeouts (m
     const ok = JSON.stringify({ jsonrpc: "2.0", id: 99, result: {} });
     expect(await r.fromAgent(ok)).toEqual([ok]);
     r.clearSessionLoadTimers();
+  });
+});
+
+describe("turn.agent_busy retry on session/prompt (mo-1dbrbp)", () => {
+  const busyError = (id: number | string, overrides?: Record<string, unknown>) =>
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      error: {
+        code: -32600,
+        message: "Invalid request",
+        data: { code: "turn.agent_busy", message: "another turn is already in progress" },
+        ...overrides,
+      },
+    });
+
+  test("isTurnAgentBusyError matches turn.agent_busy and busy message, rejects unrelated errors", () => {
+    expect(isTurnAgentBusyError({ code: -32600, message: "Invalid request", data: { code: "turn.agent_busy", message: "another turn is already in progress" } })).toBe(true);
+    expect(isTurnAgentBusyError({ code: -32600, message: "Invalid request", data: { code: "TURN.AGENT_BUSY" } })).toBe(true);
+    expect(isTurnAgentBusyError({ code: -32600, message: "another turn is already in progress" })).toBe(true);
+    expect(isTurnAgentBusyError({ code: -32600, message: "Invalid request", data: "Another Turn Is Already In Progress" })).toBe(true);
+
+    // Negative cases: unrelated Invalid request, malformed params, permission wait, non-objects.
+    expect(isTurnAgentBusyError({ code: -32600, message: "Invalid request", data: { message: "missing sessionId" } })).toBe(false);
+    expect(isTurnAgentBusyError({ code: -32602, message: "Invalid params" })).toBe(false);
+    expect(isTurnAgentBusyError({ code: -32603, message: "the running prompt is waiting for a permission or question answer" })).toBe(false);
+    expect(isTurnAgentBusyError("another turn is already in progress")).toBe(false);
+    expect(isTurnAgentBusyError(null)).toBe(false);
+  });
+
+  test("retries transient turn.agent_busy with default options (provider parity) and returns only final end_turn", async () => {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      log: (l) => logs.push(l),
+    });
+    expect(DEFAULT_TURN_BUSY_RETRY_DELAYS_MS).toEqual([250, 500, 1000, 1500, 2000]);
+
+    const origPrompt = prompt(42, "s1");
+    r.fromClient(origPrompt);
+
+    // First rejection with default options: suppressed, 250ms timer scheduled.
+    expect(await r.fromAgent(busyError(42))).toEqual([]);
+    expect(r.hasPrompt(42)).toBe(true);
+    await new Promise((res) => setTimeout(res, 290));
+    expect(toAgent).toHaveLength(1);
+    const retry1 = JSON.parse(toAgent[0]!);
+    expect(retry1.method).toBe("session/prompt");
+    expect(retry1.id).not.toBe(42);
+    expect(retry1.params).toEqual(JSON.parse(origPrompt).params);
+
+    // Retry1 succeeds with text + end_turn mapped back to client id 42.
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    const finalOut = await r.fromAgent(endTurn(retry1.id));
+    expect(finalOut).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 42, result: { stopReason: "end_turn" } })]);
+    expect(r.hasPrompt(42)).toBe(false);
+    expect(logs).toEqual([
+      "acp-relay: turn.agent_busy on session/prompt; retrying in 250ms (attempt 1/5)",
+    ]);
+  });
+
+  test("retries multiple consecutive turn.agent_busy rejections with configured backoff", async () => {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      log: (l) => logs.push(l),
+      turnBusyRetryDelaysMs: [5, 5, 5],
+    });
+
+    const origPrompt = prompt(43, "s1");
+    r.fromClient(origPrompt);
+    expect(await r.fromAgent(busyError(43))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 20));
+    const retry1 = JSON.parse(toAgent[0]!);
+    expect(await r.fromAgent(busyError(retry1.id))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 20));
+    const retry2 = JSON.parse(toAgent[1]!);
+    expect(retry2.id).not.toBe(retry1.id);
+    expect(retry2.params).toEqual(JSON.parse(origPrompt).params);
+
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    const finalOut = await r.fromAgent(endTurn(retry2.id));
+    expect(finalOut).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 43, result: { stopReason: "end_turn" } })]);
+    expect(logs).toEqual([
+      "acp-relay: turn.agent_busy on session/prompt; retrying in 5ms (attempt 1/3)",
+      "acp-relay: turn.agent_busy on session/prompt; retrying in 5ms (attempt 2/3)",
+    ]);
+  });
+
+  test("surfaces final JSON-RPC error honestly when retries are exhausted", async () => {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      log: (l) => logs.push(l),
+      turnBusyRetryDelaysMs: [5, 5],
+    });
+
+    r.fromClient(prompt(7, "s1"));
+    expect(await r.fromAgent(busyError(7))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 20));
+    const retry1 = JSON.parse(toAgent[0]!);
+
+    expect(await r.fromAgent(busyError(retry1.id))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 20));
+    const retry2 = JSON.parse(toAgent[1]!);
+
+    const out = await r.fromAgent(busyError(retry2.id));
+    expect(out).toHaveLength(1);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.id).toBe(7);
+    expect(parsed.error.code).toBe(-32600);
+    expect(parsed.error.data.code).toBe("turn.agent_busy");
+    expect(r.hasPrompt(7)).toBe(false);
+    expect(logs.some((l) => l.includes("persisted after 2 retries"))).toBe(true);
+  });
+
+  test("session/cancel during pending retry backoff cancels timer and synthesizes cancelled response immediately", async () => {
+    const toAgent: string[] = [];
+    const toClient: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      toClient: (l) => toClient.push(l),
+      log: (l) => logs.push(l),
+      turnBusyRetryDelaysMs: [80],
+    });
+
+    r.fromClient(prompt(11, "s1"));
+    expect(await r.fromAgent(busyError(11))).toEqual([]);
+    expect(r.hasPrompt(11)).toBe(true);
+
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } }));
+    expect(r.hasPrompt(11)).toBe(false);
+    expect(toClient).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 11, result: { stopReason: "cancelled" } })]);
+
+    await new Promise((res) => setTimeout(res, 110));
+    expect(toAgent).toEqual([]);
+    expect(logs.some((l) => l.includes("cancelled pending turn.agent_busy retry"))).toBe(true);
+  });
+
+  test("resetAfterAgentRestart clears pending busy-retry timer without dropping open prompt", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      turnBusyRetryDelaysMs: [60],
+    });
+
+    r.fromClient(prompt(15, "s1"));
+    expect(await r.fromAgent(busyError(15))).toEqual([]);
+    r.resetAfterAgentRestart();
+    expect(r.hasPrompt(15)).toBe(true);
+
+    await new Promise((res) => setTimeout(res, 90));
+    expect(toAgent).toEqual([]);
+
+    // After restart, replayed prompt answering the original id completes normally.
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    expect(await r.fromAgent(endTurn(15))).toEqual([endTurn(15)]);
+  });
+
+  test("does not retry unrelated -32600 error, but does retry turn.agent_busy even after prior session output", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      turnBusyRetryDelaysMs: [15],
+    });
+
+    r.fromClient(prompt(1, "s1"));
+    const invalid = JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32600, message: "Invalid request", data: { message: "bad session" } } });
+    const out = await r.fromAgent(invalid);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!).error.message).toBe("Invalid request: bad session");
+    expect(toAgent).toEqual([]);
+
+    // Output from another/prior turn arriving before rejection or during backoff must NOT suppress turn.agent_busy retries.
+    r.fromClient(prompt(2, "s1"));
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    expect(await r.fromAgent(busyError(2))).toEqual([]);
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    await new Promise((res) => setTimeout(res, 35));
+    expect(toAgent).toHaveLength(1);
+    const retry1 = JSON.parse(toAgent[0]!);
+    expect(retry1.method).toBe("session/prompt");
+    expect(retry1.id).not.toBe(2);
+    expect(await r.fromAgent(endTurn(retry1.id))).toEqual([
+      JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s1", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: EMPTY_TURN_NOTICE } } } }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } }),
+    ]);
+  });
+
+  test("usage limit during pending turn.agent_busy backoff settles prompt cleanly without hanging", async () => {
+    const NOW = Date.parse("2026-12-26T12:00:00Z");
+    const RESET = "2026-12-26T16:00:00.000Z";
+    const caller: McpCaller = {
+      async call(_e, tool) {
+        if (tool === "schedule_task") return { scheduledTask: { scheduledTaskId: "t-1", boundThreadId: "th-1" } };
+        if (tool === "t3_thread_read") return { thread: { relationshipToParent: null } };
+        return {};
+      },
+    };
+    const limit = new LimitSnoozer({ caller, now: () => NOW, log: () => {} });
+    limit.setEndpoint("s1", { url: "http://127.0.0.1:1/mcp", authorization: ["Bear", "er SYNTHETIC"].join("") });
+    const toAgent: string[] = [];
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      toClient: (l) => toClient.push(l),
+      limit,
+      now: () => NOW,
+      turnBusyRetryDelaysMs: [80],
+    });
+
+    r.fromClient(prompt(33, "s1"));
+    expect(await r.fromAgent(busyError(33))).toEqual([]);
+    expect(r.hasPrompt(33)).toBe(true);
+
+    const retryNotice = JSON.stringify({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: "s1",
+        update: {
+          sessionUpdate: "notice",
+          severity: "warning",
+          title: "Model request failed; retrying (attempt 2)",
+          description: `in 14400s · rate_limit · 429 · You've hit your usage limit (SYNTHETIC_FIXTURE). Resets at ${RESET}.`,
+        },
+      },
+    });
+    const out = await r.fromAgent(retryNotice);
+    expect(out.length).toBe(2);
+    expect(r.hasPrompt(33)).toBe(false);
+    expect(toClient).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 33, result: { stopReason: "cancelled" } })]);
+
+    await new Promise((res) => setTimeout(res, 110));
+    expect(toAgent.every((l) => JSON.parse(l).method !== "session/prompt")).toBe(true);
+  });
+
+  test("refreshes adapter promptStarting mark and outputAtStart before each turn.agent_busy retry", async () => {
+    const toAgent: string[] = [];
+    const askedMarks: unknown[] = [];
+    let markSeq = 0;
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      turnBusyRetryDelaysMs: [10],
+      adapter: {
+        promptStarting: () => ++markSeq,
+        turnOutcome: async (_sid, mark) => {
+          askedMarks.push(mark);
+          // Mark 1 would see the prior turn's failure; mark 2 (taken right before retry) sees ok.
+          return mark === 1 ? failed : "ok";
+        },
+      },
+    });
+
+    r.fromClient(prompt(19, "s1"));
+    // Prior turn emits output before this prompt is rejected as busy.
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    expect(await r.fromAgent(busyError(19))).toEqual([]);
+
+    await new Promise((res) => setTimeout(res, 25));
+    expect(toAgent).toHaveLength(1);
+    const retry1 = JSON.parse(toAgent[0]!);
+    expect(markSeq).toBe(2);
+
+    // Retry finishes cleanly without emitting output: mark 2 returns "ok", so no failure and no empty-turn notice.
+    const out = await r.fromAgent(endTurn(retry1.id));
+    expect(out).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 19, result: { stopReason: "end_turn" } })]);
+    expect(askedMarks).toEqual([2]);
+  });
+
+  test("cancel after retry was sent returns cancelled instead of raw turn.agent_busy error", async () => {
+    const toAgent: string[] = [];
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      toClient: (l) => toClient.push(l),
+      turnBusyRetryDelaysMs: [10],
+    });
+
+    r.fromClient(prompt(25, "s1"));
+    expect(await r.fromAgent(busyError(25))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 25));
+    expect(toAgent).toHaveLength(1);
+    const retry1 = JSON.parse(toAgent[0]!);
+
+    // Client cancels while retry1 is in flight on the child.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } }));
+    expect(toClient).toEqual([]);
+
+    const out = await r.fromAgent(busyError(retry1.id));
+    expect(out).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 25, result: { stopReason: "cancelled" } })]);
+    expect(r.hasPrompt(25)).toBe(false);
+  });
+
+  test("$/cancelRequest and $/cancel_request cancel during backoff and rewrite id after retry is sent", async () => {
+    // 1. $/cancel_request (requestId) during backoff cancels immediately without sending retry.
+    const toAgent1: string[] = [];
+    const toClient1: string[] = [];
+    const r1 = new AcpRelay({
+      toAgent: (l) => toAgent1.push(l),
+      toClient: (l) => toClient1.push(l),
+      turnBusyRetryDelaysMs: [80],
+    });
+    r1.fromClient(prompt(51, "s1"));
+    expect(await r1.fromAgent(busyError(51))).toEqual([]);
+    const cancelDuringBackoff = JSON.stringify({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 51 } });
+    expect(r1.fromClient(cancelDuringBackoff)).toBeUndefined();
+    expect(r1.hasPrompt(51)).toBe(false);
+    expect(toClient1).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 51, result: { stopReason: "cancelled" } })]);
+    await new Promise((res) => setTimeout(res, 100));
+    expect(toAgent1).toEqual([]);
+
+    // 2. $/cancelRequest (id) after retry was sent rewrites params.id to __ais_relay_busy_*.
+    const toAgent2: string[] = [];
+    const r2 = new AcpRelay({
+      toAgent: (l) => toAgent2.push(l),
+      turnBusyRetryDelaysMs: [10],
+    });
+    r2.fromClient(prompt(52, "s1"));
+    expect(await r2.fromAgent(busyError(52))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 25));
+    const retry2 = JSON.parse(toAgent2[0]!);
+    const rewritten2 = r2.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id: 52 } }));
+    expect(rewritten2).toBeDefined();
+    expect(JSON.parse(rewritten2!)).toEqual({ jsonrpc: "2.0", method: "$/cancelRequest", params: { id: retry2.id } });
+
+    // 3. $/cancel_request (requestId) after retry was sent rewrites params.requestId to __ais_relay_busy_*.
+    const toAgent3: string[] = [];
+    const r3 = new AcpRelay({
+      toAgent: (l) => toAgent3.push(l),
+      turnBusyRetryDelaysMs: [10],
+    });
+    r3.fromClient(prompt(53, "s1"));
+    expect(await r3.fromAgent(busyError(53))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 25));
+    const retry3 = JSON.parse(toAgent3[0]!);
+    const rewritten3 = r3.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 53 } }));
+    expect(rewritten3).toBeDefined();
+    expect(JSON.parse(rewritten3!)).toEqual({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: retry3.id } });
+  });
+
+  test("retries turn.agent_busy returned for a mid-stream continue prompt", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      recoverMidstreamInvalidArgument: true,
+      turnBusyRetryDelaysMs: [5],
+    });
+
+    r.fromClient(prompt(5, "s1"));
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    const mid400 = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 5,
+      error: { code: -32603, message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." },
+    });
+    expect(await r.fromAgent(mid400)).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const cont = JSON.parse(toAgent[0]!);
+    expect(cont.params.prompt[0].text).toBe("continue");
+
+    // The continue prompt hits turn.agent_busy once, then succeeds.
+    expect(await r.fromAgent(busyError(cont.id))).toEqual([]);
+    await new Promise((res) => setTimeout(res, 20));
+    expect(toAgent).toHaveLength(2);
+    const contRetry = JSON.parse(toAgent[1]!);
+    expect(contRetry.id).not.toBe(cont.id);
+    expect(contRetry.params.prompt[0].text).toBe("continue");
+
+    const done = await r.fromAgent(endTurn(contRetry.id));
+    expect(done).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } })]);
+  });
+
+  test("steer during pending retry backoff cancels the first prompt immediately without clobbering the second", async () => {
+    const toAgent: string[] = [];
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      toClient: (l) => toClient.push(l),
+      turnBusyRetryDelaysMs: [60],
+    });
+
+    r.fromClient(prompt(1, "s1"));
+    expect(await r.fromAgent(busyError(1))).toEqual([]);
+    r.fromClient(prompt(2, "s1"));
+    expect(r.hasPrompt(1)).toBe(false);
+    expect(r.hasPrompt(2)).toBe(true);
+    expect(toClient).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 1, result: { stopReason: "cancelled" } })]);
+
+    await new Promise((res) => setTimeout(res, 80));
+    expect(toAgent).toEqual([]);
+    await r.fromAgent(update("agent_message_chunk", "s1"));
+    expect(await r.fromAgent(endTurn(2))).toEqual([endTurn(2)]);
   });
 });
