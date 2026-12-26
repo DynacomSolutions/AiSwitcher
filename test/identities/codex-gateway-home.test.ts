@@ -15,6 +15,8 @@ import {
   parseGatewayProvider,
   refreshRegisteredCodexHomes,
   registerCodexGatewayHome,
+  setCodexGatewayBaseUrl,
+  stripUrlCredentials,
   transformCodexGatewayConfig,
 } from "../../src/identities/codex-gateway-home.ts";
 
@@ -97,6 +99,22 @@ describe("config.toml transform", () => {
     expect(parseGatewayProvider(CONFIG)).toEqual({ base: BASE, app: "t3-demo" });
     expect(() => parseGatewayProvider('model = "x"\n')).toThrow(/base_url/);
   });
+  test("strips embedded credentials from URLs and chatgpt_base_url", () => {
+    expect(stripUrlCredentials("https://user:pass@gw.example.com/gateway/t3-demo")).toBe("https://gw.example.com/gateway/t3-demo");
+    expect(stripUrlCredentials("https://user:pass@gw.example.com")).toBe("https://gw.example.com");
+    expect(stripUrlCredentials("https://gw.example.com/gateway/t3-demo")).toBe("https://gw.example.com/gateway/t3-demo");
+    const outCred = transformCodexGatewayConfig(CONFIG, "https://user:pass@gw.example.com/gateway", "t3-demo");
+    expect((parseToml(outCred) as Record<string, any>).chatgpt_base_url).toBe("https://gw.example.com/gateway/t3-demo/backend-api");
+    expect(outCred).not.toContain("user:pass");
+  });
+  test("setCodexGatewayBaseUrl updates only [model_providers.ais-gateway].base_url and strips credentials", () => {
+    const httpCfg = CONFIG.replace(BASE, "http://gw.example.com/gateway");
+    const updated = setCodexGatewayBaseUrl(httpCfg, "https://user:pass@gw.example.com/gateway/t3-demo");
+    expect((parseToml(updated) as Record<string, any>).model_providers["ais-gateway"].base_url).toBe("https://gw.example.com/gateway/t3-demo");
+    expect(updated).not.toContain("user:pass");
+    expect(updated).toContain("# keep this comment");
+    expect(setCodexGatewayBaseUrl(updated, "https://gw.example.com/gateway/t3-demo")).toBe(updated);
+  });
 });
 
 describe("configureCodexGatewayHome", () => {
@@ -110,6 +128,19 @@ describe("configureCodexGatewayHome", () => {
     const before = readFileSync(join(dir, "config.toml"), "utf8");
     expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "t3-demo", configChanged: false });
     expect(readFileSync(join(dir, "config.toml"), "utf8")).toBe(before);
+  });
+  test("strips embedded credentials from existing config.toml and reports them in --check", async () => {
+    const credCfg = CONFIG.replace(BASE, "https://user:pass@gw.example.com/gateway");
+    writeFileSync(join(dir, "config.toml"), credCfg, { mode: 0o600 });
+    expect(await codexGatewayHomeProblem(dir)).toMatch(/credentials/);
+    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "t3-demo", configChanged: true });
+    const after = readFileSync(join(dir, "config.toml"), "utf8");
+    expect(after).toContain('base_url = "https://gw.example.com/gateway/t3-demo"');
+    expect(after).toContain('chatgpt_base_url = "https://gw.example.com/gateway/t3-demo/backend-api"');
+    expect(after).not.toContain("user:pass");
+    expect(statSync(join(dir, "config.toml")).mode & 0o777).toBe(0o600);
+    expect(await codexGatewayHomeProblem(dir)).toBeUndefined();
+    expect(await configureCodexGatewayHome(dir, TOKEN)).toEqual({ app: "t3-demo", configChanged: false });
   });
 });
 
@@ -244,5 +275,80 @@ base_url = "http://127.0.0.1:47140/codex"
     } finally {
       rmSync(bundle, { force: true });
     }
+  });
+
+  test("chatgptBase overrides only chatgpt_base_url while preserving in-cluster base_url and skipping loopback", async () => {
+    const inCluster = [
+      'model_provider = "ais-gateway"',
+      "",
+      "[model_providers.ais-gateway]",
+      'name = "AIS Gateway"',
+      'base_url = "http://user:pass@in-cluster.example:47130/agents-codex" # keep comment',
+      'env_key = "AIS_GATEWAY_KEY"',
+      'wire_api = "responses"',
+      "",
+    ].join("\n");
+
+    const dir = home(inCluster);
+    const opts = { chatgptBase: "https://u:p@example.test/gateway/" };
+    expect(await codexGatewayHomeProblem(dir, opts)).toContain("credentials");
+    expect(await configureCodexGatewayHome(dir, TOKEN, opts)).toEqual({
+      app: "agents-codex",
+      configChanged: true,
+    });
+    const updated = readFileSync(join(dir, "config.toml"), "utf8");
+    expect(updated).toContain(
+      'base_url = "http://in-cluster.example:47130/agents-codex" # keep comment',
+    );
+    expect(updated).toContain(
+      'chatgpt_base_url = "https://example.test/gateway/agents-codex/backend-api"',
+    );
+    expect(updated).not.toContain("user:pass");
+    expect(updated).not.toContain("u:p@");
+    expect(await codexGatewayHomeProblem(dir, { chatgptBase: "https://example.test/gateway" })).toBeUndefined();
+
+    // Loopback base_url must NOT be redirected to the remote chatgptBase.
+    const loopbackDir = home(LOCAL);
+    await configureCodexGatewayHome(loopbackDir, TOKEN, {
+      chatgptBase: "https://example.test/gateway",
+    });
+    const loopbackOut = readFileSync(join(loopbackDir, "config.toml"), "utf8");
+    expect(loopbackOut).toContain('base_url = "https://localhost:47141/codex"');
+    expect(loopbackOut).toContain('chatgpt_base_url = "https://localhost:47141/codex/backend-api"');
+    expect(loopbackOut).not.toContain("example.test");
+    expect(await codexGatewayHomeProblem(loopbackDir, { chatgptBase: "https://example.test/gateway" })).toBeUndefined();
+  });
+
+  test("strips embedded credentials from quoted and dotted TOML base_url forms", () => {
+    const quoted = [
+      'model_provider = "ais-gateway"',
+      "[model_providers.ais-gateway]",
+      '"base_url" = "https://tok:sec@example.test/gateway/agents-codex"',
+      "",
+    ].join("\n");
+    const quotedOut = setCodexGatewayBaseUrl(quoted, stripUrlCredentials("https://tok:sec@example.test/gateway/agents-codex"));
+    expect(quotedOut).toContain("https://example.test/gateway/agents-codex");
+    expect(quotedOut).not.toContain("tok:sec");
+
+    const dotted = [
+      'model_provider = "ais-gateway"',
+      'model_providers.ais-gateway.base_url = "https://tok:sec@example.test/gateway/agents-codex"',
+      "",
+    ].join("\n");
+    const dottedOut = setCodexGatewayBaseUrl(dotted, stripUrlCredentials("https://tok:sec@example.test/gateway/agents-codex"));
+    expect(dottedOut).toContain("https://example.test/gateway/agents-codex");
+    expect(dottedOut).not.toContain("tok:sec");
+  });
+
+  test("transformCodexGatewayConfig honours chatgptBase and strips credentials", () => {
+    const out = transformCodexGatewayConfig(
+      CONFIG,
+      "http://in-cluster.internal:47130",
+      "agents-codex",
+      "agents-codex",
+      "https://u:p@example.test/gateway/",
+    );
+    expect(out).toContain('chatgpt_base_url = "https://example.test/gateway/agents-codex/backend-api"');
+    expect(out).not.toContain("u:p@");
   });
 });

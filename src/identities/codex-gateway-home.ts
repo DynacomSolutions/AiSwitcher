@@ -44,10 +44,20 @@ export function parseGatewayProvider(configText: string): { base: string; app: s
   return { base, app: segment };
 }
 
-function isLoopbackOrigin(base: string): boolean {
+export function isLoopbackOrigin(base: string): boolean {
   try {
     const u = new URL(base);
     return (u.protocol === "http:" || u.protocol === "https:") && (u.pathname === "/" || u.pathname === "") && LOOPBACK_HOSTS.has(u.hostname);
+  } catch {
+    return false;
+  }
+}
+
+/** True when `rawUrl` parses as an http/https URL on a loopback host (any path). */
+export function isLoopbackUrl(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return (u.protocol === "http:" || u.protocol === "https:") && LOOPBACK_HOSTS.has(u.hostname);
   } catch {
     return false;
   }
@@ -105,8 +115,94 @@ function disableGatewayApps(text: string): string {
   return stringifyToml(expected, { numbersAsFloat: true });
 }
 
+/** Strips embedded username/password credentials from a URL string while preserving scheme, host, port, and path. */
+export function stripUrlCredentials(rawUrl: string): string {
+  try {
+    const u = new URL(rawUrl);
+    if (!u.username && !u.password) return rawUrl;
+    u.username = "";
+    u.password = "";
+    const hadTrailingSlash = rawUrl.endsWith("/");
+    const rendered = u.toString();
+    return !hadTrailingSlash && u.pathname === "/" && rendered.endsWith("/") ? rendered.slice(0, -1) : rendered;
+  } catch {
+    return rawUrl;
+  }
+}
+
+function hasUrlCredentials(rawUrl: string): boolean {
+  try {
+    const u = new URL(rawUrl);
+    return u.username !== "" || u.password !== "";
+  } catch {
+    return false;
+  }
+}
+
+/** Updates `base_url` inside `[model_providers.ais-gateway]` when it differs from `baseUrl`. Preserves formatting, comments, and unrelated settings; falls back to parsed TOML rewrite for quoted, dotted, or inline-table forms. */
+export function setCodexGatewayBaseUrl(configText: string, baseUrl: string): string {
+  const cleanUrl = stripUrlCredentials(baseUrl).replace(/\/+$/, "");
+  const options = { integersAsBigInt: true } as const;
+  let currentParsed: TomlTable | undefined;
+  try {
+    currentParsed = parseToml(configText, options);
+  } catch {
+    currentParsed = undefined;
+  }
+  const providers = currentParsed?.model_providers as Record<string, TomlTable> | undefined;
+  const currentVal = providers?.[PROVIDER]?.base_url;
+  if (currentVal === cleanUrl) return configText;
+
+  const lines = configText.split("\n");
+  let section: string | undefined;
+  let changed = false;
+  for (let i = 0; i < lines.length; i++) {
+    const name = tableName(lines[i]!);
+    if (name !== undefined) {
+      section = name;
+      continue;
+    }
+    if (section === PROVIDER_TABLE) {
+      const m = /^(\s*base_url\s*=\s*)(?:"(?:\\.|[^"\\])*"|'[^']*')(\s*(?:#.*)?)$/.exec(lines[i]!);
+      if (m) {
+        const want = `${m[1]}${JSON.stringify(cleanUrl)}${m[2]}`;
+        if (lines[i] !== want) {
+          lines[i] = want;
+          changed = true;
+        }
+        break;
+      }
+    }
+  }
+  if (changed) {
+    const candidate = lines.join("\n");
+    try {
+      const check = parseToml(candidate, options);
+      const nextVal = (check.model_providers as Record<string, TomlTable> | undefined)?.[PROVIDER]?.base_url;
+      if (nextVal === cleanUrl) return candidate;
+    } catch {
+      // Fall through to parsed TOML rewrite if the text edit produced invalid TOML.
+    }
+  }
+  if (currentParsed && providers?.[PROVIDER] && typeof providers[PROVIDER] === "object") {
+    const updated: TomlTable = {
+      ...currentParsed,
+      model_providers: {
+        ...providers,
+        [PROVIDER]: {
+          ...providers[PROVIDER],
+          base_url: cleanUrl,
+        },
+      },
+    };
+    return stringifyToml(updated, { numbersAsFloat: true });
+  }
+  return configText;
+}
+
 /** Updates gateway settings in config.toml. Preserves standard table formatting and unrelated settings. Idempotent. */
-export function transformCodexGatewayConfig(configText: string, base: string, app: string, route: string = app): string {
+export function transformCodexGatewayConfig(configText: string, base: string, app: string, route: string = app, chatgptBase?: string): string {
+  const cleanChatgptBase = stripUrlCredentials(chatgptBase ?? base).replace(/\/+$/, "");
   const out: string[] = [];
   let section: string | undefined; // undefined = top level
   let sawRequires = false;
@@ -131,7 +227,7 @@ export function transformCodexGatewayConfig(configText: string, base: string, ap
   }
   if (!sawRequires && providerHeaderAt >= 0) out.splice(providerHeaderAt + 1, 0, "requires_openai_auth = true");
   const text = out.join("\n").replace(/\n{3,}/g, "\n\n");
-  return disableGatewayApps(`chatgpt_base_url = ${JSON.stringify(`${base}/${route}/backend-api`)}\n${text}`);
+  return disableGatewayApps(`chatgpt_base_url = ${JSON.stringify(`${cleanChatgptBase}/${route}/backend-api`)}\n${text}`);
 }
 
 const defaultHttpPort = (): number => Number(process.env.AIS_GATEWAY_LOCAL_PORT) || LOCAL_GATEWAY_HTTP_PORT;
@@ -234,8 +330,13 @@ export interface ConfiguredHome {
   app: string;
 }
 
+export interface CodexGatewayHomeOptions {
+  /** Optional HTTPS gateway root for `chatgpt_base_url` (e.g. `https://gw.example/gateway`). Applied to non-loopback homes while keeping `[model_providers.ais-gateway].base_url` intact. */
+  chatgptBase?: string;
+}
+
 /** What `--check` finds in a folder: undefined when it is fully configured for its gateway app. */
-export async function codexGatewayHomeProblem(dir: string): Promise<string | undefined> {
+export async function codexGatewayHomeProblem(dir: string, options: CodexGatewayHomeOptions = {}): Promise<string | undefined> {
   let text: string;
   try {
     text = await readFile(join(dir, "config.toml"), "utf8");
@@ -248,7 +349,9 @@ export async function codexGatewayHomeProblem(dir: string): Promise<string | und
   } catch (e) {
     return e instanceof Error ? e.message : String(e);
   }
-  if (transformCodexGatewayConfig(text, target.base, target.app, target.route) !== text) return "config.toml needs gateway settings (chatgpt_base_url, requires_openai_auth, features.apps)";
+  if (hasUrlCredentials(target.base)) return "config.toml gateway base_url contains credentials";
+  const effectiveChatgptBase = options.chatgptBase && !isLoopbackUrl(target.base) ? options.chatgptBase : undefined;
+  if (transformCodexGatewayConfig(text, target.base, target.app, target.route, effectiveChatgptBase) !== text) return "config.toml needs gateway settings (chatgpt_base_url, requires_openai_auth, features.apps)";
   const telemetry = codexTelemetryProblems(text);
   if (telemetry.length > 0) return `config.toml does not turn telemetry off (${telemetry.join(", ")})`;
   try {
@@ -268,14 +371,20 @@ export async function readCodexGatewayHomeApp(dir: string): Promise<{ base: stri
 }
 
 /** Writes auth.json (0600) and rewrites config.toml (mode kept). Returns the app. Never logs the token. */
-export async function configureCodexGatewayHome(dir: string, token: string): Promise<{ app: string; configChanged: boolean }> {
+export async function configureCodexGatewayHome(dir: string, token: string, options: CodexGatewayHomeOptions = {}): Promise<{ app: string; configChanged: boolean }> {
   const read = await readCodexGatewayHomeApp(dir);
   const { app } = read;
   const text = read.text;
   // A local plain-HTTP target is written as the HTTPS listener; the placeholder-login shape stays the same.
   const localText = rewriteLocalGatewayUrls(text);
-  const { base, route } = localText === text ? read : parseGatewayProvider(localText);
-  const transformed = transformCodexGatewayConfig(localText, base, app, route);
+  const parsed = localText === text ? read : parseGatewayProvider(localText);
+  // Always strip embedded credentials from [model_providers.ais-gateway].base_url before deriving chatgpt_base_url.
+  const sanitizedText = hasUrlCredentials(parsed.base)
+    ? setCodexGatewayBaseUrl(localText, stripUrlCredentials(`${parsed.base}/${parsed.route ?? parsed.app}`))
+    : localText;
+  const { base, route } = sanitizedText === localText ? parsed : parseGatewayProvider(sanitizedText);
+  const effectiveChatgptBase = options.chatgptBase && !isLoopbackUrl(base) ? options.chatgptBase : undefined;
+  const transformed = transformCodexGatewayConfig(sanitizedText, base, app, route, effectiveChatgptBase);
   let next = transformed;
   try {
     next = applyCodexTelemetryOff(transformed);

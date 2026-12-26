@@ -365,4 +365,92 @@ describe("dynamic provider sync with models and deduplication", () => {
     expect((await run(apps, { tokenFor })).find((i) => i.id === "t3-codex-org")?.status).toBe("current");
     expect(await readFile(pinCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 180000");
   });
+
+  test("existing codex-pool and pinned homes migrate chatgpt_base_url to credential-free https:// while keeping in-cluster base_url and loopback homes intact (mo-f2u6pu)", async () => {
+    const codexHome = join(home, "custom-codex-pool");
+    const pinHome = join(home, "custom-codex-pin");
+    await mkdir(codexHome, { recursive: true });
+    await mkdir(pinHome, { recursive: true });
+    const cfgPath = join(codexHome, "config.toml");
+    const pinCfgPath = join(pinHome, "config.toml");
+    const s = await settings();
+    s.providerInstances["codex-pool"] = { driver: "codex", displayName: "Pool (Codex)", enabled: true, config: { homePath: codexHome } };
+    s.providerInstances["t3-codex-org"] = { driver: "codex", displayName: "Org (Codex)", enabled: true, config: { homePath: pinHome } };
+    await writeFile(settingsPath, JSON.stringify(s, null, 2) + "\n", { mode: 0o600 });
+
+    const apps = [app("agents-codex", "codex", pool), app("t3-codex-org", "codex", { kind: "pin", identity: "org" })];
+    const tokenFor = async () => LIVE;
+    await writeFile(
+      cfgPath,
+      'chatgpt_base_url = "http://in-cluster.internal:47130/agents-codex/backend-api"\nmodel_provider = "ais-gateway"\nmodel_auto_compact_token_limit = 200000\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "http://in-cluster.internal:47130/agents-codex"\nwire_api = "responses"\nrequires_openai_auth = true\n',
+      { mode: 0o600 },
+    );
+    await writeFile(
+      pinCfgPath,
+      'chatgpt_base_url = "http://in-cluster.internal:47130/t3-codex-org/backend-api"\nmodel_provider = "ais-gateway"\nmodel_auto_compact_token_limit = 200000\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "http://in-cluster.internal:47130/t3-codex-org"\nwire_api = "responses"\nrequires_openai_auth = true\n',
+      { mode: 0o600 },
+    );
+
+    // --check reports drift before sync and writes nothing.
+    expect((await run(apps, { tokenFor, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    expect(await readFile(cfgPath, "utf8")).toContain("http://in-cluster.internal:47130/agents-codex/backend-api");
+
+    // Sync updates chatgpt_base_url to HTTPS while keeping in-cluster base_url intact.
+    const first = await run(apps, { tokenFor });
+    expect(first.find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    expect(first.find((i) => i.id === "t3-codex-org")?.status).toBe("updated");
+    const afterHttps = await readFile(cfgPath, "utf8");
+    expect(afterHttps).toContain('base_url = "http://in-cluster.internal:47130/agents-codex"');
+    expect(afterHttps).toContain('chatgpt_base_url = "https://gw.example/gateway/agents-codex/backend-api"');
+    const pinAfterHttps = await readFile(pinCfgPath, "utf8");
+    expect(pinAfterHttps).toContain('base_url = "http://in-cluster.internal:47130/t3-codex-org"');
+    expect(pinAfterHttps).toContain('chatgpt_base_url = "https://gw.example/gateway/t3-codex-org/backend-api"');
+
+    // Second sync and --check are idempotent.
+    expect((await run(apps, { tokenFor, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("current");
+    expect((await run(apps, { tokenFor })).find((i) => i.id === "codex-pool")?.status).toBe("current");
+
+    // T3_CODEX_GATEWAY_URL with /gateway path, trailing slash, and embedded credentials appends /<app> per instance.
+    for (const override of [
+      "https://user:pass@gw.test/gateway",
+      "https://user:pass@gw.test/gateway/",
+    ]) {
+      const envOverride = { T3_CODEX_GATEWAY_URL: override };
+      await run(apps, { tokenFor, env: envOverride });
+      const poolText = await readFile(cfgPath, "utf8");
+      const pinText = await readFile(pinCfgPath, "utf8");
+      expect(poolText).toContain('chatgpt_base_url = "https://gw.test/gateway/agents-codex/backend-api"');
+      expect(pinText).toContain('chatgpt_base_url = "https://gw.test/gateway/t3-codex-org/backend-api"');
+      expect(poolText).not.toContain("user:pass");
+      expect(JSON.parse(await readFile(join(codexHome, "auth.json"), "utf8")).tokens.account_id).toBe("ais-agents-codex");
+      expect(JSON.parse(await readFile(join(pinHome, "auth.json"), "utf8")).tokens.account_id).toBe("ais-t3-codex-org");
+      expect((await run(apps, { tokenFor, env: envOverride, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("current");
+    }
+
+    // Origin-only T3_CODEX_GATEWAY_URL also appends /<app>.
+    const originEnv = { T3_CODEX_GATEWAY_URL: "https://origin.test" };
+    await run(apps, { tokenFor, env: originEnv });
+    expect(await readFile(cfgPath, "utf8")).toContain('chatgpt_base_url = "https://origin.test/agents-codex/backend-api"');
+    expect(await readFile(pinCfgPath, "utf8")).toContain('chatgpt_base_url = "https://origin.test/t3-codex-org/backend-api"');
+
+    // Non-HTTPS, query/fragment, and invalid T3_CODEX_GATEWAY_URL fail before writing config.toml.
+    const snapshot = await readFile(cfgPath, "utf8");
+    for (const bad of ["http://gw.test/gateway", "https://gw.test/gateway?x=1", "https://gw.test/gateway#frag", "not a url"]) {
+      const res = await run(apps, { tokenFor, env: { T3_CODEX_GATEWAY_URL: bad } });
+      expect(res.find((i) => i.id === "codex-pool")?.status).toBe("failed");
+      expect(await readFile(cfgPath, "utf8")).toBe(snapshot);
+    }
+
+    // Local loopback home is not redirected to the remote gateway.
+    await writeFile(
+      cfgPath,
+      'model_provider = "ais-gateway"\nmodel_auto_compact_token_limit = 200000\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "http://127.0.0.1:47140/codex"\nwire_api = "responses"\nrequires_openai_auth = true\n',
+      { mode: 0o600 },
+    );
+    await run(apps, { tokenFor });
+    const localAfter = await readFile(cfgPath, "utf8");
+    expect(localAfter).toContain('base_url = "https://localhost:47141/codex"');
+    expect(localAfter).toContain('chatgpt_base_url = "https://localhost:47141/codex/backend-api"');
+    expect(localAfter).not.toContain("gw.example");
+  });
 });

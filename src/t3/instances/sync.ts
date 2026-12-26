@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
-import { buildCodexGatewayAuth, codexGatewayHomeProblem, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
+import { buildCodexGatewayAuth, codexGatewayHomeProblem, configureCodexGatewayHome, isLoopbackUrl, readCodexGatewayHomeApp, stripUrlCredentials } from "../../identities/codex-gateway-home.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { acpRelayPaths, isGeneratedZcode } from "../../identities/t3-acp-relay.ts";
@@ -372,7 +372,49 @@ function ensureCodexAutoCompactLimit(text: string): string {
   return lines.join("\n");
 }
 
+/**
+ * Resolves the credential-free HTTPS gateway root used for `chatgpt_base_url` (`<root>/<app>/backend-api`).
+ *
+ * - When `T3_CODEX_GATEWAY_URL` is set, it is treated as a gateway root (e.g. `https://gw.example/gateway`),
+ *   validated as a credential-free HTTPS URL (or loopback) with no query/fragment; invalid overrides fail before
+ *   any file is written.
+ * - Otherwise, if `c.o.gatewayRoot` is a valid HTTPS URL (without query/fragment), its credential-free root is used.
+ * - `[model_providers.ais-gateway].base_url` is preserved in-cluster so agent traffic stays in-cluster while
+ *   Codex 0.180.0's `chatgpt_base_url` probe always sees a credential-free HTTPS origin.
+ */
+function resolveCodexChatgptBase(c: Ctx): { chatgptBase?: string; error?: string } {
+  const rawOverride = (c.o.env?.T3_CODEX_GATEWAY_URL ?? (c.o.env === undefined ? process.env.T3_CODEX_GATEWAY_URL : undefined))?.trim();
+  if (rawOverride !== undefined && rawOverride !== "") {
+    let parsed: URL;
+    try {
+      parsed = new URL(rawOverride);
+    } catch {
+      return { error: "T3_CODEX_GATEWAY_URL is not a valid URL" };
+    }
+    if (parsed.search !== "" || parsed.hash !== "") {
+      return { error: "T3_CODEX_GATEWAY_URL must not contain a query or fragment" };
+    }
+    if (parsed.protocol !== "https:" && !isLoopbackUrl(rawOverride)) {
+      return { error: "T3_CODEX_GATEWAY_URL must use https:// (or a loopback URL)" };
+    }
+    return { chatgptBase: stripUrlCredentials(rawOverride).replace(/\/+$/, "") };
+  }
+  const root = c.o.gatewayRoot.trim();
+  try {
+    const parsed = new URL(root);
+    if (parsed.protocol === "https:" && parsed.search === "" && parsed.hash === "") {
+      return { chatgptBase: stripUrlCredentials(root).replace(/\/+$/, "") };
+    }
+  } catch {
+    // Non-URL gatewayRoot falls through to the existing config.toml base_url.
+  }
+  return {};
+}
+
 async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
+  const resolved = resolveCodexChatgptBase(c);
+  if (resolved.error) return { id: p.id, status: "failed", detail: resolved.error };
+  const { chatgptBase } = resolved;
   let existed = false;
   let home = folderOf(c, p.id);
   let changed = await putEntry(c, p.id, (existing) => {
@@ -386,7 +428,7 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     try {
       const have = await readCodexGatewayHomeApp(home);
       if (
-        await codexGatewayHomeProblem(home) ||
+        await codexGatewayHomeProblem(home, { chatgptBase }) ||
         ensureCodexAutoCompactLimit(have.text) !== have.text ||
         (await fileText(join(home, "auth.json"))) !== buildCodexGatewayAuth(have.app, token)
       ) changed = true;
@@ -398,7 +440,8 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     const existingCfg = await fileText(cfgPath);
     if (existingCfg === undefined) {
       await mkdir(home, { recursive: true });
-      await writeFileAtomic(cfgPath, `model_provider = "ais-gateway"\nmodel_auto_compact_token_limit = ${DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT}\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "${url}"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
+      const cleanBaseUrl = stripUrlCredentials(url).replace(/\/+$/, "");
+      await writeFileAtomic(cfgPath, `model_provider = "ais-gateway"\nmodel_auto_compact_token_limit = ${DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT}\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = ${JSON.stringify(cleanBaseUrl)}\nwire_api = "responses"\nrequires_openai_auth = true\n`);
       await chmod(cfgPath, 0o600);
       changed = true;
     } else {
@@ -413,7 +456,7 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     const auth = join(home, "auth.json");
     // Rewrites config.toml and auth.json from the app token; both writes are idempotent.
     const before = await fileText(auth);
-    const { configChanged } = await configureCodexGatewayHome(home, token);
+    const { configChanged } = await configureCodexGatewayHome(home, token, { chatgptBase });
     if (configChanged || (await fileText(auth)) !== before) changed = true;
   }
   return { id: p.id, status: changed ? (existed ? "updated" : "created") : "current" };
