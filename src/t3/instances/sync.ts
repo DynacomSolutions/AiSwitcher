@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join } from "node:path";
 import { appTokenKey, readSecretsKey } from "../../cli/gateway/secrets-file.ts";
 import { GATEWAY_TOKEN_PREFIX } from "../../identities/claude-gateway-entry.ts";
-import { buildCodexGatewayAuth, codexGatewayHomeProblem, configureCodexGatewayHome, readCodexGatewayHomeApp } from "../../identities/codex-gateway-home.ts";
+import { buildCodexGatewayAuth, codexGatewayHomeProblem, configureCodexGatewayHome, readCodexGatewayHomeApp, setCodexGatewayBaseUrl, stripUrlCredentials } from "../../identities/codex-gateway-home.ts";
 import { writeFileAtomic } from "../../identities/pool/fs.ts";
 import { t3Paths } from "../../identities/t3-anthropic-proxy.ts";
 import { acpRelayPaths, isGeneratedZcode } from "../../identities/t3-acp-relay.ts";
@@ -372,9 +372,28 @@ function ensureCodexAutoCompactLimit(text: string): string {
   return lines.join("\n");
 }
 
+/** Resolves the Codex gateway app URL, preferring `T3_CODEX_GATEWAY_URL` when set and stripping embedded credentials. */
+function resolveCodexGatewayUrl(c: Ctx, app: string, fallbackUrl: string): { url: string; hasOverride: boolean } {
+  const rawOverride = (c.o.env?.T3_CODEX_GATEWAY_URL ?? (c.o.env === undefined ? process.env.T3_CODEX_GATEWAY_URL : undefined))?.trim();
+  const hasOverride = rawOverride !== undefined && rawOverride !== "";
+  const chosen = hasOverride ? rawOverride : fallbackUrl;
+  const clean = stripUrlCredentials(chosen).replace(/\/+$/, "");
+  if (hasOverride) {
+    try {
+      const u = new URL(clean);
+      if (u.pathname === "/" || u.pathname === "") return { url: `${clean}/${app}`, hasOverride };
+    } catch {
+      // Keep the cleaned string if it is not a parseable absolute URL.
+    }
+  }
+  return { url: clean, hasOverride };
+}
+
 async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string): Promise<SyncItem> {
   let existed = false;
   let home = folderOf(c, p.id);
+  const { url: targetUrl, hasOverride } = resolveCodexGatewayUrl(c, p.app, url);
+  const syncBaseUrl = hasOverride || targetUrl.startsWith("https://");
   let changed = await putEntry(c, p.id, (existing) => {
     existed = existing !== undefined;
     const cfg = obj(existing?.config);
@@ -385,9 +404,11 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
   if (c.check) {
     try {
       const have = await readCodexGatewayHomeApp(home);
+      const withLimit = ensureCodexAutoCompactLimit(have.text);
+      const nextCfg = syncBaseUrl ? setCodexGatewayBaseUrl(withLimit, targetUrl) : withLimit;
       if (
+        nextCfg !== have.text ||
         await codexGatewayHomeProblem(home) ||
-        ensureCodexAutoCompactLimit(have.text) !== have.text ||
         (await fileText(join(home, "auth.json"))) !== buildCodexGatewayAuth(have.app, token)
       ) changed = true;
     } catch {
@@ -398,14 +419,15 @@ async function applyCodex(c: Ctx, p: PlannedInstance, url: string, token: string
     const existingCfg = await fileText(cfgPath);
     if (existingCfg === undefined) {
       await mkdir(home, { recursive: true });
-      await writeFileAtomic(cfgPath, `model_provider = "ais-gateway"\nmodel_auto_compact_token_limit = ${DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT}\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "${url}"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
+      await writeFileAtomic(cfgPath, `model_provider = "ais-gateway"\nmodel_auto_compact_token_limit = ${DEFAULT_CODEX_AUTO_COMPACT_TOKEN_LIMIT}\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "${targetUrl}"\nwire_api = "responses"\nrequires_openai_auth = true\n`);
       await chmod(cfgPath, 0o600);
       changed = true;
     } else {
       const withLimit = ensureCodexAutoCompactLimit(existingCfg);
-      if (withLimit !== existingCfg) {
+      const nextCfg = syncBaseUrl ? setCodexGatewayBaseUrl(withLimit, targetUrl) : withLimit;
+      if (nextCfg !== existingCfg) {
         const mode = (await stat(cfgPath)).mode & 0o777;
-        await writeFileAtomic(cfgPath, withLimit);
+        await writeFileAtomic(cfgPath, nextCfg);
         await chmod(cfgPath, mode);
         changed = true;
       }

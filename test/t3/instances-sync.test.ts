@@ -365,4 +365,46 @@ describe("dynamic provider sync with models and deduplication", () => {
     expect((await run(apps, { tokenFor })).find((i) => i.id === "t3-codex-org")?.status).toBe("current");
     expect(await readFile(pinCfgPath, "utf8")).toContain("model_auto_compact_token_limit = 180000");
   });
+
+  test("existing codex-pool config.toml with http:// or credentials is migrated to credential-free https:// (mo-f2u6pu)", async () => {
+    const codexHome = join(home, "custom-codex-pool");
+    await mkdir(codexHome, { recursive: true });
+    const cfgPath = join(codexHome, "config.toml");
+    const s = await settings();
+    s.providerInstances["codex-pool"] = { driver: "codex", displayName: "Pool (Codex)", enabled: true, config: { homePath: codexHome } };
+    await writeFile(settingsPath, JSON.stringify(s, null, 2) + "\n", { mode: 0o600 });
+
+    const apps = [app("agents-codex", "codex", pool)];
+    const tokenFor = async () => LIVE;
+    await writeFile(
+      cfgPath,
+      'chatgpt_base_url = "http://old.example/gateway/agents-codex/backend-api"\nmodel_provider = "ais-gateway"\nmodel_auto_compact_token_limit = 200000\n\n[model_providers.ais-gateway]\nname = "AIS Gateway"\nbase_url = "http://old.example/gateway/agents-codex"\nwire_api = "responses"\nrequires_openai_auth = true\n',
+      { mode: 0o600 },
+    );
+
+    // --check reports drift before sync and writes nothing.
+    expect((await run(apps, { tokenFor, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    expect(await readFile(cfgPath, "utf8")).toContain("http://old.example/gateway/agents-codex");
+
+    // Sync updates both base_url and chatgpt_base_url to HTTPS.
+    expect((await run(apps, { tokenFor })).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    const afterHttps = await readFile(cfgPath, "utf8");
+    expect(afterHttps).toContain('base_url = "https://gw.example/gateway/agents-codex"');
+    expect(afterHttps).toContain('chatgpt_base_url = "https://gw.example/gateway/agents-codex/backend-api"');
+    expect(afterHttps).not.toContain("http://old.example");
+
+    // Second sync and --check are idempotent.
+    expect((await run(apps, { tokenFor, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("current");
+    expect((await run(apps, { tokenFor })).find((i) => i.id === "codex-pool")?.status).toBe("current");
+
+    // T3_CODEX_GATEWAY_URL override with embedded credentials is stripped cleanly.
+    const envWithCred = { T3_CODEX_GATEWAY_URL: "https://user:pass@gw.test/gateway/agents-codex" };
+    expect((await run(apps, { tokenFor, env: envWithCred, check: true })).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    expect((await run(apps, { tokenFor, env: envWithCred })).find((i) => i.id === "codex-pool")?.status).toBe("updated");
+    const afterOverride = await readFile(cfgPath, "utf8");
+    expect(afterOverride).toContain('base_url = "https://gw.test/gateway/agents-codex"');
+    expect(afterOverride).toContain('chatgpt_base_url = "https://gw.test/gateway/agents-codex/backend-api"');
+    expect(afterOverride).not.toContain("user:pass");
+    expect((await run(apps, { tokenFor, env: envWithCred })).find((i) => i.id === "codex-pool")?.status).toBe("current");
+  });
 });
