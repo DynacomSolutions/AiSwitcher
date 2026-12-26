@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { kimiAdapter } from "../../src/acp/kimi-turn.ts";
-import { adapterFor, agentEndMessage, END_MESSAGE_MAX, runAcpRelay, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
+import { adapterFor, agentEndMessage, END_MESSAGE_MAX, MAX_TURN_BUSY_RETRIES, MAX_TURN_BUSY_RETRY_DELAY_MS, parseTurnBusyRetryDelays, runAcpRelay, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
 import { EMPTY_TURN_NOTICE, ERROR_SOURCE, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE } from "../../src/acp/relay.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -1496,7 +1496,7 @@ process.stdin.on("data", (d) => {
     buf = buf.slice(nl + 1);
     if (line.trim() === "") continue;
     const m = JSON.parse(line);
-    record({ method: m.method ?? null, id: m.id ?? null });
+    record({ method: m.method ?? null, id: m.id ?? null, ...(m.method === "session/prompt" ? { text: m.params?.prompt?.[0]?.text } : {}) });
     if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
     else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "session_busy" } });
     else if (m.method === "session/load") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: m.params.sessionId } });
@@ -1660,4 +1660,55 @@ process.stdin.on("end", () => process.exit(0));
     const events = await a.trace();
     expect(events.filter((e) => e.run === 2 && e.method === "session/prompt")).toHaveLength(1);
   }, 15_000);
+
+  test("held retry fired during a partial cancel or steer line is dropped instead of sent after cancel/steer", async () => {
+    for (const kind of ["cancel", "steer"] as const) {
+      const a = await startBusyAgent(`held-${kind}`, "always-busy", { turnBusyRetryDelaysMs: [25] });
+      a.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+      await a.next(1);
+      a.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+      await a.next(1);
+
+      a.send({ jsonrpc: "2.0", id: 10, method: "session/prompt", params: { sessionId: "session_busy", prompt: [{ type: "text", text: "first" }] } });
+      await new Promise((r) => setTimeout(r, 10));
+
+      // Write the first half of the cancel/steer line with no newline so fromClient.midLine() is true when the 25ms retry timer fires.
+      const followUp = kind === "cancel"
+        ? JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "session_busy" } })
+        : JSON.stringify({ jsonrpc: "2.0", id: 11, method: "session/prompt", params: { sessionId: "session_busy", prompt: [{ type: "text", text: "second" }] } });
+      const mid = Math.floor(followUp.length / 2);
+      a.stdin.write(followUp.slice(0, mid));
+      await new Promise((r) => setTimeout(r, 55));
+      a.stdin.write(`${followUp.slice(mid)}\n`);
+
+      const [cancelled] = await a.next(1);
+      expect(cancelled).toEqual({ jsonrpc: "2.0", id: 10, result: { stopReason: "cancelled" } });
+      await new Promise((r) => setTimeout(r, 40));
+
+      a.stdin.end();
+      expect(await a.exit).toBe(0);
+      const events = await a.trace();
+      const firstPromptCalls = events.filter((e) => e.method === "session/prompt" && e.text === "first");
+      expect(firstPromptCalls).toHaveLength(1);
+      expect(events.filter((e) => e.id === "__ais_relay_busy_1")).toEqual([]);
+    }
+  }, 15_000);
+
+  test("parseTurnBusyRetryDelays enforces non-empty entries, max delay, and max retry count", () => {
+    expect(parseTurnBusyRetryDelays(undefined)).toBeUndefined();
+    expect(parseTurnBusyRetryDelays("")).toBeUndefined();
+    expect(parseTurnBusyRetryDelays("off")).toEqual([]);
+    expect(parseTurnBusyRetryDelays("none")).toEqual([]);
+    expect(parseTurnBusyRetryDelays("0, 250, 500")).toEqual([0, 250, 500]);
+    expect(parseTurnBusyRetryDelays(`${MAX_TURN_BUSY_RETRY_DELAY_MS}`)).toEqual([MAX_TURN_BUSY_RETRY_DELAY_MS]);
+
+    // Invalid / out-of-bounds inputs fall back to undefined (defaults).
+    expect(parseTurnBusyRetryDelays("100,")).toBeUndefined();
+    expect(parseTurnBusyRetryDelays(",100")).toBeUndefined();
+    expect(parseTurnBusyRetryDelays("100,,200")).toBeUndefined();
+    expect(parseTurnBusyRetryDelays("1e12")).toBeUndefined();
+    expect(parseTurnBusyRetryDelays(String(MAX_TURN_BUSY_RETRY_DELAY_MS + 1))).toBeUndefined();
+    expect(parseTurnBusyRetryDelays("-5")).toBeUndefined();
+    expect(parseTurnBusyRetryDelays(Array.from({ length: MAX_TURN_BUSY_RETRIES + 1 }, () => "10").join(","))).toBeUndefined();
+  });
 });

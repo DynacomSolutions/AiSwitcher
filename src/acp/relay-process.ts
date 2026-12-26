@@ -213,14 +213,21 @@ interface InFlightPrompt {
   line: Buffer;
 }
 
+/** Maximum delay (ms) allowed per entry in `AIS_ACP_RELAY_TURN_BUSY_RETRY_MS`. */
+export const MAX_TURN_BUSY_RETRY_DELAY_MS = 30_000;
+/** Maximum retry count allowed in `AIS_ACP_RELAY_TURN_BUSY_RETRY_MS`. */
+export const MAX_TURN_BUSY_RETRIES = 10;
+
 /** Parses `AIS_ACP_RELAY_TURN_BUSY_RETRY_MS` (comma-separated non-negative ms delays, or `off`/`none` to disable). */
-function parseTurnBusyRetryDelays(raw: string | undefined): readonly number[] | undefined {
+export function parseTurnBusyRetryDelays(raw: string | undefined): readonly number[] | undefined {
   if (raw === undefined) return undefined;
   const trimmed = raw.trim().toLowerCase();
   if (trimmed === "") return undefined;
   if (trimmed === "off" || trimmed === "none") return [];
-  const parts = trimmed.split(",").map((p) => Number(p.trim()));
-  if (parts.length === 0 || parts.some((n) => !Number.isFinite(n) || n < 0)) return undefined;
+  const tokens = trimmed.split(",").map((p) => p.trim());
+  if (tokens.length === 0 || tokens.length > MAX_TURN_BUSY_RETRIES || tokens.some((t) => t === "")) return undefined;
+  const parts = tokens.map((t) => Number(t));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0 || n > MAX_TURN_BUSY_RETRY_DELAY_MS)) return undefined;
   return parts.map((n) => Math.floor(n));
 }
 
@@ -310,8 +317,9 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
 
   const flushHeld = () => {
     if (recovering || held.length === 0 || fromClient.midLine() || !child?.stdin.writable) return;
-    child.stdin.write(held.map((l) => `${l}\n`).join(""));
+    const active = held.filter((l) => !relay.isStaleBusyRetryLine(l));
     held = [];
+    if (active.length > 0) child.stdin.write(active.map((l) => `${l}\n`).join(""));
   };
   const toAgent = (line: string) => {
     if (capturePreLines !== null) {
@@ -515,9 +523,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       }
       const wireLine = changed !== undefined ? Buffer.from(`${changed}\n`) : Buffer.concat([line, NEWLINE]);
       cacheClientLine(changed ?? text, wireLine);
-      for (const [key, entry] of inFlightPrompts) {
-        if (!relay.hasPrompt(entry.id)) inFlightPrompts.delete(key);
-      }
+      pruneInFlightPrompts();
       if (relay.hasOpenPrompts()) {
         scheduleWatch(); // a prompt may have opened
         scheduleKeepalive(); // start silence timer when a prompt opens
@@ -561,7 +567,13 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         if (clientGone || sealed) return doneWrite();
         stdout.write(bytes, () => doneWrite());
       });
+    const pruneInFlightPrompts = () => {
+      for (const [key, entry] of inFlightPrompts) {
+        if (!relay.hasPrompt(entry.id)) inFlightPrompts.delete(key);
+      }
+    };
     emitToClient = (line: string): void => {
+      pruneInFlightPrompts();
       if ((line.includes('"session_resume_timeout"') || line.includes('"agent_restarted"')) && activeSession) {
         try {
           const parsed = asObj(JSON.parse(line));
@@ -585,9 +597,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
         } catch {
           out = undefined;
         }
-        for (const [key, entry] of inFlightPrompts) {
-          if (!relay.hasPrompt(entry.id)) inFlightPrompts.delete(key);
-        }
+        pruneInFlightPrompts();
         if (!out || (out.length === 1 && out[0] === text)) await write(Buffer.concat([line, NEWLINE]));
         else if (out.length > 0) await write(Buffer.from(out.map((o) => `${o}\n`).join(""), "utf8"));
         // If a prior prompt finished while a steering prompt is waiting in the settle queue, flush it right away.

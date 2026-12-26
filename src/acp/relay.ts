@@ -626,8 +626,8 @@ export class AcpRelay {
       this.dropForm(line);
     }
     const injected = this.opts.browserEntry && /"session\/(new|load|resume)"/.test(line) ? this.injectBrowser(line, this.opts.browserEntry) : undefined;
-    this.trackClient(injected ?? line);
-    return injected;
+    const rewrittenCancel = this.trackClient(injected ?? line);
+    return rewrittenCancel ?? injected;
   }
 
   /** Emits a synthesized JSON-RPC line to the client, or buffers it when `opts.toClient` is not set. */
@@ -859,10 +859,13 @@ export class AcpRelay {
     return JSON.stringify({ ...msg, result: fromButtonAnswer(result, map, () => this.opts.log?.("acp-relay: a typed question answer matches no option, so the agent gets it as typed"), (action) => this.opts.log?.(`acp-relay: question form closed with action ${action}`)) });
   }
 
-  private trackClient(line: string): void {
+  private trackClient(line: string): string | undefined {
     if (this.asked.size > 0 && line.includes('"outcome"')) this.notePermissionAnswer(line);
     if (this.opts.limit && /"session\/(new|load|resume|fork)"/.test(line)) this.noteSessionSetup(line);
-    if (this.prompts.size > 0 && (line.includes('"session/cancel"') || line.includes('"$/cancelRequest"'))) this.noteCancel(line);
+    if (this.prompts.size > 0 && (line.includes('"session/cancel"') || line.includes('"$/cancelRequest"') || line.includes('"$/cancel_request"'))) {
+      const rewritten = this.noteCancel(line);
+      if (rewritten !== undefined) return rewritten;
+    }
     if (!line.includes('"session/prompt"')) return;
     let msg: Json | undefined;
     try {
@@ -894,12 +897,60 @@ export class AcpRelay {
     }
     this.messageTail.delete(sessionId);
     this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0, startedAt: this.now(), rawLine: line });
+    return undefined;
   }
 
   private dropBusyRetryMappings(promptKey: string): void {
     for (const [rk, pk] of this.busyRetryToPrompt) {
       if (pk === promptKey) this.busyRetryToPrompt.delete(rk);
     }
+  }
+
+  /** Returns the active synthetic `__ais_relay_busy_*` request id sent for `promptKey`, if any. */
+  private activeBusyRetryId(promptKey: string): string | undefined {
+    for (const [rk, pk] of this.busyRetryToPrompt) {
+      if (pk === promptKey && rk.startsWith("string:")) return rk.slice("string:".length);
+    }
+    return undefined;
+  }
+
+  /**
+   * Whether a queued relay-originated line is a stale `turn.agent_busy` retry (`__ais_relay_busy_*`) whose prompt was
+   * cancelled, steered, or already replaced before the held queue flushed to the child. When the retry is dropped before
+   * reaching the child for a still-open cancelled prompt, that prompt is settled immediately with `stopReason: "cancelled"`
+   * so the client does not hang waiting for a child that never received the retry.
+   * Non-retry lines always return false (never dropped).
+   */
+  isStaleBusyRetryLine(line: string): boolean {
+    if (!line.includes('"__ais_relay_busy_')) return false;
+    let msg: Json | undefined;
+    try {
+      msg = obj(JSON.parse(line));
+    } catch {
+      return false;
+    }
+    if (typeof msg?.id !== "string" || !msg.id.startsWith("__ais_relay_busy_")) return false;
+    const retryKey = idKey(msg.id);
+    if (retryKey === undefined) return false;
+    const promptKey = this.busyRetryToPrompt.get(retryKey);
+    if (promptKey === undefined) return true;
+    const p = this.prompts.get(promptKey);
+    if (!p) {
+      this.busyRetryToPrompt.delete(retryKey);
+      return true;
+    }
+    if (p.cancelled) {
+      this.clearPromptBusyRetry(promptKey, p);
+      this.prompts.delete(promptKey);
+      if (!this.promptOpen(p.sessionId)) {
+        this.dropPendingAsks(p.sessionId);
+        this.dropActiveTools(p.sessionId);
+      }
+      this.emitToClient(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }));
+      this.opts.log?.("acp-relay: dropped held turn.agent_busy retry after prompt cancel; returning cancelled");
+      return true;
+    }
+    return false;
   }
 
   private clearPromptBusyRetry(promptKey: string, p: Prompt): void {
@@ -948,13 +999,18 @@ export class AcpRelay {
     this.busyRetryToPrompt.clear();
   }
 
-  /** `session/cancel` or `$/cancelRequest` from the client: the matching open prompts are marked cancelled. */
-  private noteCancel(line: string): void {
+  /**
+   * `session/cancel`, `$/cancelRequest`, or `$/cancel_request` from the client: matching open prompts are marked
+   * cancelled. For request-level cancels targeting a prompt whose `turn.agent_busy` retry is already in flight on the
+   * child, returns the line rewritten with the active `__ais_relay_busy_*` request id so the child receives the cancel
+   * for the id it knows.
+   */
+  private noteCancel(line: string): string | undefined {
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
     } catch {
-      return;
+      return undefined;
     }
     const params = obj(msg?.params);
     if (msg?.method === "session/cancel") {
@@ -962,11 +1018,21 @@ export class AcpRelay {
       for (const [pk, p] of this.prompts) {
         if (sessionId !== undefined && p.sessionId === sessionId) this.cancelPrompt(pk, p);
       }
-    } else if (msg?.method === "$/cancelRequest") {
-      const key = idKey(params?.id);
-      const p = key !== undefined ? this.prompts.get(key) : undefined;
-      if (p) this.cancelPrompt(key!, p);
+      return undefined;
     }
+    if (msg?.method === "$/cancelRequest" || msg?.method === "$/cancel_request") {
+      const idField = msg.method === "$/cancel_request" && params?.requestId !== undefined ? "requestId" : "id";
+      const targetId = params?.[idField];
+      const key = idKey(targetId);
+      const p = key !== undefined ? this.prompts.get(key) : undefined;
+      if (!p || key === undefined) return undefined;
+      const activeRetryId = this.activeBusyRetryId(key);
+      this.cancelPrompt(key, p);
+      if (activeRetryId !== undefined && params) {
+        return JSON.stringify({ ...msg, params: { ...params, [idField]: activeRetryId } });
+      }
+    }
+    return undefined;
   }
 
   /** The T3 MCP server of a session setup request, kept in memory for the limit snooze. */
@@ -1281,7 +1347,13 @@ export class AcpRelay {
     };
     if (!isLimitFailure(info)) return undefined;
     if (!limit.onInTurnLimit(sessionId, info)) return undefined;
-    for (const p of this.prompts.values()) if (p.sessionId === sessionId) p.cancelled = true;
+    const pendingBusy: Array<[string, Prompt]> = [];
+    for (const [pk, p] of this.prompts) {
+      if (p.sessionId !== sessionId) continue;
+      if (p.turnBusyTimer !== undefined) pendingBusy.push([pk, p]);
+      else p.cancelled = true;
+    }
+    for (const [pk, p] of pendingBusy) this.cancelPrompt(pk, p);
     await limit.flushSession(sessionId);
     const resetIso = reset.toISOString();
     const outcome = limit.lastSnoozeOutcome(sessionId);
@@ -1443,6 +1515,18 @@ export class AcpRelay {
         : busyMappedKey !== undefined
           ? prompt.turnBusyRetryLine ?? prompt.rawLine
           : prompt.rawLine;
+    if (prompt.cancelled && clientMsg.error !== undefined && isTurnAgentBusyError(clientMsg.error)) {
+      this.clearPromptBusyRetry(promptKey, prompt);
+      this.prompts.delete(promptKey);
+      if (!this.promptOpen(prompt.sessionId)) {
+        this.dropPendingAsks(prompt.sessionId);
+        this.dropActiveTools(prompt.sessionId);
+      }
+      this.held.delete(prompt.sessionId);
+      this.inMessage.delete(prompt.sessionId);
+      this.opts.log?.("acp-relay: suppressed turn.agent_busy error after prompt cancel; returning cancelled");
+      return [JSON.stringify({ jsonrpc: "2.0", id: prompt.id, result: { stopReason: "cancelled" } })];
+    }
     if (this.maybeRetryTurnBusy(clientMsg, prompt, promptKey, busySourceLine, busyIsContinue)) {
       return [];
     }
@@ -1487,7 +1571,6 @@ export class AcpRelay {
     isContinue: boolean,
   ): boolean {
     if (!this.opts.toAgent || prompt.cancelled || msg.error === undefined) return false;
-    if (!isContinue && prompt.hadRealOutput) return false;
     if (!isTurnAgentBusyError(msg.error)) return false;
     if (sourceLine === undefined) return false;
     const delays = this.opts.turnBusyRetryDelaysMs ?? DEFAULT_TURN_BUSY_RETRY_DELAYS_MS;
@@ -1520,6 +1603,12 @@ export class AcpRelay {
       const retryId = `__ais_relay_busy_${++this.busyRetrySeq}`;
       const retryKey = idKey(retryId);
       if (retryKey === undefined) return;
+      try {
+        current.mark = this.opts.adapter?.promptStarting?.(current.sessionId);
+      } catch {
+        current.mark = undefined;
+      }
+      if (!isContinue) current.outputAtStart = this.output.get(current.sessionId) ?? 0;
       this.busyRetryToPrompt.set(retryKey, promptKey);
       this.opts.toAgent(JSON.stringify({ ...parsed, id: retryId }));
     }, delayMs);
