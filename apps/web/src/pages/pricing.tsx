@@ -30,7 +30,7 @@ import {
   type PricingSortKey,
 } from "@/lib/pricing";
 import { cn } from "@/lib/utils";
-import type { PricingModelRow } from "@/types/api";
+import type { PricingModelRow, PricingSource } from "@/types/api";
 
 const SORT_OPTIONS: ReadonlyArray<{ key: PricingSortKey; label: string }> = [
   { key: "provider", label: "Provider" },
@@ -268,7 +268,14 @@ export function PricingPage() {
   // Rows that pass "Used models only". Header counts and provider chips follow them.
   const baseRows = useMemo(() => (data ? applyUsedFilter(data.models, query.usedOnly) : []), [data, query.usedOnly]);
   const baseCounts = useMemo(() => {
-    const priced = { litellm: 0, fallback: 0, alias: 0, unpriced: 0 };
+    const priced: Record<PricingSource, number> = {
+      litellm: 0,
+      "models-dev": 0,
+      "opencode-go": 0,
+      fallback: 0,
+      alias: 0,
+      unpriced: 0,
+    };
     for (const row of baseRows) priced[row.source] += 1;
     return priced;
   }, [baseRows]);
@@ -312,6 +319,8 @@ export function PricingPage() {
           <span>{fetchedLabel}</span>
           <span className="tabular-nums">{baseRows.length} models</span>
           <span className="tabular-nums">{baseCounts.litellm} LiteLLM</span>
+          {baseCounts["models-dev"] > 0 ? <span className="tabular-nums">{baseCounts["models-dev"]} models.dev</span> : null}
+          {baseCounts["opencode-go"] > 0 ? <span className="tabular-nums">{baseCounts["opencode-go"]} OpenCode Go</span> : null}
           <span className="tabular-nums">{baseCounts.fallback} fallback</span>
           <span className="tabular-nums">{baseCounts.alias} aliases</span>
           {baseCounts.unpriced > 0 ? (
