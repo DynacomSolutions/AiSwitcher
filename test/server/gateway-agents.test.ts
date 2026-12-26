@@ -785,7 +785,7 @@ describe("live in-flight request tracking (mo-frnft9)", () => {
     ]);
   });
 
-  test("mergeAgentPods matches running pods against active working sessions so older waiting sessions do not mask waiting pods", () => {
+  test("mergeAgentPods matches running pods against all ledger sessions (working and waiting) without double-counting (mo-lea07g)", () => {
     const ledger = view([
       session("sess-working-synthetic", "agents-claude", "claude", "alice", 1),
       session("sess-old-1-synthetic", "agents-claude", "claude", "bob", 8),
@@ -807,10 +807,84 @@ describe("live in-flight request tracking (mo-frnft9)", () => {
       ],
     };
     const merged = mergeAgentPods(summarised, pods, APPS);
-    // 1 working session matches 1 pod; the other 2 running pods remain honestly listed instead of hidden by 8-9m old sessions.
+    // Previously this asserted idle=2 and total=5 because matchedCap ignored waiting sessions when >=1 session was working,
+    // double-counting the 2 waiting pods as both waiting and idle. All 3 pods match the 3 ledger sessions (1 working + 2 waiting).
+    expect(merged.idle).toHaveLength(0);
+    expect(merged.total).toBe(3);
+  });
+
+  test("mergeAgentPods handles mixed working + waiting sessions with extra idle pods (mo-lea07g)", () => {
+    const ledger = view([
+      session("sess-w1-synthetic", "agents-claude", "claude", "alice", 1),
+      session("sess-w2-synthetic", "agents-claude", "claude", "alice", 1),
+      session("sess-wait1-synthetic", "agents-claude", "claude", "bob", 3),
+      session("sess-wait2-synthetic", "agents-claude", "claude", "bob", 4),
+      session("sess-wait3-synthetic", "agents-claude", "claude", "bob", 5),
+      session("sess-wait4-synthetic", "agents-claude", "claude", "bob", 6),
+      session("sess-wait5-synthetic", "agents-claude", "claude", "bob", 7),
+    ]);
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [
+        inflightRow({ requestId: "req-mix-1-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-w1-synthetic" }),
+        inflightRow({ requestId: "req-mix-2-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-w2-synthetic" }),
+      ],
+    };
+    const summarised = summariseGatewayAgents(ledger, NOW, NO_REQUESTS, APPS, inflight);
+    expect(summarised.total).toBe(7);
+    const pods = {
+      configured: true as const,
+      cut: false,
+      pods: Array.from({ length: 10 }, (_, i) => ({ provider: "claude", app: "agents-claude", identity: i < 2 ? "alice" : "bob", startedAt: ago(30 - i) })),
+    };
+    const merged = mergeAgentPods(summarised, pods, APPS);
+    // 10 pods, 2 working + 5 waiting sessions => 3 idle pods, total === 10.
+    expect(merged.idle).toHaveLength(3);
+    expect(merged.idle.every((p) => p.state === "idle" && p.inFlight === 0 && p.pool === "agent-pool")).toBe(true);
+    expect(merged.total).toBe(10);
+  });
+
+  test("mergeAgentPods keeps host/recently-finished sessions when working + waiting sessions exceed pods (mo-lea07g)", () => {
+    const ledger = view([
+      session("sess-mw1-synthetic", "agents-claude", "claude", "alice", 1),
+      session("sess-mw2-synthetic", "agents-claude", "claude", "alice", 1),
+      ...Array.from({ length: 6 }, (_, i) => session(`sess-mwait${i + 1}-synthetic`, "agents-claude", "claude", "bob", 2 + i)),
+    ]);
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [
+        inflightRow({ requestId: "req-ex-1-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-mw1-synthetic" }),
+        inflightRow({ requestId: "req-ex-2-synthetic", app: "agents-claude", provider: "claude", identity: "alice", sessionKey: "sess-mw2-synthetic" }),
+      ],
+    };
+    const summarised = summariseGatewayAgents(ledger, NOW, NO_REQUESTS, APPS, inflight);
+    expect(summarised.total).toBe(8);
+    const pods = {
+      configured: true as const,
+      cut: false,
+      pods: Array.from({ length: 5 }, (_, i) => ({ provider: "claude", app: "agents-claude", identity: i < 2 ? "alice" : "bob", startedAt: ago(20 - i) })),
+    };
+    const merged = mergeAgentPods(summarised, pods, APPS);
+    // 5 pods, 2 working + 6 waiting sessions => 0 idle pods, total === 8.
+    expect(merged.idle).toHaveLength(0);
+    expect(merged.total).toBe(8);
+  });
+
+  test("mergeAgentPods matches pure waiting sessions against running pods (mo-lea07g)", () => {
+    const ledger = view(Array.from({ length: 4 }, (_, i) => session(`sess-pw${i + 1}-synthetic`, "agents-claude", "claude", "bob", 2 + i)));
+    const inflight: GatewayInflightView = { configured: true, inflight: [] };
+    const summarised = summariseGatewayAgents(ledger, NOW, NO_REQUESTS, APPS, inflight);
+    expect(summarised.total).toBe(4);
+    const pods = {
+      configured: true as const,
+      cut: false,
+      pods: Array.from({ length: 6 }, (_, i) => ({ provider: "claude", app: "agents-claude", identity: "bob", startedAt: ago(20 - i) })),
+    };
+    const merged = mergeAgentPods(summarised, pods, APPS);
+    // 0 working, 4 waiting, 6 pods => 2 idle pods, total === 6.
     expect(merged.idle).toHaveLength(2);
     expect(merged.idle.every((p) => p.state === "idle" && p.inFlight === 0 && p.pool === "agent-pool")).toBe(true);
-    expect(merged.total).toBe(5);
+    expect(merged.total).toBe(6);
   });
 
   test("older gateway returning 404 on /usage/inflight degrades gracefully without failing /api/processes or /api/widgets/agents", async () => {

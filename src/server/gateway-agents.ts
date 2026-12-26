@@ -428,26 +428,17 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
   if (dto.truncated) return { ...dto, notes: [...notes, "agent pods not matched: the gateway cut its session list"] };
   if (pods.cut) notes.push("agent pod list cut: some pods are not counted");
 
-  const active = new Map<string, number>();
-  for (const s of dto.sessions) {
-    // When live in-flight tracking is active, count currently working sessions against pods first so finished-minutes-ago
-    // sessions don't hide currently waiting pods. When no session in an app is currently working, fall back to matching
-    // recent ledger sessions so pods with recent traffic are not double-counted.
-    if (s.state === "working" || (s.inFlight ?? 0) > 0) {
-      active.set(s.app, (active.get(s.app) ?? 0) + 1);
-    }
-  }
   const ledger = new Map<string, number>();
   for (const s of dto.sessions) ledger.set(s.app, (ledger.get(s.app) ?? 0) + 1);
-  // Per app, match running pods against active working sessions when any exist for that app, else recent ledger sessions.
-  const matchedCap = (app: string): number => active.get(app) ?? ledger.get(app) ?? 0;
+  // Per app, match running pods against all ledger sessions (working and waiting) in the window so waiting pods
+  // are not double-counted as both waiting and idle (mo-lea07g).
   const seen = new Map<string, number>();
   const idle: GatewayAgentIdleDto[] = [];
   for (const pod of pods.pods) {
     if (pod.app !== "") {
       const n = (seen.get(pod.app) ?? 0) + 1;
       seen.set(pod.app, n);
-      if (n <= matchedCap(pod.app)) continue;
+      if (n <= (ledger.get(pod.app) ?? 0)) continue;
     }
     const provider = apps?.providers?.get(pod.app) ?? pod.provider;
     idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt, state: "idle", inFlight: 0 });
