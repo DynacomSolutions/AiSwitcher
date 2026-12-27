@@ -695,6 +695,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         currentRunning = sum;
       }
     }
+    const currentRunningAsOf =
+      currentRunning !== null && agents && typeof agents.asOf === "string"
+        ? agents.asOf
+        : null;
     if (view.unsupported) {
       const dto: PeakConcurrencyDto = {
         range: parsed.range,
@@ -706,6 +710,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         rangePeakAt: null,
         averagePeak: null,
         currentRunning,
+        currentRunningAsOf,
         totalSessions: 0,
         truncated: false,
         coveredFrom: null,
@@ -728,6 +733,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         rangePeakAt: null,
         averagePeak: null,
         currentRunning,
+        currentRunningAsOf,
         totalSessions: 0,
         truncated: false,
         coveredFrom: null,
@@ -794,6 +800,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       rangePeakAt,
       averagePeak,
       currentRunning,
+      currentRunningAsOf,
       totalSessions: view.series.totalSessions,
       truncated: isTruncated,
       coveredFrom,

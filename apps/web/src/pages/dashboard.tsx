@@ -327,6 +327,7 @@ export function DashboardPage() {
       <PeakConcurrencyChart
         liveCurrentRunning={processes.data?.gateway?.total ?? null}
         liveAsOf={processes.data?.gateway?.asOf ?? null}
+        liveError={processes.isError}
       />
       <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-12">
         <Card className="min-w-0 gap-4 overflow-x-clip lg:col-span-7 xl:col-span-8">

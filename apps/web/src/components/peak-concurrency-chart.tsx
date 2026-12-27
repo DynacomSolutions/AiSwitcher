@@ -92,6 +92,8 @@ export interface PeakConcurrencyChartProps {
   liveCurrentRunning?: number | null;
   /** Timestamp (`asOf`) of the live `/api/processes` snapshot. */
   liveAsOf?: string | null;
+  /** Whether the most recent live `/api/processes` refresh failed. */
+  liveError?: boolean;
   /** Provider scope represented by `liveCurrentRunning` (omit/null for all providers). */
   liveProvider?: string | null;
   /** Optional provider filter for the concurrency history query (omit for all providers). */
@@ -109,6 +111,7 @@ export interface PeakConcurrencyChartProps {
 export function PeakConcurrencyChart({
   liveCurrentRunning,
   liveAsOf = null,
+  liveError = false,
   liveProvider = null,
   provider,
   currentRunningFallback = null,
@@ -207,10 +210,11 @@ export function PeakConcurrencyChart({
       asOf: liveAsOf,
       provider: liveProvider,
     },
+    liveIsError: liveError,
     history: data
       ? {
           value: data.currentRunning,
-          asOf: data.asOf,
+          asOf: data.currentRunningAsOf ?? null,
           provider: provider ?? null,
         }
       : null,

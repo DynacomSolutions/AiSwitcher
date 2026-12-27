@@ -131,6 +131,8 @@ export interface SelectCurrentRunningInput {
   provider?: string | null;
   /** Live 3s Processes snapshot (from `/api/processes`). */
   live: CurrentRunningCandidate | null | undefined;
+  /** Whether the most recent live Processes refresh failed. */
+  liveIsError?: boolean;
   /** History 60s snapshot (from `/api/dashboard/concurrency`). */
   history: CurrentRunningCandidate | null | undefined;
   /** Whether the most recent history refresh failed. */
@@ -162,7 +164,8 @@ function parseSnapshotMs(asOf: string | null | undefined): number | null {
 /**
  * Selects the freshest valid current running agent count for the active provider scope.
  * Prioritises the live snapshot when both are valid and timestamps tie or are missing,
- * and falls back honestly to history or null (`—`) when scoped live data is unavailable.
+ * marks retained counts as stale when their source query errored, and falls back honestly
+ * to history or null (`—`) when scoped live data is unavailable.
  */
 export function selectCurrentRunning(input: SelectCurrentRunningInput): CurrentRunningSelection {
   const scope = normalizeProviderScope(input.provider);
@@ -174,15 +177,17 @@ export function selectCurrentRunning(input: SelectCurrentRunningInput): CurrentR
 
   const liveValid = liveMatchesScope && isValidRunningCount(input.live?.value);
   const historyValid = historyMatchesScope && isValidRunningCount(input.history?.value);
+  const liveIsError = input.liveIsError === true;
+  const historyIsError = input.historyIsError === true;
 
   if (liveValid && !historyValid) {
-    return { value: input.live!.value as number, source: "live", stale: false };
+    return { value: input.live!.value as number, source: "live", stale: liveIsError };
   }
   if (!liveValid && historyValid) {
     return {
       value: input.history!.value as number,
       source: "history",
-      stale: input.historyIsError === true,
+      stale: historyIsError,
     };
   }
   if (!liveValid && !historyValid) {
@@ -191,12 +196,13 @@ export function selectCurrentRunning(input: SelectCurrentRunningInput): CurrentR
 
   const liveMs = parseSnapshotMs(input.live?.asOf);
   const historyMs = parseSnapshotMs(input.history?.asOf);
-  if (liveMs !== null && historyMs !== null && historyMs > liveMs) {
+  const historyIsNewer = liveMs !== null && historyMs !== null && historyMs > liveMs;
+  if (historyIsNewer && (!historyIsError || liveIsError)) {
     return {
       value: input.history!.value as number,
       source: "history",
-      stale: input.historyIsError === true,
+      stale: historyIsError,
     };
   }
-  return { value: input.live!.value as number, source: "live", stale: false };
+  return { value: input.live!.value as number, source: "live", stale: liveIsError };
 }

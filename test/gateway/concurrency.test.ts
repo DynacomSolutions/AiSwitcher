@@ -1003,4 +1003,98 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
     expect(jsonTruncAgents.currentRunning).toBeNull();
     expect(jsonTruncAgents.buckets[jsonTruncAgents.buckets.length - 1]!.peak).toBe(0);
   });
+
+  test("exposes currentRunningAsOf from agents.asOf rather than series.asOf", async () => {
+    const baseDeps = {
+      token: "SYNTHETIC_FIXTURE_console_tok",
+      port: 47129,
+      startedAt: Date.now(),
+      peerAddress: "127.0.0.1",
+      peerPort: 50000,
+      peerUid: () => process.getuid?.(),
+    };
+    const headers = {
+      host: "127.0.0.1:47129",
+      authorization: "Bearer SYNTHETIC_FIXTURE_console_tok",
+    };
+    const parsed = parseConcurrencyParams("24h", "1h", NOW);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const seriesAsOf = "2026-12-27T06:35:00.000Z";
+    const agentsAsOf = "2026-12-27T06:34:12.000Z";
+    const baseSeries = computePeakConcurrencySeries([], parsed);
+
+    const app = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: { ...baseSeries, asOf: seriesAsOf },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: agentsAsOf,
+        total: 3,
+        noSessionId: 0,
+        groups: [{ app: "app-a", provider: "claude", sessions: 3, noSessionId: 0, identities: [], lastSeen: agentsAsOf }],
+        sessions: [],
+        unlisted: [],
+        truncated: false,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+      }),
+    });
+    const res = await app.request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h",
+      { headers },
+    );
+    expect(res.status).toBe(200);
+    const json = (await res.json()) as {
+      asOf: string;
+      currentRunning: number | null;
+      currentRunningAsOf: string | null;
+    };
+    expect(json.asOf).toBe(seriesAsOf);
+    expect(json.currentRunning).toBe(3);
+    expect(json.currentRunningAsOf).toBe(agentsAsOf);
+
+    const appNullRunning = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: { ...baseSeries, asOf: seriesAsOf },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: agentsAsOf,
+        total: null,
+        noSessionId: 0,
+        groups: [],
+        sessions: [],
+        unlisted: [],
+        truncated: false,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: "unavailable",
+      }),
+    });
+    const resNull = await appNullRunning.request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h",
+      { headers },
+    );
+    expect(resNull.status).toBe(200);
+    const jsonNull = (await resNull.json()) as {
+      asOf: string;
+      currentRunning: number | null;
+      currentRunningAsOf: string | null;
+    };
+    expect(jsonNull.asOf).toBe(seriesAsOf);
+    expect(jsonNull.currentRunning).toBeNull();
+    expect(jsonNull.currentRunningAsOf).toBeNull();
+  });
 });

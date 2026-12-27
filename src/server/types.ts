@@ -69,6 +69,8 @@ export interface PeakConcurrencyDto {
   rangePeakAt: string | null;
   averagePeak: number | null;
   currentRunning: number | null;
+  /** Timestamp (`asOf`) of the `agents` snapshot that produced `currentRunning` (null when `currentRunning` is null). */
+  currentRunningAsOf: string | null;
   totalSessions: number;
   truncated: boolean;
   /** When `truncated` is true, earliest ISO UTC timestamp with complete coverage (null otherwise). */
