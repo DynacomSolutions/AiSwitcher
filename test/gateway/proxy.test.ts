@@ -965,6 +965,107 @@ describe("failover and refresh", () => {
     expect(liveCalls).toBe(1);
   });
 
+  test("failover with explicit reservePercent < 100 checks fallback candidate live before dispatching", async () => {
+    const { clock, who } = await burstSetup("pair");
+    const capturedAt = new Date(clock.ms).toISOString();
+    const resetsAt = new Date(clock.ms + 3600_000).toISOString();
+    usage.a = { status: "live", maxUtilization: 20, capturedAt, windows: [{ label: "seven-day", utilization: 20, resetsAt }] };
+    usage.b = { status: "live", maxUtilization: 20, capturedAt, windows: [{ label: "seven-day", utilization: 20, resetsAt }] };
+    const refreshed: string[] = [];
+    deps.refreshUsage = async (_p, id) => {
+      refreshed.push(id);
+      if (id === "b") {
+        usage.b = { status: "live", maxUtilization: 95, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: 95, resetsAt }] };
+      }
+    };
+    const gw = createGatewayApp(deps);
+    const t = await addApp(baseApp({ name: "pool-failover-reserve", target: { kind: "pool" }, reservePercent: 80 }));
+    const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
+    handler = () =>
+      new Response("{}", {
+        status: 429,
+        headers: {
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-7d-status": "rejected",
+          "anthropic-ratelimit-unified-reset": String(resetAt),
+        },
+      });
+    const r = await gw.request("http://gw.test/pool-failover-reserve/v1/messages", {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" },
+    });
+    await r.arrayBuffer();
+    await settle();
+    expect(r.status).toBe(429);
+    // Fallback member b was cached at 20% but live at 95% >= 80%: it must be checked live and NOT dispatched.
+    expect(who()).toEqual(["Bearer tok-a"]);
+    expect(refreshed).toContain("b");
+  });
+
+  test("model-scoped Fable quota 429 refreshes live even when account maxUtilization is 100% and Fable reads 95%", async () => {
+    const { clock } = await burstSetup("pair");
+    const capturedAt = new Date(clock.ms).toISOString();
+    const resetsAt = new Date(clock.ms + 3600_000).toISOString();
+    usage.a = {
+      status: "live",
+      maxUtilization: 100,
+      capturedAt,
+      windows: [
+        { label: "seven-day", utilization: 100, resetsAt },
+        { label: "fable-week", model: "Fable", utilization: 95, resetsAt },
+      ],
+    };
+    usage.b = {
+      status: "live",
+      maxUtilization: 100,
+      capturedAt,
+      windows: [
+        { label: "seven-day", utilization: 100, resetsAt },
+        { label: "fable-week", model: "Fable", utilization: 96, resetsAt },
+      ],
+    };
+    const refreshed: string[] = [];
+    deps.refreshUsage = async (_p, id) => {
+      refreshed.push(id);
+      if (id === "a") {
+        usage.a = {
+          status: "live",
+          maxUtilization: 100,
+          capturedAt: new Date(clock.ms).toISOString(),
+          windows: [
+            { label: "seven-day", utilization: 100, resetsAt },
+            { label: "fable-week", model: "Fable", utilization: 100, resetsAt },
+          ],
+        };
+      }
+    };
+    const gw = createGatewayApp(deps);
+    const t = await addApp(baseApp({ name: "pool-fable-refresh", target: { kind: "pool" } }));
+    const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
+    handler = (_req, s) =>
+      s.headers.get("authorization") === "Bearer tok-a"
+        ? new Response("{}", {
+          status: 429,
+          headers: {
+            "anthropic-ratelimit-unified-status": "rejected",
+            "anthropic-ratelimit-unified-representative-claim": "seven_day_fable",
+            "anthropic-ratelimit-unified-7d_fable-status": "rejected",
+            "anthropic-ratelimit-unified-reset": String(resetAt),
+          },
+        })
+        : new Response(anthropicJson, { headers: { "content-type": "application/json" } });
+    const r = await gw.request("http://gw.test/pool-fable-refresh/v1/messages", {
+      method: "POST",
+      body: JSON.stringify({ model: "claude-fable-5-2" }),
+      headers: { authorization: `Bearer ${t}`, "content-type": "application/json", "user-agent": "claude-cli/2.1.321" },
+    });
+    await r.arrayBuffer();
+    await settle();
+    expect(refreshed).toContain("a");
+    expect(usage.a?.windows?.find((w) => w.model === "Fable")?.utilization).toBe(100);
+  });
+
   test("a model-scoped 429 does not hold the member across requests after recovery", async () => {
     const { clock, who } = await burstSetup("single");
     deps.poolMembers = async () => ["a"];

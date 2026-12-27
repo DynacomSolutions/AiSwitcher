@@ -658,7 +658,7 @@ export function createUsageSource(opts: {
       let loaded = false;
       let claimed = false;
       let savedFresh = false;
-      let backoffHit = false;
+      let failedPoll = false;
       const useShared = (s: SharedSample): void => {
         if (outdated(s.reading)) return;
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
@@ -734,6 +734,7 @@ export function createUsageSource(opts: {
           // Use one timestamp per request, even if writing the observation takes longer.
           let reading = u;
           if (!hasFigure(u) && u.quotaUnknown !== true) {
+            failedPoll = true;
             const error = redactText(redactLinks(u.error ?? u.status));
             const lastGood = shared && validGeminiObservation(identity, shared) && hasFigure(shared.reading) ? shared.reading : prev;
             reading = lastGood && hasFigure(lastGood)
@@ -762,7 +763,7 @@ export function createUsageSource(opts: {
         // For claude, "rate-limited" with a figure is the usage endpoint's 429 backoff repeating the last good read: old
         // figures, so stale (shown, never refused on). Codex says "rate-limited" for a live reading at 100%: that one stands.
         const backoff = provider === "claude" && u?.status === "rate-limited";
-        if (backoff) backoffHit = true;
+        if (backoff || (!hasFigure(u) && u?.quotaUnknown !== true)) failedPoll = true;
         noteOutcome(provider, identity, u, backoff);
         const at = now();
         let value: PoolUsage | undefined;
@@ -792,14 +793,16 @@ export function createUsageSource(opts: {
         }
         if (!outdated(value)) write(value, at);
       } catch (err) {
+        failedPoll = true;
         if (newerPublication()) return;
         noteOutcome(provider, identity, { status: "unavailable", error: err instanceof Error ? err.message : String(err), capturedAt: "" } as PoolUsage, false);
         // Keep the old figure; retry after the next ttl.
         const value = await noFigure(entries.get(key)?.value);
         if (!outdated(value)) write(value, now());
       } finally {
-        // Release the claim only when no fresh reading was saved and we are not in a 429 backoff (keeping the hold on 429 prevents follower storms).
-        if (claimed && (newerPublication() || (!savedFresh && !backoffHit))) await guarded((s) => s.release(provider, identity), undefined);
+        // Release the claim only when no fresh reading was saved and the poll did not fail.
+        // Keeping the claim on failed polls (429, 5xx, errors) across all providers prevents follower storms.
+        if (claimed && (newerPublication() || (!savedFresh && !failedPoll))) await guarded((s) => s.release(provider, identity), undefined);
         if (fresh) freshInflight.delete(key);
         else inflight.delete(key);
       }

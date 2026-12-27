@@ -1662,10 +1662,14 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const captured = Date.parse(current.capturedAt ?? "");
       if (Number.isFinite(captured) && nowMs - captured >= 0 && nowMs - captured < USAGE_TTL_MS && !hasCrossedResetBoundary(current, nowMs, captured)) {
         const view = modelScoped ? usageForModel(current, model) : current;
-        const alreadyFull = view !== undefined && (
-          (typeof view.maxUtilization === "number" && Number.isFinite(view.maxUtilization) && view.maxUtilization >= 100) ||
-          (view.windows ?? []).some((w) => (modelScoped ? w.model !== undefined : w.model === undefined) && typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)
-        );
+        // For model-scoped quota rejections, check only the matching model-scoped window(s); never suppress
+        // a refresh because an account-wide maxUtilization or another model's window is already >= 100%.
+        const alreadyFull = modelScoped
+          ? (view?.windows ?? []).some((w) => w.model !== undefined && typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)
+          : view !== undefined && (
+            (typeof view.maxUtilization === "number" && Number.isFinite(view.maxUtilization) && view.maxUtilization >= 100) ||
+            (view.windows ?? []).some((w) => w.model === undefined && typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)
+          );
         if (alreadyFull) return;
       }
     }
@@ -3324,7 +3328,33 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const next = await whileRecovering(async () => {
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
             const candidate = await pickCapable(app, deps, excluded, model, false, undefined, rr);
-            if ("identity" in candidate || candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
+            if ("identity" in candidate) {
+              // When explicit reserve < 100 is configured, validate failover candidates live via freshDepsFor
+              // so a stale/cached low reading never bypasses the reserve.
+              if (reserve < 100 && !cachedQuotaProbe && app.provider !== "gemini") {
+                let liveCandidate: Awaited<ReturnType<typeof pickCapable>> = candidate;
+                const liveExcluded = new Set(excluded);
+                while ("identity" in liveCandidate) {
+                  const candidateName = liveCandidate.identity;
+                  const liveDeps = await freshDepsFor([candidateName]);
+                  const recheckNowMs = deps.now().getTime();
+                  const current = usageForModel(await liveDeps.usageFor(app.provider, candidateName).catch(() => undefined), model);
+                  const currentUtil = reserveUtilisationOf(current, recheckNowMs);
+                  if (currentUtil === undefined || currentUtil < reserve || creditsCoverFullWindow(app, current, recheckNowMs, candidateName)) {
+                    return liveCandidate;
+                  }
+                  liveExcluded.add(candidateName);
+                  liveCandidate = await pickCapable(app, deps, liveExcluded, model, false, undefined, rr);
+                }
+                if (liveCandidate.reject !== "no-headroom") return liveCandidate;
+                const remaining = (await eligibleMembers(app, deps)).filter((n) => !liveExcluded.has(n));
+                if (remaining.length === 0) return liveCandidate;
+                const liveDeps = await freshDepsFor(remaining, { auto: false });
+                return pickCapable(app, liveDeps, liveExcluded, model, false, undefined, rr);
+              }
+              return candidate;
+            }
+            if (candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
             // Under default reserve >= 100 after initial selection already fell through to allowFull, do not re-poll remaining members.
             if (fellThroughToAllowFull && reserve >= 100) return pickCapable(app, deps, excluded, model, true, undefined, rr);
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.

@@ -527,11 +527,11 @@ describe("usage api", () => {
       t += 90_000;
       const limited = counting(() => new Response("", { status: 429 }));
       const first = await fetchMemberUsage(b, { ...deps, fetchImpl: limited.impl });
-      // Even the first HTTP 429 carries forward the last-good windows with their ORIGINAL capturedAt.
-      expect(first).toMatchObject({ status: "rate-limited", maxUtilization: 96, sevenDay: { utilization: 96 }, capturedAt: liveCapturedAt });
+      // Even the first HTTP 429 carries forward the last-good windows with their ORIGINAL capturedAt and stale: true.
+      expect(first).toMatchObject({ status: "rate-limited", stale: true, maxUtilization: 96, sevenDay: { utilization: 96 }, capturedAt: liveCapturedAt });
       const again = await fetchMemberUsage(b, { ...deps, fetchImpl: limited.impl });
       expect(limited.calls).toBe(1);
-      expect(again).toMatchObject({ status: "rate-limited", maxUtilization: 96, sevenDay: { utilization: 96 }, capturedAt: liveCapturedAt });
+      expect(again).toMatchObject({ status: "rate-limited", stale: true, maxUtilization: 96, sevenDay: { utilization: 96 }, capturedAt: liveCapturedAt });
       // An older timestamp must NOT clear a newer backoff file.
       await clearClaudeUsageBackoff(b, deps.cacheDir, t - 10_000);
       const stillBackedOff = await fetchMemberUsage(b, { ...deps, fetchImpl: limited.impl });
@@ -761,11 +761,11 @@ describe("selection and auto swap", () => {
       expect(r.action).not.toBe("swapped");
     });
 
-    test("ignores stale rate-limited windows when recording hardLimitUntilMs and activeRetryAtMs", async () => {
+    test("ignores stale Claude 429 carry-forward windows when recording hardLimitUntilMs and activeRetryAtMs", async () => {
       await writeRegistry({ auto: true });
       const farFuture = new Date((NOW_S + 72 * 3600) * 1000).toISOString();
       const staleRateLimited = async (m: Identity) => m.name === "a"
-        ? { status: "rate-limited" as const, maxUtilization: 100, windows: [{ label: "week", utilization: 100, resetsAt: farFuture }], capturedAt: new Date((NOW_S - 7200) * 1000).toISOString() }
+        ? { status: "rate-limited" as const, stale: true, maxUtilization: 100, windows: [{ label: "week", utilization: 100, resetsAt: farFuture }], capturedAt: new Date((NOW_S - 7200) * 1000).toISOString() }
         : live(20);
       const swapped = await swapIfLimited({ ...base(), fetchUsage: staleRateLimited }, "pool", "auto", { assumeLimited: true });
       expect(swapped.action).toBe("swapped");
@@ -775,10 +775,29 @@ describe("selection and auto swap", () => {
       expect(events[0]!.hardLimitUntilMs!).toBeLessThan(NOW_S * 1000 + 72 * 3600 * 1000);
 
       await writeRegistry({ auto: true });
-      const allStale = async () => ({ status: "rate-limited" as const, maxUtilization: 100, windows: [{ label: "week", utilization: 100, resetsAt: farFuture }], capturedAt: new Date((NOW_S - 7200) * 1000).toISOString() });
+      const allStale = async () => ({ status: "rate-limited" as const, stale: true, maxUtilization: 100, windows: [{ label: "week", utilization: 100, resetsAt: farFuture }], capturedAt: new Date((NOW_S - 7200) * 1000).toISOString() });
       const none = await swapIfLimited({ ...base(), now: () => (NOW_S + 3600) * 1000, fetchUsage: allStale }, "pool", "auto");
       expect(none.action).toBe("no-candidate");
       if (none.action === "no-candidate") expect(none.activeRetryAtMs).toBeUndefined();
+    });
+
+    test("keeps verified 72h reset and activeRetryAtMs for non-stale Codex/grant-file rate-limited readings", async () => {
+      await writeRegistry({ auto: true });
+      const farFutureMs = (NOW_S + 72 * 3600) * 1000;
+      const farFuture = new Date(farFutureMs).toISOString();
+      const genuineRateLimited = async (m: Identity) => m.name === "a"
+        ? { status: "rate-limited" as const, maxUtilization: 100, windows: [{ label: "week", utilization: 100, resetsAt: farFuture }], capturedAt: new Date(NOW_S * 1000).toISOString() }
+        : live(20);
+      const swapped = await swapIfLimited({ ...base(), fetchUsage: genuineRateLimited }, "pool", "auto", { assumeLimited: true });
+      expect(swapped.action).toBe("swapped");
+      const events = await readSwapEvents(ledger);
+      expect(events[0]?.hardLimitUntilMs).toBe(farFutureMs);
+
+      await writeRegistry({ auto: true });
+      const allExhausted = async () => ({ status: "rate-limited" as const, maxUtilization: 100, windows: [{ label: "week", utilization: 100, resetsAt: farFuture }], capturedAt: new Date(NOW_S * 1000).toISOString() });
+      const none = await swapIfLimited({ ...base(), now: () => (NOW_S + 3600) * 1000, fetchUsage: allExhausted }, "pool", "auto");
+      expect(none.action).toBe("no-candidate");
+      if (none.action === "no-candidate") expect(none.activeRetryAtMs).toBe(farFutureMs);
     });
   });
 

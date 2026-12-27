@@ -1871,6 +1871,30 @@ describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", ()
     expect(calls).toBe(1);
   });
 
+  test("six replicas hitting a fast Codex 429 or 503 poll upstream once (shared failure claim held)", async () => {
+    for (const failure of [
+      { status: "rate-limited" as const, error: "usage endpoint answered HTTP 429" },
+      { status: "unavailable" as const, error: "usage endpoint answered HTTP 503" },
+    ]) {
+      const c = clock();
+      const shared = new MemoryUsageReadings(c.now);
+      let calls = 0;
+      const fetchUsage = async (): Promise<PoolUsage> => {
+        calls++;
+        return { ...failure, capturedAt: new Date(c.now()).toISOString() };
+      };
+      const replicas = Array.from({ length: 6 }, () =>
+        createUsageSource({ fetchUsage, shared, now: c.now, ttlMs: USAGE_TTL_MS, claimWaitMs: 120, claimHoldMs: 5_000, random: () => 0 }),
+      );
+      await Promise.all(replicas.map((r) => r.refreshAuto("codex", "acct-1")));
+      expect(calls).toBe(1);
+
+      // Explicit manual refresh still bypasses the claim hold and hits upstream.
+      await replicas[0]!.refreshNow("codex", "acct-1");
+      expect(calls).toBe(2);
+    }
+  });
+
   test("older shared Claude reading does not clear a newer pod-local 429 backoff", async () => {
     const c = clock();
     const shared = new MemoryUsageReadings(c.now);

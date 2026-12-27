@@ -60,6 +60,8 @@ export interface MemberUsage {
   error?: string;
   retryAfterSeconds?: number;
   capturedAt: string;
+  /** True when carrying forward last-good windows after a usage API 429 backoff. */
+  stale?: boolean;
   /** The last raw provider usage body of the member, redacted by `redactUsageBody` (no ids, tokens or emails). Admin and raw views only. */
   providerBody?: unknown;
   /** When `providerBody` was read from the provider. */
@@ -639,7 +641,7 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
     // Preserve last.capturedAt on carried-forward windows so old readings never pose as newer than a shared read.
     // extraUsage is left out: fetchMemberUsage re-adds it with its 6h age rule.
     const { status: _live, error: _e, extraUsage: _x, ...data } = last ?? { status: "live" as const, capturedAt };
-    return { ...data, status: "rate-limited", error: "usage endpoint answered HTTP 429", retryAfterSeconds: Math.ceil((until - nowMs) / 1000) };
+    return { ...data, status: "rate-limited", stale: true, error: "usage endpoint answered HTTP 429", retryAfterSeconds: Math.ceil((until - nowMs) / 1000) };
   }
   const { token, error } = await usableAccessToken(member, deps);
   if (!token) return { status: "unavailable", error: error ?? "no token", capturedAt };
@@ -657,7 +659,7 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
     // Preserve last.capturedAt on carried-forward windows so old readings never pose as newer than a shared read.
     // extraUsage is left out: fetchMemberUsage re-adds it with its 6h age rule.
     const { status: _live, error: _e, extraUsage: _x, ...data } = last ?? { status: "live" as const, capturedAt };
-    return { ...data, status: "rate-limited", error: "usage endpoint answered HTTP 429", ...(retry !== undefined ? { retryAfterSeconds: retry } : {}) };
+    return { ...data, status: "rate-limited", stale: true, error: "usage endpoint answered HTTP 429", ...(retry !== undefined ? { retryAfterSeconds: retry } : {}) };
   }
   if (!response.ok) return { status: "unavailable", error: `usage endpoint answered HTTP ${response.status}`, capturedAt };
   let body: unknown;
