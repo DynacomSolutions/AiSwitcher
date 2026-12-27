@@ -3125,23 +3125,26 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   try {
     // Every Code Assist call of Gemini gets the failover, model method or not.
     const poolReplay = app.target.kind === "pool" && replayable && !side && (isModelCall(req.method, rest) || codeAssist !== undefined);
-    const requestPersistsState = (b: typeof body): boolean => {
-      if (b.kind !== "buffered" || b.bytes.length === 0) return false;
-      const text = new TextDecoder().decode(b.bytes);
-      if (!text.includes("\"store\"")) return false;
+    const requestPersistsState = (b: typeof body, defaultStores: boolean): boolean => {
+      if (b.kind !== "buffered" || b.bytes.length === 0) return defaultStores;
       try {
-        const parsed = JSON.parse(text) as unknown;
-        return typeof parsed === "object" && parsed !== null && (parsed as { store?: unknown }).store === true;
+        const parsed = JSON.parse(new TextDecoder().decode(b.bytes)) as unknown;
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return defaultStores;
+        const store = (parsed as { store?: unknown }).store;
+        if (store === false) return false;
+        if (store === true) return true;
+        return defaultStores;
       } catch {
-        return false;
+        return defaultStores;
       }
     };
     // Headers-timeout replay is limited to stateless model/inference calls; never replay state-mutating non-model calls
-    // (e.g. writeTrajectoryAcls), ConnectRPC BidiAppend, or requests that persist server-side state (`store: true`).
+    // (e.g. writeTrajectoryAcls), ConnectRPC BidiAppend, or requests that persist server-side state (`store: true`,
+    // or Gemini Interactions where `store` defaults to `true` unless explicitly set to `false`).
     const timeoutReplayable = poolReplay
       && (isModelCall(req.method, rest) || codeAssist?.model === true)
       && !isBidiAppendPath(rest)
-      && !requestPersistsState(body);
+      && !requestPersistsState(body, Boolean(interactionsCall));
     let first: Response | undefined;
     let credErr: unknown;
     let pendingCredAttempt: { meta: UpstreamAttemptMeta; identity: string } | undefined;
@@ -3636,9 +3639,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if ((quota || suspended || capacityFailover || unsupportedModel) && !sq.quota && !secondUnsupported && o.res.status >= 400) {
             // Once one member is exhausted, suspended, or unsupported for this model, a real error from the next member is the useful answer.
             // Do not hide it by trying another login or by synthesising a whole-pool limit.
+            const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
             if (cur) {
               recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
               void discard(cur);
+            }
+            if (headersTimeoutErr && lastHeadersTimeoutFrom) {
+              deps.metrics.failover(app.name, "upstream_headers_timeout");
+              try {
+                log(JSON.stringify({ event: "failover", app: app.name, reason: "upstream_headers_timeout", from: lastHeadersTimeoutFrom, to }));
+              } catch {
+                // Observation must never affect the response.
+              }
             }
             cur = o.res;
             curAttempt = secondAttempt;
@@ -3650,7 +3662,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             retry = undefined;
             capacityFailover = false;
             unsupportedModel = false;
-            identity = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
+            identity = to;
             servedBy = next.identity;
             break;
           }

@@ -2449,4 +2449,126 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(foLogs.some((l) => l.reason === "quota" && l.from === "acct-a" && l.to === "acct-c")).toBe(true);
     expect(foLogs.some((l) => l.reason === "upstream_headers_timeout" && l.from === "acct-b" && l.to === "acct-c")).toBe(true);
   });
+
+  test("Gemini Ultra interactions request with omitted store defaults to storing and does not replay on headers timeout", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-ultra-default-store-timeout"), target: { kind: "pool", route: "google-ai-plan" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+        geminiRoute: "google-ai-plan",
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-ultra-default-store-timeout/v1beta/interactions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "opencode/1.0",
+      },
+      body: JSON.stringify({ model: "gemini-4-pro", input: "hello" }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a"]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("upstream_headers_timeout");
+  });
+
+  test("escaped JSON key for store: true does not replay on headers timeout", async () => {
+    const calls: string[] = [];
+    const { gw, token } = await setup(
+      { ...codexApp("codex-escaped-store-timeout"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/codex-escaped-store-timeout/v1/responses", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "codex_cli_rs/0.114.0",
+      },
+      body: "{\"model\":\"gpt-5.3-codex\",\"input\":[],\"\\u0073tore\":true}",
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a"]);
+  });
+
+  test("quota(A) -> timeout(B) -> HTTP 500(C) emits timeout failover telemetry", async () => {
+    const calls: string[] = [];
+    const { gw, token, logs, metrics } = await setup(
+      { ...codexApp("codex-quota-timeout-500"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
+              { status: 429, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        if (who === "acct-b") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({ error: { type: "server_error", message: "boom" } }),
+            { status: 500, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/codex-quota-timeout-500/v1/responses", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "codex_cli_rs/0.114.0",
+      },
+      body: JSON.stringify({ model: "gpt-5.3-codex", stream: true, input: [] }),
+    });
+
+    expect(res.status).toBe(500);
+    await res.text();
+    expect(calls).toEqual(["acct-a", "acct-b", "acct-c"]);
+    const rendered = metrics.render();
+    expect(failoverMetricValue(rendered, "codex-quota-timeout-500", "upstream_headers_timeout")).toBe(1);
+    const foLogs = failoverLogs(logs);
+    expect(foLogs.some((l) => l.reason === "upstream_headers_timeout" && l.from === "acct-b" && l.to === "acct-c")).toBe(true);
+  });
 });
