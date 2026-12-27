@@ -184,12 +184,12 @@ export interface ConcurrencySeriesResult {
   since: string;
   until: string;
   bucketMs: number;
-  /** Peak concurrent running agents across all buckets in the range. */
-  rangePeak: number;
-  /** ISO timestamp of the first bucket achieving `rangePeak`, or null when all buckets are 0. */
+  /** Peak concurrent running agents across all buckets in the range, or null when truncated with no complete buckets. */
+  rangePeak: number | null;
+  /** ISO timestamp of the first bucket achieving `rangePeak`, or null when all buckets are 0 or unavailable. */
   rangePeakAt: string | null;
-  /** Average of bucket peaks across the range (rounded to 1 decimal place). */
-  averagePeak: number;
+  /** Average of bucket peaks across the range (rounded to 1 decimal place), or null when truncated with no complete buckets. */
+  averagePeak: number | null;
   /** Total distinct session intervals contributing to the range. */
   totalSessions: number;
   /** True when the underlying DB scan hit its row cap (newest intervals preserved). */
@@ -391,17 +391,25 @@ export function computePeakConcurrencySeries(
     ? buckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
     : buckets;
 
-  let rangePeak = 0;
+  let rangePeak: number | null = null;
   let rangePeakAt: string | null = null;
-  let sumPeak = 0;
-  for (const b of coveredBuckets) {
-    sumPeak += b.peak;
-    if (b.peak > rangePeak) {
-      rangePeak = b.peak;
-      rangePeakAt = b.ts;
+  let averagePeak: number | null = null;
+  if (coveredBuckets.length > 0) {
+    let peak = 0;
+    let sumPeak = 0;
+    for (const b of coveredBuckets) {
+      sumPeak += b.peak;
+      if (b.peak > peak) {
+        peak = b.peak;
+        rangePeakAt = b.ts;
+      }
     }
+    rangePeak = peak;
+    averagePeak = Math.round((sumPeak / coveredBuckets.length) * 10) / 10;
+  } else if (!isTruncated) {
+    rangePeak = 0;
+    averagePeak = 0;
   }
-  const averagePeak = coveredBuckets.length > 0 ? Math.round((sumPeak / coveredBuckets.length) * 10) / 10 : 0;
 
   return {
     range: params.range,

@@ -731,22 +731,49 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const buckets = Number.isFinite(coveredFromMs)
       ? rawBuckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
       : rawBuckets;
-    // Fold live running count into the latest bucket when viewing all providers and higher than historical peak.
-    if (provider === undefined && currentRunning !== null && currentRunning > 0 && buckets.length > 0) {
+    // Fold live running count into the latest bucket only when viewing all providers and the cached
+    // snapshot timestamp (`agents.asOf`) falls strictly within `[latestBucketStartMs, latestBucketStartMs + bucketMs)`.
+    const agentsAsOfMs = agents && typeof agents.asOf === "string" ? Date.parse(agents.asOf) : NaN;
+    if (
+      provider === undefined &&
+      currentRunning !== null &&
+      currentRunning > 0 &&
+      buckets.length > 0 &&
+      Number.isFinite(agentsAsOfMs)
+    ) {
       const last = buckets[buckets.length - 1]!;
-      if (currentRunning > last.peak) last.peak = currentRunning;
-    }
-    let rangePeak = 0;
-    let rangePeakAt: string | null = null;
-    let sumPeak = 0;
-    for (const b of buckets) {
-      sumPeak += b.peak;
-      if (b.peak > rangePeak) {
-        rangePeak = b.peak;
-        rangePeakAt = b.ts;
+      const latestBucketStartMs = Date.parse(last.ts);
+      const bucketMs = view.series.bucketMs;
+      if (
+        Number.isFinite(latestBucketStartMs) &&
+        Number.isFinite(bucketMs) &&
+        bucketMs > 0 &&
+        agentsAsOfMs >= latestBucketStartMs &&
+        agentsAsOfMs < latestBucketStartMs + bucketMs &&
+        currentRunning > last.peak
+      ) {
+        last.peak = currentRunning;
       }
     }
-    const averagePeak = buckets.length > 0 ? Math.round((sumPeak / buckets.length) * 10) / 10 : 0;
+    let rangePeak: number | null = null;
+    let rangePeakAt: string | null = null;
+    let averagePeak: number | null = null;
+    if (buckets.length > 0) {
+      let peak = 0;
+      let sumPeak = 0;
+      for (const b of buckets) {
+        sumPeak += b.peak;
+        if (b.peak > peak) {
+          peak = b.peak;
+          rangePeakAt = b.ts;
+        }
+      }
+      rangePeak = peak;
+      averagePeak = Math.round((sumPeak / buckets.length) * 10) / 10;
+    } else if (!isTruncated) {
+      rangePeak = 0;
+      averagePeak = 0;
+    }
     const dto: PeakConcurrencyDto = {
       range: view.series.range,
       granularity: view.series.granularity,

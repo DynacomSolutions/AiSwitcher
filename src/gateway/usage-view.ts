@@ -495,8 +495,18 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
   if (!isValidIsoTimestamp(r.since) || !isValidIsoTimestamp(r.until)) return null;
   if (r.asOf !== undefined && !isValidIsoTimestamp(r.asOf)) return null;
   if (!isFiniteNumber(r.bucketMs) || r.bucketMs <= 0) return null;
-  if (!isFiniteNumber(r.rangePeak) || r.rangePeak < 0) return null;
-  if (!isFiniteNumber(r.averagePeak) || r.averagePeak < 0) return null;
+  const isTruncated = r.truncated === true;
+  const allowNullSummary = isTruncated && r.buckets.length === 0;
+  if (r.rangePeak === null) {
+    if (!allowNullSummary) return null;
+  } else if (!isFiniteNumber(r.rangePeak) || r.rangePeak < 0) {
+    return null;
+  }
+  if (r.averagePeak === null) {
+    if (!allowNullSummary) return null;
+  } else if (!isFiniteNumber(r.averagePeak) || r.averagePeak < 0) {
+    return null;
+  }
   if (!isFiniteNumber(r.totalSessions) || r.totalSessions < 0) return null;
   if (r.rangePeakAt !== null && r.rangePeakAt !== undefined && !isValidIsoTimestamp(r.rangePeakAt)) return null;
   if (r.coveredFrom !== null && r.coveredFrom !== undefined && !isValidIsoTimestamp(r.coveredFrom)) return null;
@@ -521,11 +531,11 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
     since: r.since,
     until: r.until,
     bucketMs: r.bucketMs,
-    rangePeak: Math.round(r.rangePeak),
+    rangePeak: r.rangePeak === null ? null : Math.round(r.rangePeak),
     rangePeakAt: typeof r.rangePeakAt === "string" ? r.rangePeakAt : null,
-    averagePeak: Math.round(r.averagePeak * 10) / 10,
+    averagePeak: r.averagePeak === null ? null : Math.round(r.averagePeak * 10) / 10,
     totalSessions: Math.round(r.totalSessions),
-    truncated: r.truncated === true,
+    truncated: isTruncated,
     coveredFrom: typeof r.coveredFrom === "string" ? r.coveredFrom : null,
     buckets,
   };

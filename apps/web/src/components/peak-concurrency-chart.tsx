@@ -340,7 +340,7 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
 
               <svg
                 role="img"
-                aria-label={`Line graph of peak concurrent running agents over ${range} (${GRANULARITY_LABELS[granularity]}). Range peak ${data?.rangePeak ?? 0}, average peak ${data?.averagePeak ?? 0}.`}
+                aria-label={`Line graph of peak concurrent running agents over ${range} (${GRANULARITY_LABELS[granularity]}). Range peak ${data?.rangePeak ?? "—"}, average peak ${data?.averagePeak !== null && data?.averagePeak !== undefined ? data.averagePeak.toFixed(1) : "—"}.`}
                 viewBox={`0 0 ${svgWidth} ${CHART_HEIGHT}`}
                 className="block h-[240px] w-full max-w-full touch-pan-y overflow-visible"
                 data-slot="peak-concurrency-svg"

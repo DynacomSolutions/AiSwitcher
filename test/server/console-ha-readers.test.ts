@@ -199,6 +199,39 @@ test("HA identity, pool, limits and auth readers use shared rows and redact cred
   expect((await getJson(server, "/api/auth/refresh")).hostAvailable).toBe(false);
 });
 
+test("HA dashboard concurrency route returns 200 with shared gateway series", async () => {
+  const fake = fixture();
+  fake.payload["/usage/concurrency"] = {
+    asOf: stamp,
+    range: "24h",
+    granularity: "1h",
+    since: "2026-12-26T00:00:00.000Z",
+    until: "2026-12-27T00:00:00.000Z",
+    bucketMs: 3600_000,
+    rangePeak: 2,
+    rangePeakAt: "2026-12-26T23:00:00.000Z",
+    averagePeak: 1.5,
+    totalSessions: 2,
+    truncated: false,
+    coveredFrom: null,
+    buckets: [
+      { ts: "2026-12-26T22:00:00.000Z", endTs: "2026-12-26T23:00:00.000Z", peak: 1, sessions: 1 },
+      { ts: "2026-12-26T23:00:00.000Z", endTs: "2026-12-27T00:00:00.000Z", peak: 2, sessions: 2 },
+    ],
+  };
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const body = await getJson(server, "/api/dashboard/concurrency?range=24h&granularity=1h");
+  expect(body).toMatchObject({
+    error: null,
+    range: "24h",
+    granularity: "1h",
+    rangePeak: 2,
+    averagePeak: 1.5,
+    truncated: false,
+  });
+  expect(body.buckets).toHaveLength(2);
+});
+
 test("HA usage carries gateway costs, uses one zone and resolves series selectors", async () => {
   const fake = fixture();
   const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, env: { AIS_CONSOLE_USAGE_ZONE: revision.zone } });

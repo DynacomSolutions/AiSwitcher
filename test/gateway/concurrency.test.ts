@@ -541,6 +541,27 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
     expect(mapGatewayConcurrency({ ...baseValid, averagePeak: null })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, averagePeak: "" })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, averagePeak: false })).toBeNull();
+    // Allows null rangePeak/averagePeak only when truncated with 0 complete buckets.
+    const truncatedEmpty = mapGatewayConcurrency({
+      ...baseValid,
+      truncated: true,
+      coveredFrom: "2026-12-27T06:30:00.000Z",
+      buckets: [],
+      rangePeak: null,
+      rangePeakAt: null,
+      averagePeak: null,
+    });
+    expect(truncatedEmpty).not.toBeNull();
+    expect(truncatedEmpty!.rangePeak).toBeNull();
+    expect(truncatedEmpty!.averagePeak).toBeNull();
+    expect(mapGatewayConcurrency({
+      ...baseValid,
+      truncated: false,
+      buckets: [],
+      rangePeak: null,
+      rangePeakAt: null,
+      averagePeak: null,
+    })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: null })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: "" })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: false })).toBeNull();
@@ -683,5 +704,131 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
     ]);
     expect(jsonTrunc.rangePeak).toBe(4);
     expect(jsonTrunc.averagePeak).toBe(3);
+
+    // When truncated with 0 complete buckets remaining, summaries must be null (never 0 / 0.0).
+    const seriesTruncEmpty = computePeakConcurrencySeries([], parsed, {
+      truncated: true,
+      coveredFrom: "2026-12-27T06:30:00.000Z",
+    });
+    expect(seriesTruncEmpty.buckets).toHaveLength(0);
+    expect(seriesTruncEmpty.rangePeak).toBeNull();
+    expect(seriesTruncEmpty.averagePeak).toBeNull();
+
+    const appTruncEmpty = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: { ...seriesTruncEmpty, asOf: NOW.toISOString() },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: NOW.toISOString(),
+        total: 1,
+        noSessionId: 0,
+        groups: [],
+        sessions: [],
+        unlisted: [],
+        truncated: false,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+      }),
+    });
+    const resTruncEmpty = await appTruncEmpty.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+    expect(resTruncEmpty.status).toBe(200);
+    const jsonTruncEmpty = (await resTruncEmpty.json()) as {
+      truncated: boolean;
+      rangePeak: number | null;
+      averagePeak: number | null;
+      buckets: Array<{ ts: string }>;
+    };
+    expect(jsonTruncEmpty.truncated).toBe(true);
+    expect(jsonTruncEmpty.buckets).toHaveLength(0);
+    expect(jsonTruncEmpty.rangePeak).toBeNull();
+    expect(jsonTruncEmpty.averagePeak).toBeNull();
+  });
+
+  test("does not fold stale cached live count from previous bucket into latest bucket", async () => {
+    const baseDeps = {
+      token: "SYNTHETIC_FIXTURE_console_tok",
+      port: 47129,
+      startedAt: Date.now(),
+      peerAddress: "127.0.0.1",
+      peerPort: 50000,
+      peerUid: () => process.getuid?.(),
+    };
+    const headers = {
+      host: "127.0.0.1:47129",
+      authorization: "Bearer SYNTHETIC_FIXTURE_console_tok",
+    };
+    const parsed = parseConcurrencyParams("24h", "1h", NOW);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const baseSeries = computePeakConcurrencySeries([], parsed);
+
+    const makeApp = (asOf: string, total: number) =>
+      createApp({
+        ...baseDeps,
+        gatewayConcurrency: async () => ({
+          configured: true,
+          series: { ...baseSeries, asOf: NOW.toISOString() },
+        }),
+        gatewayAgents: async () => ({
+          source: "gateway-sessions",
+          rule: "test",
+          windowMinutes: 10,
+          asOf,
+          total,
+          noSessionId: 0,
+          groups: [],
+          sessions: [],
+          unlisted: [],
+          truncated: false,
+          idle: [],
+          projects: [],
+          notes: [],
+          error: null,
+        }),
+      });
+
+    // Latest bucket is [2026-12-27T06:00:00.000Z, 2026-12-27T07:00:00.000Z).
+    // Previous-hour cached snapshot must NOT raise the next hour's bucket peak from 0 to 1.
+    const resStale = await makeApp("2026-12-27T05:59:59.999Z", 1).request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h",
+      { headers },
+    );
+    expect(resStale.status).toBe(200);
+    const jsonStale = (await resStale.json()) as {
+      currentRunning: number | null;
+      rangePeak: number | null;
+      averagePeak: number | null;
+      buckets: Array<{ ts: string; peak: number }>;
+    };
+    expect(jsonStale.currentRunning).toBe(1);
+    expect(jsonStale.buckets[jsonStale.buckets.length - 1]!.peak).toBe(0);
+    expect(jsonStale.rangePeak).toBe(0);
+    expect(jsonStale.averagePeak).toBe(0);
+
+    // At the exact upper boundary (next bucket start), it must NOT fold either.
+    const resBoundary = await makeApp("2026-12-27T07:00:00.000Z", 2).request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h",
+      { headers },
+    );
+    const jsonBoundary = (await resBoundary.json()) as { buckets: Array<{ peak: number }> };
+    expect(jsonBoundary.buckets[jsonBoundary.buckets.length - 1]!.peak).toBe(0);
+
+    // In-bucket timestamp folds cleanly into the latest bucket.
+    const resInBucket = await makeApp("2026-12-27T06:00:00.000Z", 3).request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h",
+      { headers },
+    );
+    const jsonInBucket = (await resInBucket.json()) as {
+      rangePeak: number | null;
+      buckets: Array<{ peak: number }>;
+    };
+    expect(jsonInBucket.buckets[jsonInBucket.buckets.length - 1]!.peak).toBe(3);
+    expect(jsonInBucket.rangePeak).toBe(3);
   });
 });
