@@ -651,12 +651,14 @@ export function createUsageSource(opts: {
     }
     const started = performance.now();
     const refreshSeq = ++nextRefreshSeq;
-    const write = (value: PoolUsage | undefined, at: number, freshnessAt = at) => {
+    let observedAtMs: number | undefined;
+    const write = (value: PoolUsage | undefined, at: number, freshnessAt = at, entryObservedAtMs = observedAtMs) => {
       const prevEntry = entries.get(key);
       entries.set(key, {
         value,
         at,
         freshnessAt,
+        observedAtMs: entryObservedAtMs ?? prevEntry?.observedAtMs,
         publishedAt: prevEntry?.publishedAt,
         writtenBySeq: Math.max(prevEntry?.writtenBySeq ?? 0, refreshSeq),
       });
@@ -667,6 +669,7 @@ export function createUsageSource(opts: {
       if (newerPublication()) return true;
       const current = entries.get(key);
       if ((current?.writtenBySeq ?? 0) > refreshSeq) return true;
+      if (observedAtMs !== undefined && current?.observedAtMs !== undefined && current.observedAtMs > observedAtMs) return true;
       if (bypassCache) return false;
       return current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value);
     };
@@ -713,7 +716,7 @@ export function createUsageSource(opts: {
         }
         opts.onRead?.(provider, "shared");
         if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
-        write(s.reading, readNow - s.ageMs + jitter(), sampleAt);
+        write(s.reading, readNow - s.ageMs + jitter(), sampleAt, s.observedAtMs);
       };
       /** No figure upstream: the newer of the local figure and the shared one, always stale (display only). */
       const noFigure = async (prev: PoolUsage | undefined): Promise<PoolUsage | undefined> => {
@@ -789,7 +792,7 @@ export function createUsageSource(opts: {
         const futureAtReadMs = sharedGemini && shared && !validGeminiObservation(identity, shared)
           ? shared.observedAtMs
           : undefined;
-        const observedAtMs = (sharedGemini || (opts.shared && (fresh || auto || quota))) && opts.shared?.observationTime
+        observedAtMs = (sharedGemini || (opts.shared && (fresh || auto || quota))) && opts.shared?.observationTime
           ? await guarded((s) => s.observationTime!(), undefined)
           : undefined;
         const readStartedAt = sharedGemini ? now() : undefined;
@@ -910,7 +913,14 @@ export function createUsageSource(opts: {
               const isRecovery = !Number.isFinite(failureAtMs) || sampleAt > failureAtMs;
               const value = freshShared && isRecovery ? latest.reading : staleOf(latest.reading);
               const at = freshShared && isRecovery ? readNow - latest.ageMs + jitter() : readNow - ttl;
-              entries.set(key, { value, at, freshnessAt: sampleAt, publishedAt: current?.publishedAt });
+              entries.set(key, {
+                value,
+                at,
+                freshnessAt: sampleAt,
+                observedAtMs: latest.observedAtMs,
+                publishedAt: current?.publishedAt,
+                writtenBySeq: current?.writtenBySeq,
+              });
               if (freshShared && isRecovery) {
                 opts.onRead?.(provider, "shared");
                 if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");

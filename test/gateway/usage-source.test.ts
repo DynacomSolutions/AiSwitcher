@@ -2293,4 +2293,36 @@ describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", ()
     const after = await src.get("claude", "acct-1");
     expect(after?.windows?.find((w) => w.label === "seven-day-sonnet")?.utilization).toBe(100);
   });
+
+  test("late refreshAfterQuota does not overwrite a newer shared reading adopted by get()", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    let releaseQuotaPoll!: () => void;
+    const quotaGate = new Promise<void>((resolve) => { releaseQuotaPoll = resolve; });
+    const src = createUsageSource({
+      fetchUsage: async () => {
+        await quotaGate;
+        return readingAt("codex", 100, c.now());
+      },
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      claimWaitMs: 50,
+      claimHoldMs: 5_000,
+      random: () => 0,
+    });
+
+    const quotaPromise = src.refreshAfterQuota("codex", "acct-1");
+    await Bun.sleep(15);
+    c.advance(2_000);
+    // Another replica writes a newer 90% reading to shared storage and this replica adopts it via get().
+    await shared.save("codex", "acct-1", readingAt("codex", 90, c.now()), 0, c.now());
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(90);
+
+    // The older in-flight quota poll now finishes with 100%; it must NOT overwrite 90% locally or in shared storage.
+    releaseQuotaPoll();
+    await quotaPromise;
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(90);
+    expect((await shared.load("codex", "acct-1"))?.reading.maxUtilization).toBe(90);
+  });
 });
