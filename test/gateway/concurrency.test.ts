@@ -7,6 +7,7 @@ import {
   type SessionActivityInterval,
 } from "../../src/gateway/concurrency.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { PgGatewayStore } from "../../src/gateway/pg-store.ts";
 import { createAdminApp } from "../../src/gateway/admin.ts";
 import { createApp } from "../../src/server/app.ts";
 import { loadGatewayConcurrency, mapGatewayConcurrency } from "../../src/gateway/usage-view.ts";
@@ -99,6 +100,120 @@ describe("computePeakConcurrencySeries", () => {
     expect(last.peak).toBe(4);
     expect(out.rangePeak).toBe(4);
     expect(out.rangePeakAt).toBe(last.ts);
+  });
+
+  test("excludes uncovered and partially uncovered buckets when truncated so summaries have no false zeros", () => {
+    const parsed = parseConcurrencyParams("24h", "1h", NOW);
+    if (typeof parsed === "string") throw new Error(parsed);
+    // coveredFrom is 2026-12-27T04:15:00.000Z => only buckets starting at 05:00 and 06:00 are fully covered.
+    const t = (iso: string) => Date.parse(iso);
+    const intervals: SessionActivityInterval[] = [
+      { sessionKey: "s1", startMs: t("2026-12-27T05:00:00.000Z"), endMs: t("2026-12-27T06:30:00.000Z") },
+      { sessionKey: "s2", startMs: t("2026-12-27T05:10:00.000Z"), endMs: t("2026-12-27T05:40:00.000Z") },
+      { sessionKey: "s3", startMs: t("2026-12-27T06:05:00.000Z"), endMs: t("2026-12-27T06:25:00.000Z") },
+      { sessionKey: "s4", startMs: t("2026-12-27T06:10:00.000Z"), endMs: t("2026-12-27T06:20:00.000Z") },
+    ];
+    const out = computePeakConcurrencySeries(intervals, parsed, {
+      truncated: true,
+      coveredFrom: "2026-12-27T04:15:00.000Z",
+    });
+    expect(out.truncated).toBe(true);
+    expect(out.coveredFrom).toBe("2026-12-27T04:15:00.000Z");
+    expect(out.buckets.map((b) => b.ts)).toEqual([
+      "2026-12-27T05:00:00.000Z",
+      "2026-12-27T06:00:00.000Z",
+    ]);
+    // 05:00 peak is 2, 06:00 peak is 3 => average must be 2.5, NOT diluted by 22 uncovered zeros.
+    expect(out.rangePeak).toBe(3);
+    expect(out.averagePeak).toBe(2.5);
+  });
+});
+
+describe("post-clipEnd interval parity", () => {
+  test("MemoryGatewayStore discards requests after clipEnd", async () => {
+    const store = new MemoryGatewayStore();
+    const clipEnd = new Date("2026-12-27T06:35:00.000Z");
+    await store.appendUsage([
+      {
+        ts: "2026-12-27T06:30:00.000Z",
+        app: "t3-claude",
+        provider: "claude",
+        identity: "acct-a",
+        sessionKey: "valid",
+        model: "claude-sonnet-4",
+        routeKind: "model",
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 0.001,
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 500,
+        streamed: true,
+      },
+      {
+        // Strictly after clipEnd, before bucket `until` (07:00).
+        ts: "2026-12-27T06:40:00.000Z",
+        app: "t3-claude",
+        provider: "claude",
+        identity: "acct-a",
+        sessionKey: "future",
+        model: "claude-sonnet-4",
+        routeKind: "model",
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 0.001,
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 500,
+        streamed: true,
+      },
+    ]);
+    const res = await store.sessionActivityIntervals(
+      new Date("2026-12-26T07:00:00.000Z"),
+      new Date("2026-12-27T07:00:00.000Z"),
+      { clipEnd },
+    );
+    expect(res.intervals.map((i) => i.sessionKey)).toEqual(["claude\u0000valid"]);
+  });
+
+  test("PgGatewayStore filters ts <= clipEnd in SQL and discards any reversed intervals", async () => {
+    let capturedSql = "";
+    const fakeTx = Object.assign(
+      async (strings: TemplateStringsArray, ..._values: unknown[]) => {
+        capturedSql = strings.join("?");
+        return [
+          {
+            provider: "claude",
+            session_key: "reversed",
+            first_ts: "2026-12-27T06:40:00.000Z",
+            last_ts: "2026-12-27T06:35:00.000Z",
+          },
+          {
+            provider: "claude",
+            session_key: "valid",
+            first_ts: "2026-12-27T06:30:00.000Z",
+            last_ts: "2026-12-27T06:35:00.000Z",
+          },
+        ];
+      },
+      { unsafe: async () => [] },
+    );
+    const fakeSql = {
+      begin: async (fn: (tx: typeof fakeTx) => Promise<unknown>) => fn(fakeTx),
+    };
+    const pgStore = new PgGatewayStore("", { sql: fakeSql as never });
+    const res = await pgStore.sessionActivityIntervals(
+      new Date("2026-12-26T07:00:00.000Z"),
+      new Date("2026-12-27T07:00:00.000Z"),
+      { clipEnd: new Date("2026-12-27T06:35:00.000Z") },
+    );
+    expect(capturedSql).toContain("AND ts <= ?::timestamptz");
+    expect(capturedSql).toContain("MIN(start_ts) <= MAX(end_ts)");
+    expect(res.intervals.map((i) => i.sessionKey)).toEqual(["claude\u0000valid"]);
   });
 });
 
@@ -317,9 +432,72 @@ describe("gateway admin GET /usage/concurrency", () => {
     expect(r4.status).toBe(200);
     expect(calls).toBe(3);
   });
+
+  test("invalidates cache across UTC bucket boundary rollover", async () => {
+    const store = new MemoryGatewayStore();
+    let calls = 0;
+    const orig = store.sessionActivityIntervals.bind(store);
+    store.sessionActivityIntervals = async (...args) => {
+      calls++;
+      return orig(...args);
+    };
+    let clock = Date.parse("2026-12-27T06:59:55.000Z");
+    const admin = createAdminApp({
+      store,
+      adminToken: "SYNTHETIC_FIXTURE_admin_token_12345",
+      now: () => new Date(clock),
+    });
+    const auth = { headers: { authorization: "Bearer SYNTHETIC_FIXTURE_admin_token_12345" } };
+
+    const r1 = await admin.request("/usage/concurrency?range=24h&granularity=1h", auth);
+    expect(r1.status).toBe(200);
+    expect(calls).toBe(1);
+    const b1 = (await r1.json()) as { until: string };
+    expect(b1.until).toBe("2026-12-27T07:00:00.000Z");
+
+    // 7 seconds later (still inside 20s TTL), we crossed 07:00:00 UTC bucket boundary.
+    clock = Date.parse("2026-12-27T07:00:02.000Z");
+    const r2 = await admin.request("/usage/concurrency?range=24h&granularity=1h", auth);
+    expect(r2.status).toBe(200);
+    expect(calls).toBe(2);
+    const b2 = (await r2.json()) as { until: string };
+    expect(b2.until).toBe("2026-12-27T08:00:00.000Z");
+  });
+
+  test("coalesces simultaneous cold requests with singleflight", async () => {
+    const store = new MemoryGatewayStore();
+    let calls = 0;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const orig = store.sessionActivityIntervals.bind(store);
+    store.sessionActivityIntervals = async (...args) => {
+      calls++;
+      await gate;
+      return orig(...args);
+    };
+    const admin = createAdminApp({
+      store,
+      adminToken: "SYNTHETIC_FIXTURE_admin_token_12345",
+      now: () => NOW,
+    });
+    const auth = { headers: { authorization: "Bearer SYNTHETIC_FIXTURE_admin_token_12345" } };
+
+    const pending = Promise.all([
+      admin.request("/usage/concurrency?range=24h&granularity=1h", auth),
+      admin.request("/usage/concurrency?range=24h&granularity=1h", auth),
+      admin.request("/usage/concurrency?range=24h&granularity=1h", auth),
+    ]);
+    await Promise.resolve();
+    release();
+    const responses = await pending;
+    expect(responses.every((r) => r.status === 200)).toBe(true);
+    expect(calls).toBe(1);
+  });
 });
 
-describe("console GET /api/agents/concurrency and loadGatewayConcurrency", () => {
+describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", () => {
   test("maps valid gateway response and marks 404 as unsupported", async () => {
     const view404 = await loadGatewayConcurrency(
       { range: "24h", granularity: "1h" },
@@ -353,6 +531,30 @@ describe("console GET /api/agents/concurrency and loadGatewayConcurrency", () =>
     expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ts: "bad" }] })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, rangePeak: "oops" })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, coveredFrom: 123 })).toBeNull();
+    // Rejects null, empty string, and boolean coercion on numeric fields and invalid timestamps.
+    expect(mapGatewayConcurrency({ ...baseValid, bucketMs: null })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, bucketMs: "" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, bucketMs: true })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, rangePeak: null })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, rangePeak: "" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, rangePeak: false })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, averagePeak: null })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, averagePeak: "" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, averagePeak: false })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, totalSessions: null })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, totalSessions: "" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, totalSessions: false })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ...baseValid.buckets[0]!, peak: "" }] })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ...baseValid.buckets[0]!, peak: false }] })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ...baseValid.buckets[0]!, sessions: "" }] })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ...baseValid.buckets[0]!, sessions: false }] })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, since: "not-a-date" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, until: "" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, asOf: "bad" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, rangePeakAt: "bad" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, coveredFrom: "bad" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ...baseValid.buckets[0]!, ts: "bad" }] })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, buckets: [{ ...baseValid.buckets[0]!, endTs: "bad" }] })).toBeNull();
   });
 
   test("console route proxies series, folds live running count, and degrades on older gateway", async () => {
@@ -390,7 +592,7 @@ describe("console GET /api/agents/concurrency and loadGatewayConcurrency", () =>
       }),
     });
 
-    const res404 = await appUnsupported.request("http://127.0.0.1:47129/api/agents/concurrency?range=24h&granularity=1h", { headers });
+    const res404 = await appUnsupported.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
     expect(res404.status).toBe(200);
     const json404 = (await res404.json()) as { unsupported?: boolean; currentRunning: number | null; rangePeak: number | null };
     expect(json404.unsupported).toBe(true);
@@ -425,7 +627,7 @@ describe("console GET /api/agents/concurrency and loadGatewayConcurrency", () =>
       }),
     });
 
-    const resOk = await appOk.request("http://127.0.0.1:47129/api/agents/concurrency?range=24h&granularity=1h", { headers });
+    const resOk = await appOk.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
     expect(resOk.status).toBe(200);
     const jsonOk = (await resOk.json()) as { error: string | null; currentRunning: number | null; rangePeak: number | null; buckets: Array<{ peak: number }> };
     expect(jsonOk.error).toBeNull();
@@ -433,7 +635,53 @@ describe("console GET /api/agents/concurrency and loadGatewayConcurrency", () =>
     expect(jsonOk.rangePeak).toBe(5);
     expect(jsonOk.buckets[jsonOk.buckets.length - 1]!.peak).toBe(5);
 
-    const badReq = await appOk.request("http://127.0.0.1:47129/api/agents/concurrency?range=bad", { headers });
+    const badReq = await appOk.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=bad", { headers });
     expect(badReq.status).toBe(400);
+
+    // Also verifies console drops uncovered/partially uncovered buckets when upstream reports truncation.
+    const appTrunc = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: {
+          ...baseSeries,
+          asOf: NOW.toISOString(),
+          truncated: true,
+          coveredFrom: "2026-12-27T04:15:00.000Z",
+          buckets: [
+            { ts: "2026-12-27T03:00:00.000Z", endTs: "2026-12-27T04:00:00.000Z", peak: 0, sessions: 0 },
+            { ts: "2026-12-27T04:00:00.000Z", endTs: "2026-12-27T05:00:00.000Z", peak: 0, sessions: 0 },
+            { ts: "2026-12-27T05:00:00.000Z", endTs: "2026-12-27T06:00:00.000Z", peak: 2, sessions: 2 },
+            { ts: "2026-12-27T06:00:00.000Z", endTs: "2026-12-27T07:00:00.000Z", peak: 4, sessions: 4 },
+          ],
+        },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: NOW.toISOString(),
+        total: 1,
+        noSessionId: 0,
+        groups: [],
+        sessions: [],
+        unlisted: [],
+        truncated: false,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+      }),
+    });
+    const resTrunc = await appTrunc.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+    expect(resTrunc.status).toBe(200);
+    const jsonTrunc = (await resTrunc.json()) as { truncated: boolean; rangePeak: number; averagePeak: number; buckets: Array<{ ts: string }> };
+    expect(jsonTrunc.truncated).toBe(true);
+    expect(jsonTrunc.buckets.map((b) => b.ts)).toEqual([
+      "2026-12-27T05:00:00.000Z",
+      "2026-12-27T06:00:00.000Z",
+    ]);
+    expect(jsonTrunc.rangePeak).toBe(4);
+    expect(jsonTrunc.averagePeak).toBe(3);
   });
 });

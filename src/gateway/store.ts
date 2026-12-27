@@ -1104,6 +1104,7 @@ export class MemoryGatewayStore implements GatewayStore {
   ): Promise<SessionActivityIntervalsResult> {
     const sinceMs = since.getTime();
     const untilMs = until.getTime();
+    const clipEndMs = opts.clipEnd ? Math.min(untilMs, opts.clipEnd.getTime()) : untilMs;
     const lookbackStartMs = sinceMs - SESSION_INTERVAL_LOOKBACK_MS;
     const samples: SessionRequestSample[] = [];
     for (const r of this.usage) {
@@ -1112,7 +1113,7 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.routeKind && r.routeKind !== "model") continue;
       if (opts.provider && r.provider !== opts.provider) continue;
       const tsMs = Date.parse(r.ts);
-      if (!Number.isFinite(tsMs) || tsMs < lookbackStartMs || tsMs >= untilMs) continue;
+      if (!Number.isFinite(tsMs) || tsMs < lookbackStartMs || tsMs >= untilMs || tsMs > clipEndMs) continue;
       samples.push({
         sessionKey: `${r.provider}\u0000${r.sessionKey}`,
         tsMs,
@@ -1122,7 +1123,7 @@ export class MemoryGatewayStore implements GatewayStore {
     return mergeSessionRequestIntervals(samples, {
       sinceMs,
       untilMs,
-      clipEndMs: opts.clipEnd ? Math.min(untilMs, opts.clipEnd.getTime()) : untilMs,
+      clipEndMs,
       maxRows: opts.maxRows,
     });
   }

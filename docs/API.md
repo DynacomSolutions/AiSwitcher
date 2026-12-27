@@ -104,7 +104,7 @@ It checks project usage every 120 seconds and the breakdown rollup files (stat o
 
 ### Peak concurrent agents
 
-`GET /api/agents/concurrency?range=24h|7d|30d&granularity=15m|1h|6h|1d&provider=<name>`
+`GET /api/dashboard/concurrency?range=24h|7d|30d&granularity=15m|1h|6h|1d&provider=<name>`
 
 Returns sweep-line peak concurrent running agents per UTC time bucket by proxying the gateway admin route `GET /usage/concurrency`.
 

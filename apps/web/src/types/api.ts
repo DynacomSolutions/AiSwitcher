@@ -252,7 +252,7 @@ export interface PeakConcurrencyBucket {
   sessions: number;
 }
 
-/** `GET /api/agents/concurrency`: sweep-line peak concurrent running agents over time. */
+/** `GET /api/dashboard/concurrency`: sweep-line peak concurrent running agents over time. */
 export interface PeakConcurrencyResponse {
   range: ConcurrencyRange;
   granularity: ConcurrencyGranularity;

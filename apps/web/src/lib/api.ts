@@ -176,7 +176,7 @@ export const api = {
 
   getPeakConcurrency: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }, signal?: AbortSignal) =>
     request<PeakConcurrencyResponse>(
-      withParams("/api/agents/concurrency", {
+      withParams("/api/dashboard/concurrency", {
         range: params.range,
         granularity: params.granularity,
         provider: params.provider,

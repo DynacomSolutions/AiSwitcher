@@ -2,7 +2,7 @@
  * Sweep-line peak concurrent running agents computation over real gateway session intervals.
  *
  * Pure module shared by the gateway admin API (`GET /usage/concurrency`), the console API
- * (`GET /api/agents/concurrency`), and unit tests.
+ * (`GET /api/dashboard/concurrency`), and unit tests.
  */
 
 export const CONCURRENCY_RANGES = ["24h", "7d", "30d"] as const;
@@ -382,17 +382,26 @@ export function computePeakConcurrencySeries(
     }
   }
 
+  // When truncated, exclude uncovered and partially uncovered buckets (ts < coveredFrom)
+  // so summaries and rendered lines never include false zeros for dropped intervals.
+  const isTruncated = opts.truncated === true;
+  const coveredFrom = isTruncated ? (opts.coveredFrom ?? null) : null;
+  const coveredFromMs = coveredFrom ? Date.parse(coveredFrom) : NaN;
+  const coveredBuckets = Number.isFinite(coveredFromMs)
+    ? buckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
+    : buckets;
+
   let rangePeak = 0;
   let rangePeakAt: string | null = null;
   let sumPeak = 0;
-  for (const b of buckets) {
+  for (const b of coveredBuckets) {
     sumPeak += b.peak;
     if (b.peak > rangePeak) {
       rangePeak = b.peak;
       rangePeakAt = b.ts;
     }
   }
-  const averagePeak = buckets.length > 0 ? Math.round((sumPeak / buckets.length) * 10) / 10 : 0;
+  const averagePeak = coveredBuckets.length > 0 ? Math.round((sumPeak / coveredBuckets.length) * 10) / 10 : 0;
 
   return {
     range: params.range,
@@ -404,8 +413,8 @@ export function computePeakConcurrencySeries(
     rangePeakAt,
     averagePeak,
     totalSessions: distinctSessions.size,
-    truncated: opts.truncated === true,
-    coveredFrom: opts.truncated === true ? (opts.coveredFrom ?? null) : null,
-    buckets,
+    truncated: isTruncated,
+    coveredFrom,
+    buckets: coveredBuckets,
   };
 }

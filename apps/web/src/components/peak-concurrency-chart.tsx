@@ -6,6 +6,10 @@ import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { usePeakConcurrencyQuery } from "@/hooks/queries";
 import { cn } from "@/lib/utils";
+import {
+  computePeakConcurrencyXTicks,
+  PEAK_CONCURRENCY_PAD_LEFT,
+} from "@/lib/peak-concurrency-chart-ticks";
 import type { ConcurrencyGranularity, ConcurrencyRange, PeakConcurrencyBucket } from "@/types/api";
 
 const RANGE_OPTIONS: ReadonlyArray<{ value: ConcurrencyRange; label: string; defaultGranularity: ConcurrencyGranularity; allowed: readonly ConcurrencyGranularity[] }> = [
@@ -25,7 +29,7 @@ const CHART_HEIGHT = 240;
 const PAD_TOP = 16;
 const PAD_RIGHT = 20;
 const PAD_BOTTOM = 30;
-const PAD_LEFT = 42;
+const PAD_LEFT = PEAK_CONCURRENCY_PAD_LEFT;
 
 function useContainerWidth(el: HTMLElement | null): number {
   const [width, setWidth] = React.useState(0);
@@ -56,18 +60,6 @@ function niceYMax(rawMax: number): { max: number; ticks: number[] } {
   const ticks: number[] = [];
   for (let v = 0; v <= max; v += niceStep) ticks.push(v);
   return { max, ticks };
-}
-
-function formatAxisTick(iso: string, granularity: ConcurrencyGranularity, range: ConcurrencyRange): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso;
-  if (granularity === "1d") {
-    return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
-  }
-  if (granularity === "6h" || range !== "24h") {
-    return d.toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit", hour12: false });
-  }
-  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
 }
 
 function formatTooltipRange(bucket: PeakConcurrencyBucket, granularity: ConcurrencyGranularity): string {
@@ -130,7 +122,18 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
     setHoverIdx(null);
   };
 
-  const buckets = data?.buckets ?? [];
+  const coveredFromMs = React.useMemo(() => {
+    if (!data?.truncated || !data.coveredFrom) return null;
+    const ms = Date.parse(data.coveredFrom);
+    return Number.isFinite(ms) ? ms : null;
+  }, [data?.coveredFrom, data?.truncated]);
+
+  // Exclude uncovered / partially uncovered buckets from the rendered line graph so false zeros are never plotted.
+  const buckets = React.useMemo(() => {
+    const raw = data?.buckets ?? [];
+    if (coveredFromMs === null) return raw;
+    return raw.filter((b) => Date.parse(b.ts) >= coveredFromMs);
+  }, [coveredFromMs, data?.buckets]);
   const rawMax = React.useMemo(() => buckets.reduce((m, b) => Math.max(m, b.peak), 0), [buckets]);
   const yScale = React.useMemo(() => niceYMax(rawMax), [rawMax]);
 
@@ -166,57 +169,10 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
     return `${linePath} L${lastX},${baseline} L${firstX},${baseline} Z`;
   }, [buckets.length, linePath, plotH, xOf]);
 
-  const xTicks = React.useMemo(() => {
-    if (buckets.length === 0) return [];
-    const sampleLabel = formatAxisTick(buckets[0]!.ts, granularity, range);
-    // Estimate rendered pixel width (~6.2px per character + horizontal breathing room).
-    const minLabelGapPx = Math.max(48, Math.ceil(sampleLabel.length * 6.4) + 14);
-    const maxLabels = Math.max(2, Math.min(8, Math.floor(plotW / minLabelGapPx)));
-    const step = Math.max(1, Math.ceil(buckets.length / maxLabels));
-    const ticks: Array<{ idx: number; label: string; anchor: "start" | "middle" | "end" }> = [];
-    for (let i = 0; i < buckets.length; i += step) {
-      ticks.push({
-        idx: i,
-        label: formatAxisTick(buckets[i]!.ts, granularity, range),
-        anchor: i === 0 ? "start" : "middle",
-      });
-    }
-    const lastIdx = buckets.length - 1;
-    const prevTick = ticks[ticks.length - 1];
-    if (prevTick && prevTick.idx !== lastIdx) {
-      const gapPx = xOf(lastIdx) - xOf(prevTick.idx);
-      if (gapPx >= minLabelGapPx) {
-        ticks.push({
-          idx: lastIdx,
-          label: formatAxisTick(buckets[lastIdx]!.ts, granularity, range),
-          anchor: "end",
-        });
-      } else if (ticks.length > 1) {
-        // Replace the penultimate tick with the final bucket so the right edge stays labelled without overlap.
-        ticks[ticks.length - 1] = {
-          idx: lastIdx,
-          label: formatAxisTick(buckets[lastIdx]!.ts, granularity, range),
-          anchor: "end",
-        };
-      }
-    } else if (prevTick && prevTick.idx === lastIdx && ticks.length > 1) {
-      prevTick.anchor = "end";
-    }
-    return ticks;
-  }, [buckets, granularity, plotW, range, xOf]);
-
-  const coveredFromMs = React.useMemo(() => {
-    if (!data?.truncated || !data.coveredFrom) return null;
-    const ms = Date.parse(data.coveredFrom);
-    return Number.isFinite(ms) ? ms : null;
-  }, [data?.coveredFrom, data?.truncated]);
-
-  const uncoveredWidth = React.useMemo(() => {
-    if (coveredFromMs === null || buckets.length === 0) return 0;
-    const firstIdx = buckets.findIndex((b) => Date.parse(b.endTs) > coveredFromMs);
-    if (firstIdx <= 0) return 0;
-    return Math.max(0, xOf(firstIdx) - PAD_LEFT);
-  }, [buckets, coveredFromMs, xOf]);
+  const xTicks = React.useMemo(
+    () => computePeakConcurrencyXTicks(buckets, granularity, range, plotW, PAD_LEFT),
+    [buckets, granularity, plotW, range],
+  );
 
   const coveredFromLabel = formatPeakTimestamp(data?.truncated ? data.coveredFrom : null, granularity);
 
@@ -349,7 +305,11 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
         ) : data?.error ? (
           <ErrorBanner message={`Peak concurrency unavailable: ${data.error}`} />
         ) : buckets.length === 0 ? (
-          <p className="py-10 text-center text-sm text-muted-foreground">No session buckets returned for this window.</p>
+          <p className="py-10 text-center text-sm text-muted-foreground">
+            {data?.truncated
+              ? `No complete buckets remain in this window after truncation${coveredFromLabel ? ` (complete from ${coveredFromLabel})` : ""}.`
+              : "No session buckets returned for this window."}
+          </p>
         ) : (
           <div className="min-w-0 space-y-2 overflow-x-clip">
             <div
@@ -375,11 +335,6 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
                       ({hoveredBucket.sessions} {hoveredBucket.sessions === 1 ? "session" : "sessions"})
                     </span>
                   </div>
-                  {coveredFromMs !== null && Date.parse(hoveredBucket.endTs) <= coveredFromMs ? (
-                    <div className="mt-0.5 text-[11px] text-amber-600 dark:text-amber-400">
-                      Incomplete (before truncation cutoff)
-                    </div>
-                  ) : null}
                 </div>
               ) : null}
 
@@ -397,19 +352,6 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
                     <stop offset="100%" stopColor="var(--primary)" stopOpacity="0.01" />
                   </linearGradient>
                 </defs>
-
-                {/* Uncovered region when DB scan truncated older intervals */}
-                {uncoveredWidth > 0 ? (
-                  <rect
-                    x={PAD_LEFT}
-                    y={PAD_TOP}
-                    width={uncoveredWidth}
-                    height={plotH}
-                    fill="var(--muted)"
-                    opacity={0.45}
-                    data-slot="peak-concurrency-uncovered"
-                  />
-                ) : null}
 
                 {/* Horizontal grid lines + Y-axis labels */}
                 {yScale.ticks.map((tick) => {

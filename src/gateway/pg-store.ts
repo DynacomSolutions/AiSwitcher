@@ -1626,7 +1626,9 @@ export class PgGatewayStore implements GatewayStore {
             ts - (LEAST(GREATEST(COALESCE(latency_ms, 0), 0), ${maxLatencyMs}) * INTERVAL '1 millisecond') AS start_ts,
             LEAST(${clipEnd}::timestamptz, ts + (${idleCapMs} * INTERVAL '1 millisecond')) AS end_ts
           FROM gateway_usage
-          WHERE ts >= ${lookbackFrom}::timestamptz AND ts < ${to}::timestamptz
+          WHERE ts >= ${lookbackFrom}::timestamptz
+            AND ts < ${to}::timestamptz
+            AND ts <= ${clipEnd}::timestamptz
             AND app <> ${HISTORICAL_INGEST_APP}
             AND session_key IS NOT NULL
             AND identity <> '-'
@@ -1667,7 +1669,7 @@ export class PgGatewayStore implements GatewayStore {
             MAX(end_ts) AS last_ts
           FROM grouped
           GROUP BY provider, session_key, island_id
-          HAVING MAX(end_ts) > ${from}::timestamptz AND MIN(start_ts) < ${to}::timestamptz
+          HAVING MAX(end_ts) > ${from}::timestamptz AND MIN(start_ts) < ${to}::timestamptz AND MIN(start_ts) <= MAX(end_ts)
         )
         SELECT provider, session_key, first_ts, last_ts
         FROM merged
@@ -1681,7 +1683,7 @@ export class PgGatewayStore implements GatewayStore {
     for (const r of bounded) {
       const startMs = new Date(r.first_ts as string | Date).getTime();
       const endMs = new Date(r.last_ts as string | Date).getTime();
-      if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) continue;
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) continue;
       intervals.push({
         sessionKey: `${String(r.provider)}\u0000${String(r.session_key)}`,
         startMs,

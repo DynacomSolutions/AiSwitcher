@@ -1160,9 +1160,13 @@ export function createAdminApp(deps: AdminDeps): Hono {
     return c.json({ asOf: now.toISOString(), inflight: rows });
   });
 
-  // Short shared TTL cache for /usage/concurrency so multiple open dashboard tabs share one query.
+  // Short shared TTL cache + singleflight coalescing for /usage/concurrency so multiple open
+  // dashboard tabs share one query. Cache keys include the aligned UTC bucket epoch so a cached
+  // count never spills across a bucket boundary rollover.
+  type ConcurrencyResponseBody = { asOf: string } & ReturnType<typeof computePeakConcurrencySeries>;
   const CONCURRENCY_CACHE_TTL_MS = 20_000;
-  const concurrencyCache = new Map<string, { expiresAt: number; body: { asOf: string } & ReturnType<typeof computePeakConcurrencySeries> }>();
+  const concurrencyCache = new Map<string, { expiresAt: number; body: ConcurrencyResponseBody }>();
+  const concurrencyInflight = new Map<string, Promise<ConcurrencyResponseBody>>();
 
   // Peak concurrent running agents over time (sweep-line over active session intervals in gateway_usage).
   // Query params: `range` (24h | 7d | 30d, default 24h), `granularity` (15m | 1h | 6h | 1d, range-checked),
@@ -1173,19 +1177,35 @@ export function createAdminApp(deps: AdminDeps): Hono {
     if (typeof parsed === "string") return err(400, parsed);
     const provider = c.req.query("provider");
     if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
-    const cacheKey = `${parsed.range}\u0000${parsed.granularity}\u0000${provider ?? ""}`;
-    const cached = concurrencyCache.get(cacheKey);
     const nowMs = now.getTime();
+    const bucketEpoch = Math.floor(nowMs / parsed.bucketMs);
+    const cacheKey = `${parsed.range}\u0000${parsed.granularity}\u0000${provider ?? ""}\u0000${bucketEpoch}`;
+    const cached = concurrencyCache.get(cacheKey);
     if (cached && cached.expiresAt > nowMs) {
       return c.json(cached.body);
     }
-    const { intervals, truncated, coveredFrom } = await store.sessionActivityIntervals(parsed.since, parsed.until, {
-      ...(provider ? { provider } : {}),
-      clipEnd: now,
-    });
-    const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom });
-    const body = { asOf: now.toISOString(), ...series };
-    concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+    if (concurrencyCache.size > 64) {
+      for (const [k, v] of concurrencyCache) {
+        if (v.expiresAt <= nowMs) concurrencyCache.delete(k);
+      }
+    }
+    let inflight = concurrencyInflight.get(cacheKey);
+    if (!inflight) {
+      inflight = (async () => {
+        const { intervals, truncated, coveredFrom } = await store.sessionActivityIntervals(parsed.since, parsed.until, {
+          ...(provider ? { provider } : {}),
+          clipEnd: now,
+        });
+        const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom });
+        const body: ConcurrencyResponseBody = { asOf: now.toISOString(), ...series };
+        concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+        return body;
+      })().finally(() => {
+        concurrencyInflight.delete(cacheKey);
+      });
+      concurrencyInflight.set(cacheKey, inflight);
+    }
+    const body = await inflight;
     return c.json(body);
   });
 

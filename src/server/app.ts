@@ -159,7 +159,7 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewaySessions?: (query: GatewaySessionsQuery) => Promise<GatewaySessionsDto>;
   /** The running agents from the gateway session ledger. Default: the admin API (`server/gateway-agents.ts`). */
   gatewayAgents?: () => Promise<GatewayAgentsDto>;
-  /** Peak concurrent running agents over time (`GET /api/agents/concurrency`). Default: admin `GET /usage/concurrency`. */
+  /** Peak concurrent running agents over time (`GET /api/dashboard/concurrency`). Default: admin `GET /usage/concurrency`. */
   gatewayConcurrency?: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }) => Promise<GatewayConcurrencyView>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
@@ -664,7 +664,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   });
 
   // Peak concurrent running agents over time (sweep-line over gateway session intervals, folded with live running count).
-  app.get("/api/agents/concurrency", async (c) => {
+  // Kept outside `/api/agents/:id` so an agent whose ID is "concurrency" is never shadowed.
+  app.get("/api/dashboard/concurrency", async (c) => {
     const now = new Date();
     const parsed = parseConcurrencyParams(queryValue(c, "range"), queryValue(c, "granularity"), now);
     if (typeof parsed === "string") throw new HttpError(400, parsed);
@@ -722,8 +723,15 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       };
       return c.json(dto);
     }
+    // Exclude uncovered / partially uncovered buckets when truncated so summaries never include false zeros.
+    const isTruncated = view.series.truncated === true;
+    const coveredFrom = isTruncated ? (view.series.coveredFrom ?? null) : null;
+    const coveredFromMs = coveredFrom ? Date.parse(coveredFrom) : NaN;
+    const rawBuckets = view.series.buckets.map((b) => ({ ...b }));
+    const buckets = Number.isFinite(coveredFromMs)
+      ? rawBuckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
+      : rawBuckets;
     // Fold live running count into the latest bucket when viewing all providers and higher than historical peak.
-    const buckets = view.series.buckets.map((b) => ({ ...b }));
     if (provider === undefined && currentRunning !== null && currentRunning > 0 && buckets.length > 0) {
       const last = buckets[buckets.length - 1]!;
       if (currentRunning > last.peak) last.peak = currentRunning;
@@ -750,8 +758,8 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       averagePeak,
       currentRunning,
       totalSessions: view.series.totalSessions,
-      truncated: view.series.truncated,
-      coveredFrom: view.series.coveredFrom ?? null,
+      truncated: isTruncated,
+      coveredFrom,
       buckets,
       asOf: view.series.asOf,
       error: null,

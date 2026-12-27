@@ -479,37 +479,39 @@ export interface GatewayConcurrencyView {
   error?: string;
 }
 
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+function isValidIsoTimestamp(v: unknown): v is string {
+  return typeof v === "string" && v.trim() !== "" && Number.isFinite(Date.parse(v));
+}
+
 /** Maps the admin `GET /usage/concurrency` body into a typed result, returning null if malformed (never fabricates zeros). */
 export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult & { asOf: string }) | null {
   const r = json as Record<string, unknown> | null | undefined;
   if (!r || typeof r !== "object" || !Array.isArray(r.buckets)) return null;
   if (typeof r.range !== "string" || typeof r.granularity !== "string") return null;
-  if (typeof r.since !== "string" || typeof r.until !== "string") return null;
-  const bucketMs = Number(r.bucketMs);
-  if (!Number.isFinite(bucketMs) || bucketMs <= 0) return null;
-  const rangePeak = Number(r.rangePeak);
-  const averagePeak = Number(r.averagePeak);
-  const totalSessions = Number(r.totalSessions);
-  if (!Number.isFinite(rangePeak) || rangePeak < 0) return null;
-  if (!Number.isFinite(averagePeak) || averagePeak < 0) return null;
-  if (!Number.isFinite(totalSessions) || totalSessions < 0) return null;
-  if (r.rangePeakAt !== null && r.rangePeakAt !== undefined && typeof r.rangePeakAt !== "string") return null;
-  if (r.coveredFrom !== null && r.coveredFrom !== undefined && typeof r.coveredFrom !== "string") return null;
+  if (!isValidIsoTimestamp(r.since) || !isValidIsoTimestamp(r.until)) return null;
+  if (r.asOf !== undefined && !isValidIsoTimestamp(r.asOf)) return null;
+  if (!isFiniteNumber(r.bucketMs) || r.bucketMs <= 0) return null;
+  if (!isFiniteNumber(r.rangePeak) || r.rangePeak < 0) return null;
+  if (!isFiniteNumber(r.averagePeak) || r.averagePeak < 0) return null;
+  if (!isFiniteNumber(r.totalSessions) || r.totalSessions < 0) return null;
+  if (r.rangePeakAt !== null && r.rangePeakAt !== undefined && !isValidIsoTimestamp(r.rangePeakAt)) return null;
+  if (r.coveredFrom !== null && r.coveredFrom !== undefined && !isValidIsoTimestamp(r.coveredFrom)) return null;
 
   const buckets: ConcurrencyBucket[] = [];
   for (const raw of r.buckets) {
     const b = raw as Record<string, unknown> | null;
-    if (!b || typeof b.ts !== "string" || typeof b.endTs !== "string") return null;
-    if (b.peak === null || b.peak === undefined || b.sessions === null || b.sessions === undefined) return null;
-    const peak = Number(b.peak);
-    const sessions = Number(b.sessions);
-    if (!Number.isFinite(peak) || peak < 0) return null;
-    if (!Number.isFinite(sessions) || sessions < 0) return null;
+    if (!b || !isValidIsoTimestamp(b.ts) || !isValidIsoTimestamp(b.endTs)) return null;
+    if (!isFiniteNumber(b.peak) || b.peak < 0) return null;
+    if (!isFiniteNumber(b.sessions) || b.sessions < 0) return null;
     buckets.push({
       ts: b.ts,
       endTs: b.endTs,
-      peak: Math.round(peak),
-      sessions: Math.round(sessions),
+      peak: Math.round(b.peak),
+      sessions: Math.round(b.sessions),
     });
   }
   return {
@@ -518,11 +520,11 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
     granularity: r.granularity as ConcurrencyGranularity,
     since: r.since,
     until: r.until,
-    bucketMs,
-    rangePeak: Math.round(rangePeak),
+    bucketMs: r.bucketMs,
+    rangePeak: Math.round(r.rangePeak),
     rangePeakAt: typeof r.rangePeakAt === "string" ? r.rangePeakAt : null,
-    averagePeak: Math.round(averagePeak * 10) / 10,
-    totalSessions: Math.round(totalSessions),
+    averagePeak: Math.round(r.averagePeak * 10) / 10,
+    totalSessions: Math.round(r.totalSessions),
     truncated: r.truncated === true,
     coveredFrom: typeof r.coveredFrom === "string" ? r.coveredFrom : null,
     buckets,

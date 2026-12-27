@@ -58,7 +58,7 @@ export interface PeakConcurrencyBucketDto {
   sessions: number;
 }
 
-/** Response for `GET /api/agents/concurrency`. Never fabricates zeros when unavailable. */
+/** Response for `GET /api/dashboard/concurrency`. Never fabricates zeros when unavailable. */
 export interface PeakConcurrencyDto {
   range: "24h" | "7d" | "30d";
   granularity: "15m" | "1h" | "6h" | "1d";

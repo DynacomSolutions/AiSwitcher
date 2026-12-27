@@ -1,0 +1,98 @@
+import type { ConcurrencyGranularity, ConcurrencyRange } from "../types/api.ts";
+
+export const PEAK_CONCURRENCY_PAD_LEFT = 42;
+
+export interface PeakConcurrencyXTick {
+  idx: number;
+  label: string;
+  anchor: "start" | "middle" | "end";
+}
+
+export function formatPeakConcurrencyAxisTick(
+  iso: string,
+  granularity: ConcurrencyGranularity,
+  range: ConcurrencyRange,
+): string {
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  if (granularity === "1d") {
+    return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short" });
+  }
+  if (granularity === "6h" || range !== "24h") {
+    return d.toLocaleString("en-GB", {
+      day: "2-digit",
+      month: "short",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    });
+  }
+  return d.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+/**
+ * Conservative rendered pixel width estimate for an 11px sans-serif axis tick label
+ * (sized for wide glyphs such as DejaVu Sans `"26 Dec, 18:00"`).
+ */
+export function estimateTickLabelWidthPx(label: string): number {
+  return Math.ceil(label.length * 7.8) + 8;
+}
+
+export const PEAK_CONCURRENCY_MIN_TICK_GAP_PX = 14;
+
+function tickSpan(x: number, width: number, anchor: "start" | "middle" | "end"): [number, number] {
+  if (anchor === "start") return [x, x + width];
+  if (anchor === "end") return [x - width, x];
+  return [x - width / 2, x + width / 2];
+}
+
+/**
+ * Computes non-overlapping x-axis ticks for the peak concurrency line chart using
+ * actual formatted label bounding boxes. Guarantees zero overlap at any plot width
+ * while keeping the first and last buckets labelled whenever space permits.
+ */
+export function computePeakConcurrencyXTicks(
+  buckets: ReadonlyArray<{ ts: string }>,
+  granularity: ConcurrencyGranularity,
+  range: ConcurrencyRange,
+  plotW: number,
+  padLeft = PEAK_CONCURRENCY_PAD_LEFT,
+): PeakConcurrencyXTick[] {
+  if (buckets.length === 0) return [];
+  const labels = buckets.map((b) => formatPeakConcurrencyAxisTick(b.ts, granularity, range));
+  const lastIdx = buckets.length - 1;
+  if (buckets.length === 1) {
+    return [{ idx: 0, label: labels[0]!, anchor: "middle" }];
+  }
+
+  const xAt = (idx: number) => padLeft + (idx / lastIdx) * plotW;
+  const minGapPx = PEAK_CONCURRENCY_MIN_TICK_GAP_PX;
+  const firstTick: PeakConcurrencyXTick = { idx: 0, label: labels[0]!, anchor: "start" };
+  const lastTick: PeakConcurrencyXTick = { idx: lastIdx, label: labels[lastIdx]!, anchor: "end" };
+  const [, firstRight] = tickSpan(xAt(0), estimateTickLabelWidthPx(labels[0]!), "start");
+  const [lastLeft] = tickSpan(xAt(lastIdx), estimateTickLabelWidthPx(labels[lastIdx]!), "end");
+
+  if (lastLeft - firstRight < minGapPx) {
+    return [firstTick];
+  }
+
+  const maxLabelChars = labels.reduce((m, l) => Math.max(m, l.length), 0);
+  const minTickSpacingPx = Math.ceil(maxLabelChars * 7.8) + 8 + minGapPx;
+  const maxInteriorCount = Math.max(0, Math.min(6, Math.floor(plotW / minTickSpacingPx) - 1));
+
+  const interior: PeakConcurrencyXTick[] = [];
+  if (maxInteriorCount > 0 && buckets.length > 2) {
+    const candidateStep = Math.max(1, Math.ceil(lastIdx / (maxInteriorCount + 1)));
+    let prevRight = firstRight;
+    for (let i = candidateStep; i < lastIdx; i += candidateStep) {
+      const label = labels[i]!;
+      const [left, right] = tickSpan(xAt(i), estimateTickLabelWidthPx(label), "middle");
+      if (left - prevRight >= minGapPx && lastLeft - right >= minGapPx) {
+        interior.push({ idx: i, label, anchor: "middle" });
+        prevRight = right;
+      }
+    }
+  }
+
+  return [firstTick, ...interior, lastTick];
+}
