@@ -3,6 +3,7 @@ import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
+import type { SessionActivityIntervalsResult } from "./concurrency.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { AgyTelemetryIngestResult, AgyTelemetryStoreEntry, GatewayApp, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 
@@ -562,5 +563,13 @@ export class CachedGatewayStore implements GatewayStore {
 
   listInflight(staleBefore: Date): Promise<InflightRequestRow[]> {
     return this.inner.listInflight(staleBefore);
+  }
+
+  sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts?: { provider?: string; maxRows?: number; clipEnd?: Date },
+  ): Promise<SessionActivityIntervalsResult> {
+    return this.inner.sessionActivityIntervals(since, until, opts);
   }
 }

@@ -1,5 +1,6 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { consumerOf, type IdentityUsageRow, type InflightRequestRow, type ModelDailyUsageRow, type ModelUsageRow, type RouteKind, type SessionUsage, type UsageHistoryRow } from "./types.ts";
+import type { ConcurrencyBucket, ConcurrencyGranularity, ConcurrencyRange, ConcurrencySeriesResult } from "./concurrency.ts";
 
 /** One row of the admin `GET /usage` answer: an app's tokens over a window. */
 export interface GatewayAppUsage {
@@ -468,6 +469,90 @@ export function mapGatewayInflight(json: unknown): InflightRequestRow[] {
     });
   }
   return rows;
+}
+
+export interface GatewayConcurrencyView {
+  configured: boolean;
+  series: (ConcurrencySeriesResult & { asOf: string }) | null;
+  /** True when the gateway admin answered 404 (older version without `/usage/concurrency`). */
+  unsupported?: boolean;
+  error?: string;
+}
+
+/** Maps the admin `GET /usage/concurrency` body into a typed result, returning null if malformed (never fabricates zeros). */
+export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult & { asOf: string }) | null {
+  const r = json as Record<string, unknown> | null | undefined;
+  if (!r || typeof r !== "object" || !Array.isArray(r.buckets)) return null;
+  if (typeof r.range !== "string" || typeof r.granularity !== "string") return null;
+  if (typeof r.since !== "string" || typeof r.until !== "string") return null;
+  const bucketMs = Number(r.bucketMs);
+  if (!Number.isFinite(bucketMs) || bucketMs <= 0) return null;
+  const rangePeak = Number(r.rangePeak);
+  const averagePeak = Number(r.averagePeak);
+  const totalSessions = Number(r.totalSessions);
+  if (!Number.isFinite(rangePeak) || rangePeak < 0) return null;
+  if (!Number.isFinite(averagePeak) || averagePeak < 0) return null;
+  if (!Number.isFinite(totalSessions) || totalSessions < 0) return null;
+  if (r.rangePeakAt !== null && r.rangePeakAt !== undefined && typeof r.rangePeakAt !== "string") return null;
+  if (r.coveredFrom !== null && r.coveredFrom !== undefined && typeof r.coveredFrom !== "string") return null;
+
+  const buckets: ConcurrencyBucket[] = [];
+  for (const raw of r.buckets) {
+    const b = raw as Record<string, unknown> | null;
+    if (!b || typeof b.ts !== "string" || typeof b.endTs !== "string") return null;
+    if (b.peak === null || b.peak === undefined || b.sessions === null || b.sessions === undefined) return null;
+    const peak = Number(b.peak);
+    const sessions = Number(b.sessions);
+    if (!Number.isFinite(peak) || peak < 0) return null;
+    if (!Number.isFinite(sessions) || sessions < 0) return null;
+    buckets.push({
+      ts: b.ts,
+      endTs: b.endTs,
+      peak: Math.round(peak),
+      sessions: Math.round(sessions),
+    });
+  }
+  return {
+    asOf: typeof r.asOf === "string" ? r.asOf : new Date().toISOString(),
+    range: r.range as ConcurrencyRange,
+    granularity: r.granularity as ConcurrencyGranularity,
+    since: r.since,
+    until: r.until,
+    bucketMs,
+    rangePeak: Math.round(rangePeak),
+    rangePeakAt: typeof r.rangePeakAt === "string" ? r.rangePeakAt : null,
+    averagePeak: Math.round(averagePeak * 10) / 10,
+    totalSessions: Math.round(totalSessions),
+    truncated: r.truncated === true,
+    coveredFrom: typeof r.coveredFrom === "string" ? r.coveredFrom : null,
+    buckets,
+  };
+}
+
+/** Reads peak concurrent running agents over time from admin `GET /usage/concurrency`. Never throws. */
+export async function loadGatewayConcurrency(
+  params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string },
+  deps: LoadGatewayUsageDeps = {},
+): Promise<GatewayConcurrencyView> {
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  if (!url || !token) return { configured: false, series: null };
+  const doFetch = deps.fetch ?? fetch;
+  const query = new URLSearchParams({ range: params.range, granularity: params.granularity });
+  if (params.provider) query.set("provider", params.provider);
+  try {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/concurrency?${query.toString()}`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(deps.timeoutMs ?? 12_000),
+    });
+    if (res.status === 404) return { configured: true, series: null, unsupported: true };
+    if (!res.ok) return { configured: true, series: null, error: `admin answered ${res.status}` };
+    const mapped = mapGatewayConcurrency(await res.json());
+    if (!mapped) return { configured: true, series: null, error: "invalid response from gateway admin" };
+    return { configured: true, series: mapped };
+  } catch {
+    return { configured: true, series: null, error: "admin unreachable" };
+  }
 }
 
 /** Live in-flight model requests across gateway replicas (admin `GET /usage/inflight`). Never throws. */

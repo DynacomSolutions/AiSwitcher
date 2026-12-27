@@ -50,6 +50,35 @@ export interface ProcessesDto {
   scannedAt: string;
 }
 
+/** One time bucket of peak concurrent running agents. */
+export interface PeakConcurrencyBucketDto {
+  ts: string;
+  endTs: string;
+  peak: number;
+  sessions: number;
+}
+
+/** Response for `GET /api/agents/concurrency`. Never fabricates zeros when unavailable. */
+export interface PeakConcurrencyDto {
+  range: "24h" | "7d" | "30d";
+  granularity: "15m" | "1h" | "6h" | "1d";
+  since: string;
+  until: string;
+  bucketMs: number;
+  rangePeak: number | null;
+  rangePeakAt: string | null;
+  averagePeak: number | null;
+  currentRunning: number | null;
+  totalSessions: number;
+  truncated: boolean;
+  /** When `truncated` is true, earliest ISO UTC timestamp with complete coverage (null otherwise). */
+  coveredFrom: string | null;
+  buckets: PeakConcurrencyBucketDto[];
+  asOf: string;
+  unsupported?: boolean;
+  error: string | null;
+}
+
 /** The running agents of one app and provider, from the gateway session ledger. */
 export interface GatewayAgentGroupDto {
   app: string;

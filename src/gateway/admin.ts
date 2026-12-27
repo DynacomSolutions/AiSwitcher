@@ -29,6 +29,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, GEMINI_POOL_ROUTES, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type GeminiPoolRoute, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
+import { computePeakConcurrencySeries, parseConcurrencyParams } from "./concurrency.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
 import type { AutoResetStore } from "./auto-reset-store.ts";
@@ -1157,6 +1158,35 @@ export function createAdminApp(deps: AdminDeps): Hono {
       (r) => (provider === undefined || r.provider === provider) && (app === undefined || r.app === app),
     );
     return c.json({ asOf: now.toISOString(), inflight: rows });
+  });
+
+  // Short shared TTL cache for /usage/concurrency so multiple open dashboard tabs share one query.
+  const CONCURRENCY_CACHE_TTL_MS = 20_000;
+  const concurrencyCache = new Map<string, { expiresAt: number; body: { asOf: string } & ReturnType<typeof computePeakConcurrencySeries> }>();
+
+  // Peak concurrent running agents over time (sweep-line over active session intervals in gateway_usage).
+  // Query params: `range` (24h | 7d | 30d, default 24h), `granularity` (15m | 1h | 6h | 1d, range-checked),
+  // optional `provider`. Returns 400 for invalid range/granularity/provider.
+  hono.get("/usage/concurrency", async (c) => {
+    const now = deps.now();
+    const parsed = parseConcurrencyParams(c.req.query("range"), c.req.query("granularity"), now);
+    if (typeof parsed === "string") return err(400, parsed);
+    const provider = c.req.query("provider");
+    if (provider !== undefined && !PROVIDERS.includes(provider as GatewayProvider)) return err(400, "unknown provider");
+    const cacheKey = `${parsed.range}\u0000${parsed.granularity}\u0000${provider ?? ""}`;
+    const cached = concurrencyCache.get(cacheKey);
+    const nowMs = now.getTime();
+    if (cached && cached.expiresAt > nowMs) {
+      return c.json(cached.body);
+    }
+    const { intervals, truncated, coveredFrom } = await store.sessionActivityIntervals(parsed.since, parsed.until, {
+      ...(provider ? { provider } : {}),
+      clipEnd: now,
+    });
+    const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom });
+    const body = { asOf: now.toISOString(), ...series };
+    concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+    return c.json(body);
   });
 
   // Per-day split of the same ledger (apps summed), bucketed in the IANA zone `tz` (default UTC), so the console can chart days.

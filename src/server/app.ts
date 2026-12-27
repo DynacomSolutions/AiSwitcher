@@ -96,6 +96,10 @@ import {
   updateIdentityInRegistry,
 } from "./registries.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
+import { loadGatewayConcurrency, type GatewayConcurrencyView } from "../gateway/usage-view.ts";
+import { parseConcurrencyParams, type ConcurrencyGranularity, type ConcurrencyRange } from "../gateway/concurrency.ts";
+import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
+import type { PeakConcurrencyDto } from "./types.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
 import { scanFailureStatus, sessionsSourceOf, storeTranscript, storeTree } from "./sessions-store.ts";
 import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
@@ -155,6 +159,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewaySessions?: (query: GatewaySessionsQuery) => Promise<GatewaySessionsDto>;
   /** The running agents from the gateway session ledger. Default: the admin API (`server/gateway-agents.ts`). */
   gatewayAgents?: () => Promise<GatewayAgentsDto>;
+  /** Peak concurrent running agents over time (`GET /api/agents/concurrency`). Default: admin `GET /usage/concurrency`. */
+  gatewayConcurrency?: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }) => Promise<GatewayConcurrencyView>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
   gatewayAutoReset?: GatewayAutoResetDeps;
@@ -655,6 +661,102 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/processes", async (c) => {
     const gateway = await (portable?.agents ?? deps.gatewayAgents ?? defaultGatewayAgents)();
     return c.json({ gateway });
+  });
+
+  // Peak concurrent running agents over time (sweep-line over gateway session intervals, folded with live running count).
+  app.get("/api/agents/concurrency", async (c) => {
+    const now = new Date();
+    const parsed = parseConcurrencyParams(queryValue(c, "range"), queryValue(c, "granularity"), now);
+    if (typeof parsed === "string") throw new HttpError(400, parsed);
+    const provider = queryValue(c, "provider");
+    if (provider !== undefined && !(GATEWAY_PROVIDERS as readonly string[]).includes(provider)) {
+      throw new HttpError(400, "unknown provider");
+    }
+    const readConcurrency = portable?.concurrency ?? deps.gatewayConcurrency ?? ((p) => loadGatewayConcurrency(p));
+    const readAgents = portable?.agents ?? deps.gatewayAgents ?? defaultGatewayAgents;
+    const [view, agents] = await Promise.all([
+      readConcurrency({ range: parsed.range, granularity: parsed.granularity, ...(provider ? { provider } : {}) }).catch(
+        (): GatewayConcurrencyView => ({ configured: true, series: null, error: "admin unreachable" }),
+      ),
+      readAgents().catch(() => null),
+    ]);
+    const currentRunning = agents && typeof agents.total === "number" ? agents.total : null;
+    if (view.unsupported) {
+      const dto: PeakConcurrencyDto = {
+        range: parsed.range,
+        granularity: parsed.granularity,
+        since: parsed.since.toISOString(),
+        until: parsed.until.toISOString(),
+        bucketMs: parsed.bucketMs,
+        rangePeak: null,
+        rangePeakAt: null,
+        averagePeak: null,
+        currentRunning,
+        totalSessions: 0,
+        truncated: false,
+        coveredFrom: null,
+        buckets: [],
+        asOf: now.toISOString(),
+        unsupported: true,
+        error: "Peak concurrency history is unavailable on this gateway version (upgrade gateway admin for /usage/concurrency).",
+      };
+      return c.json(dto);
+    }
+    if (!view.configured || view.error || !view.series) {
+      const dto: PeakConcurrencyDto = {
+        range: parsed.range,
+        granularity: parsed.granularity,
+        since: parsed.since.toISOString(),
+        until: parsed.until.toISOString(),
+        bucketMs: parsed.bucketMs,
+        rangePeak: null,
+        rangePeakAt: null,
+        averagePeak: null,
+        currentRunning,
+        totalSessions: 0,
+        truncated: false,
+        coveredFrom: null,
+        buckets: [],
+        asOf: now.toISOString(),
+        error: !view.configured ? "gateway admin is not configured" : view.error ?? "peak concurrency unavailable",
+      };
+      return c.json(dto);
+    }
+    // Fold live running count into the latest bucket when viewing all providers and higher than historical peak.
+    const buckets = view.series.buckets.map((b) => ({ ...b }));
+    if (provider === undefined && currentRunning !== null && currentRunning > 0 && buckets.length > 0) {
+      const last = buckets[buckets.length - 1]!;
+      if (currentRunning > last.peak) last.peak = currentRunning;
+    }
+    let rangePeak = 0;
+    let rangePeakAt: string | null = null;
+    let sumPeak = 0;
+    for (const b of buckets) {
+      sumPeak += b.peak;
+      if (b.peak > rangePeak) {
+        rangePeak = b.peak;
+        rangePeakAt = b.ts;
+      }
+    }
+    const averagePeak = buckets.length > 0 ? Math.round((sumPeak / buckets.length) * 10) / 10 : 0;
+    const dto: PeakConcurrencyDto = {
+      range: view.series.range,
+      granularity: view.series.granularity,
+      since: view.series.since,
+      until: view.series.until,
+      bucketMs: view.series.bucketMs,
+      rangePeak,
+      rangePeakAt,
+      averagePeak,
+      currentRunning,
+      totalSessions: view.series.totalSessions,
+      truncated: view.series.truncated,
+      coveredFrom: view.series.coveredFrom ?? null,
+      buckets,
+      asOf: view.series.asOf,
+      error: null,
+    };
+    return c.json(dto);
   });
 
   /* ----------------------------- spend guard ------------------------------- */

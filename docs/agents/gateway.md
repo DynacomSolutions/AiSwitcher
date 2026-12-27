@@ -3328,6 +3328,13 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
 - *Agent pods.* They send the label when they start the agent through these wrappers on a checkout with an `origin` remote. The pod image and
   entrypoint are in another repository; `AIS_PROJECT_LABEL` is the optional explicit hook there (the pod override; Codex's own variable is `AIS_PROJECT_HEADER_VALUE`). Tests: `test/gateway/project-ledger.test.ts`,
   the Postgres block "daily project rollup" in `test/gateway/pg-store.test.ts` (needs `AIS_GATEWAY_TEST_DATABASE_URL`), `test/shared/project-label.test.ts`.
+- Admin `GET /usage/concurrency` (`range` `24h|7d|30d` default `24h`, `granularity` `15m|1h|6h|1d`, optional `provider`):
+  returns `{ asOf, range, granularity, since, until, bucketMs, rangePeak, rangePeakAt, averagePeak, totalSessions, truncated, coveredFrom, buckets }`.
+  Reconstructs each model-route request's active interval as `[ts - clamped_latency_ms, min(now, ts + 10 min)]` (latency capped at 15 min,
+  lookback widened by 25 min before `since`), merges overlapping intervals per `(provider, session_key)` via gap-and-island SQL
+  (`PgGatewayStore`) or `mergeSessionRequestIntervals` (`MemoryGatewayStore`), orders newest first (`last_ts DESC`) so row-cap truncation
+  preserves recent buckets and surfaces `coveredFrom`, and caches responses per `(range, granularity, provider)` for 20s in-memory.
+  Uses `SET LOCAL statement_timeout = 10000` inside `sql.begin(...)` (transaction-pooler safe). Historical counts exclude requests with no `session_key`.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.
