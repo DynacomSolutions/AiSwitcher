@@ -449,11 +449,11 @@ export function createUsageSource(opts: {
   /** Minimum age (ms) before an automatic proxy-path refresh polls upstream again (default `AUTO_REFRESH_MIN_AGE_MS`). */
   autoRefreshMinAgeMs?: number;
   /** Clears the pod-local Claude 429 backoff file when a newer fresh shared reading is accepted (tests). */
-  clearClaudeBackoff?: (identity: string) => Promise<void> | void;
+  clearClaudeBackoff?: (identity: string, newerThanMs?: number) => Promise<void> | void;
 }) {
   const ttl = opts.ttlMs ?? USAGE_TTL_MS;
   const autoMinAgeMs = opts.autoRefreshMinAgeMs ?? AUTO_REFRESH_MIN_AGE_MS;
-  const clearClaudeBackoff = opts.clearClaudeBackoff ?? ((identity: string) => clearClaudeUsageBackoff(identity));
+  const clearClaudeBackoff = opts.clearClaudeBackoff ?? ((identity: string, newerThanMs?: number) => clearClaudeUsageBackoff(identity, undefined, newerThanMs));
   const now = opts.now ?? Date.now;
   const entries = new Map<string, Entry>();
   const inflight = new Map<string, Promise<void>>();
@@ -612,10 +612,14 @@ export function createUsageSource(opts: {
     if (s.ageMs < autoMinAgeMs) return true;
     return s.ageMs < ttl && isReadingExhausted(s.reading);
   };
-  const clearBackoffIfClaude = (provider: GatewayProvider, identity: string, reading: PoolUsage | undefined): void => {
-    if (provider === "claude" && reading && hasFigure(reading) && !reading.stale) {
-      void Promise.resolve(clearClaudeBackoff(identity)).catch(() => {});
-    }
+  const clearBackoffIfClaude = (provider: GatewayProvider, identity: string, reading: PoolUsage | undefined, sampleAtMs?: number): void => {
+    if (provider !== "claude" || !reading || !hasFigure(reading) || reading.stale) return;
+    const key = keyOf(provider, identity);
+    const readingAtMs = sampleAtMs ?? capturedMs(reading);
+    const failure = lastFailure.get(key);
+    const failureAtMs = failure ? Date.parse(failure.at) : NaN;
+    if (Number.isFinite(failureAtMs) && !(readingAtMs > failureAtMs)) return;
+    void Promise.resolve(clearClaudeBackoff(identity, readingAtMs > 0 ? readingAtMs : undefined)).catch(() => {});
   };
 
   const refresh = (provider: GatewayProvider, identity: string, freshOrMode: boolean | "plain" | "auto" | "fresh" = false): Promise<void> => {
@@ -653,14 +657,23 @@ export function createUsageSource(opts: {
       let shared: SharedSample | undefined;
       let loaded = false;
       let claimed = false;
+      let savedFresh = false;
+      let backoffHit = false;
       const useShared = (s: SharedSample): void => {
         if (outdated(s.reading)) return;
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
+        const readNow = now();
+        const sampleAt = sharedSampleTime(s, readNow);
+        if (provider === "claude") {
+          const failure = lastFailure.get(key);
+          const failureAtMs = failure ? Date.parse(failure.at) : NaN;
+          // An older shared reading must never clear a newer local 429 backoff or log a false recovery.
+          if (Number.isFinite(failureAtMs) && !(sampleAt > failureAtMs)) return;
+          clearBackoffIfClaude(provider, identity, s.reading, sampleAt);
+        }
         opts.onRead?.(provider, "shared");
         if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
-        clearBackoffIfClaude(provider, identity, s.reading);
-        const readNow = now();
-        write(s.reading, readNow - s.ageMs + jitter(), sharedSampleTime(s, readNow));
+        write(s.reading, readNow - s.ageMs + jitter(), sampleAt);
       };
       /** No figure upstream: the newer of the local figure and the shared one, always stale (display only). */
       const noFigure = async (prev: PoolUsage | undefined): Promise<PoolUsage | undefined> => {
@@ -681,7 +694,7 @@ export function createUsageSource(opts: {
           // (and an automatic proxy-path refresh also reuses readings within `autoMinAgeMs` or exhausted readings within `ttl`).
           if (!fresh) {
             if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) return useShared(shared!);
-            // One replica claims the poll. The others wait a little for its reading, then poll themselves.
+            // One replica claims the poll. The others wait a little for its reading, then re-check the claim so at most one replica polls.
             const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true); // a store error: poll
             claimed = won && !sharedDown;
             if (!won) {
@@ -691,6 +704,9 @@ export function createUsageSource(opts: {
                 shared = await loadShared(provider, identity);
                 if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) return useShared(shared!);
               }
+              const rewon = await guarded((s) => s.claim(provider, identity, claimHoldMs), true);
+              if (!rewon) return;
+              claimed = !sharedDown;
             }
           }
         }
@@ -724,7 +740,10 @@ export function createUsageSource(opts: {
               ? { ...lastGood, stale: true, error }
               : { ...u, status: "unavailable", windows: [], error };
           }
-          if (observedAtMs !== undefined) await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs, futureAtReadMs), undefined);
+          if (observedAtMs !== undefined) {
+            await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs, futureAtReadMs), undefined);
+            if (!sharedDown) savedFresh = true;
+          }
           // The store can have a later result or more recent last-good windows.
           const beforeLoad = entries.get(key);
           const latest = await loadShared(provider, identity);
@@ -743,21 +762,31 @@ export function createUsageSource(opts: {
         // For claude, "rate-limited" with a figure is the usage endpoint's 429 backoff repeating the last good read: old
         // figures, so stale (shown, never refused on). Codex says "rate-limited" for a live reading at 100%: that one stands.
         const backoff = provider === "claude" && u?.status === "rate-limited";
+        if (backoff) backoffHit = true;
         noteOutcome(provider, identity, u, backoff);
         const at = now();
         let value: PoolUsage | undefined;
         if (hasFigure(u)) {
-          value = backoff ? staleOf(u) : u;
+          if (backoff) {
+            // Keep whichever figure has the newer capture time: never let older disk windows regress a newer shared reading.
+            value = hasFigure(prev) && capturedMs(prev) >= capturedMs(u) ? staleOf(prev) : staleOf(u);
+          } else {
+            value = u;
+          }
           if (opts.shared && !backoff) {
             // A last-good read (claude's one-minute file) is older than now: share it with its real age, up to one ttl.
             // A forced fresh read saves with age 0 and force-overwrites so upgraded accounts replace stale windows at once.
             const age = fresh || auto ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
             await guarded((s) => s.save(provider, identity, u!, age, undefined, undefined, fresh), undefined);
+            if (!sharedDown) savedFresh = true;
           }
         } else if (u?.quotaUnknown === true) {
           // The login changed route (Antigravity to Ultra): the old route's windows stand for nothing now. Keep no last-good figure.
           value = u;
-          if (opts.shared) await guarded((s) => s.save(provider, identity, u, 0, undefined, undefined, fresh), undefined);
+          if (opts.shared) {
+            await guarded((s) => s.save(provider, identity, u, 0, undefined, undefined, fresh), undefined);
+            if (!sharedDown) savedFresh = true;
+          }
         } else {
           value = await noFigure(prev);
         }
@@ -769,8 +798,8 @@ export function createUsageSource(opts: {
         const value = await noFigure(entries.get(key)?.value);
         if (!outdated(value)) write(value, now());
       } finally {
-        // A poll that left no reading must not make the others wait for the hold to run out.
-        if (claimed && (newerPublication() || !hasFigure(entries.get(key)?.value))) await guarded((s) => s.release(provider, identity), undefined);
+        // Release the claim only when no fresh reading was saved and we are not in a 429 backoff (keeping the hold on 429 prevents follower storms).
+        if (claimed && (newerPublication() || (!savedFresh && !backoffHit))) await guarded((s) => s.release(provider, identity), undefined);
         if (fresh) freshInflight.delete(key);
         else inflight.delete(key);
       }
@@ -797,13 +826,16 @@ export function createUsageSource(opts: {
               const sampleAt = sharedSampleTime(latest, readNow);
               const crossedShared = hasCrossedResetBoundary(latest.reading, readNow, sampleAt);
               const freshShared = latest.ageMs < ttl && !latest.reading.stale && !crossedShared;
-              const value = freshShared ? latest.reading : staleOf(latest.reading);
-              const at = freshShared ? readNow - latest.ageMs + jitter() : readNow - ttl;
+              const failure = provider === "claude" ? lastFailure.get(key) : undefined;
+              const failureAtMs = failure ? Date.parse(failure.at) : NaN;
+              const isRecovery = !Number.isFinite(failureAtMs) || sampleAt > failureAtMs;
+              const value = freshShared && isRecovery ? latest.reading : staleOf(latest.reading);
+              const at = freshShared && isRecovery ? readNow - latest.ageMs + jitter() : readNow - ttl;
               entries.set(key, { value, at, freshnessAt: sampleAt, publishedAt: current?.publishedAt });
-              if (freshShared) {
+              if (freshShared && isRecovery) {
                 opts.onRead?.(provider, "shared");
                 if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
-                clearBackoffIfClaude(provider, identity, latest.reading);
+                clearBackoffIfClaude(provider, identity, latest.reading, sampleAt);
               }
               notifyReading(provider, identity, value);
             }
@@ -887,7 +919,7 @@ export function createUsageSource(opts: {
         const crossed = hasCrossedResetBoundary(r.reading, seedNow, sampleAt);
         if (r.ageMs >= 0 && r.ageMs < ttl && !crossed) {
           entries.set(key, { value: r.reading, at: seedNow - r.ageMs + jitter(), freshnessAt: sampleAt });
-          clearBackoffIfClaude(r.provider, r.identity, r.reading);
+          clearBackoffIfClaude(r.provider, r.identity, r.reading, sampleAt);
         } else entries.set(key, { value: staleOf(r.reading), at: seedNow - ttl, freshnessAt: sampleAt });
       }
     },

@@ -1854,4 +1854,87 @@ describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", ()
     await replicaB.refreshAuto("claude", "acct-1");
     expect(cleared).toEqual(["acct-1", "acct-1"]);
   });
+
+  test("six replicas hitting a 429 on Claude poll upstream at most once (no follower storm)", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    let calls = 0;
+    const fetchUsage = async (): Promise<PoolUsage> => {
+      calls++;
+      await Bun.sleep(40);
+      return { status: "rate-limited", error: "usage endpoint answered HTTP 429", maxUtilization: 95, windows: [{ label: "seven-day", utilization: 95, resetsAt: new Date(c.now() + 3600_000).toISOString() }], capturedAt: new Date(c.now() - 60_000).toISOString() };
+    };
+    const replicas = Array.from({ length: 6 }, () =>
+      createUsageSource({ fetchUsage, shared, now: c.now, ttlMs: USAGE_TTL_MS, claimWaitMs: 120, claimHoldMs: 5_000, random: () => 0 }),
+    );
+    await Promise.all(replicas.map((r) => r.refreshAuto("claude", "acct-1")));
+    expect(calls).toBe(1);
+  });
+
+  test("older shared Claude reading does not clear a newer pod-local 429 backoff", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const cleared: Array<{ id: string; newerThanMs?: number }> = [];
+    const replicaA = createUsageSource({
+      fetchUsage: async () => readingAt("claude", 20, c.now()),
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      random: () => 0,
+    });
+    const replicaB = createUsageSource({
+      fetchUsage: async () => ({ status: "rate-limited", error: "usage endpoint answered HTTP 429", capturedAt: new Date(c.now()).toISOString() }),
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      random: () => 0,
+      clearClaudeBackoff: (id, newerThanMs) => { cleared.push({ id, newerThanMs }); },
+    });
+
+    // replicaA reads a fresh 20% reading at t=0.
+    await replicaA.refreshNow("claude", "acct-1");
+    // replicaB fails with 429 at t=10s (newer than replicaA's t=0 reading).
+    c.advance(10_000);
+    await replicaB.refreshNow("claude", "acct-1");
+    expect(cleared).toEqual([]);
+
+    // replicaB calls get() and refreshAuto(): the older t=0 shared reading must NOT clear the t=10s backoff.
+    await replicaB.get("claude", "acct-1");
+    await replicaB.refreshAuto("claude", "acct-1");
+    expect(cleared).toEqual([]);
+
+    // Once replicaA records a genuinely newer reading at t=20s, replicaB accepts it and clears backoff.
+    c.advance(10_000);
+    await replicaA.refreshNow("claude", "acct-1");
+    await replicaB.get("claude", "acct-1");
+    expect(cleared).toHaveLength(1);
+    expect(cleared[0]?.id).toBe("acct-1");
+    expect(cleared[0]?.newerThanMs).toBeGreaterThan(c.now() - 10_000);
+  });
+
+  test("stale Claude 429 carry-forward never regresses a newer shared reading", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const newerTime = c.now();
+    const olderTime = newerTime - 2 * 3600_000;
+    const replica = createUsageSource({
+      fetchUsage: async () => ({
+        status: "rate-limited",
+        error: "usage endpoint answered HTTP 429",
+        maxUtilization: 12,
+        windows: [{ label: "seven-day", utilization: 12 }],
+        capturedAt: new Date(olderTime).toISOString(),
+      }),
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      random: () => 0,
+    });
+    await shared.save("claude", "acct-1", readingAt("claude", 100, newerTime), 0);
+    expect((await replica.get("claude", "acct-1"))?.maxUtilization).toBe(100);
+    await replica.refreshNow("claude", "acct-1");
+    const after = await replica.get("claude", "acct-1");
+    expect(after?.maxUtilization).toBe(100);
+    expect(after?.stale).toBe(true);
+  });
 });
