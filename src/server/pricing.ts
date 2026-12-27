@@ -8,9 +8,11 @@ import {
   OPENCODE_GO_MODEL_PRICES,
   ZAI_MODEL_PRICES,
   isClaudeModelLabel,
-  normaliseBedrockModelId,
+  lookupZaiModelPrice,
   normaliseChatModelId,
   normaliseOpencodeGoModelId,
+  resolveBedrockPrice,
+  resolveOpencodeVendorCandidates,
   routeUpstreamModel,
   MODEL_PRICE_ALIASES,
   MODEL_PRICE_SOURCES,
@@ -355,7 +357,8 @@ export function buildPricingResponse(
     });
   }
 
-  // 4. Z.AI authoritative table (matches gateway estimateCost: ZAI_MODEL_PRICES wins over dynamic chat prices).
+  // 4. Z.AI authoritative table (matches gateway estimateCost: ZAI_MODEL_PRICES wins over dynamic chat prices,
+  // including suffix-normalised variants like `glm-5.2:free` / `glm-5.3-free`).
   for (const [model, price] of Object.entries(ZAI_MODEL_PRICES)) {
     setRow({
       model,
@@ -367,13 +370,31 @@ export function buildPricingResponse(
       source: "fallback",
     });
   }
+  for (const row of rows.values()) {
+    if (row.provider !== "zai") continue;
+    const zaiMatch = lookupZaiModelPrice(row.model);
+    if (!zaiMatch || zaiMatch.target === row.model.toLowerCase()) continue;
+    setRow({
+      model: row.model,
+      provider: "zai",
+      inputPer1M: zaiMatch.price.cost_per_1m_in,
+      outputPer1M: zaiMatch.price.cost_per_1m_out,
+      cacheReadPer1M: zaiMatch.price.cost_per_1m_in_cached,
+      cacheWritePer1M: zaiMatch.price.cost_per_1m_in,
+      source: "alias",
+      resolvedTo: zaiMatch.target,
+    });
+  }
 
   // 5. OpenCode Go rows: vendor chat list price FIRST (owner rule, 5 Dec 2026),
-  // OpenCode Go live catalog / offline table as fallback only.
+  // using the same candidate order as estimateDetailedModelTokenCost.
   const lookupOpencodeVendor = (model: string) => {
-    const vendorTarget = resolveChatModelTarget(model, snapshot.prices, dynamicSources);
-    const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
-    return vendor ? { target: vendorTarget, price: vendor.price, source: vendor.source } : undefined;
+    for (const candidate of resolveOpencodeVendorCandidates(model)) {
+      const vendorTarget = resolveChatModelTarget(candidate, snapshot.prices, dynamicSources);
+      const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
+      if (vendor) return { target: vendorTarget, price: vendor.price, source: vendor.source };
+    }
+    return undefined;
   };
   const dynamicOpencode = snapshot.opencodePrices ?? {};
   for (const [model, tuple] of Object.entries(dynamicOpencode)) {
@@ -429,7 +450,7 @@ export function buildPricingResponse(
     }
   }
   for (const [alias, target] of Object.entries(OPENCODE_GO_MODEL_ALIASES)) {
-    const vendor = lookupChatPrice(target, snapshot.prices, dynamicSources);
+    const vendor = lookupOpencodeVendor(alias);
     const dynamic = hasOwn(dynamicOpencode, target);
     const price = hasOwn(OPENCODE_GO_MODEL_PRICES, target);
     setRow({
@@ -507,22 +528,18 @@ export function buildPricingResponse(
     }
 
     if (provider === "zai") {
-      const norm = stripModelPrefix(model);
-      const stripped = norm.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
-      const directPrice = hasOwn(ZAI_MODEL_PRICES, norm);
-      const zaiTarget = directPrice ? norm : stripped;
-      const zaiPrice = directPrice ?? hasOwn(ZAI_MODEL_PRICES, stripped);
-      if (zaiPrice) {
-        if (zaiTarget !== model.toLowerCase()) {
+      const zaiMatch = lookupZaiModelPrice(model);
+      if (zaiMatch) {
+        if (zaiMatch.target !== model.toLowerCase()) {
           setRow({
             model,
             provider,
-            inputPer1M: zaiPrice.cost_per_1m_in,
-            outputPer1M: zaiPrice.cost_per_1m_out,
-            cacheReadPer1M: zaiPrice.cost_per_1m_in_cached,
-            cacheWritePer1M: zaiPrice.cost_per_1m_in,
+            inputPer1M: zaiMatch.price.cost_per_1m_in,
+            outputPer1M: zaiMatch.price.cost_per_1m_out,
+            cacheReadPer1M: zaiMatch.price.cost_per_1m_in_cached,
+            cacheWritePer1M: zaiMatch.price.cost_per_1m_in,
             source: "alias",
-            resolvedTo: zaiTarget,
+            resolvedTo: zaiMatch.target,
           });
         }
         continue;
@@ -532,47 +549,30 @@ export function buildPricingResponse(
 
     if (provider === "bedrock") {
       const full = model.trim().toLowerCase();
-      const strippedRegion = normaliseBedrockModelId(model);
-      const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
-      const candidates = [full, strippedRegion, strippedVendor];
-      let matched = false;
-      for (const candidate of candidates) {
+      const resolved = resolveBedrockPrice(model, (candidate) => {
         const dyn = hasOwn(dynamicBedrock, candidate);
-        if (dyn && (dyn[0] > 0 || dyn[1] > 0)) {
-          setRow({
-            model,
-            provider,
-            inputPer1M: dyn[0],
-            outputPer1M: dyn[1],
-            cacheReadPer1M: dyn[2],
-            cacheWritePer1M: dyn[3],
-            source: candidate !== full ? "alias" : (hasOwn(dynamicBedrockSources, candidate) ?? hasOwn(dynamicSources, candidate) ?? "litellm"),
-            ...(candidate !== full ? { resolvedTo: candidate } : {}),
-          });
-          matched = true;
-          break;
-        }
+        return dyn && (dyn[0] > 0 || dyn[1] > 0)
+          ? { usdPer1mInput: dyn[0], usdPer1mOutput: dyn[1], usdPer1mCacheRead: dyn[2], usdPer1mCacheWrite: dyn[3] }
+          : undefined;
+      });
+      if (resolved) {
+        const { target, price, dynamic } = resolved;
+        setRow({
+          model,
+          provider,
+          inputPer1M: price.usdPer1mInput,
+          outputPer1M: price.usdPer1mOutput,
+          cacheReadPer1M: price.usdPer1mCacheRead,
+          cacheWritePer1M: price.usdPer1mCacheWrite,
+          source: target !== full
+            ? "alias"
+            : dynamic
+              ? (hasOwn(dynamicBedrockSources, target) ?? hasOwn(dynamicSources, target) ?? "litellm")
+              : "fallback",
+          ...(target !== full ? { resolvedTo: target } : {}),
+        });
+        continue;
       }
-      if (!matched) {
-        for (const candidate of candidates) {
-          const staticBedrock = hasOwn(AWS_BEDROCK_MODEL_PRICES, candidate);
-          if (staticBedrock) {
-            setRow({
-              model,
-              provider,
-              inputPer1M: staticBedrock.usdPer1mInput,
-              outputPer1M: staticBedrock.usdPer1mOutput,
-              cacheReadPer1M: staticBedrock.usdPer1mCacheRead,
-              cacheWritePer1M: staticBedrock.usdPer1mCacheWrite,
-              source: candidate !== full ? "alias" : "fallback",
-              ...(candidate !== full ? { resolvedTo: candidate } : {}),
-            });
-            matched = true;
-            break;
-          }
-        }
-      }
-      if (matched) continue;
     }
 
     if (provider === "opencode") {

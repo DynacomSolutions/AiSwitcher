@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { aisHome } from "../shared/ais-home.ts";
 import {
+  bedrockModelCandidates,
   type ListModelPrice,
   normaliseBedrockModelId,
   setFetchedBedrockPriceLookup,
@@ -564,7 +565,11 @@ export async function fetchMergedDynamicPrices(
     ? preserveFailedSourcePrices(options.previous, new Set(failedSources), { litellm, litellmBedrock, modelsDev, opencodeGo })
     : mergeDynamicPrices({ litellm, litellmBedrock, modelsDev, opencodeGo });
 
-  if (Object.keys(merged.prices).length === 0 && Object.keys(merged.opencodePrices).length === 0) {
+  if (
+    Object.keys(merged.prices).length === 0 &&
+    Object.keys(merged.bedrockPrices).length === 0 &&
+    Object.keys(merged.opencodePrices).length === 0
+  ) {
     const err = new Error(errors.length > 0 ? errors.join("; ") : "empty price list") as Error & {
       failedSources?: DynamicPricingSource[];
       errors?: string[];
@@ -675,15 +680,23 @@ export class ModelPriceSource {
     return { price, source };
   }
 
+  /** Synchronous exact-id lookup for AWS Bedrock dynamic rates (used by resolveBedrockPrice). */
+  lookupBedrockExact(model: string): ListModelPrice | undefined {
+    this.load();
+    if (this.background) this.refreshIfStale();
+    const key = model.trim().toLowerCase();
+    return this.toPrice(Object.hasOwn(this.bedrockPrices, key) ? this.bedrockPrices[key] : undefined);
+  }
+
   /** Synchronous lookup for AWS Bedrock regional/inference-profile model ids. */
   lookupBedrock(model: string): ListModelPrice | undefined {
     this.load();
     if (this.background) this.refreshIfStale();
-    const full = model.trim().toLowerCase();
-    const strippedRegion = normaliseBedrockModelId(model);
-    const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
-    const get = (k: string): PriceTuple | undefined => Object.hasOwn(this.bedrockPrices, k) ? this.bedrockPrices[k] : undefined;
-    return this.toPrice(get(full)) ?? this.toPrice(get(strippedRegion)) ?? this.toPrice(get(strippedVendor));
+    for (const candidate of bedrockModelCandidates(model)) {
+      const price = this.toPrice(Object.hasOwn(this.bedrockPrices, candidate) ? this.bedrockPrices[candidate] : undefined);
+      if (price) return price;
+    }
+    return undefined;
   }
 
   /** Synchronous lookup for OpenCode Go live catalog rates. */
@@ -793,7 +806,7 @@ export const modelPriceSource: ModelPriceSource | undefined =
 
 if (modelPriceSource && process.env.AIS_CONSOLE_HA !== "1") {
   setFetchedChatPriceLookup((id) => modelPriceSource.lookup(id));
-  setFetchedBedrockPriceLookup((model) => modelPriceSource.lookupBedrock(model));
+  setFetchedBedrockPriceLookup((model) => modelPriceSource.lookupBedrockExact(model));
   setFetchedOpencodePriceLookup((id) => modelPriceSource.lookupOpencode(id));
   modelPriceSource.preload();
 }

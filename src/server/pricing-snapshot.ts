@@ -136,8 +136,13 @@ async function readPrices(
         rates.every((rate) => Number.isFinite(rate) && rate >= 0) && (rates[0] > 0 || rates[1] > 0)),
     );
   const prices = cleanTable(merged.prices);
+  const bedrockPrices = cleanTable(merged.bedrockPrices);
   const opencodePrices = cleanTable(merged.opencodePrices);
-  if (Object.keys(prices).length === 0 && Object.keys(opencodePrices).length === 0) {
+  if (
+    Object.keys(prices).length === 0 &&
+    Object.keys(bedrockPrices).length === 0 &&
+    Object.keys(opencodePrices).length === 0
+  ) {
     throw new Error("Price list has no valid rates");
   }
   return {
@@ -145,7 +150,7 @@ async function readPrices(
       fetchedAt: now(),
       prices,
       sources: merged.sources,
-      bedrockPrices: cleanTable(merged.bedrockPrices),
+      bedrockPrices,
       bedrockSources: merged.bedrockSources,
       opencodePrices,
       opencodeSources: merged.opencodeSources,

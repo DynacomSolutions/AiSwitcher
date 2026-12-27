@@ -620,3 +620,44 @@ describe("security review #2 fixes (mo-wmra4j)", () => {
     expect(parsed["gpt-image-2"]).toEqual([8, 32, 2, 8]);
   });
 });
+
+describe("security review #4 fixes (mo-wmra4j)", () => {
+  test("cold refresh succeeds with Bedrock-only rates (2 Bedrock, 0 chat, 0 Go)", async () => {
+    const { merged, failedSources } = await fetchMergedDynamicPrices(
+      (async (input: Parameters<typeof fetch>[0]) => {
+        const url = String(input);
+        if (url.includes("litellm")) return new Response("unavailable", { status: 503 });
+        if (url.includes("opencode")) return new Response("unavailable", { status: 503 });
+        return Response.json({
+          "amazon-bedrock": {
+            models: {
+              "us.amazon.ergo-1.0": { cost: { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 } },
+              "amazon.ergo-1.0": { cost: { input: 1, output: 3, cache_read: 0.03, cache_write: 1.25 } },
+            },
+          },
+        });
+      }) as typeof fetch,
+      {
+        litellmUrl: "https://example.invalid/litellm.json",
+        modelsDevUrl: "https://example.invalid/models.dev.json",
+        opencodeGoUrl: "https://example.invalid/opencode.json",
+      },
+    );
+    expect(failedSources).toEqual(["litellm", "opencode-go"]);
+    expect(Object.keys(merged.prices)).toHaveLength(0);
+    expect(Object.keys(merged.opencodePrices)).toHaveLength(0);
+    expect(Object.keys(merged.bedrockPrices)).toHaveLength(2);
+    expect(merged.bedrockPrices["us.amazon.ergo-1.0"]).toEqual([1.1, 3.3, 0.033, 1.375]);
+    expect(merged.bedrockPrices["amazon.ergo-1.0"]).toEqual([1, 3, 0.03, 1.25]);
+  });
+
+  test("dynamic base Bedrock rate does not shadow exact static regional rate us.amazon.ergo-1.0", () => {
+    setFetchedBedrockPriceLookup((id) =>
+      id === "amazon.ergo-1.0"
+        ? { usdPer1mInput: 1, usdPer1mOutput: 3, usdPer1mCacheRead: 0.03, usdPer1mCacheWrite: 1.25 }
+        : undefined
+    );
+    expect(estimateBedrockTokenCost("us.amazon.ergo-1.0", 1_000_000, 1_000_000, 0, 0)).toBeCloseTo(4.4, 6);
+    expect(estimateBedrockTokenCost("amazon.ergo-1.0", 1_000_000, 1_000_000, 0, 0)).toBeCloseTo(4.0, 6);
+  });
+});

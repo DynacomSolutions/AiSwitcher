@@ -150,12 +150,55 @@ export const AWS_BEDROCK_MODEL_PRICES: Record<string, BedrockModelPrice> = {
   "us.amazon.ergo-1.0": { usdPer1mInput: 1.1, usdPer1mOutput: 3.3, usdPer1mCacheRead: 0.033, usdPer1mCacheWrite: 1.375 },
 };
 
+/** Resolve a Z.ai model id against the authoritative ZAI_MODEL_PRICES table
+ * (stripping provider prefix, then date and `-free`/`:free`/`:global` suffixes). */
+export function lookupZaiModelPrice(model: string): { target: string; price: ModelTokenPrice } | undefined {
+  const modelId = normaliseModelId(model);
+  const exact = hasOwn(ZAI_MODEL_PRICES, modelId);
+  if (exact) return { target: modelId, price: exact };
+  const stripped = modelId.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
+  const fallback = hasOwn(ZAI_MODEL_PRICES, stripped);
+  if (fallback) return { target: stripped, price: fallback };
+  return undefined;
+}
+
+/** Shared OpenCode vendor-lookup candidate order: raw model first, then its
+ * OPENCODE_GO_MODEL_ALIASES / suffix-normalised target if different. */
+export function resolveOpencodeVendorCandidates(model: string): string[] {
+  const target = normaliseOpencodeGoModelId(model);
+  return target !== normaliseModelId(model) ? [model, target] : [model];
+}
+
 /** Bedrock model ids arrive with inference-profile region prefixes
  * (`us.`, `eu.`, `apac.`, `global.`, `ca.`); strip one so
  * `us.openai.gpt-6-astra` prices like its base entry. */
 export function normaliseBedrockModelId(model: string): string {
   const lowered = model.trim().toLowerCase();
   return lowered.replace(/^(us|eu|apac|global|ca)\./, "");
+}
+
+/** Shared Bedrock candidate order: exact full id, region-stripped id, then vendor-stripped id. */
+export function bedrockModelCandidates(model: string): string[] {
+  const full = model.trim().toLowerCase();
+  const strippedRegion = normaliseBedrockModelId(model);
+  const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
+  return [...new Set([full, strippedRegion, strippedVendor])];
+}
+
+/** Resolve a Bedrock model price checking the dynamic catalog then the static
+ * table per candidate, so an exact regional static rate (e.g. `us.amazon.ergo-1.0`
+ * at +10%) is never shadowed by a region-stripped dynamic base rate (`amazon.ergo-1.0`). */
+export function resolveBedrockPrice(
+  model: string,
+  lookupDynamic: (candidate: string) => BedrockModelPrice | undefined,
+): { target: string; price: BedrockModelPrice; dynamic: boolean } | undefined {
+  for (const candidate of bedrockModelCandidates(model)) {
+    const dynamic = lookupDynamic(candidate);
+    if (dynamic) return { target: candidate, price: dynamic, dynamic: true };
+    const fallback = hasOwn(AWS_BEDROCK_MODEL_PRICES, candidate);
+    if (fallback) return { target: candidate, price: fallback, dynamic: false };
+  }
+  return undefined;
 }
 
 /** Values one usage record at Bedrock on-demand rates. Returns undefined for
@@ -169,16 +212,9 @@ export function estimateBedrockTokenCost(
   cacheReadTokens: number,
   cacheWriteTokens: number,
 ): number | undefined {
-  // Dynamic fetched Bedrock catalog first (full id preserves regional rates like `us.amazon.ergo-1.0`).
-  const full = model.trim().toLowerCase();
-  const strippedRegion = normaliseBedrockModelId(model);
-  const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
-  const price =
-    fetchedBedrockPriceLookup?.(model) ??
-    hasOwn(AWS_BEDROCK_MODEL_PRICES, full) ??
-    hasOwn(AWS_BEDROCK_MODEL_PRICES, strippedRegion) ??
-    hasOwn(AWS_BEDROCK_MODEL_PRICES, strippedVendor);
-  if (!price) return undefined;
+  const resolved = resolveBedrockPrice(model, (candidate) => fetchedBedrockPriceLookup?.(candidate));
+  if (!resolved) return undefined;
+  const { price } = resolved;
   return (
     inputTokens * price.usdPer1mInput +
     outputTokens * price.usdPer1mOutput +
@@ -549,11 +585,9 @@ export function estimateDetailedModelTokenCost(
   // live catalog / offline table is fallback only when no vendor price exists.
   if (provider === "opencode-go" || provider === "opencode") {
     const target = normaliseOpencodeGoModelId(model);
-    const vendorCost = estimateChatModelTokenCost(model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
-    if (vendorCost !== undefined) return vendorCost;
-    if (target !== normaliseModelId(model)) {
-      const aliasedVendorCost = estimateChatModelTokenCost(target, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
-      if (aliasedVendorCost !== undefined) return aliasedVendorCost;
+    for (const candidate of resolveOpencodeVendorCandidates(model)) {
+      const vendorCost = estimateChatModelTokenCost(candidate, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
+      if (vendorCost !== undefined) return vendorCost;
     }
     const dynamic = fetchedOpencodePriceLookup?.(target);
     if (dynamic) {
@@ -575,11 +609,8 @@ export function estimateDetailedModelTokenCost(
     }
     return undefined;
   }
-  let price = Object.hasOwn(prices, modelId) ? prices[modelId] : undefined;
-  if (!price && provider === "zai") {
-    const stripped = modelId.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
-    if (Object.hasOwn(prices, stripped)) price = prices[stripped];
-  }
+  const zaiMatch = provider === "zai" ? lookupZaiModelPrice(model) : undefined;
+  const price = zaiMatch ? zaiMatch.price : (Object.hasOwn(prices, modelId) ? prices[modelId] : undefined);
   if (price) {
     return (
       (inputTokens + cacheWriteTokens) * price.cost_per_1m_in +

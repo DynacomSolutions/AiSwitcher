@@ -1,4 +1,11 @@
 import { describe, expect, test } from "bun:test";
+import {
+  estimateBedrockTokenCost,
+  setFetchedBedrockPriceLookup,
+  setFetchedChatPriceLookup,
+  setFetchedOpencodePriceLookup,
+} from "../../src/identities/model-pricing.ts";
+import { estimateCost } from "../../src/gateway/usage.ts";
 import { createApp, type ConsoleAppDeps } from "../../src/server/app.ts";
 import type { HomeFileRow } from "../../src/gateway/home-store.ts";
 import type { ModelsCheckReport } from "../../src/gateway/models-check.ts";
@@ -814,6 +821,135 @@ describe("GET /api/pricing", () => {
       console.warn = origWarn;
     }
   }, 1_000);
+
+  test("Review #4: OpenCode alias, Z.ai explicit suffix, and Bedrock regional precedence match the ledger", () => {
+    const prices: Record<string, readonly [number, number, number, number]> = {
+      "glm-5.3-flash": [0.2, 0.5, 0.03, 0.2],
+      "glm-5.2:free": [1.4, 4.4, 0.28, 1.4],
+      "glm-5.3-free": [1.4, 4.4, 0.28, 1.4],
+    };
+    const bedrockPrices: Record<string, readonly [number, number, number, number]> = {
+      "amazon.ergo-1.0": [1, 3, 0.03, 1.25],
+    };
+    const opencodePrices: Record<string, readonly [number, number, number, number]> = {
+      "glm-5.3-flash": [0.15, 0.5, 0.03, 0.15],
+    };
+
+    const res = buildPricingResponse(
+      {
+        fetchedAt: Date.UTC(2026, 11, 27, 0, 0, 0),
+        prices,
+        sources: { "glm-5.3-flash": "litellm", "glm-5.2:free": "litellm", "glm-5.3-free": "litellm" },
+        bedrockPrices,
+        bedrockSources: { "amazon.ergo-1.0": "litellm" },
+        opencodePrices,
+        opencodeSources: { "glm-5.3-flash": "opencode-go" },
+      },
+      [
+        { provider: "opencode", model: "opencode-go/ox-alpha-free" },
+        { provider: "zai", model: "glm-5.2:free" },
+        { provider: "zai", model: "glm-5.3-free" },
+        { provider: "bedrock", model: "us.amazon.ergo-1.0" },
+      ],
+    );
+
+    const tupleToPrice = (t: readonly [number, number, number, number] | undefined) =>
+      t ? { usdPer1mInput: t[0], usdPer1mOutput: t[1], usdPer1mCacheRead: t[2], usdPer1mCacheWrite: t[3] } : undefined;
+    setFetchedChatPriceLookup((id) => tupleToPrice(prices[id]));
+    setFetchedBedrockPriceLookup((id) => tupleToPrice(bedrockPrices[id]));
+    setFetchedOpencodePriceLookup((id) => tupleToPrice(opencodePrices[id]));
+    try {
+      // 1. OpenCode alias precedence: opencode-go/ox-alpha-free -> glm-5.3-flash vendor rate ($0.20), not Go ($0.15).
+      const oxRow = res.models.find((m) => m.provider === "opencode" && m.model === "opencode-go/ox-alpha-free");
+      expect(oxRow?.inputPer1M).toBe(0.2);
+      expect(oxRow?.source).toBe("alias");
+      expect(oxRow?.resolvedTo).toBe("glm-5.3-flash");
+      expect(estimateCost("opencode", {
+        model: "opencode-go/ox-alpha-free",
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      })).toBeCloseTo(0.2, 6);
+
+      // 2. Z.ai suffix precedence: explicit dynamic glm-5.2:free / glm-5.3-free at $0.28 never overrides ZAI_MODEL_PRICES ($0.26).
+      for (const [model, target] of [["glm-5.2:free", "glm-5.2"], ["glm-5.3-free", "glm-5.3"]] as const) {
+        const row = res.models.find((m) => m.provider === "zai" && m.model === model);
+        expect(row?.cacheReadPer1M).toBe(0.26);
+        expect(row?.source).toBe("alias");
+        expect(row?.resolvedTo).toBe(target);
+        expect(estimateCost("zai", {
+          model,
+          inputTokens: 0,
+          outputTokens: 0,
+          cacheReadTokens: 1_000_000,
+          cacheWriteTokens: 0,
+        })).toBeCloseTo(0.26, 6);
+      }
+
+      // 3. Bedrock regional precedence: dynamic base rate amazon.ergo-1.0 ($1.00) never shadows static us.amazon.ergo-1.0 ($1.10).
+      const ergoUs = res.models.find((m) => m.provider === "bedrock" && m.model === "us.amazon.ergo-1.0");
+      expect(ergoUs?.inputPer1M).toBe(1.1);
+      expect(ergoUs?.outputPer1M).toBe(3.3);
+      expect(ergoUs?.cacheReadPer1M).toBe(0.033);
+      expect(ergoUs?.cacheWritePer1M).toBe(1.375);
+      expect(estimateBedrockTokenCost("us.amazon.ergo-1.0", 1_000_000, 0, 0, 0)).toBeCloseTo(1.1, 6);
+      expect(estimateCost("bedrock", {
+        model: "us.amazon.ergo-1.0",
+        inputTokens: 1_000_000,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      })).toBeCloseTo(1.1, 6);
+    } finally {
+      setFetchedChatPriceLookup(undefined);
+      setFetchedBedrockPriceLookup(undefined);
+      setFetchedOpencodePriceLookup(undefined);
+    }
+  });
+
+  test("Review #4: HA cold refresh accepts Bedrock-only catalog (2 Bedrock, 0 chat, 0 Go)", async () => {
+    const clock = testClock();
+    const path = "console/pricing/snapshot-v1.json";
+    let revision: HomeFileRow | undefined;
+    const store = {
+      list: async () => [],
+      close: async () => {},
+      get: async (paths: string[]) => (revision && paths.includes(path) ? [revision] : []),
+      put: async (name: string, content: Buffer, meta: Pick<HomeFileRow, "account" | "kind"> & { expectedVersion?: number | null }) => {
+        if (meta.expectedVersion !== (revision?.version ?? null)) return { ok: false } as const;
+        const version = (revision?.version ?? 0) + 1;
+        revision = { path: name, content, account: meta.account, kind: meta.kind, version, sha256: "" };
+        return { ok: true, version } as const;
+      },
+    };
+    const doFetch = (async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/models-check") return Response.json(catalogue(catalogueModel, new Date(clock.now()).toISOString()));
+      if (url.pathname === "/usage/models") return Response.json({ models: [] });
+      if (url.pathname === "/usage/models/daily") return Response.json({ days: [] });
+      if (url.hostname === "models.dev") {
+        return Response.json({
+          "amazon-bedrock": {
+            models: {
+              "us.amazon.synth-a": { cost: { input: 1.1, output: 3.3, cache_read: 0.033, cache_write: 1.375 } },
+              "amazon.synth-b": { cost: { input: 2.2, output: 6.6, cache_read: 0.066, cache_write: 2.75 } },
+            },
+          },
+        });
+      }
+      if (url.hostname === "opencode.ai") return Response.json({ data: [] });
+      return Response.json({});
+    }) as typeof fetch;
+    const app = pricingApp(false, {
+      pricing: { sharedSnapshot: createSharedPricingReader({ adminConfig: gatewayAdmin, store, fetch: doFetch, zone: "Asia/Bangkok", now: clock.now, timeout: clock.timeout }) },
+    });
+    const res = await app.request("/api/pricing", { headers });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as PricingResponse;
+    expect(body.models.find((m) => m.provider === "bedrock" && m.model === "us.amazon.synth-a")?.inputPer1M).toBe(1.1);
+    expect(body.models.find((m) => m.provider === "bedrock" && m.model === "amazon.synth-b")?.inputPer1M).toBe(2.2);
+  });
 });
 
 describe("used models from the gateway ledger", () => {
