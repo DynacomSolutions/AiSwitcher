@@ -84,6 +84,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
       streamIdleTimeoutMs?: number;
       poolMembers?: string[];
       credFailFor?: string[];
+      onCredGet?: (id: string) => void;
       usageFor?: GatewayDeps["usageFor"];
     } = {},
   ) {
@@ -93,15 +94,36 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     await store.addToken({ app: app.name, prefix: t.prefix, hash: t.hash, createdAt: T0.toISOString() });
     const ledger = new LedgerBuffer(store, { max: 1000, flushMs: 3_600_000 });
     ledgers.push(ledger);
-    const rows: Array<{ status: string; httpStatus: number; provider: string; identity: string; attemptKey?: string }> = [];
+    const rows: Array<{
+      status: string;
+      httpStatus: number;
+      provider: string;
+      identity: string;
+      attempt?: number;
+      attemptKey?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+    }> = [];
     const origPush = ledger.push.bind(ledger);
-    ledger.push = ((r: { status: string; httpStatus: number; provider: string; identity: string; attemptKey?: string }) => {
+    ledger.push = ((r: {
+      status: string;
+      httpStatus: number;
+      provider: string;
+      identity: string;
+      attempt?: number;
+      attemptKey?: string;
+      inputTokens?: number;
+      outputTokens?: number;
+    }) => {
       rows.push({
         status: r.status,
         httpStatus: r.httpStatus,
         provider: r.provider,
         identity: r.identity,
+        ...(r.attempt !== undefined ? { attempt: r.attempt } : {}),
         ...(r.attemptKey ? { attemptKey: r.attemptKey } : {}),
+        ...(r.inputTokens !== undefined ? { inputTokens: r.inputTokens } : {}),
+        ...(r.outputTokens !== undefined ? { outputTokens: r.outputTokens } : {}),
       });
       return origPush(r as never);
     }) as typeof ledger.push;
@@ -114,6 +136,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
       ledger,
       creds: {
         get: async (_p: string, id: string) => {
+          opts.onCredGet?.(id);
           if (failSet.has(id)) {
             throw new GatewayCredentialError("no-credential", app.provider, id);
           }
@@ -1241,6 +1264,302 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(res.status).toBe(499);
     expect(calls).toBe(2);
     expect(rows.some((r) => r.status === "client_aborted" && r.httpStatus === 499)).toBe(true);
+  });
+
+  test("codex stall followed by HTTP 200 SSE quota error returns 504 and preserves SSE usage tokens", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      {
+        name: "codex-stall-sse-quota",
+        owner: "o",
+        namespace: "agents",
+        consumer: "agents",
+        provider: "codex",
+        style: "openai",
+        target: { kind: "pool" },
+        state: "active",
+        createdAt: T0.toISOString(),
+      },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            'event: response.failed\ndata: {"type":"response.failed","response":{"model":"gpt-5.4","status":"failed","error":{"code":"usage_limit_reached","message":"usage limit reached"},"usage":{"input_tokens":120,"output_tokens":10}}}\n\n',
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/codex-stall-sse-quota/v1/responses", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "codex_cli_rs/0.114.0",
+      },
+      body: JSON.stringify({ model: "gpt-5.4", stream: true, input: [] }),
+    });
+    await res.text();
+
+    expect(calls).toEqual(["acct-a", "acct-b"]);
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 200 && r.inputTokens === 120 && r.outputTokens === 10)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 504 && r.status === "upstream_headers_timeout")).toBe(true);
+  });
+
+  test("stall followed by client abort attributes 499 to aborted member without duplicating attemptKeys", async () => {
+    const reqCtrl = new AbortController();
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...claudeApp("claude-stall-abort-attribution"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-b") {
+          setTimeout(() => reqCtrl.abort(), 15);
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-stall-abort-attribution/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+      signal: reqCtrl.signal,
+    });
+
+    expect(res.status).toBe(499);
+    expect(calls).toEqual(["acct-a", "acct-b"]);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey) && calls[(r.attempt ?? 0) - 1] === r.identity)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 504 && r.status === "upstream_error")).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 499 && r.status === "client_aborted")).toBe(true);
+  });
+
+  test("stall followed by abort during credential lookup emits one unique 499 row", async () => {
+    const reqCtrl = new AbortController();
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...claudeApp("claude-stall-abort-cred"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+        credFailFor: ["acct-b"],
+        onCredGet: (id) => {
+          if (id === "acct-b") reqCtrl.abort();
+        },
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-stall-abort-cred/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+      signal: reqCtrl.signal,
+    });
+
+    expect(res.status).toBe(499);
+    expect(calls).toEqual(["acct-a"]);
+    expect(rows).toHaveLength(1);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(1);
+    expect(rows[0]?.identity).toBe("acct-a");
+    expect(rows[0]?.httpStatus).toBe(499);
+    expect(rows[0]?.status).toBe("client_aborted");
+  });
+
+  test("gemini stall followed by short capacity backoff abort keeps unique attemptKeys", async () => {
+    const reqCtrl = new AbortController();
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-stall-short-cap-abort"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        setTimeout(() => reqCtrl.abort(), 30);
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: {
+                code: 503,
+                status: "UNAVAILABLE",
+                message: "m",
+                details: [
+                  { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "MODEL_CAPACITY_EXHAUSTED", domain: "cloudcode-pa.googleapis.com" },
+                  { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "1s" },
+                ],
+              },
+            }),
+            { status: 503, headers: { "content-type": "application/json" } },
+          ),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-stall-short-cap-abort/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+      signal: reqCtrl.signal,
+    });
+
+    expect(res.status).toBe(499);
+    expect(calls).toEqual(["acct-a", "acct-b"]);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey) && calls[(r.attempt ?? 0) - 1] === r.identity)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 503 && r.status === "upstream_error")).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 499 && r.status === "client_aborted")).toBe(true);
+  });
+
+  test("stall followed by ECONNREFUSED records distinct ledger rows for both upstream calls", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...claudeApp("claude-stall-net"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.reject(Object.assign(new TypeError("connection refused"), { code: "ECONNREFUSED" }));
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-stall-net/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a", "acct-b"]);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey) && calls[(r.attempt ?? 0) - 1] === r.identity)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 502 && r.status === "upstream_error")).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 504 && r.status === "upstream_headers_timeout")).toBe(true);
+  });
+
+  test("gemini 404, 404, stall preserves intermediate tried members and never retries acct-b", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-404-404-stall"), target: { kind: "pool" } },
+      ((input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes("fetchAvailableModels")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ models: { "gemini-2.5-pro": {} } }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-c") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(JSON.stringify({ error: { code: 404, status: "NOT_FOUND", message: "model not found" } }), {
+            status: 404,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-404-404-stall/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a", "acct-b", "acct-c"]);
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(3);
+    expect(rows.every((r) => Boolean(r.attemptKey) && calls[(r.attempt ?? 0) - 1] === r.identity)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 404 && r.status === "upstream_error")).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 404 && r.status === "upstream_error")).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-c" && r.httpStatus === 504 && r.status === "upstream_headers_timeout")).toBe(true);
   });
 
   test("non-replayable body returns 504 with 1 attempt", async () => {

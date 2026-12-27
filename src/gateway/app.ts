@@ -3240,8 +3240,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (cur.status === 404) {
           const prevServedBy = servedBy;
           let attemptedTarget = prevServedBy;
+          const attemptedTargets: string[] = [];
           try {
-            const r404 = await retryGeminiTransient404(cur, servedBy, identity, undefined, undefined, (target) => { attemptedTarget = target; });
+            const r404 = await retryGeminiTransient404(cur, servedBy, identity, undefined, undefined, (target) => {
+              attemptedTarget = target;
+              attemptedTargets.push(target);
+            });
             if (r404.memberName !== prevServedBy) tried.add(prevServedBy);
             for (const t of r404.tried ?? []) tried.add(t);
             cur = r404.res;
@@ -3257,6 +3261,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               capturePendingTimeout(lastAttemptMeta, targetIdentity);
               overloaded.add(attemptedTarget);
               tried.add(prevServedBy);
+              for (const t of attemptedTargets) tried.add(t);
               tried.add(attemptedTarget);
               cur = undefined;
               curAttempt = undefined;
@@ -3409,6 +3414,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             if (isCredentialFailure(err)) {
               credErr = err;
               await whileRecovering(() => holdCredentialFailure(name, err));
+            } else if (lastAttemptMeta && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+              const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+              recordRetryAttempt(lastAttemptMeta, 502, secondIdentity);
             }
             activeAttempt = curAttempt;
             tried.add(name);
@@ -3417,6 +3425,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if (second.status === 404) {
             const prevName = name;
             let attemptedTarget = prevName;
+            const attemptedTargets: string[] = [];
             try {
               const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
               const r404 = await whileRecovering(() => retryGeminiTransient404(
@@ -3425,7 +3434,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 secondIdentity,
                 new Set([...tried, ...overloaded]),
                 recoverySignal,
-                (target) => { attemptedTarget = target; },
+                (target) => {
+                  attemptedTarget = target;
+                  attemptedTargets.push(target);
+                },
               ));
               if (r404.memberName !== prevName) tried.add(prevName);
               for (const t of r404.tried ?? []) tried.add(t);
@@ -3452,6 +3464,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 capturePendingTimeout(lastAttemptMeta, targetIdentity);
                 overloaded.add(attemptedTarget);
                 tried.add(prevName);
+                for (const t of attemptedTargets) tried.add(t);
                 tried.add(attemptedTarget);
                 activeAttempt = curAttempt;
                 continue;
@@ -3462,6 +3475,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               }
               activeAttempt = curAttempt;
               tried.add(prevName);
+              for (const t of attemptedTargets) tried.add(t);
               tried.add(attemptedTarget);
               continue;
             }
@@ -3604,7 +3618,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           cur = o.res;
           curAttempt = secondAttempt;
           activeAttempt = curAttempt;
-          if (o.res.status < 400 || (!sq.quota && !secondUnsupported)) {
+          if (!sq.quota && !secondUnsupported) {
             headersTimeoutErr = undefined;
           }
           identity = to;
@@ -3620,7 +3634,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
       } catch (err) {
         if (!recoverySignal?.aborted || ctrl.signal.aborted) {
-          flushPendingTimeout();
+          if (pendingTimeoutAttempt) {
+            if (!activeAttempt || activeAttempt === pendingTimeoutAttempt.meta || recordedAttemptKeys.has(activeAttempt.attemptKey)) {
+              activeAttempt = pendingTimeoutAttempt.meta;
+              identity = pendingTimeoutAttempt.identity;
+              pendingTimeoutAttempt = undefined;
+            } else {
+              flushPendingTimeout();
+              identity = await canon(activeAttempt.identity).catch(() => activeAttempt!.identity);
+            }
+          } else if (activeAttempt && !recordedAttemptKeys.has(activeAttempt.attemptKey)) {
+            identity = await canon(activeAttempt.identity).catch(() => activeAttempt!.identity);
+          }
           if (cur) void discard(cur);
           throw err;
         }
