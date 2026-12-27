@@ -37,7 +37,7 @@ import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type A
 import { cachedMemberModels, listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
-import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
+import { codexRenewalEvents, firstEventOf, isBidiAppendPath, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiErrorShape, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiAllowanceExhausted, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
 import { GEMINI_INTERACTIONS_URL, resolveUltraModel, type ContextOverflowFacts } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
@@ -2319,8 +2319,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     });
   };
 
-  /** One attempt for `identity`, including at most one 401 refresh and retry. */
-  const attempt = async (ident: string, signal = ctrl.signal, holdName = ident): Promise<Response> => {
+  /** One attempt for `identity`, including at most one 401 refresh and retry (when `allow401Retry` is true). */
+  const attempt = async (ident: string, signal = ctrl.signal, holdName = ident, allow401Retry = true): Promise<Response> => {
     const attemptNum = trace ? trace.nextAttempt() : 0;
     const attemptSpanId = trace ? randomSpanId() : undefined;
     const attemptStartMono = trace ? performance.now() : 0;
@@ -2384,8 +2384,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           await discard(res);
           throw err;
         }
-        // The credential is refreshed for the next request; a streamed body cannot be sent again.
-        if (!replayable) {
+        // The credential is refreshed for the next request; a streamed body or exhausted timeout-retry budget cannot send again.
+        if (!replayable || !allow401Retry) {
           recordAttempt(res.status, res.status >= 400);
           return res;
         }
@@ -2748,6 +2748,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             throw err;
           }
           if (isCredentialFailure(err)) {
+            if (lastAttemptMeta && lastAttemptMeta !== prevAttempt && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+              recordRetryAttempt(lastAttemptMeta, 401, targetIdentity);
+            }
             await holdCredentialFailure(targetName, err);
             activeAttempt = prevAttempt;
             lastAttemptMeta = prevAttempt;
@@ -3122,10 +3125,26 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   try {
     // Every Code Assist call of Gemini gets the failover, model method or not.
     const poolReplay = app.target.kind === "pool" && replayable && !side && (isModelCall(req.method, rest) || codeAssist !== undefined);
-    // Headers-timeout replay is limited to model/inference calls; never replay state-mutating non-model calls (e.g. writeTrajectoryAcls).
-    const timeoutReplayable = poolReplay && (isModelCall(req.method, rest) || codeAssist?.model === true);
+    const requestPersistsState = (b: typeof body): boolean => {
+      if (b.kind !== "buffered" || b.bytes.length === 0) return false;
+      const text = new TextDecoder().decode(b.bytes);
+      if (!text.includes("\"store\"")) return false;
+      try {
+        const parsed = JSON.parse(text) as unknown;
+        return typeof parsed === "object" && parsed !== null && (parsed as { store?: unknown }).store === true;
+      } catch {
+        return false;
+      }
+    };
+    // Headers-timeout replay is limited to stateless model/inference calls; never replay state-mutating non-model calls
+    // (e.g. writeTrajectoryAcls), ConnectRPC BidiAppend, or requests that persist server-side state (`store: true`).
+    const timeoutReplayable = poolReplay
+      && (isModelCall(req.method, rest) || codeAssist?.model === true)
+      && !isBidiAppendPath(rest)
+      && !requestPersistsState(body);
     let first: Response | undefined;
     let credErr: unknown;
+    let pendingCredAttempt: { meta: UpstreamAttemptMeta; identity: string } | undefined;
     let headersTimeoutErr: UpstreamHeadersTimeoutError | undefined;
     let headersTimeoutFailovers = 0;
     let lastHeadersTimeoutFrom: string | undefined;
@@ -3175,6 +3194,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       } else if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
         throw err;
       } else {
+        if (lastAttemptMeta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+          pendingCredAttempt = { meta: lastAttemptMeta, identity };
+        }
         credErr = err;
         await holdCredentialFailure(pick.identity, err);
       }
@@ -3307,6 +3329,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                   overloaded.add(retryName);
                   tried.add(retryName);
                 } else {
+                  identity = await canon(retryName).catch(() => retryName);
                   throw err;
                 }
               }
@@ -3391,14 +3414,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             break;
           }
           name = next.identity;
+          if (pendingCredAttempt) {
+            recordRetryAttempt(pendingCredAttempt.meta, 401, pendingCredAttempt.identity);
+            pendingCredAttempt = undefined;
+          }
           // If the next identity cannot even be tried, it is skipped; the client keeps the last upstream answer.
           let second: Response;
           let secondAttempt: UpstreamAttemptMeta | undefined;
           const countedHeadersTimeoutFailover = headersTimeoutErr !== undefined;
           if (countedHeadersTimeoutFailover) headersTimeoutFailovers++;
+          const allow401Retry = !(headersTimeoutErr !== undefined && headersTimeoutFailovers >= MAX_HEADERS_TIMEOUT_FAILOVERS);
           const attemptBefore = lastAttemptMeta;
           try {
-            second = await whileRecovering(() => attempt(next.identity, recoverySignal));
+            second = await whileRecovering(() => attempt(next.identity, recoverySignal, next.identity, allow401Retry));
             secondAttempt = lastAttemptMeta;
           } catch (err) {
             if (err === shortWaitDrained) {
@@ -3487,6 +3515,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 continue;
               }
               if (isCredentialFailure(err)) {
+                if (lastAttemptMeta && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+                  const targetIdentity = await whileRecovering(() => canon(lastAttemptMeta!.identity)).catch(() => lastAttemptMeta!.identity);
+                  recordRetryAttempt(lastAttemptMeta, 401, targetIdentity);
+                }
                 credErr = err;
                 await whileRecovering(() => holdCredentialFailure(attemptedTarget, err));
               } else if (lastAttemptMeta && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
@@ -3612,6 +3644,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             curAttempt = secondAttempt;
             activeAttempt = curAttempt;
             headersTimeoutErr = undefined;
+            lastHeadersTimeoutFrom = undefined;
             quota = false;
             suspended = false;
             retry = undefined;
@@ -3635,11 +3668,23 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           } catch {
             // Observation must never affect the response.
           }
+          if (headersTimeoutErr && lastHeadersTimeoutFrom && left !== "upstream_headers_timeout") {
+            deps.metrics.failover(app.name, "upstream_headers_timeout");
+            try {
+              log(JSON.stringify({ event: "failover", app: app.name, reason: "upstream_headers_timeout", from: lastHeadersTimeoutFrom, to }));
+            } catch {
+              // Observation must never affect the response.
+            }
+            lastHeadersTimeoutFrom = undefined;
+          } else if (left === "upstream_headers_timeout") {
+            lastHeadersTimeoutFrom = undefined;
+          }
           cur = o.res;
           curAttempt = secondAttempt;
           activeAttempt = curAttempt;
           if (!sq.quota && !secondUnsupported) {
             headersTimeoutErr = undefined;
+            lastHeadersTimeoutFrom = undefined;
           }
           identity = to;
           servedBy = next.identity;

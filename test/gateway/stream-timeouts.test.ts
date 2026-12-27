@@ -8,7 +8,7 @@ import {
   upstreamHeadersTimeoutFromEnv,
   type GatewayDeps,
 } from "../../src/gateway/app.ts";
-import { GatewayCredentialError } from "../../src/gateway/credentials.ts";
+import { GatewayCredentialError, RefreshCooldownError } from "../../src/gateway/credentials.ts";
 import { GATEWAY_ERROR_HEADER } from "../../src/gateway/errors.ts";
 import { LOCAL_IDLE_MS } from "../../src/gateway/local.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
@@ -88,6 +88,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
       onCredGet?: (id: string) => void;
       refreshAfter401?: (provider: string, id: string, oldToken: string) => Promise<{ identity: string; accessToken: string }>;
       usageFor?: GatewayDeps["usageFor"];
+      geminiRoute?: "antigravity" | "google-ai-plan";
     } = {},
   ) {
     const store = new MemoryGatewayStore();
@@ -145,13 +146,13 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
           return {
             identity: id,
             accessToken: `tok-${id}`,
-            ...(app.provider === "gemini" ? { projectId: "proj-test", geminiRoute: "antigravity" as const } : {}),
+            ...(app.provider === "gemini" ? { projectId: "proj-test", geminiRoute: opts.geminiRoute ?? ("antigravity" as const) } : {}),
           };
         },
         refreshAfter401: opts.refreshAfter401 ?? (async () => {
           throw new Error("unused");
         }),
-        ...(app.provider === "gemini" ? { geminiRouteOf: async () => "antigravity" as const } : {}),
+        ...(app.provider === "gemini" ? { geminiRouteOf: async () => opts.geminiRoute ?? ("antigravity" as const) } : {}),
       } as unknown as GatewayDeps["creds"],
       usageFor: opts.usageFor ?? (async () => undefined),
       poolMembers: async () => members,
@@ -2120,5 +2121,332 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
 
   test("LOCAL_IDLE_MS fits two full default upstream headers timeouts with margin", () => {
     expect(LOCAL_IDLE_MS).toBeGreaterThanOrEqual(2 * DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS + 60_000);
+  });
+
+  test("headers timeout followed by 401 refresh success does not dispatch a 3rd upstream request (Claude & Gemini)", async () => {
+    for (const c of [
+      {
+        name: "claude",
+        app: { ...claudeApp("claude-timeout-401-refresh"), target: { kind: "pool" as const } },
+        path: "/claude-timeout-401-refresh/v1/messages",
+        ua: "claude-cli/2.1.321",
+        body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+      },
+      {
+        name: "gemini",
+        app: { ...geminiApp("gemini-timeout-401-refresh"), target: { kind: "pool" as const } },
+        path: "/gemini-timeout-401-refresh/v1internal:streamGenerateContent?alt=sse",
+        ua: "antigravity/1.5.20",
+        body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+      },
+    ]) {
+      const calls: string[] = [];
+      let refreshCalls = 0;
+      const { gw, token, rows } = await setup(
+        c.app,
+        ((_input, init) => {
+          const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1]?.replace("-refreshed", "") ?? "";
+          calls.push(who);
+          if (who === "acct-a") {
+            return new Promise<Response>((_resolve, reject) => {
+              init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+            });
+          }
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: { type: "authentication_error", message: "expired" } }), {
+              status: 401,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }) as typeof fetch,
+        {
+          upstreamHeadersTimeoutMs: 40,
+          streamIdleTimeoutMs: 300,
+          poolMembers: ["acct-a", "acct-b", "acct-c"],
+          refreshAfter401: async (_provider, id) => {
+            refreshCalls++;
+            return { identity: id, accessToken: `tok-${id}-refreshed` };
+          },
+        },
+      );
+
+      const res = await gw.request(`http://gw.test${c.path}`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          "user-agent": c.ua,
+        },
+        body: c.body,
+      });
+
+      await res.text();
+      expect(res.status, c.name).toBe(401);
+      expect(refreshCalls, c.name).toBe(1);
+      expect(calls, c.name).toEqual(["acct-a", "acct-b"]);
+      expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 504), c.name).toBe(true);
+      expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 401), c.name).toBe(true);
+    }
+  });
+
+  test("Gemini Ultra interactions request with store: true does not replay on headers timeout", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-ultra-store-timeout"), target: { kind: "pool", route: "google-ai-plan" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+        geminiRoute: "google-ai-plan",
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-ultra-store-timeout/v1beta/interactions", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "opencode/1.0",
+      },
+      body: JSON.stringify({ model: "gemini-4-pro", input: "hello", store: true }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a"]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.identity).toBe("acct-a");
+    expect(rows[0]?.status).toBe("upstream_headers_timeout");
+    expect(rows[0]?.httpStatus).toBe(504);
+  });
+
+  test("Grok Build BidiAppend does not replay on headers timeout", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      {
+        name: "grokbuild-bidi-timeout",
+        owner: "o",
+        namespace: "agents",
+        consumer: "agents",
+        provider: "grokbuild",
+        style: "cursor",
+        target: { kind: "pool" },
+        state: "active",
+        createdAt: T0.toISOString(),
+      },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/grokbuild-bidi-timeout/aiserver.v1.BidiService/BidiAppend", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/connect+proto",
+        "connect-protocol-version": "1",
+        "x-request-id": "req-bidi-timeout-1",
+      },
+      body: new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x02, 0x01, 0x02]),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a"]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.identity).toBe("acct-a");
+    expect(rows[0]?.status).toBe("upstream_headers_timeout");
+    expect(rows[0]?.httpStatus).toBe(504);
+  });
+
+  test("Gemini 404 -> 401 (refresh fails) -> headers timeout records all 3 attempts", async () => {
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-404-401-timeout"), target: { kind: "pool" } },
+      ((input, init) => {
+        const url = new URL(String(input));
+        if (url.pathname.includes("fetchAvailableModels")) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ models: { "gemini-2.5-pro": {} } }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: { code: 404, status: "NOT_FOUND", message: "model not found" } }), {
+              status: 404,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        if (who === "acct-b") {
+          return Promise.resolve(
+            new Response(JSON.stringify({ error: { code: 401, status: "UNAUTHENTICATED", message: "expired" } }), {
+              status: 401,
+              headers: { "content-type": "application/json" },
+            }),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+        refreshAfter401: async (_provider, id) => {
+          throw new RefreshCooldownError("gemini", id);
+        },
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-404-401-timeout/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toEqual(["acct-a", "acct-b", "acct-c"]);
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(3);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 404)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 401)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-c" && r.httpStatus === 504 && r.status === "upstream_headers_timeout")).toBe(true);
+  });
+
+  test("Gemini capacity retry abort on member B attributes 499 to member B, not member A", async () => {
+    const reqCtrl = new AbortController();
+    const calls: string[] = [];
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-capacity-abort"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: 503,
+                  status: "UNAVAILABLE",
+                  message: "No capacity available for model",
+                  details: [
+                    { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "MODEL_CAPACITY_EXHAUSTED" },
+                    { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "0.01s" },
+                  ],
+                },
+              }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        reqCtrl.abort();
+        return Promise.reject(new DOMException("aborted", "AbortError"));
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 200,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-capacity-abort/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+      signal: reqCtrl.signal,
+    });
+
+    expect(res.status).toBe(499);
+    expect(calls).toEqual(["acct-a", "acct-b"]);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 503)).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-b" && r.httpStatus === 499 && r.status === "client_aborted")).toBe(true);
+    expect(rows.some((r) => r.identity === "acct-a" && r.httpStatus === 499)).toBe(false);
+  });
+
+  test("Codex SSE quota(A) -> timeout(B) -> success(C) emits timeout failover telemetry", async () => {
+    const calls: string[] = [];
+    const { gw, token, logs, metrics } = await setup(
+      { ...codexApp("codex-quota-timeout-success"), target: { kind: "pool" } },
+      ((_input, init) => {
+        const who = new Headers(init?.headers).get("authorization")?.split("tok-")[1] ?? "";
+        calls.push(who);
+        if (who === "acct-a") {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { type: "usage_limit_reached", message: "The usage limit has been reached" } }),
+              { status: 429, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        if (who === "acct-b") {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"r1\"}}\n\nevent: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\nevent: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n",
+            { status: 200, headers: { "content-type": "text/event-stream" } },
+          ),
+        );
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 300,
+        poolMembers: ["acct-a", "acct-b", "acct-c"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/codex-quota-timeout-success/v1/responses", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "codex_cli_rs/0.114.0",
+      },
+      body: JSON.stringify({ model: "gpt-5.3-codex", stream: true, input: [] }),
+    });
+
+    expect(res.status).toBe(200);
+    await res.text();
+    expect(calls).toEqual(["acct-a", "acct-b", "acct-c"]);
+    const rendered = metrics.render();
+    expect(failoverMetricValue(rendered, "codex-quota-timeout-success", "quota")).toBe(1);
+    expect(failoverMetricValue(rendered, "codex-quota-timeout-success", "upstream_headers_timeout")).toBe(1);
+    const foLogs = failoverLogs(logs);
+    expect(foLogs.some((l) => l.reason === "quota" && l.from === "acct-a" && l.to === "acct-c")).toBe(true);
+    expect(foLogs.some((l) => l.reason === "upstream_headers_timeout" && l.from === "acct-b" && l.to === "acct-c")).toBe(true);
   });
 });
