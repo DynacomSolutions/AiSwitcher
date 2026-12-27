@@ -8,9 +8,23 @@ import {
   defaultOpencodeProfileDbPath,
   readOpencodeProfileUsage,
 } from "../../../src/cli/usage/opencode-usage.ts";
-import { estimateDetailedModelTokenCost } from "../../../src/identities/model-pricing.ts";
+import { estimateDetailedModelTokenCost, setFetchedChatPriceLookup } from "../../../src/identities/model-pricing.ts";
 
 describe("OpenCode Go pricing", () => {
+  afterEach(() => {
+    setFetchedChatPriceLookup(undefined);
+  });
+
+  test("dynamic vendor chat price beats static Go table for glm-* in both opencode and opencode-go", () => {
+    setFetchedChatPriceLookup((id) =>
+      id === "glm-5.3"
+        ? { usdPer1mInput: 2, usdPer1mOutput: 8, usdPer1mCacheRead: 0.5, usdPer1mCacheWrite: 2 }
+        : undefined,
+    );
+    expect(estimateDetailedModelTokenCost("opencode", "glm-5.3", 1_000_000, 0, 0, 0)).toBeCloseTo(2, 6);
+    expect(estimateDetailedModelTokenCost("opencode-go", "glm-5.3", 1_000_000, 0, 0, 0)).toBeCloseTo(2, 6);
+  });
+
   test("paid Go models price from the plan's published table", () => {
     // GLM-5.3-Flash: $0.15 in / $0.50 out / $0.03 cached-read per 1M
     const glm = estimateDetailedModelTokenCost("opencode-go", "glm-5.3-flash", 1_000_000, 1_000_000, 1_000_000, 0)!;
