@@ -18,6 +18,7 @@ import { redactLinks, redactText } from "./upstream-error.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
 import { parseResetMs } from "./select.ts";
 import { unknownUltraUsage } from "./opencode-ultra-usage.ts";
+import { clearClaudeUsageBackoff } from "../identities/claude-usage-api.ts";
 
 /**
  * True when a cached reading has a non-zero window whose reset boundary was crossed since `anchorMs`
@@ -41,6 +42,15 @@ export function hasCrossedResetBoundary(reading: PoolUsage | undefined, nowMs: n
 export const USAGE_TTL_MS = 45_000;
 /** A manual refresh keeps the reading of an upstream read younger than this. */
 export const MANUAL_REFRESH_MIN_AGE_MS = 15_000;
+/** An automatic proxy-path refresh keeps a fresh non-stale reading younger than this (and exhausted readings up to `USAGE_TTL_MS`). */
+export const AUTO_REFRESH_MIN_AGE_MS = 15_000;
+
+function isReadingExhausted(reading: PoolUsage | undefined): boolean {
+  if (!reading || reading.stale || reading.status === "unavailable") return false;
+  if (typeof reading.maxUtilization === "number" && Number.isFinite(reading.maxUtilization) && reading.maxUtilization >= 100) return true;
+  if (reading.windows?.some((w) => typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)) return true;
+  return false;
+}
 
 export interface CodexResetSource {
   (identity: string): Promise<ManualResetInfo | undefined>;
@@ -436,8 +446,14 @@ export function createUsageSource(opts: {
   claimHoldMs?: number;
   /** 0 to 1, for the expiry jitter (tests). */
   random?: () => number;
+  /** Minimum age (ms) before an automatic proxy-path refresh polls upstream again (default `AUTO_REFRESH_MIN_AGE_MS`). */
+  autoRefreshMinAgeMs?: number;
+  /** Clears the pod-local Claude 429 backoff file when a newer fresh shared reading is accepted (tests). */
+  clearClaudeBackoff?: (identity: string) => Promise<void> | void;
 }) {
   const ttl = opts.ttlMs ?? USAGE_TTL_MS;
+  const autoMinAgeMs = opts.autoRefreshMinAgeMs ?? AUTO_REFRESH_MIN_AGE_MS;
+  const clearClaudeBackoff = opts.clearClaudeBackoff ?? ((identity: string) => clearClaudeUsageBackoff(identity));
   const now = opts.now ?? Date.now;
   const entries = new Map<string, Entry>();
   const inflight = new Map<string, Promise<void>>();
@@ -578,12 +594,46 @@ export function createUsageSource(opts: {
     notifyReading("gemini", identity, value);
   };
 
-  const refresh = (provider: GatewayProvider, identity: string, fresh = false): Promise<void> => {
+  const autoFreshLocal = (provider: GatewayProvider, identity: string, entry: Entry | undefined): boolean => {
+    if (!entry?.value || !hasFigure(entry.value) || entry.value.stale) return false;
+    const readNow = now();
+    const sampleAt = entry.freshnessAt ?? entry.at;
+    if (hasCrossedResetBoundary(entry.value, readNow, sampleAt)) return false;
+    const ageMs = readNow - sampleAt;
+    if (ageMs >= 0 && ageMs < autoMinAgeMs) return true;
+    return ageMs >= 0 && ageMs < ttl && isReadingExhausted(entry.value) && !(provider === "gemini" && entry.value.geminiUltra);
+  };
+  const autoFreshShared = (provider: GatewayProvider, identity: string, s: SharedSample | undefined): boolean => {
+    if (!s || !usableShared(provider, s.reading) || s.reading.stale || s.ageMs < 0) return false;
+    const readNow = now();
+    const sampleAt = sharedSampleTime(s, readNow);
+    if (hasCrossedResetBoundary(s.reading, readNow, sampleAt)) return false;
+    if (provider === "gemini" && (!validGeminiObservation(identity, s) || readNow - earliestLocalTime(s) >= ttl)) return false;
+    if (s.ageMs < autoMinAgeMs) return true;
+    return s.ageMs < ttl && isReadingExhausted(s.reading);
+  };
+  const clearBackoffIfClaude = (provider: GatewayProvider, identity: string, reading: PoolUsage | undefined): void => {
+    if (provider === "claude" && reading && hasFigure(reading) && !reading.stale) {
+      void Promise.resolve(clearClaudeBackoff(identity)).catch(() => {});
+    }
+  };
+
+  const refresh = (provider: GatewayProvider, identity: string, freshOrMode: boolean | "plain" | "auto" | "fresh" = false): Promise<void> => {
+    const mode = freshOrMode === true ? "fresh" : freshOrMode === false ? "plain" : freshOrMode;
+    const fresh = mode === "fresh";
+    const auto = mode === "auto";
     const key = keyOf(provider, identity);
     const running = inflight.get(key);
     if (running && !fresh) return running;
     const runningFresh = freshInflight.get(key);
     if (runningFresh) return runningFresh;
+    if (auto) {
+      const current = entries.get(key);
+      if (autoFreshLocal(provider, identity, current)) return Promise.resolve();
+      const last = lastUpstream.get(key);
+      const crossed = current ? hasCrossedResetBoundary(current.value, now(), current.freshnessAt ?? current.at) : false;
+      if (last !== undefined && now() - last < autoMinAgeMs && !crossed) return Promise.resolve();
+    }
     const started = performance.now();
     const write = (value: PoolUsage | undefined, at: number, freshnessAt = at) => {
       const publishedAt = entries.get(key)?.publishedAt;
@@ -608,6 +658,7 @@ export function createUsageSource(opts: {
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
         opts.onRead?.(provider, "shared");
         if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
+        clearBackoffIfClaude(provider, identity, s.reading);
         const readNow = now();
         write(s.reading, readNow - s.ageMs + jitter(), sharedSampleTime(s, readNow));
       };
@@ -626,9 +677,10 @@ export function createUsageSource(opts: {
         if (opts.shared) {
           shared = await loadShared(provider, identity);
           loaded = true;
-          // A young shared reading answers a plain refresh: the fleet polls each identity about once per ttl.
+          // A young shared reading answers a plain/auto refresh: the fleet polls each identity about once per ttl
+          // (and an automatic proxy-path refresh also reuses readings within `autoMinAgeMs` or exhausted readings within `ttl`).
           if (!fresh) {
-            if (young(provider, identity, shared)) return useShared(shared);
+            if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) return useShared(shared!);
             // One replica claims the poll. The others wait a little for its reading, then poll themselves.
             const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true); // a store error: poll
             claimed = won && !sharedDown;
@@ -637,7 +689,7 @@ export function createUsageSource(opts: {
               while (Date.now() < end) {
                 await new Promise((r) => setTimeout(r, Math.min(100, claimWaitMs)));
                 shared = await loadShared(provider, identity);
-                if (young(provider, identity, shared)) return useShared(shared);
+                if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) return useShared(shared!);
               }
             }
           }
@@ -654,7 +706,7 @@ export function createUsageSource(opts: {
         const readStartedAt = sharedGemini ? now() : undefined;
         let u: PoolUsage | undefined;
         try {
-          u = await opts.fetchUsage(provider, identity, fresh ? { fresh: true } : undefined);
+          u = await opts.fetchUsage(provider, identity, fresh || auto ? { fresh: true } : undefined);
         } finally {
           if (!newerPublication()) lastUpstream.set(key, now());
         }
@@ -699,7 +751,7 @@ export function createUsageSource(opts: {
           if (opts.shared && !backoff) {
             // A last-good read (claude's one-minute file) is older than now: share it with its real age, up to one ttl.
             // A forced fresh read saves with age 0 and force-overwrites so upgraded accounts replace stale windows at once.
-            const age = fresh ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
+            const age = fresh || auto ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
             await guarded((s) => s.save(provider, identity, u!, age, undefined, undefined, fresh), undefined);
           }
         } else if (u?.quotaUnknown === true) {
@@ -751,6 +803,7 @@ export function createUsageSource(opts: {
               if (freshShared) {
                 opts.onRead?.(provider, "shared");
                 if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
+                clearBackoffIfClaude(provider, identity, latest.reading);
               }
               notifyReading(provider, identity, value);
             }
@@ -832,13 +885,20 @@ export function createUsageSource(opts: {
         const seedNow = now();
         const sampleAt = sharedSampleTime(r, seedNow);
         const crossed = hasCrossedResetBoundary(r.reading, seedNow, sampleAt);
-        if (r.ageMs >= 0 && r.ageMs < ttl && !crossed) entries.set(key, { value: r.reading, at: seedNow - r.ageMs + jitter(), freshnessAt: sampleAt });
-        else entries.set(key, { value: staleOf(r.reading), at: seedNow - ttl, freshnessAt: sampleAt });
+        if (r.ageMs >= 0 && r.ageMs < ttl && !crossed) {
+          entries.set(key, { value: r.reading, at: seedNow - r.ageMs + jitter(), freshnessAt: sampleAt });
+          clearBackoffIfClaude(r.provider, r.identity, r.reading);
+        } else entries.set(key, { value: staleOf(r.reading), at: seedNow - ttl, freshnessAt: sampleAt });
       }
     },
     /** Fetches now and waits; used at warm-up. */
     prefill: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity),
-    /** Reads the source now (past any shared short-lived cache) and waits; single-flight per member. Used after a quota answer. */
+    /**
+     * Automatic proxy-path refresh: coordinates across replicas via `shared.claim()`, reuses fresh readings
+     * within `autoRefreshMinAgeMs` (or exhausted readings within `ttl`), and never hammers upstream in parallel.
+     */
+    refreshAuto: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity, "auto"),
+    /** Reads the source now (past any shared short-lived cache) and waits; single-flight per member. Used after a quota answer or post-reset reconciliation. */
     refreshNow: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity, true),
     /** Waits for an older fresh read, then starts a distinct read for a post-action reconciliation. */
     refreshNowAfterInflight: (provider: GatewayProvider, identity: string): Promise<void> => {

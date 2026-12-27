@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { activeMemberAt, decideWriteBack, performSwap, readSwapEvents } from "../../src/identities/claude-swap.ts";
 import { withClaudeLocks, withOauthRefreshLock, SwapLockError } from "../../src/identities/claude-swap-lock.ts";
 import { chooseBest, swapIfLimited } from "../../src/identities/claude-swap-ops.ts";
-import { parseUsageBody, fetchMemberUsage, fetchMemberResets, fetchUsageBodyWithResets, manualResetFromCedarEmber, extraUsageFromBody, CLAUDE_RESETS_USER_AGENT } from "../../src/identities/claude-usage-api.ts";
+import { parseUsageBody, fetchMemberUsage, fetchMemberResets, fetchUsageBodyWithResets, clearClaudeUsageBackoff, manualResetFromCedarEmber, extraUsageFromBody, CLAUDE_RESETS_USER_AGENT } from "../../src/identities/claude-usage-api.ts";
 import { refreshIdentityOAuthGrant, writeGrantThroughStores, convergeClaudePoolStores } from "../../src/identities/oauth-refresh.ts";
 import { PI_CONFIG } from "../../src/identities/tool-configs.ts";
 import { chmod, utimes } from "node:fs/promises";
@@ -525,10 +525,16 @@ describe("usage api", () => {
       await fetchMemberUsage(b, { ...deps, fetchImpl: counting(() => new Response(body, { status: 200 })).impl });
       t += 90_000;
       const limited = counting(() => new Response("", { status: 429 }));
-      await fetchMemberUsage(b, { ...deps, fetchImpl: limited.impl });
+      const first = await fetchMemberUsage(b, { ...deps, fetchImpl: limited.impl });
+      // Even the first HTTP 429 carries forward the last-good windows instead of dropping them.
+      expect(first).toMatchObject({ status: "rate-limited", maxUtilization: 96, sevenDay: { utilization: 96 } });
       const again = await fetchMemberUsage(b, { ...deps, fetchImpl: limited.impl });
       expect(limited.calls).toBe(1);
       expect(again).toMatchObject({ status: "rate-limited", maxUtilization: 96, sevenDay: { utilization: 96 } });
+      // Clearing the pod-local backoff (e.g. when another replica succeeds) allows a fresh upstream read immediately.
+      await clearClaudeUsageBackoff(b, deps.cacheDir);
+      const recovered = await fetchMemberUsage(b, { ...deps, fetchImpl: counting(() => new Response(body, { status: 200 })).impl });
+      expect(recovered.status).toBe("live");
     });
   });
 
@@ -550,7 +556,8 @@ describe("usage api", () => {
     await ageTo(5);
     const fresh = await fetchMemberUsage(b, { ...deps, fetchImpl: limited });
     expect(fresh).toMatchObject({ status: "rate-limited", extraUsage: { available: true, stale: true, capturedAt: new Date(NOW_S * 1000 - 5 * 3600_000).toISOString() } });
-    expect(fresh.maxUtilization).toBeUndefined();
+    // Even the first HTTP 429 retains the last-good windows so they are never dropped.
+    expect(fresh.maxUtilization).toBe(100);
     await ageTo(7);
     const old = await fetchMemberUsage(b, { ...deps, fetchImpl: limited });
     expect(old.status).toBe("rate-limited");

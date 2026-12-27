@@ -865,6 +865,37 @@ describe("failover and refresh", () => {
     expect(who()).toEqual(["Bearer tok-a", "Bearer tok-b"]);
   });
 
+  test("exhausted pool failover does not re-poll every remaining member on each iteration (no O(N^2) storm)", async () => {
+    const { clock, who } = await burstSetup("pair");
+    const members = ["a", "b", "c"];
+    deps.poolMembers = async () => members;
+    deps.creds = {
+      get: async (_p: string, id: string) => ({ accessToken: `tok-${id}`, style: "anthropic" }),
+      refreshAfter401: async () => { throw new Error("unexpected 401"); },
+    } as never;
+    const capturedAt = new Date(clock.ms).toISOString();
+    for (const id of members) usage[id] = { status: "live", maxUtilization: 100, capturedAt };
+    const refreshes: string[] = [];
+    deps.refreshUsage = async (_p, id) => {
+      refreshes.push(id);
+      usage[id] = { status: "live", maxUtilization: 100, capturedAt };
+    };
+    const gw = createGatewayApp(deps);
+    const t = await addApp(baseApp({ name: "pool-no-storm", target: { kind: "pool" } }));
+    const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
+    handler = () => new Response("{}", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected", "anthropic-ratelimit-unified-7d-status": "rejected", "anthropic-ratelimit-unified-reset": String(resetAt) } });
+    const r = await gw.request("http://gw.test/pool-no-storm/v1/messages", { method: "POST", body: "{}", headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" } });
+    await r.arrayBuffer();
+    await settle();
+    expect(r.status).toBe(429);
+    expect(new Set(who())).toEqual(new Set(["Bearer tok-a", "Bearer tok-b", "Bearer tok-c"]));
+    // Initial freshDepsFor refreshed each of the 3 members once; failover loop must NOT re-poll them (3 + 2 + 1).
+    // holdQuota calls refreshUsage once per 429 response (3), which in production is throttled by refreshAuto.
+    const counts = new Map<string, number>();
+    for (const id of refreshes) counts.set(id, (counts.get(id) ?? 0) + 1);
+    for (const id of members) expect(counts.get(id)).toBe(2);
+  });
+
   test("a model-scoped 429 does not hold the member across requests after recovery", async () => {
     const { clock, who } = await burstSetup("single");
     deps.poolMembers = async () => ["a"];

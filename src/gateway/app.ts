@@ -1898,16 +1898,22 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (affinityFailedOpen) deps.metrics.affinity?.(app.name, app.provider, "fail_open");
   }
+  /** Members already refreshed from the usage source during this request (prevents O(N^2) failover re-polling). */
+  const refreshedThisRequest = new Set<string>();
+  /** True once initial selection fell through to `allowFull = true` under default reserve >= 100. */
+  let fellThroughToAllowFull = false;
   /**
    * Builds a fresh-only view of usage for `names`: when `deps.refreshUsage` is wired, fetches live readings (bounded)
-   * and discards stale, failed, timed-out or missing readings so a stale cache never refuses a request.
+   * at most once per member per request, and discards stale, failed, timed-out or missing readings so a stale cache
+   * never refuses a request.
    */
   const freshDepsFor = async (names: string[]): Promise<GatewayDeps> => {
     const cache = new Map<string, PoolUsage | undefined>();
     const signal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
     await Promise.all(names.map(async (name) => {
       try {
-        if (deps.refreshUsage) {
+        if (deps.refreshUsage && !refreshedThisRequest.has(name)) {
+          refreshedThisRequest.add(name);
           let timer: ReturnType<typeof setTimeout> | undefined;
           const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), GEMINI_FRESH_READ_MS); });
           try {
@@ -2046,6 +2052,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       picked = await pickCapable(app, liveDeps, held, model, false, pinned, rr);
       if ("reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve") && reserve >= 100) {
         // Default reserve (100%): never refuse from usage readings alone; ask the provider directly.
+        fellThroughToAllowFull = true;
         picked = await pickCapable(app, liveDeps, held, model, true, pinned, rr);
       }
     }
@@ -3285,6 +3292,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
             const candidate = await pickCapable(app, deps, excluded, model, false, undefined, rr);
             if ("identity" in candidate || candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
+            // Under default reserve >= 100 after initial selection already fell through to allowFull, do not re-poll remaining members.
+            if (fellThroughToAllowFull && reserve >= 100) return pickCapable(app, deps, excluded, model, true, undefined, rr);
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.
             const remaining = (await eligibleMembers(app, deps)).filter((n) => !excluded.has(n));
             if (remaining.length === 0) return candidate;

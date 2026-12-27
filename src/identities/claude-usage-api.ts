@@ -244,7 +244,12 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
   return seconds;
 }
 
-const clearBackoff = (member: Identity, cacheDir: string) => rm(backoffPath(member, cacheDir), { force: true }).catch(() => {});
+export async function clearClaudeUsageBackoff(member: string | Identity, cacheDir: string = aisCacheDir()): Promise<void> {
+  const name = typeof member === "string" ? member : member.name;
+  await rm(backoffPath({ name } as Identity, cacheDir), { force: true }).catch(() => {});
+}
+
+const clearBackoff = (member: Identity, cacheDir: string) => clearClaudeUsageBackoff(member, cacheDir);
 
 // Redaction of a raw provider body before it is stored or shown. This is an ALLOWLIST: a value stays only where the usage schema
 // names its key, and only when it fits that key's shape (a number, a flag, an ISO time or a strict label). Every other value becomes
@@ -636,7 +641,10 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
   if (response.status === 429) {
     const retry = num(response.headers.get("retry-after"));
     await recordBackoff(member, cacheDir, nowMs, retry);
-    return { status: "rate-limited", error: "usage endpoint answered HTTP 429", ...(retry !== undefined ? { retryAfterSeconds: retry } : {}), capturedAt };
+    const last = usageFromLastGood(await loadLastGood(member, cacheDir));
+    // extraUsage is left out: fetchMemberUsage re-adds it with its 6h age rule.
+    const { status: _live, error: _e, capturedAt: _c, extraUsage: _x, ...data } = last ?? { status: "live" as const, capturedAt };
+    return { ...data, status: "rate-limited", error: "usage endpoint answered HTTP 429", ...(retry !== undefined ? { retryAfterSeconds: retry } : {}), capturedAt };
   }
   if (!response.ok) return { status: "unavailable", error: `usage endpoint answered HTTP ${response.status}`, capturedAt };
   let body: unknown;

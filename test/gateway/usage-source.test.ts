@@ -2,7 +2,7 @@ import { codexResetRelieved, poolResetReview, poolUtilisation } from "../../src/
 import { afterEach, describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
 import { pickIdentity } from "../../src/gateway/select.ts";
-import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, MANUAL_REFRESH_MIN_AGE_MS, withOpencodeUsage, withUsageAuthRefresh, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
+import { codexResetInventory, createCodexResetSource, fetchCodexResetCredits, fetchGatewayCodexUsage, createUsageSource as createUsageSourceRaw, fetchOpencodeUsage, AUTO_REFRESH_MIN_AGE_MS, MANUAL_REFRESH_MIN_AGE_MS, USAGE_TTL_MS, withOpencodeUsage, withUsageAuthRefresh, zaiTokenUsage } from "../../src/gateway/usage-source.ts";
 import { MemoryUsageReadings, type UsageReadings } from "../../src/gateway/usage-readings.ts";
 import { fetchGeminiUsage } from "../../src/gateway/gemini-quota.ts";
 import { MemoryResetCreditInvalidations } from "../../src/gateway/reset-credit-cache.ts";
@@ -1733,5 +1733,125 @@ describe("direct Codex auto-reset usage", () => {
     expect(await source.refreshManual("codex", identity)).toBe(true);
     expect(await source.get("codex", identity)).toMatchObject({ status: "live", maxUtilization: 0, windows: [] });
     expect((await shared.load("codex", identity))?.reading).toMatchObject({ status: "live", maxUtilization: 0, windows: [] });
+  });
+});
+
+describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", () => {
+  const clock = (start = Date.parse("2026-12-27T00:00:00.000Z")) => {
+    let t = start;
+    return { now: () => t, advance: (ms: number) => { t += ms; } };
+  };
+  const readingAt = (provider: "claude" | "codex", u: number, t: number, extra: Partial<PoolUsage> = {}): PoolUsage => ({
+    status: provider === "codex" && u >= 100 ? "rate-limited" : "live",
+    maxUtilization: u,
+    windows: [{ label: "seven-day", utilization: u, resetsAt: new Date(t + 3600_000).toISOString() }],
+    capturedAt: new Date(t).toISOString(),
+    ...extra,
+  });
+
+  for (const provider of ["claude", "codex"] as const) {
+    test(`${provider}: six replicas calling refreshAuto simultaneously poll upstream at most once`, async () => {
+      const c = clock();
+      const shared = new MemoryUsageReadings(c.now);
+      let calls = 0;
+      const fetchUsage = async () => {
+        calls++;
+        await Bun.sleep(150);
+        return readingAt(provider, 100, c.now());
+      };
+      const replicas = Array.from({ length: 6 }, () => createUsageSource({ fetchUsage, shared, now: c.now, ttlMs: USAGE_TTL_MS, random: () => 0 }));
+      await Promise.all(replicas.map((r) => r.refreshAuto(provider, "acct-1")));
+      expect(calls).toBeLessThanOrEqual(2);
+      for (const r of replicas) expect((await r.get(provider, "acct-1"))?.maxUtilization).toBe(100);
+    });
+
+    test(`${provider}: throttles repeat auto refreshes on fresh or exhausted readings, allows immediate after cooldown or reset`, async () => {
+      const c = clock();
+      const shared = new MemoryUsageReadings(c.now);
+      let calls = 0;
+      let util = 50;
+      let resetAtMs = c.now() + 40_000;
+      const src = createUsageSource({
+        fetchUsage: async () => {
+          calls++;
+          return readingAt(provider, util, c.now(), { windows: [{ label: "five-hour", utilization: util, resetsAt: new Date(resetAtMs).toISOString() }] });
+        },
+        shared,
+        now: c.now,
+        ttlMs: USAGE_TTL_MS,
+        random: () => 0,
+      });
+
+      // Initial read (< 100%).
+      await src.refreshAuto(provider, "acct-1");
+      expect(calls).toBe(1);
+
+      // Inside AUTO_REFRESH_MIN_AGE_MS: reused without polling upstream.
+      c.advance(AUTO_REFRESH_MIN_AGE_MS - 1_000);
+      await src.refreshAuto(provider, "acct-1");
+      expect(calls).toBe(1);
+
+      // Past AUTO_REFRESH_MIN_AGE_MS on a < 100% member: polls upstream immediately (catches quota 429).
+      util = 100;
+      c.advance(2_000);
+      await src.refreshAuto(provider, "acct-1");
+      expect(calls).toBe(2);
+
+      // Exhausted reading (100%) inside USAGE_TTL_MS (and before resetAtMs=40s): does NOT hammer upstream again.
+      c.advance(AUTO_REFRESH_MIN_AGE_MS + 5_000);
+      await src.refreshAuto(provider, "acct-1");
+      expect(calls).toBe(2);
+
+      // Crossing the reset boundary (46s > 40s) triggers an immediate refresh even inside USAGE_TTL_MS.
+      c.advance(10_000);
+      util = 0;
+      resetAtMs = c.now() + 3600_000;
+      await src.refreshAuto(provider, "acct-1");
+      expect(calls).toBe(3);
+
+      // Manual refresh and post-reset refreshNow still bypass AUTO_REFRESH_MIN_AGE_MS immediately.
+      expect(await src.refreshManual(provider, "acct-1", 0)).toBe(true);
+      expect(calls).toBe(4);
+      await src.refreshNow(provider, "acct-1");
+      expect(calls).toBe(5);
+    });
+  }
+
+  test("adopting a fresh shared Claude reading clears pod-local backoff, preventing synthetic 429 flip-flops", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const cleared: string[] = [];
+    const replicaA = createUsageSource({
+      fetchUsage: async () => readingAt("claude", 100, c.now()),
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      random: () => 0,
+    });
+    const replicaB = createUsageSource({
+      fetchUsage: async () => ({ status: "rate-limited", error: "usage endpoint answered HTTP 429", capturedAt: new Date(c.now()).toISOString() }),
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      random: () => 0,
+      clearClaudeBackoff: (id) => { cleared.push(id); },
+    });
+
+    await replicaB.prefill("claude", "acct-1");
+    expect(cleared).toEqual([]);
+
+    c.advance(5_000);
+    await replicaA.refreshNow("claude", "acct-1");
+
+    // replicaB adopts the fresh shared reading via get() and clears its pod-local backoff.
+    expect((await replicaB.get("claude", "acct-1"))?.maxUtilization).toBe(100);
+    expect(cleared).toEqual(["acct-1"]);
+
+    // When replicaB later adopts a fresh shared reading via refreshAuto, it clears backoff too.
+    c.advance(USAGE_TTL_MS + 1_000);
+    await replicaA.refreshNow("claude", "acct-1");
+    c.advance(1_000);
+    await replicaB.refreshAuto("claude", "acct-1");
+    expect(cleared).toEqual(["acct-1", "acct-1"]);
   });
 });
