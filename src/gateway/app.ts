@@ -1937,12 +1937,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * never refuses a request. Non-refusing default `reserve >= 100` paths may pass `{ auto: true }` to use the
    * claim-coordinated throttled refresher (`deps.refreshUsageAuto`).
    */
-  const freshDepsFor = async (names: string[], opts?: { auto?: boolean }): Promise<GatewayDeps> => {
+  const freshDepsFor = async (names: string[], opts?: { auto?: boolean; force?: boolean }): Promise<GatewayDeps> => {
     const cache = new Map<string, PoolUsage | undefined>();
     const signal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
     const refreshFn = opts?.auto ? (deps.refreshUsageAuto ?? deps.refreshUsage) : deps.refreshUsage;
     await Promise.all(names.map(async (name) => {
-      if (refreshedThisRequest.has(name)) {
+      if (!opts?.force && refreshedThisRequest.has(name)) {
         cache.set(name, refreshedThisRequest.get(name));
         return;
       }
@@ -3336,7 +3336,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 const liveExcluded = new Set(excluded);
                 while ("identity" in liveCandidate) {
                   const candidateName = liveCandidate.identity;
-                  const liveDeps = await freshDepsFor([candidateName]);
+                  const liveDeps = await freshDepsFor([candidateName], { force: true });
                   const recheckNowMs = deps.now().getTime();
                   const current = usageForModel(await liveDeps.usageFor(app.provider, candidateName).catch(() => undefined), model);
                   const currentUtil = reserveUtilisationOf(current, recheckNowMs);
@@ -3349,7 +3349,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 if (liveCandidate.reject !== "no-headroom") return liveCandidate;
                 const remaining = (await eligibleMembers(app, deps)).filter((n) => !liveExcluded.has(n));
                 if (remaining.length === 0) return liveCandidate;
-                const liveDeps = await freshDepsFor(remaining, { auto: false });
+                const liveDeps = await freshDepsFor(remaining, { auto: false, force: true });
                 return pickCapable(app, liveDeps, liveExcluded, model, false, undefined, rr);
               }
               return candidate;

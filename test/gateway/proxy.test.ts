@@ -1003,6 +1003,52 @@ describe("failover and refresh", () => {
     expect(refreshed).toContain("b");
   });
 
+  test("failover with explicit reservePercent < 100 re-refreshes fallback member even if it was already refreshed during initial selection", async () => {
+    const { clock, who } = await burstSetup("pair");
+    const capturedAt = new Date(clock.ms).toISOString();
+    const resetsAt = new Date(clock.ms + 3600_000).toISOString();
+    // Both start cached at 90% >= 80%, forcing initial selection to refresh both a and b.
+    usage.a = { status: "live", maxUtilization: 90, capturedAt, windows: [{ label: "seven-day", utilization: 90, resetsAt }] };
+    usage.b = { status: "live", maxUtilization: 90, capturedAt, windows: [{ label: "seven-day", utilization: 90, resetsAt }] };
+    let bPolls = 0;
+    let aInFlight = false;
+    deps.refreshUsage = async (_p, id) => {
+      if (id === "a") {
+        usage.a = { status: "live", maxUtilization: 20, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: 20, resetsAt }] };
+      } else if (id === "b") {
+        bPolls++;
+        // During initial selection b is 20%; once a's request has run, b rises to 95%.
+        const pct = aInFlight ? 95 : 20;
+        usage.b = { status: "live", maxUtilization: pct, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: pct, resetsAt }] };
+      }
+    };
+    const gw = createGatewayApp(deps);
+    const t = await addApp(baseApp({ name: "pool-failover-reserve-inflight", target: { kind: "pool" }, reservePercent: 80 }));
+    const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
+    handler = () => {
+      aInFlight = true;
+      return new Response("{}", {
+        status: 429,
+        headers: {
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-7d-status": "rejected",
+          "anthropic-ratelimit-unified-reset": String(resetAt),
+        },
+      });
+    };
+    const r = await gw.request("http://gw.test/pool-failover-reserve-inflight/v1/messages", {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" },
+    });
+    await r.arrayBuffer();
+    await settle();
+    expect(r.status).toBe(429);
+    // Member b rose from 20% to 95% while member a was in flight; failover must re-check b live and NOT dispatch to it.
+    expect(who()).toEqual(["Bearer tok-a"]);
+    expect(bPolls).toBeGreaterThanOrEqual(2);
+  });
+
   test("model-scoped Fable quota 429 refreshes live even when account maxUtilization is 100% and Fable reads 95%", async () => {
     const { clock } = await burstSetup("pair");
     const capturedAt = new Date(clock.ms).toISOString();
