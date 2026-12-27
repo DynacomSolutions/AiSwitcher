@@ -85,6 +85,8 @@ export interface GatewayDeps {
   refreshUsage?(provider: GatewayProvider, identity: string): Promise<void>;
   /** Claim-coordinated, throttled usage refresh for non-refusing proxy paths (default reserve >= 100). */
   refreshUsageAuto?(provider: GatewayProvider, identity: string): Promise<void>;
+  /** Claim-coordinated post-quota usage refresh: bypasses min-age/fresh caches for partial readings while respecting active failure claims. */
+  refreshUsageAfterQuota?(provider: GatewayProvider, identity: string): Promise<void>;
   /** The Codex recovery. `autoResets` carries it too, with the recoveries of the other providers. */
   autoReset?: AutoResetRecovery;
   /** The automatic reset recovery of each provider with a reset API. */
@@ -1629,7 +1631,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const key = scopedKey(name);
       if (key !== undefined) {
         requestQuotaExhausted.set(key, scopedResetUntil(res.headers, nowMs));
-        if (deps.refreshUsage && !recoverySignal) void refreshAfterQuota(name, true);
+        if ((deps.refreshUsageAfterQuota ?? deps.refreshUsage) && !recoverySignal) void refreshAfterQuota(name, true);
       } else {
         sharedHoldDeadlines.set(exKey(name), burstHoldUntil(res.headers, nowMs));
         holds.set(exKey(name), { kind: "burst", long: false });
@@ -1641,7 +1643,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       sharedHoldDeadlines.delete(key);
       holds.delete(key);
       requestQuotaExhausted.set(key, until);
-      if (deps.refreshUsage && !recoverySignal) void refreshAfterQuota(name, false);
+      if ((deps.refreshUsageAfterQuota ?? deps.refreshUsage) && !recoverySignal) void refreshAfterQuota(name, false);
     } else if (res.status === 429) {
       // A burst 429 (no window rejected) is not about usage: its hold is the provider's retry-after.
       const key = exKey(name);
@@ -1655,7 +1657,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
    * do not storm upstream while partial readings (e.g. 95%) immediately update to 100%.
    */
   const refreshAfterQuota = async (name: string, modelScoped: boolean): Promise<void> => {
-    if (!deps.refreshUsage) return;
+    const refreshFn = deps.refreshUsageAfterQuota ?? deps.refreshUsage;
+    if (!refreshFn) return;
     const current = await deps.usageFor(app.provider, name).catch(() => undefined);
     const nowMs = deps.now().getTime();
     if (current && !current.stale && current.status !== "unavailable") {
@@ -1673,7 +1676,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         if (alreadyFull) return;
       }
     }
-    await deps.refreshUsage(app.provider, name).catch(() => undefined);
+    await refreshFn(app.provider, name).catch(() => undefined);
   };
   const holdDeadlineFor = (key: string): number | undefined => {
     const a = requestQuotaExhausted.get(key);
@@ -3360,7 +3363,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.
             const remaining = (await eligibleMembers(app, deps)).filter((n) => !excluded.has(n));
             if (remaining.length === 0) return candidate;
-            const liveDeps = await freshDepsFor(remaining, { auto: reserve >= 100 });
+            const liveDeps = await freshDepsFor(remaining, { auto: reserve >= 100, force: reserve < 100 });
             const refreshed = await pickCapable(app, liveDeps, excluded, model, false, undefined, rr);
             if ("identity" in refreshed || reserve < 100) return refreshed;
             return pickCapable(app, liveDeps, excluded, model, true, undefined, rr);

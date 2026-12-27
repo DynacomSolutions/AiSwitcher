@@ -94,10 +94,11 @@ export async function fetchMemberUsageViaGateway(member: Identity, deps: ClaudeG
   if (row.status === "unavailable" || values.length === 0) {
     return { status: "unavailable", error: row.error ?? "no usage reading from the gateway yet", capturedAt, ...carried };
   }
+  const isStale = row.status === "cached";
   return {
     // A stale gateway reading (its own usage read is backing off) keeps its figures but is not a live reading.
-    status: row.status === "cached" ? "rate-limited" : "live",
-    ...(row.status === "cached" ? { error: "the gateway reading is stale (its usage read is backing off)" } : {}),
+    status: isStale ? "rate-limited" : "live",
+    ...(isStale ? { stale: true, error: "the gateway reading is stale (its usage read is backing off)" } : {}),
     ...(fiveHour ? { fiveHour: reading(fiveHour) } : {}),
     ...(sevenDay ? { sevenDay: reading(sevenDay) } : {}),
     ...(scoped.length > 0 ? { scoped } : {}),

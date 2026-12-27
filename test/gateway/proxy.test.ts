@@ -1049,6 +1049,51 @@ describe("failover and refresh", () => {
     expect(bPolls).toBeGreaterThanOrEqual(2);
   });
 
+  test("no-headroom failover with explicit reservePercent < 100 force-refreshes remaining members instead of reusing pre-flight readings", async () => {
+    const { clock, who } = await burstSetup("pair");
+    const capturedAt = new Date(clock.ms).toISOString();
+    const resetsAt = new Date(clock.ms + 3600_000).toISOString();
+    // Initial selection sees a at 20% (dispatched first) and b at 90% >= 80% (cached).
+    usage.a = { status: "live", maxUtilization: 20, capturedAt, windows: [{ label: "seven-day", utilization: 20, resetsAt }] };
+    usage.b = { status: "live", maxUtilization: 90, capturedAt, windows: [{ label: "seven-day", utilization: 90, resetsAt }] };
+    let bPolls = 0;
+    let bShared = 20;
+    deps.refreshUsage = async (_p, id) => {
+      if (id === "b") {
+        bPolls++;
+        usage.b = { status: "live", maxUtilization: bShared, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: bShared, resetsAt }] };
+      }
+    };
+    const gw = createGatewayApp(deps);
+    const t = await addApp(baseApp({ name: "pool-no-headroom-force", target: { kind: "pool" }, reservePercent: 80 }));
+    const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
+    // While a runs, b's shared reading jumps to 95% >= 80%.
+    handler = () => {
+      bShared = 95;
+      return new Response("{}", {
+        status: 429,
+        headers: {
+          "anthropic-ratelimit-unified-status": "rejected",
+          "anthropic-ratelimit-unified-7d-status": "rejected",
+          "anthropic-ratelimit-unified-reset": String(resetAt),
+        },
+      });
+    };
+    const r = await gw.request("http://gw.test/pool-no-headroom-force/v1/messages", {
+      method: "POST",
+      body: "{}",
+      headers: { authorization: `Bearer ${t}`, "user-agent": "claude-cli/2.1.321" },
+    });
+    await r.arrayBuffer();
+    await settle();
+    expect(r.status).toBe(429);
+    // Because b is cached >= 80%, pickCapable returns { reject: "no-headroom" }; the fallback refresh MUST pass
+    // force: true so b is re-polled live (95%) and never dispatched on a stale 20% pre-flight reading.
+    expect(who()).toEqual(["Bearer tok-a"]);
+    expect(bPolls).toBeGreaterThanOrEqual(1);
+    expect(usage.b?.maxUtilization).toBe(95);
+  });
+
   test("model-scoped Fable quota 429 refreshes live even when account maxUtilization is 100% and Fable reads 95%", async () => {
     const { clock } = await burstSetup("pair");
     const capturedAt = new Date(clock.ms).toISOString();
