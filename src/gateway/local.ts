@@ -15,8 +15,8 @@ import { adapterFor } from "./providers/index.ts";
 import type { ApiStyle, GatewayProvider } from "./types.ts";
 
 export const LOCAL_GATEWAY_DEFAULT_PORT = 47140;
-/** Once the request is with the cluster gateway there is no replay; this is how long to wait for its answer. */
-export const LOCAL_IDLE_MS = 10 * 60_000;
+/** Once the request is with the cluster gateway there is no replay; this is how long to wait for its answer (matches k8s/mapping.yaml 660s so two 300s upstream attempts fit with margin). */
+export const LOCAL_IDLE_MS = 11 * 60_000;
 export const LOCAL_BREAKER_MS = 30_000;
 export const LOCAL_STATUS_PATH = "/__ais/status";
 

@@ -37,7 +37,7 @@ import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type A
 import { cachedMemberModels, listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
-import { codexRenewalEvents, firstEventOf, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
+import { codexRenewalEvents, firstEventOf, isBidiAppendPath, isModelCall, type FirstEvent, type RetryInfo } from "./overload.ts";
 import { classifyGeminiError, geminiErrorShape, geminiRefusalLog, isGeminiModelNotFound, isGeminiNotFoundError, isGeminiPlanIneligible, isGeminiSuspension, parseCodeAssistPath, parseInteractionsPath, levelModelId, pickLevelModel, thinkingLevelOf, parsePublicCall, publicFrameOf, scrubGoogleText, type GeminiRefusalLog, geminiFamilyOf, geminiValidationRequired, geminiAllowanceExhausted, geminiQuotaExhausted, geminiQuotaModel, geminiQuotaResetAt, parseGoogleDuration } from "./gemini-wire.ts";
 import { GEMINI_INTERACTIONS_URL, resolveUltraModel, type ContextOverflowFacts } from "./gemini-interactions.ts";
 import { GeminiState } from "./gemini-state.ts";
@@ -157,8 +157,10 @@ export function bodyBudgetFromEnv(env: Record<string, string | undefined> = proc
   return Number.isFinite(mb) && mb > 0 ? Math.floor(mb * 1024 * 1024) : BODY_BUDGET_BYTES;
 }
 
-/** Default timeout waiting for upstream response headers (2 minutes). */
-export const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 120_000;
+/** Default timeout waiting for upstream response headers (5 minutes). */
+export const DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS = 300_000;
+/** Max pool failover retries after an upstream headers timeout (1 retry = 2 total attempts). */
+const MAX_HEADERS_TIMEOUT_FAILOVERS = 1;
 /** Default per-chunk idle timeout while streaming an upstream response (3 minutes). */
 export const DEFAULT_STREAM_IDLE_TIMEOUT_MS = 180_000;
 
@@ -169,7 +171,7 @@ function parseTimeoutMs(raw: string | undefined, fallback: number): number {
   return Number.isFinite(ms) && ms >= 0 ? Math.floor(ms) : fallback;
 }
 
-/** Upstream response-headers timeout in ms: `AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS` (`0` disables), else 120000. */
+/** Upstream response-headers timeout in ms: `AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS` (`0` disables), else 300000. */
 export function upstreamHeadersTimeoutFromEnv(env: Record<string, string | undefined> = process.env): number {
   return parseTimeoutMs(env.AIS_GATEWAY_UPSTREAM_HEADERS_TIMEOUT_MS, DEFAULT_UPSTREAM_HEADERS_TIMEOUT_MS);
 }
@@ -940,7 +942,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     endInflight();
     if (recorded) return;
     recorded = true;
-    const finalAttempt = activeAttempt;
+    const finalAttempt = activeAttempt && !recordedAttemptKeys.has(activeAttempt.attemptKey) ? activeAttempt : undefined;
     if (finalAttempt) recordedAttemptKeys.add(finalAttempt.attemptKey);
     const latencyMs = Math.round(performance.now() - started);
     // Owner rule (5 Dec 2026): only a model call that serves an agent turn is `inference`. A model list, a usage or limit read, a token or
@@ -948,6 +950,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // provider billed in tokens (an embedding, for example) still writes its row, without a session key, so real spend stays complete.
     const inference = !metaCall;
     const c = counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
+    const skipDuplicateAbortRow = status === "client_aborted" && !finalAttempt && !hasUsageTokens(c) && recordedAttemptKeys.size > 0;
     const finalModel = servedModel(c.model, model);
     const modelSplit = splitModelThoughtLevel(finalModel ?? model);
     const resolvedThoughtLevel: ThoughtLevel =
@@ -989,7 +992,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // The TTFB and tool metrics take served requests only, so error bodies and client retries do not skew them.
     const served = status === "ok";
     try {
-      if (inference || hasUsageTokens(c)) deps.ledger.push(row);
+      if ((inference || hasUsageTokens(c)) && !skipDuplicateAbortRow) deps.ledger.push(row);
       // Google AI Ultra: the prompt count Google measured is kept per conversation, to prove a context overflow when Google later answers its generic 400.
       if (inference && status === "ok" && geminiCall.route === "google-ai-plan" && sessionKey !== undefined && geminiCall.ultraModel !== undefined && counts) {
         geminiState.notePromptTokens(app.name, sessionKey, geminiCall.ultraModel, counts.inputTokens + counts.cacheReadTokens);
@@ -2165,11 +2168,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (upstreamHeadersTimeoutMs <= 0) return deps.fetch(target, init);
     let headersTimedOut = false;
     let headersTimer: ReturnType<typeof setTimeout> | undefined;
-    let headersCtrl: AbortController | undefined;
-    if (signal !== ctrl.signal) {
-      headersCtrl = new AbortController();
-      init.signal = AbortSignal.any([signal, headersCtrl.signal]);
-    }
+    const headersCtrl = new AbortController();
+    init.signal = AbortSignal.any([signal, headersCtrl.signal]);
     const clearHeadersTimer = (): void => {
       if (headersTimer !== undefined) {
         clearTimeout(headersTimer);
@@ -2185,8 +2185,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
         headersTimedOut = true;
         const timeoutErr = new UpstreamHeadersTimeoutError(upstreamHeadersTimeoutMs);
-        ctrl.abort(timeoutErr);
-        headersCtrl?.abort(timeoutErr);
+        headersCtrl.abort(timeoutErr);
         reject(timeoutErr);
       }, upstreamHeadersTimeoutMs);
       headersTimer.unref?.();
@@ -2321,8 +2320,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     });
   };
 
-  /** One attempt for `identity`, including at most one 401 refresh and retry. */
-  const attempt = async (ident: string, signal = ctrl.signal, holdName = ident): Promise<Response> => {
+  /** One attempt for `identity`, including at most one 401 refresh and retry (when `allow401Retry` is true). */
+  const attempt = async (ident: string, signal = ctrl.signal, holdName = ident, allow401Retry = true): Promise<Response> => {
     const attemptNum = trace ? trace.nextAttempt() : 0;
     const attemptSpanId = trace ? randomSpanId() : undefined;
     const attemptStartMono = trace ? performance.now() : 0;
@@ -2346,7 +2345,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       });
     };
     try {
+      if (signal.aborted) signal.throwIfAborted();
+      if (req.signal.aborted) req.signal.throwIfAborted();
       let cred = await deps.creds.get(app.provider, ident);
+      if (signal.aborted) signal.throwIfAborted();
+      if (req.signal.aborted) req.signal.throwIfAborted();
       let currentAttemptMeta = startAttemptMeta(ident);
       const checkedSend = async (): Promise<Response> => {
         const res = await send(cred, signal, attemptSpanId);
@@ -2382,13 +2385,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           await discard(res);
           throw err;
         }
-        // The credential is refreshed for the next request; a streamed body cannot be sent again.
-        if (!replayable) {
+        // The credential is refreshed for the next request; a streamed body or exhausted timeout-retry budget cannot send again.
+        if (!replayable || !allow401Retry) {
           recordAttempt(res.status, res.status >= 400);
           return res;
         }
         recordRetryAttempt(currentAttemptMeta, 401, await canon(ident));
         await discard(res);
+        if (signal.aborted) signal.throwIfAborted();
+        if (req.signal.aborted) req.signal.throwIfAborted();
         currentAttemptMeta = startAttemptMeta(ident);
         res = await checkedSend();
         // A second 401 on a Code Assist call never reaches the client (agy does not retry a 401: it ends the turn with an error, R9c).
@@ -2497,6 +2502,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     httpStatus: number,
     member: string,
     observed?: { counts: UsageCounts; streamed: boolean },
+    latencyMsOverride?: number,
   ): void => {
     if (recorded || !meta || recordedAttemptKeys.has(meta.attemptKey)) return;
     const c = observed?.counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -2521,7 +2527,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         ...(cost !== undefined ? { estCostUsd: cost } : {}),
         status: "upstream_error",
         httpStatus,
-        latencyMs: Math.max(0, Math.round(performance.now() - meta.startedAt)),
+        latencyMs: latencyMsOverride ?? Math.max(0, Math.round(performance.now() - meta.startedAt)),
         streamed: observed?.streamed ?? false,
         ...(inference && sessionKey ? { sessionKey } : {}),
         ...(client ? { client } : {}),
@@ -2737,15 +2743,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         } catch (err) {
           geminiCall.project = prevProject;
           if (ctrl.signal.aborted || req.signal.aborted || signal?.aborted || err === shortWaitDrained) {
+            recordRetryAttempt(prevAttempt, 404, curIdentity);
+            if (activeAttempt === prevAttempt) activeAttempt = undefined;
             void discard(curRes);
             throw err;
           }
           if (isCredentialFailure(err)) {
+            if (lastAttemptMeta && lastAttemptMeta !== prevAttempt && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+              recordRetryAttempt(lastAttemptMeta, 401, targetIdentity);
+            }
             await holdCredentialFailure(targetName, err);
             activeAttempt = prevAttempt;
             lastAttemptMeta = prevAttempt;
             continue;
           }
+          recordRetryAttempt(prevAttempt, 404, curIdentity);
           void discard(curRes);
           throw err;
         }
@@ -2797,6 +2809,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     } catch (err) {
       geminiCall.project = prevProject;
       if (ctrl.signal.aborted || req.signal.aborted || signal?.aborted || err === shortWaitDrained) {
+        if (lastAttemptMeta !== prevAttempt) {
+          recordRetryAttempt(prevAttempt, 404, memberIdentity);
+        }
         void discard(p.res);
         throw err;
       }
@@ -2806,6 +2821,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         lastAttemptMeta = prevAttempt;
         return { res: p.res, memberName, memberIdentity, retried: true, tried: [memberName] };
       }
+      recordRetryAttempt(prevAttempt, 404, memberIdentity);
       void discard(p.res);
       throw err;
     }
@@ -3110,8 +3126,49 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   try {
     // Every Code Assist call of Gemini gets the failover, model method or not.
     const poolReplay = app.target.kind === "pool" && replayable && !side && (isModelCall(req.method, rest) || codeAssist !== undefined);
+    const requestPersistsState = (b: typeof body, defaultStores: boolean): boolean => {
+      if (b.kind !== "buffered" || b.bytes.length === 0) return defaultStores;
+      try {
+        const parsed = JSON.parse(new TextDecoder().decode(b.bytes)) as unknown;
+        if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return defaultStores;
+        const store = (parsed as { store?: unknown }).store;
+        if (store === false) return false;
+        if (store === true) return true;
+        return defaultStores;
+      } catch {
+        return defaultStores;
+      }
+    };
+    // Headers-timeout replay is limited to stateless model/inference calls; never replay state-mutating non-model calls
+    // (e.g. writeTrajectoryAcls), ConnectRPC BidiAppend, or requests that persist server-side state (`store: true`,
+    // or Gemini Interactions where `store` defaults to `true` unless explicitly set to `false`).
+    const timeoutReplayable = poolReplay
+      && (isModelCall(req.method, rest) || codeAssist?.model === true)
+      && !isBidiAppendPath(rest)
+      && !requestPersistsState(body, Boolean(interactionsCall));
     let first: Response | undefined;
     let credErr: unknown;
+    let pendingCredAttempt: { meta: UpstreamAttemptMeta; identity: string } | undefined;
+    let headersTimeoutErr: UpstreamHeadersTimeoutError | undefined;
+    let headersTimeoutFailovers = 0;
+    let lastHeadersTimeoutFrom: string | undefined;
+    let pendingTimeoutAttempt: { meta: UpstreamAttemptMeta; identity: string; latencyMs: number } | undefined;
+    const capturePendingTimeout = (meta: UpstreamAttemptMeta | undefined, ident: string): void => {
+      if (!meta) return;
+      if (pendingTimeoutAttempt) {
+        recordRetryAttempt(pendingTimeoutAttempt.meta, 504, pendingTimeoutAttempt.identity, undefined, pendingTimeoutAttempt.latencyMs);
+      }
+      pendingTimeoutAttempt = {
+        meta,
+        identity: ident,
+        latencyMs: Math.max(0, Math.round(performance.now() - meta.startedAt)),
+      };
+    };
+    const flushPendingTimeout = (): void => {
+      if (!pendingTimeoutAttempt) return;
+      recordRetryAttempt(pendingTimeoutAttempt.meta, 504, pendingTimeoutAttempt.identity, undefined, pendingTimeoutAttempt.latencyMs);
+      pendingTimeoutAttempt = undefined;
+    };
     try {
       if (cachedQuotaProbe) {
         // Limit the probe's wait for headers. Accepted responses keep their normal stream lifetime.
@@ -3134,11 +3191,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         first = await attempt(identity, ctrl.signal, pick.identity);
       }
     } catch (err) {
-      if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
+      if (err instanceof UpstreamHeadersTimeoutError && timeoutReplayable && !ctrl.signal.aborted && !req.signal.aborted) {
+        headersTimeoutErr = err;
+        lastHeadersTimeoutFrom = identity;
+        capturePendingTimeout(lastAttemptMeta, identity);
+      } else if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
         throw err;
+      } else {
+        if (lastAttemptMeta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+          pendingCredAttempt = { meta: lastAttemptMeta, identity };
+        }
+        credErr = err;
+        await holdCredentialFailure(pick.identity, err);
       }
-      credErr = err;
-      await holdCredentialFailure(pick.identity, err);
     }
     let cur: Response | undefined = first;
     let curAttempt: UpstreamAttemptMeta | undefined = first ? lastAttemptMeta : undefined;
@@ -3202,40 +3267,83 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       /** Members that answered an overload or server error: not asked again for this request, whatever a short-hold wait clears. */
       const overloaded = new Set<string>();
       const tried = new Set<string>();
+      if (headersTimeoutErr) {
+        overloaded.add(servedBy);
+        tried.add(servedBy);
+      }
       if (cur) {
         if (cur.status === 404) {
           const prevServedBy = servedBy;
-          const r404 = await retryGeminiTransient404(cur, servedBy, identity);
-          if (r404.memberName !== prevServedBy) tried.add(prevServedBy);
-          for (const t of r404.tried ?? []) tried.add(t);
-          cur = r404.res;
-          curAttempt = lastAttemptMeta;
-          servedBy = r404.memberName;
-          identity = r404.memberIdentity;
+          let attemptedTarget = prevServedBy;
+          const attemptedTargets: string[] = [];
+          try {
+            const r404 = await retryGeminiTransient404(cur, servedBy, identity, undefined, undefined, (target) => {
+              attemptedTarget = target;
+              attemptedTargets.push(target);
+            });
+            if (r404.memberName !== prevServedBy) tried.add(prevServedBy);
+            for (const t of r404.tried ?? []) tried.add(t);
+            cur = r404.res;
+            curAttempt = lastAttemptMeta;
+            servedBy = r404.memberName;
+            identity = r404.memberIdentity;
+          } catch (err) {
+            if (err instanceof UpstreamHeadersTimeoutError && timeoutReplayable && !ctrl.signal.aborted && !req.signal.aborted) {
+              headersTimeoutErr = err;
+              const targetIdentity = await canon(attemptedTarget).catch(() => attemptedTarget);
+              lastHeadersTimeoutFrom = targetIdentity;
+              capturePendingTimeout(lastAttemptMeta, targetIdentity);
+              overloaded.add(attemptedTarget);
+              tried.add(prevServedBy);
+              for (const t of attemptedTargets) tried.add(t);
+              tried.add(attemptedTarget);
+              cur = undefined;
+              curAttempt = undefined;
+            } else {
+              identity = await canon(attemptedTarget).catch(() => attemptedTarget);
+              throw err;
+            }
+          }
         }
-        const cap = await checkGeminiCapacity(cur, servedBy);
-        cur = cap.res;
-        if (cap.capacity) {
+        const cap = cur ? await checkGeminiCapacity(cur, servedBy) : undefined;
+        if (cap) cur = cap.res;
+        if (cap?.capacity) {
           if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS) {
             if (!capacityWaited && replayable) {
               capacityWaited = true;
-              recordRetryAttempt(curAttempt, cur.status, identity);
-              await discard(cur);
+              recordRetryAttempt(curAttempt, cur!.status, identity);
+              await discard(cur!);
               cur = undefined;
               curAttempt = undefined;
               await waitForModelCapacity(cap.delayMs);
               const excluded = new Set([...(await exhaustedNames()), ...tried, servedBy]);
               const alt = await pickIdentity(app, deps, excluded, model);
               const retryName = "identity" in alt ? alt.identity : servedBy;
-              cur = await attempt(retryName, ctrl.signal, retryName);
-              curAttempt = lastAttemptMeta;
-              servedBy = retryName;
-              identity = await canon(retryName);
-              const cap2 = await checkGeminiCapacity(cur, retryName);
-              cur = cap2.res;
-              if (cap2.capacity && cap2.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
-                capacityFailover = true;
-                capacityLongUntil = cap2.until;
+              try {
+                cur = await attempt(retryName, ctrl.signal, retryName);
+                curAttempt = lastAttemptMeta;
+                servedBy = retryName;
+                identity = await canon(retryName);
+              } catch (err) {
+                if (err instanceof UpstreamHeadersTimeoutError && timeoutReplayable && !ctrl.signal.aborted && !req.signal.aborted) {
+                  headersTimeoutErr = err;
+                  const retryIdentity = await canon(retryName).catch(() => retryName);
+                  lastHeadersTimeoutFrom = retryIdentity;
+                  capturePendingTimeout(lastAttemptMeta, retryIdentity);
+                  overloaded.add(retryName);
+                  tried.add(retryName);
+                } else {
+                  identity = await canon(retryName).catch(() => retryName);
+                  throw err;
+                }
+              }
+              if (cur) {
+                const cap2 = await checkGeminiCapacity(cur, retryName);
+                cur = cap2.res;
+                if (cap2.capacity && cap2.delayMs > MODEL_CAPACITY_WAIT_MAX_MS) {
+                  capacityFailover = true;
+                  capacityLongUntil = cap2.until;
+                }
               }
             }
           } else {
@@ -3280,6 +3388,9 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const whileRecovering = <T>(work: () => Promise<T>): Promise<T> => recoverySignal ? untilStopped(recoverySignal, work) : work();
       try {
         while (quota || suspended || !cur || retry || capacityFailover || unsupportedModel) {
+          if (headersTimeoutErr && headersTimeoutFailovers >= MAX_HEADERS_TIMEOUT_FAILOVERS) {
+            break;
+          }
           tried.add(name);
           const next = await whileRecovering(async () => {
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
@@ -3307,11 +3418,19 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             break;
           }
           name = next.identity;
+          if (pendingCredAttempt) {
+            recordRetryAttempt(pendingCredAttempt.meta, 401, pendingCredAttempt.identity);
+            pendingCredAttempt = undefined;
+          }
           // If the next identity cannot even be tried, it is skipped; the client keeps the last upstream answer.
           let second: Response;
           let secondAttempt: UpstreamAttemptMeta | undefined;
+          const countedHeadersTimeoutFailover = headersTimeoutErr !== undefined;
+          if (countedHeadersTimeoutFailover) headersTimeoutFailovers++;
+          const allow401Retry = !(headersTimeoutErr !== undefined && headersTimeoutFailovers >= MAX_HEADERS_TIMEOUT_FAILOVERS);
+          const attemptBefore = lastAttemptMeta;
           try {
-            second = await whileRecovering(() => attempt(next.identity, recoverySignal));
+            second = await whileRecovering(() => attempt(next.identity, recoverySignal, next.identity, allow401Retry));
             secondAttempt = lastAttemptMeta;
           } catch (err) {
             if (err === shortWaitDrained) {
@@ -3324,17 +3443,38 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             if (recoverySignal?.aborted) {
               throw err;
             }
+            if (err instanceof UpstreamHeadersTimeoutError) {
+              if (!timeoutReplayable) throw err;
+              headersTimeoutErr = err;
+              const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+              lastHeadersTimeoutFrom = secondIdentity;
+              capturePendingTimeout(lastAttemptMeta, secondIdentity);
+              overloaded.add(name);
+              tried.add(name);
+              activeAttempt = curAttempt;
+              continue;
+            }
             if (isCredentialFailure(err)) {
+              const dispatched = lastAttemptMeta !== undefined && lastAttemptMeta !== attemptBefore;
+              if (countedHeadersTimeoutFailover && !dispatched) headersTimeoutFailovers--;
+              if (lastAttemptMeta && lastAttemptMeta !== attemptBefore && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+                const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+                recordRetryAttempt(lastAttemptMeta, 401, secondIdentity);
+              }
               credErr = err;
               await whileRecovering(() => holdCredentialFailure(name, err));
+            } else if (lastAttemptMeta && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+              const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+              recordRetryAttempt(lastAttemptMeta, 502, secondIdentity);
             }
             activeAttempt = curAttempt;
             tried.add(name);
             continue;
           }
-          if (second.status === 404) {
+          if (second.status === 404 && !(headersTimeoutErr && headersTimeoutFailovers >= MAX_HEADERS_TIMEOUT_FAILOVERS)) {
             const prevName = name;
             let attemptedTarget = prevName;
+            const attemptedTargets: string[] = [];
             try {
               const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
               const r404 = await whileRecovering(() => retryGeminiTransient404(
@@ -3343,7 +3483,10 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 secondIdentity,
                 new Set([...tried, ...overloaded]),
                 recoverySignal,
-                (target) => { attemptedTarget = target; },
+                (target) => {
+                  attemptedTarget = target;
+                  attemptedTargets.push(target);
+                },
               ));
               if (r404.memberName !== prevName) tried.add(prevName);
               for (const t of r404.tried ?? []) tried.add(t);
@@ -3362,12 +3505,33 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               if (recoverySignal?.aborted) {
                 throw err;
               }
+              if (err instanceof UpstreamHeadersTimeoutError) {
+                if (!timeoutReplayable) throw err;
+                headersTimeoutErr = err;
+                const targetIdentity = await whileRecovering(() => canon(attemptedTarget)).catch(() => attemptedTarget);
+                lastHeadersTimeoutFrom = targetIdentity;
+                capturePendingTimeout(lastAttemptMeta, targetIdentity);
+                overloaded.add(attemptedTarget);
+                tried.add(prevName);
+                for (const t of attemptedTargets) tried.add(t);
+                tried.add(attemptedTarget);
+                activeAttempt = curAttempt;
+                continue;
+              }
               if (isCredentialFailure(err)) {
+                if (lastAttemptMeta && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+                  const targetIdentity = await whileRecovering(() => canon(lastAttemptMeta!.identity)).catch(() => lastAttemptMeta!.identity);
+                  recordRetryAttempt(lastAttemptMeta, 401, targetIdentity);
+                }
                 credErr = err;
                 await whileRecovering(() => holdCredentialFailure(attemptedTarget, err));
+              } else if (lastAttemptMeta && lastAttemptMeta !== curAttempt && lastAttemptMeta !== pendingTimeoutAttempt?.meta && !recordedAttemptKeys.has(lastAttemptMeta.attemptKey)) {
+                const targetIdentity = await whileRecovering(() => canon(lastAttemptMeta!.identity)).catch(() => lastAttemptMeta!.identity);
+                recordRetryAttempt(lastAttemptMeta, 502, targetIdentity);
               }
               activeAttempt = curAttempt;
               tried.add(prevName);
+              for (const t of attemptedTargets) tried.add(t);
               tried.add(attemptedTarget);
               continue;
             }
@@ -3377,14 +3541,35 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             let cap = await checkGeminiCapacity(second, name, recoverySignal);
             second = cap.res;
             if (cap.capacity) {
-              if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS && !capacityWaited && replayable) {
+              if (cap.delayMs <= MODEL_CAPACITY_WAIT_MAX_MS && !capacityWaited && replayable && !(headersTimeoutErr && headersTimeoutFailovers >= MAX_HEADERS_TIMEOUT_FAILOVERS)) {
                 capacityWaited = true;
                 const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
                 recordRetryAttempt(secondAttempt, second.status, secondIdentity);
                 await discard(second);
                 await waitForModelCapacity(cap.delayMs);
-                second = await whileRecovering(() => attempt(name, recoverySignal));
-                secondAttempt = lastAttemptMeta;
+                try {
+                  second = await whileRecovering(() => attempt(name, recoverySignal));
+                  secondAttempt = lastAttemptMeta;
+                } catch (err) {
+                  if (err === shortWaitDrained) throw err;
+                  if (req.signal.aborted || ctrl.signal.aborted) {
+                    if (cur) void discard(cur);
+                    throw new DOMException("aborted", "AbortError");
+                  }
+                  if (recoverySignal?.aborted) throw err;
+                  if (err instanceof UpstreamHeadersTimeoutError) {
+                    if (!timeoutReplayable) throw err;
+                    headersTimeoutErr = err;
+                    const retryIdentity = await whileRecovering(() => canon(name)).catch(() => name);
+                    lastHeadersTimeoutFrom = retryIdentity;
+                    capturePendingTimeout(lastAttemptMeta, retryIdentity);
+                    overloaded.add(name);
+                    tried.add(name);
+                    activeAttempt = curAttempt;
+                    continue;
+                  }
+                  throw err;
+                }
                 cap = await checkGeminiCapacity(second, name, recoverySignal);
                 second = cap.res;
               }
@@ -3455,25 +3640,36 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           if ((quota || suspended || capacityFailover || unsupportedModel) && !sq.quota && !secondUnsupported && o.res.status >= 400) {
             // Once one member is exhausted, suspended, or unsupported for this model, a real error from the next member is the useful answer.
             // Do not hide it by trying another login or by synthesising a whole-pool limit.
+            const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
             if (cur) {
               recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
               void discard(cur);
             }
+            if (headersTimeoutErr && lastHeadersTimeoutFrom) {
+              deps.metrics.failover(app.name, "upstream_headers_timeout");
+              try {
+                log(JSON.stringify({ event: "failover", app: app.name, reason: "upstream_headers_timeout", from: lastHeadersTimeoutFrom, to }));
+              } catch {
+                // Observation must never affect the response.
+              }
+            }
             cur = o.res;
             curAttempt = secondAttempt;
             activeAttempt = curAttempt;
+            headersTimeoutErr = undefined;
+            lastHeadersTimeoutFrom = undefined;
             quota = false;
             suspended = false;
             retry = undefined;
             capacityFailover = false;
             unsupportedModel = false;
-            identity = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
+            identity = to;
             servedBy = next.identity;
             break;
           }
           // Record whether this member had a burst 429 before the loop overwrites `burst`.
-          const left = burst ? "burst_rate_limit" : quota || suspended ? "quota" : capacityFailover ? "model_capacity" : unsupportedModel ? "unsupported_model" : retry ? retry.reason : "credential";
-          const from = identity;
+          const left = burst ? "burst_rate_limit" : quota || suspended ? "quota" : capacityFailover ? "model_capacity" : unsupportedModel ? "unsupported_model" : retry ? retry.reason : headersTimeoutErr && !cur ? "upstream_headers_timeout" : "credential";
+          const from = !cur && lastHeadersTimeoutFrom ? lastHeadersTimeoutFrom : identity;
           const to = await whileRecovering(() => canon(next.identity)).catch(() => next.identity);
           if (cur) {
             recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
@@ -3485,9 +3681,24 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           } catch {
             // Observation must never affect the response.
           }
+          if (headersTimeoutErr && lastHeadersTimeoutFrom && left !== "upstream_headers_timeout") {
+            deps.metrics.failover(app.name, "upstream_headers_timeout");
+            try {
+              log(JSON.stringify({ event: "failover", app: app.name, reason: "upstream_headers_timeout", from: lastHeadersTimeoutFrom, to }));
+            } catch {
+              // Observation must never affect the response.
+            }
+            lastHeadersTimeoutFrom = undefined;
+          } else if (left === "upstream_headers_timeout") {
+            lastHeadersTimeoutFrom = undefined;
+          }
           cur = o.res;
           curAttempt = secondAttempt;
           activeAttempt = curAttempt;
+          if (!sq.quota && !secondUnsupported) {
+            headersTimeoutErr = undefined;
+            lastHeadersTimeoutFrom = undefined;
+          }
           identity = to;
           servedBy = next.identity;
           quota = sq.quota;
@@ -3501,11 +3712,48 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
       } catch (err) {
         if (!recoverySignal?.aborted || ctrl.signal.aborted) {
-          if (cur) void discard(cur);
+          if (pendingTimeoutAttempt) {
+            if (!activeAttempt || activeAttempt === pendingTimeoutAttempt.meta || recordedAttemptKeys.has(activeAttempt.attemptKey)) {
+              activeAttempt = pendingTimeoutAttempt.meta;
+              identity = pendingTimeoutAttempt.identity;
+              pendingTimeoutAttempt = undefined;
+            } else {
+              flushPendingTimeout();
+              identity = await canon(activeAttempt.identity).catch(() => activeAttempt!.identity);
+            }
+          } else if (activeAttempt && !recordedAttemptKeys.has(activeAttempt.attemptKey)) {
+            identity = await canon(activeAttempt.identity).catch(() => activeAttempt!.identity);
+          }
+          if (cur) {
+            if (curAttempt && !recordedAttemptKeys.has(curAttempt.attemptKey) && (curAttempt !== activeAttempt || ctrl.signal.aborted || req.signal.aborted)) {
+              const curIdentity = await canon(curAttempt.identity).catch(() => curAttempt!.identity);
+              recordRetryAttempt(curAttempt, cur.status, curIdentity, attemptUsageByRes.get(cur));
+              if (curAttempt === activeAttempt) activeAttempt = undefined;
+            }
+            void discard(cur);
+          }
           throw err;
         }
       }
-      if (!cur) throw credErr;
+      if (!cur || (headersTimeoutErr && ((quota && !burst) || headersTimeoutFailovers >= MAX_HEADERS_TIMEOUT_FAILOVERS))) {
+        if (headersTimeoutErr) {
+          if (cur) {
+            recordRetryAttempt(curAttempt, cur.status, identity, attemptUsageByRes.get(cur));
+            void discard(cur);
+            cur = undefined;
+          }
+          if (pendingTimeoutAttempt) {
+            activeAttempt = pendingTimeoutAttempt.meta;
+            identity = pendingTimeoutAttempt.identity;
+            pendingTimeoutAttempt = undefined;
+          }
+          throw headersTimeoutErr;
+        }
+        flushPendingTimeout();
+        throw credErr;
+      }
+      // Flush any earlier timed-out attempt before another upstream answer becomes final.
+      flushPendingTimeout();
       // An enabled recovery still needs fresh proof from members with failed credentials.
       // A burst 429 (short hold) is not a quota exhaustion and must not be replaced by an earlier credential error (502).
       if (quota && !burst && credErr && !firstQuota && app.provider !== "gemini") {

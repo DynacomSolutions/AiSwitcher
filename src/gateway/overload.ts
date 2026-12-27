@@ -27,6 +27,9 @@ const GEMINI_MODEL_CALL_PATH = /^(?:\/v1internal:|\/v1beta\/models\/[^/:]+:)(?:s
 /** Grok Build ConnectRPC model paths (`/agent.v1.AgentService/*`, `/aiserver.v1.BidiService/BidiAppend`). */
 const GROKBUILD_MODEL_CALL_PATH = /^\/(?:agent\.v1\.AgentService\/[^/]+|aiserver\.v1\.BidiService\/BidiAppend)\/?$/i;
 
+/** ConnectRPC `BidiAppend` appends to an existing bidirectional stream on the serving member and must not replay on headers timeout. */
+export const isBidiAppendPath = (rest: string): boolean => /^\/aiserver\.v1\.BidiService\/BidiAppend\/?$/i.test(rest);
+
 export const isModelCall = (method: string, rest: string): boolean => method.toUpperCase() === "POST" && (MODEL_CALL_PATH.test(rest) || GEMINI_MODEL_CALL_PATH.test(rest) || GROKBUILD_MODEL_CALL_PATH.test(rest));
 
 /** What the bounded SSE prefix says. `pending`: pre-content events continue. `pass`: content starts. `error`: an error event starts. */

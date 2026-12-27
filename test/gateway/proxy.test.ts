@@ -1831,8 +1831,10 @@ describe("fix round 1", () => {
     expect(calls).toBe(2);
     expect(cancelled).toBe(true);
     const r = await rows();
-    expect(r.length).toBe(1);
-    expect(r[0]!.status).toBe("client_aborted");
+    expect(r.length).toBe(2);
+    expect(new Set(r.map((row) => row.attemptKey)).size).toBe(2);
+    expect(r.some((row) => row.status === "upstream_error" && row.httpStatus === 429 && row.identity === "a")).toBe(true);
+    expect(r.some((row) => row.status === "client_aborted" && row.httpStatus === 499 && row.identity === "b")).toBe(true);
   });
 
   test("a store failure before auth gives 502, a metric and no ledger row", async () => {
