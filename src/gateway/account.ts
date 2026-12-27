@@ -612,7 +612,7 @@ async function run(r: AccountRequest, cls: string): Promise<AccountResult> {
 
   // Pool: the profile is made up per app, with no upstream call and no member login. A member's real email would make T3 Code
   // merge the usage rows of several pools into one.
-  if (r.method === "GET" && r.app.target.kind !== "pin" && r.app.provider === "claude" && r.op === "forward" && normalisePath(new URL(url).pathname)?.norm === "/api/oauth/profile") {
+  if (r.method === "GET" && r.app.target.kind !== "pin" && r.app.provider === "claude" && (r.op === "claude-profile" || (r.op === "forward" && normalisePath(new URL(url).pathname)?.norm === "/api/oauth/profile"))) {
     return { res: syntheticClaudeProfile(r.app, "Claude"), cls };
   }
 
@@ -698,7 +698,7 @@ async function run(r: AccountRequest, cls: string): Promise<AccountResult> {
     url = `${new URL(url).origin}${out.join("/")}`;
   }
   if (r.op === "claude-usage") return pinnedUsage(r, member, url, cls);
-  if (r.op === "forward" && r.method === "GET" && r.app.target.kind === "pin" && normalisePath(new URL(url).pathname)?.norm === "/api/oauth/profile") return pinnedProfile(r, member, url, cls);
+  if (r.method === "GET" && r.app.target.kind === "pin" && (r.op === "claude-profile" || (r.op === "forward" && normalisePath(new URL(url).pathname)?.norm === "/api/oauth/profile"))) return pinnedProfile(r, member, url, cls);
   let res: Response;
   try {
     res = await callAs(r, member, { method: r.method, url: url + r.search, ...(r.body ? { body: r.body } : {}) });

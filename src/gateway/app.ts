@@ -1232,8 +1232,15 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             ? "plain"
             : "model";
   // Fail-closed OAuth official-CLI and protocol-type guard: runs before any body read, credential lookup or upstream call.
-  // Gateway-served local metadata (`serve`, including `/ais/app`) and gateway model-list union endpoints (`route.models`) stay exempt.
-  const cliGuardExempt = route?.kind === "serve" || (route?.kind === "upstream" && route.models !== undefined);
+  // Gateway-served local metadata (`serve`, including `/ais/app`), gateway model-list union endpoints (`route.models`),
+  // and read-only Claude OAuth profile metadata (`claude-profile`, matching Codex's served `accounts/check` route) stay
+  // exempt so `ais t3 sync` (which polls `GET /api/oauth/profile` to verify `account.uuid` without a CLI UA) never
+  // triggers false 403s. Deliberate exception for pinned Claude apps: pool apps answer synthetically with zero upstream
+  // calls, and pinned apps SWR-cache the profile in HoardDB KV (no inference traffic, no UA forgery).
+  // `claude-usage` stays guarded so non-CLI reads cannot poison or hide reset grants on pinned apps.
+  const cliGuardExempt = route?.kind === "serve"
+    || (route?.kind === "upstream" && route.models !== undefined)
+    || (route?.kind === "account" && route.op === "claude-profile");
   if (!cliGuardExempt) {
     const geminiRoute = app.provider !== "gemini"
       ? undefined
