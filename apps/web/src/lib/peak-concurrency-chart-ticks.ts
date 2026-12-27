@@ -96,3 +96,25 @@ export function computePeakConcurrencyXTicks(
 
   return [firstTick, ...interior, lastTick];
 }
+
+export interface PeakConcurrencySummaryLabels {
+  rangePeak: string;
+  averagePeak: string;
+  emptyMessage: string;
+}
+
+/** Pure summary/empty-state formatter for the peak concurrency chart (never fabricates 0 / 0.0 for null summaries). */
+export function formatPeakConcurrencySummary(data: {
+  rangePeak: number | null;
+  averagePeak: number | null;
+  truncated: boolean;
+  coveredFromLabel?: string | null;
+}): PeakConcurrencySummaryLabels {
+  return {
+    rangePeak: data.rangePeak !== null ? String(data.rangePeak) : "—",
+    averagePeak: data.averagePeak !== null ? data.averagePeak.toFixed(1) : "—",
+    emptyMessage: data.truncated
+      ? `No complete buckets remain in this window after truncation${data.coveredFromLabel ? ` (complete from ${data.coveredFromLabel})` : ""}.`
+      : "No session buckets returned for this window.",
+  };
+}

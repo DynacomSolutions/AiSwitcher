@@ -681,7 +681,20 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       ),
       readAgents().catch(() => null),
     ]);
-    const currentRunning = agents && typeof agents.total === "number" ? agents.total : null;
+    let currentRunning: number | null = null;
+    if (agents) {
+      if (provider === undefined) {
+        currentRunning = typeof agents.total === "number" ? agents.total : null;
+      } else if (!agents.error && !agents.truncated && agents.total !== null && Array.isArray(agents.groups)) {
+        let sum = 0;
+        for (const group of agents.groups) {
+          if (group && group.provider === provider && typeof group.sessions === "number" && Number.isFinite(group.sessions)) {
+            sum += group.sessions;
+          }
+        }
+        currentRunning = sum;
+      }
+    }
     if (view.unsupported) {
       const dto: PeakConcurrencyDto = {
         range: parsed.range,
@@ -704,6 +717,7 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       return c.json(dto);
     }
     if (!view.configured || view.error || !view.series) {
+      if (portable) throw sharedReadUnavailable("gateway concurrency");
       const dto: PeakConcurrencyDto = {
         range: parsed.range,
         granularity: parsed.granularity,
@@ -731,11 +745,10 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     const buckets = Number.isFinite(coveredFromMs)
       ? rawBuckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
       : rawBuckets;
-    // Fold live running count into the latest bucket only when viewing all providers and the cached
-    // snapshot timestamp (`agents.asOf`) falls strictly within `[latestBucketStartMs, latestBucketStartMs + bucketMs)`.
+    // Fold live running count into the latest bucket when `currentRunning` is scoped to the same provider filter
+    // (or all providers) and the cached snapshot timestamp (`agents.asOf`) falls strictly within `[latestBucketStartMs, latestBucketStartMs + bucketMs)`.
     const agentsAsOfMs = agents && typeof agents.asOf === "string" ? Date.parse(agents.asOf) : NaN;
     if (
-      provider === undefined &&
       currentRunning !== null &&
       currentRunning > 0 &&
       buckets.length > 0 &&
@@ -770,9 +783,6 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       }
       rangePeak = peak;
       averagePeak = Math.round((sumPeak / buckets.length) * 10) / 10;
-    } else if (!isTruncated) {
-      rangePeak = 0;
-      averagePeak = 0;
     }
     const dto: PeakConcurrencyDto = {
       range: view.series.range,

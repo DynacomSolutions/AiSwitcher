@@ -562,6 +562,27 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
       rangePeakAt: null,
       averagePeak: null,
     })).toBeNull();
+    // Rejects empty buckets when truncated === false even with numeric summaries.
+    expect(mapGatewayConcurrency({
+      ...baseValid,
+      truncated: false,
+      buckets: [],
+      totalSessions: 9,
+      rangePeak: 0,
+      rangePeakAt: null,
+      averagePeak: 0,
+    })).toBeNull();
+    // Rejects missing or invalid coveredFrom when truncated === true.
+    expect(mapGatewayConcurrency({
+      ...baseValid,
+      truncated: true,
+      coveredFrom: null,
+    })).toBeNull();
+    expect(mapGatewayConcurrency({
+      ...baseValid,
+      truncated: true,
+      coveredFrom: "not-a-date",
+    })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: null })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: "" })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: false })).toBeNull();
@@ -830,5 +851,138 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
     };
     expect(jsonInBucket.buckets[jsonInBucket.buckets.length - 1]!.peak).toBe(3);
     expect(jsonInBucket.rangePeak).toBe(3);
+  });
+
+  test("scopes live currentRunning and latest-bucket folding to the requested provider", async () => {
+    const baseDeps = {
+      token: "SYNTHETIC_FIXTURE_console_tok",
+      port: 47129,
+      startedAt: Date.now(),
+      peerAddress: "127.0.0.1",
+      peerPort: 50000,
+      peerUid: () => process.getuid?.(),
+    };
+    const headers = {
+      host: "127.0.0.1:47129",
+      authorization: "Bearer SYNTHETIC_FIXTURE_console_tok",
+    };
+    const parsed = parseConcurrencyParams("24h", "1h", NOW);
+    if (typeof parsed === "string") throw new Error(parsed);
+    const baseSeries = computePeakConcurrencySeries([], parsed);
+
+    // Only 1 Claude agent running; requesting provider=codex must report currentRunning: 0 and not fold 1 into the bucket.
+    const appFiltered = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: { ...baseSeries, asOf: NOW.toISOString() },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: NOW.toISOString(),
+        total: 1,
+        noSessionId: 0,
+        groups: [{ app: "app-a", provider: "claude", sessions: 1, noSessionId: 0, identities: [], lastSeen: NOW.toISOString() }],
+        sessions: [],
+        unlisted: [],
+        truncated: false,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+      }),
+    });
+    const resCodex = await appFiltered.request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h&provider=codex",
+      { headers },
+    );
+    expect(resCodex.status).toBe(200);
+    const jsonCodex = (await resCodex.json()) as {
+      currentRunning: number | null;
+      rangePeak: number | null;
+      buckets: Array<{ peak: number }>;
+    };
+    expect(jsonCodex.currentRunning).toBe(0);
+    expect(jsonCodex.buckets[jsonCodex.buckets.length - 1]!.peak).toBe(0);
+    expect(jsonCodex.rangePeak).toBe(0);
+
+    // Matching provider folds only that provider's live count (2 codex, not 2+1=3).
+    const appMixed = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: { ...baseSeries, asOf: NOW.toISOString() },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: NOW.toISOString(),
+        total: 3,
+        noSessionId: 0,
+        groups: [
+          { app: "app-a", provider: "claude", sessions: 1, noSessionId: 0, identities: [], lastSeen: NOW.toISOString() },
+          { app: "app-b", provider: "codex", sessions: 2, noSessionId: 0, identities: [], lastSeen: NOW.toISOString() },
+        ],
+        sessions: [],
+        unlisted: [],
+        truncated: false,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+      }),
+    });
+    const resMixed = await appMixed.request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h&provider=codex",
+      { headers },
+    );
+    expect(resMixed.status).toBe(200);
+    const jsonMixed = (await resMixed.json()) as {
+      currentRunning: number | null;
+      rangePeak: number | null;
+      buckets: Array<{ peak: number }>;
+    };
+    expect(jsonMixed.currentRunning).toBe(2);
+    expect(jsonMixed.buckets[jsonMixed.buckets.length - 1]!.peak).toBe(2);
+    expect(jsonMixed.rangePeak).toBe(2);
+
+    // Truncated live snapshot cannot provide an accurate per-provider count -> null and no fold.
+    const appTruncatedAgents = createApp({
+      ...baseDeps,
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: { ...baseSeries, asOf: NOW.toISOString() },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: NOW.toISOString(),
+        total: 4,
+        noSessionId: 0,
+        groups: [{ app: "app-b", provider: "codex", sessions: 1, noSessionId: 0, identities: [], lastSeen: NOW.toISOString() }],
+        sessions: [],
+        unlisted: [],
+        truncated: true,
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+      }),
+    });
+    const resTruncAgents = await appTruncatedAgents.request(
+      "http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h&provider=codex",
+      { headers },
+    );
+    expect(resTruncAgents.status).toBe(200);
+    const jsonTruncAgents = (await resTruncAgents.json()) as {
+      currentRunning: number | null;
+      buckets: Array<{ peak: number }>;
+    };
+    expect(jsonTruncAgents.currentRunning).toBeNull();
+    expect(jsonTruncAgents.buckets[jsonTruncAgents.buckets.length - 1]!.peak).toBe(0);
   });
 });

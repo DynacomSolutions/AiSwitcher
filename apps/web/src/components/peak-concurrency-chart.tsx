@@ -8,6 +8,7 @@ import { usePeakConcurrencyQuery } from "@/hooks/queries";
 import { cn } from "@/lib/utils";
 import {
   computePeakConcurrencyXTicks,
+  formatPeakConcurrencySummary,
   PEAK_CONCURRENCY_PAD_LEFT,
 } from "@/lib/peak-concurrency-chart-ticks";
 import type { ConcurrencyGranularity, ConcurrencyRange, PeakConcurrencyBucket } from "@/types/api";
@@ -175,6 +176,12 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
   );
 
   const coveredFromLabel = formatPeakTimestamp(data?.truncated ? data.coveredFrom : null, granularity);
+  const summaryLabels = formatPeakConcurrencySummary({
+    rangePeak: data?.rangePeak ?? null,
+    averagePeak: data?.averagePeak ?? null,
+    truncated: data?.truncated === true,
+    coveredFromLabel,
+  });
 
   const hoveredBucket = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < buckets.length ? buckets[hoverIdx] : null;
   const currentRunning = data?.currentRunning ?? currentRunningFallback;
@@ -257,7 +264,7 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
             <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Range peak</div>
             <div className="mt-0.5 flex items-baseline gap-2">
               <span className="text-xl font-semibold tabular-nums" data-slot="peak-concurrency-range-peak">
-                {data?.rangePeak !== null && data?.rangePeak !== undefined ? data.rangePeak : "—"}
+                {summaryLabels.rangePeak}
               </span>
               {peakAtLabel ? <span className="truncate text-xs text-muted-foreground">{peakAtLabel}</span> : null}
             </div>
@@ -266,7 +273,7 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
             <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Average peak</div>
             <div className="mt-0.5 flex items-baseline gap-2">
               <span className="text-xl font-semibold tabular-nums" data-slot="peak-concurrency-avg-peak">
-                {data?.averagePeak !== null && data?.averagePeak !== undefined ? data.averagePeak.toFixed(1) : "—"}
+                {summaryLabels.averagePeak}
               </span>
               <span className="truncate text-xs text-muted-foreground">per bucket</span>
             </div>
@@ -306,9 +313,7 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
           <ErrorBanner message={`Peak concurrency unavailable: ${data.error}`} />
         ) : buckets.length === 0 ? (
           <p className="py-10 text-center text-sm text-muted-foreground">
-            {data?.truncated
-              ? `No complete buckets remain in this window after truncation${coveredFromLabel ? ` (complete from ${coveredFromLabel})` : ""}.`
-              : "No session buckets returned for this window."}
+            {summaryLabels.emptyMessage}
           </p>
         ) : (
           <div className="min-w-0 space-y-2 overflow-x-clip">

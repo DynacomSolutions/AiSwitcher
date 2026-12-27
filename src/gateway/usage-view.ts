@@ -496,6 +496,12 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
   if (r.asOf !== undefined && !isValidIsoTimestamp(r.asOf)) return null;
   if (!isFiniteNumber(r.bucketMs) || r.bucketMs <= 0) return null;
   const isTruncated = r.truncated === true;
+  if (isTruncated) {
+    if (!isValidIsoTimestamp(r.coveredFrom)) return null;
+  } else if (r.coveredFrom !== null && r.coveredFrom !== undefined && !isValidIsoTimestamp(r.coveredFrom)) {
+    return null;
+  }
+  if (!isTruncated && r.buckets.length === 0) return null;
   const allowNullSummary = isTruncated && r.buckets.length === 0;
   if (r.rangePeak === null) {
     if (!allowNullSummary) return null;
@@ -509,7 +515,6 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
   }
   if (!isFiniteNumber(r.totalSessions) || r.totalSessions < 0) return null;
   if (r.rangePeakAt !== null && r.rangePeakAt !== undefined && !isValidIsoTimestamp(r.rangePeakAt)) return null;
-  if (r.coveredFrom !== null && r.coveredFrom !== undefined && !isValidIsoTimestamp(r.coveredFrom)) return null;
 
   const buckets: ConcurrencyBucket[] = [];
   for (const raw of r.buckets) {

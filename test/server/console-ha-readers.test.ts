@@ -232,6 +232,34 @@ test("HA dashboard concurrency route returns 200 with shared gateway series", as
   expect(body.buckets).toHaveLength(2);
 });
 
+test("HA dashboard concurrency route returns 503 on upstream 502 and malformed gateway payload", async () => {
+  const fakeOutage = fixture();
+  fakeOutage.outages.add("/usage/concurrency");
+  const serverOutage = app({ ha: shared, gatewayRegistry: fakeOutage.gatewayRegistry });
+  const res502 = await serverOutage.request("/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+  expect(res502.status).toBe(503);
+
+  const fakeBad = fixture();
+  fakeBad.payload["/usage/concurrency"] = {
+    asOf: stamp,
+    range: "24h",
+    granularity: "1h",
+    since: "2026-12-26T00:00:00.000Z",
+    until: "2026-12-27T00:00:00.000Z",
+    bucketMs: 3600_000,
+    rangePeak: 0,
+    rangePeakAt: null,
+    averagePeak: 0,
+    totalSessions: 9,
+    truncated: false,
+    coveredFrom: null,
+    buckets: [],
+  };
+  const serverBad = app({ ha: shared, gatewayRegistry: fakeBad.gatewayRegistry });
+  const resBad = await serverBad.request("/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+  expect(resBad.status).toBe(503);
+});
+
 test("HA usage carries gateway costs, uses one zone and resolves series selectors", async () => {
   const fake = fixture();
   const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, env: { AIS_CONSOLE_USAGE_ZONE: revision.zone } });
