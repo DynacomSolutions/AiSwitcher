@@ -2325,4 +2325,91 @@ describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", ()
     expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(90);
     expect((await shared.load("codex", "acct-1"))?.reading.maxUtilization).toBe(90);
   });
+
+  test("delayed shared reading in refreshAuto does not overwrite a newer shared reading adopted by get()", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const oldTime = c.now();
+    await shared.save("codex", "acct-1", readingAt("codex", 100, oldTime), 0, oldTime);
+
+    let releaseDelayedLoad!: () => void;
+    const delayedLoadGate = new Promise<void>((resolve) => { releaseDelayedLoad = resolve; });
+    let delayFirst = true;
+    const delayedShared: UsageReadings = {
+      observationTime: () => shared.observationTime(),
+      async load(p, i) {
+        if (delayFirst) {
+          delayFirst = false;
+          const snap = await shared.load(p, i);
+          await delayedLoadGate;
+          return snap;
+        }
+        return shared.load(p, i);
+      },
+      loadAll: () => shared.loadAll(),
+      save: (p, i, r, a, o, f, force) => shared.save(p, i, r, a, o, f, force),
+      claim: (p, i, h) => shared.claim(p, i, h),
+      claimOwned: (p, i, h) => shared.claimOwned(p, i, h),
+      release: (p, i, t) => shared.release(p, i, t),
+    };
+    const src = createUsageSource({
+      fetchUsage: async () => readingAt("codex", 100, c.now()),
+      shared: delayedShared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      random: () => 0,
+    });
+
+    const autoPromise = src.refreshAuto("codex", "acct-1");
+    await Bun.sleep(10);
+    c.advance(2_000);
+    await shared.save("codex", "acct-1", readingAt("codex", 90, c.now()), 0, c.now());
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(90);
+
+    releaseDelayedLoad();
+    await autoPromise;
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(90);
+  });
+
+  test("store observationTime() failure still preserves write ordering for refreshNow and refreshAfterQuota", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const flakyClockShared: UsageReadings = {
+      observationTime: async () => { throw new Error("clock unavailable"); },
+      load: (p, i) => shared.load(p, i),
+      loadAll: () => shared.loadAll(),
+      save: (p, i, r, a, o, f, force) => shared.save(p, i, r, a, o, f, force),
+      claim: (p, i, h) => shared.claim(p, i, h),
+      claimOwned: (p, i, h) => shared.claimOwned(p, i, h),
+      release: (p, i, t) => shared.release(p, i, t),
+    };
+    for (const mode of ["refreshNow", "refreshAfterQuota"] as const) {
+      let releasePoll!: () => void;
+      const pollGate = new Promise<void>((resolve) => { releasePoll = resolve; });
+      const id = `acct-${mode}`;
+      const src = createUsageSource({
+        fetchUsage: async () => {
+          await pollGate;
+          return readingAt("codex", 100, c.now());
+        },
+        shared: flakyClockShared,
+        now: c.now,
+        ttlMs: USAGE_TTL_MS,
+        log: () => {},
+        random: () => 0,
+      });
+
+      const pollPromise = src[mode]("codex", id);
+      await Bun.sleep(15);
+      c.advance(2_000);
+      await shared.save("codex", id, readingAt("codex", 90, c.now()), 0, c.now());
+      expect((await src.get("codex", id))?.maxUtilization).toBe(90);
+
+      c.advance(1_000);
+      releasePoll();
+      await pollPromise;
+      expect((await src.get("codex", id))?.maxUtilization).toBe(90);
+      expect((await shared.load("codex", id))?.reading.maxUtilization).toBe(90);
+    }
+  });
 });

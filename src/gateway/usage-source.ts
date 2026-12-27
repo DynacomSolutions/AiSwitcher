@@ -652,6 +652,7 @@ export function createUsageSource(opts: {
     const started = performance.now();
     const refreshSeq = ++nextRefreshSeq;
     let observedAtMs: number | undefined;
+    let pollStartedAtMs: number | undefined;
     const write = (value: PoolUsage | undefined, at: number, freshnessAt = at, entryObservedAtMs = observedAtMs) => {
       const prevEntry = entries.get(key);
       entries.set(key, {
@@ -665,11 +666,12 @@ export function createUsageSource(opts: {
       notifyReading(provider, identity, value);
     };
     const newerPublication = () => (entries.get(key)?.publishedAt ?? -Infinity) >= started;
-    const outdated = (reading: PoolUsage | undefined) => {
+    const outdated = (reading: PoolUsage | undefined, readingObservedAtMs: number | undefined = observedAtMs, readingTimeAtMs: number | undefined = pollStartedAtMs) => {
       if (newerPublication()) return true;
       const current = entries.get(key);
       if ((current?.writtenBySeq ?? 0) > refreshSeq) return true;
-      if (observedAtMs !== undefined && current?.observedAtMs !== undefined && current.observedAtMs > observedAtMs) return true;
+      if (readingObservedAtMs !== undefined && current?.observedAtMs !== undefined && current.observedAtMs > readingObservedAtMs) return true;
+      if (readingObservedAtMs === undefined && readingTimeAtMs !== undefined && current?.freshnessAt !== undefined && current.freshnessAt > readingTimeAtMs) return true;
       if (bypassCache) return false;
       return current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value);
     };
@@ -703,10 +705,10 @@ export function createUsageSource(opts: {
         return true;
       };
       const useShared = (s: SharedSample): void => {
-        if (outdated(s.reading)) return;
-        if (provider === "gemini") return useGeminiObservation(identity, s, true);
         const readNow = now();
         const sampleAt = sharedSampleTime(s, readNow);
+        if (outdated(s.reading, s.observedAtMs, sampleAt)) return;
+        if (provider === "gemini") return useGeminiObservation(identity, s, true);
         if (provider === "claude") {
           const failure = lastFailure.get(key);
           const failureAtMs = failure ? Date.parse(failure.at) : NaN;
@@ -795,7 +797,8 @@ export function createUsageSource(opts: {
         observedAtMs = (sharedGemini || (opts.shared && (fresh || auto || quota))) && opts.shared?.observationTime
           ? await guarded((s) => s.observationTime!(), undefined)
           : undefined;
-        const readStartedAt = sharedGemini ? now() : undefined;
+        pollStartedAtMs = now();
+        const readStartedAt = sharedGemini ? pollStartedAtMs : undefined;
         let u: PoolUsage | undefined;
         try {
           u = await opts.fetchUsage(provider, identity, fresh || auto || quota ? { fresh: true } : undefined);
@@ -851,9 +854,12 @@ export function createUsageSource(opts: {
           }
           if (opts.shared && !backoff) {
             // A last-good read (claude's one-minute file) is older than now: share it with its real age, up to one ttl.
-            // A forced fresh read saves with its poll-start observation time and force-overwrites equal timestamps so
-            // upgraded accounts replace stale windows at once without allowing an older poll to overwrite a newer one.
-            const age = fresh || auto || quota ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
+            // A forced fresh read saves with its poll-start observation time (or elapsed age if the store clock failed)
+            // and force-overwrites equal timestamps so upgraded accounts replace stale windows without letting an older poll win.
+            const elapsedAge = pollStartedAtMs !== undefined ? Math.max(0, at - pollStartedAtMs) : 0;
+            const age = fresh || auto || quota
+              ? (observedAtMs !== undefined ? 0 : elapsedAge)
+              : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
             const saveObservedAtMs = fresh || auto || quota ? observedAtMs : undefined;
             await guarded((s) => s.save(provider, identity, u!, age, saveObservedAtMs, undefined, fresh), undefined);
           }
@@ -861,8 +867,10 @@ export function createUsageSource(opts: {
           // The login changed route (Antigravity to Ultra): the old route's windows stand for nothing now. Keep no last-good figure.
           value = u;
           if (opts.shared) {
+            const elapsedAge = pollStartedAtMs !== undefined ? Math.max(0, at - pollStartedAtMs) : 0;
+            const age = observedAtMs !== undefined ? 0 : elapsedAge;
             const saveObservedAtMs = fresh || auto || quota ? observedAtMs : undefined;
-            await guarded((s) => s.save(provider, identity, u, 0, saveObservedAtMs, undefined, fresh), undefined);
+            await guarded((s) => s.save(provider, identity, u, age, saveObservedAtMs, undefined, fresh), undefined);
           }
         } else {
           value = await noFigure(prev);
