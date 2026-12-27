@@ -8,7 +8,7 @@ import { fetchCodexLimits, fetchCodexLimitsViaGateway, fetchCodexLimitsViaStore,
 import { gatewayEntryText } from "../../../src/identities/claude-gateway-entry.ts";
 import { performSwap as performClaudeSwap } from "../../../src/identities/claude-swap.ts";
 import { fetchClaudeLimits } from "../../../src/cli/limits/claude-limits.ts";
-import { claudeReadsViaGateway } from "../../../src/identities/claude-gateway-usage.ts";
+import { claudeReadsViaGateway, fetchMemberUsageViaGateway } from "../../../src/identities/claude-gateway-usage.ts";
 import { poolStatus } from "../../../src/identities/claude-swap-ops.ts";
 import { fetchMemberUsage, fetchUsageBodyWithResets } from "../../../src/identities/claude-usage-api.ts";
 import { classifyLogin } from "../../../src/identities/gateway-routed.ts";
@@ -559,5 +559,42 @@ describe("codex pool entry for a local-route folder", () => {
     await writeFile(join(dir, "config.toml"), routedConfig);
     await configureCodexGatewayHome(dir, CODEX_KEY);
     expect(await codexGatewayHomeProblem(dir)).toBeUndefined();
+  });
+});
+
+describe("claude gateway usage stale propagation", () => {
+  test("cached gateway reading sets stale: true so pool ops do not emit a 72h activeRetryAtMs", async () => {
+    const now = Date.parse("2026-12-27T06:00:00.000Z");
+    const resetIso = new Date(now + 72 * 3600_000).toISOString();
+    const secretsPath = join(root, "gw-secrets");
+    await writeFile(secretsPath, "AIS_GATEWAY_ADMIN_URL=http://gw.test\nAIS_GATEWAY_ADMIN_TOKEN=SYNTHETIC_FIXTURE_admin\n");
+    const member = { name: "m1", label: "m1", configDir: dirOf("m1") };
+    const usage = await fetchMemberUsageViaGateway(member, {
+      now: () => now,
+      gateway: {
+        secretsPath,
+        fetch: (async () =>
+          new Response(
+            JSON.stringify({
+              limits: [
+                {
+                  provider: "claude",
+                  identity: "m1",
+                  status: "rate-limited",
+                  stale: true,
+                  capturedAt: new Date(now - 600_000).toISOString(),
+                  windows: [
+                    { label: "seven-day", utilization: 100, resetsAt: resetIso },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          )) as unknown as typeof fetch,
+      },
+    });
+    expect(usage.status).toBe("rate-limited");
+    expect(usage.stale).toBe(true);
+    expect(usage.error).toContain("stale");
   });
 });

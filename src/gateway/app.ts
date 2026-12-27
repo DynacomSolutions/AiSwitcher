@@ -43,6 +43,7 @@ import { GEMINI_INTERACTIONS_URL, resolveUltraModel, type ContextOverflowFacts }
 import { GeminiState } from "./gemini-state.ts";
 import type { HoardKvClient } from "./kv-cache.ts";
 import type { PoolAffinity } from "./affinity.ts";
+import { hasCrossedResetBoundary, USAGE_TTL_MS } from "./usage-source.ts";
 import { GEMINI_FRESH_READ_MS, geminiFreshUsage, isFreshReading } from "./gemini-fresh.ts";
 import { earliestReserveReset, geminiAllowanceRefusal, geminiReserveRefusal, geminiReserveResetAt } from "./gemini-reserve-limit.ts";
 import { ultraAllowanceReset } from "./gemini-allowance.ts";
@@ -82,6 +83,10 @@ export interface GatewayDeps {
   usageFor(provider: GatewayProvider, identity: string): Promise<PoolUsage | undefined>;
   /** Reads one member's usage from the source now and waits (single-flight); `usageFor` answers with it afterwards. */
   refreshUsage?(provider: GatewayProvider, identity: string): Promise<void>;
+  /** Claim-coordinated, throttled usage refresh for non-refusing proxy paths (default reserve >= 100). */
+  refreshUsageAuto?(provider: GatewayProvider, identity: string): Promise<void>;
+  /** Claim-coordinated post-quota usage refresh: bypasses min-age/fresh caches for partial readings while respecting active failure claims. */
+  refreshUsageAfterQuota?(provider: GatewayProvider, identity: string): Promise<void>;
   /** The Codex recovery. `autoResets` carries it too, with the recoveries of the other providers. */
   autoReset?: AutoResetRecovery;
   /** The automatic reset recovery of each provider with a reset API. */
@@ -1629,7 +1634,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       const key = scopedKey(name);
       if (key !== undefined) {
         requestQuotaExhausted.set(key, scopedResetUntil(res.headers, nowMs));
-        if (deps.refreshUsage && !recoverySignal) void refreshFromSource(name);
+        if ((deps.refreshUsageAfterQuota ?? deps.refreshUsage) && !recoverySignal) void refreshAfterQuota(name, true);
       } else {
         sharedHoldDeadlines.set(exKey(name), burstHoldUntil(res.headers, nowMs));
         holds.set(exKey(name), { kind: "burst", long: false });
@@ -1641,7 +1646,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       sharedHoldDeadlines.delete(key);
       holds.delete(key);
       requestQuotaExhausted.set(key, until);
-      if (deps.refreshUsage && !recoverySignal) void refreshFromSource(name);
+      if ((deps.refreshUsageAfterQuota ?? deps.refreshUsage) && !recoverySignal) void refreshAfterQuota(name, false);
     } else if (res.status === 429) {
       // A burst 429 (no window rejected) is not about usage: its hold is the provider's retry-after.
       const key = exKey(name);
@@ -1649,9 +1654,33 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       holds.set(key, { kind: "burst", long: false });
     }
   };
-  /** Reads the member's usage from the source now (single-flight per member), so display and routing stay current. */
-  const refreshFromSource = (name: string): Promise<void> =>
-    deps.refreshUsage ? deps.refreshUsage(app.provider, name).catch(() => undefined) : Promise.resolve();
+  /**
+   * Refreshes usage from the source after a proven quota 429: skips only when a fresh (< USAGE_TTL_MS, non-stale,
+   * no crossed reset boundary) reading already shows exhaustion (>= 100%) for the relevant scope, so exhausted pools
+   * do not storm upstream while partial readings (e.g. 95%) immediately update to 100%.
+   */
+  const refreshAfterQuota = async (name: string, modelScoped: boolean): Promise<void> => {
+    const refreshFn = deps.refreshUsageAfterQuota ?? deps.refreshUsage;
+    if (!refreshFn) return;
+    const current = await deps.usageFor(app.provider, name).catch(() => undefined);
+    const nowMs = deps.now().getTime();
+    if (current && !current.stale && current.status !== "unavailable") {
+      const captured = Date.parse(current.capturedAt ?? "");
+      if (Number.isFinite(captured) && nowMs - captured >= 0 && nowMs - captured < USAGE_TTL_MS && !hasCrossedResetBoundary(current, nowMs, captured)) {
+        const view = modelScoped ? usageForModel(current, model) : current;
+        // For model-scoped quota rejections, check only the matching model-scoped window(s); never suppress
+        // a refresh because an account-wide maxUtilization or another model's window is already >= 100%.
+        const alreadyFull = modelScoped
+          ? (view?.windows ?? []).some((w) => w.model !== undefined && typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)
+          : view !== undefined && (
+            (typeof view.maxUtilization === "number" && Number.isFinite(view.maxUtilization) && view.maxUtilization >= 100) ||
+            (view.windows ?? []).some((w) => w.model === undefined && typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)
+          );
+        if (alreadyFull) return;
+      }
+    }
+    await refreshFn(app.provider, name).catch(() => undefined);
+  };
   const holdDeadlineFor = (key: string): number | undefined => {
     const a = requestQuotaExhausted.get(key);
     const b = sharedHoldDeadlines.get(key);
@@ -1902,26 +1931,43 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (affinityFailedOpen) deps.metrics.affinity?.(app.name, app.provider, "fail_open");
   }
   /**
-   * Builds a fresh-only view of usage for `names`: when `deps.refreshUsage` is wired, fetches live readings (bounded)
-   * and discards stale, failed, timed-out or missing readings so a stale cache never refuses a request.
+   * Validated live-refresh results already fetched during this request (prevents O(N^2) failover re-polling
+   * and ensures failed/timed-out refreshes stay `undefined` instead of falling back to cached readings).
    */
-  const freshDepsFor = async (names: string[]): Promise<GatewayDeps> => {
+  const refreshedThisRequest = new Map<string, PoolUsage | undefined>();
+  /** True once initial selection fell through to `allowFull = true` under default reserve >= 100. */
+  let fellThroughToAllowFull = false;
+  /**
+   * Builds a fresh-only view of usage for `names`: when refresh is wired, fetches readings (bounded)
+   * at most once per member per request, and discards stale, failed, timed-out or missing readings so a stale cache
+   * never refuses a request. Non-refusing default `reserve >= 100` paths may pass `{ auto: true }` to use the
+   * claim-coordinated throttled refresher (`deps.refreshUsageAuto`).
+   */
+  const freshDepsFor = async (names: string[], opts?: { auto?: boolean; force?: boolean }): Promise<GatewayDeps> => {
     const cache = new Map<string, PoolUsage | undefined>();
     const signal = deps.drainSignal ? AbortSignal.any([ctrl.signal, deps.drainSignal]) : ctrl.signal;
+    const refreshFn = opts?.auto ? (deps.refreshUsageAuto ?? deps.refreshUsage) : deps.refreshUsage;
     await Promise.all(names.map(async (name) => {
+      if (!opts?.force && refreshedThisRequest.has(name)) {
+        cache.set(name, refreshedThisRequest.get(name));
+        return;
+      }
       try {
-        if (deps.refreshUsage) {
+        if (refreshFn) {
           let timer: ReturnType<typeof setTimeout> | undefined;
           const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), GEMINI_FRESH_READ_MS); });
           try {
-            await untilStopped(signal, () => Promise.race([deps.refreshUsage!(app.provider, name), late]));
+            await untilStopped(signal, () => Promise.race([refreshFn(app.provider, name), late]));
           } finally {
             if (timer) clearTimeout(timer);
           }
         }
         const reading = await deps.usageFor(app.provider, name);
-        cache.set(name, isFreshReading(reading, deps.now().getTime()) ? reading : undefined);
+        const validated = isFreshReading(reading, deps.now().getTime()) ? reading : undefined;
+        refreshedThisRequest.set(name, validated);
+        cache.set(name, validated);
       } catch {
+        refreshedThisRequest.set(name, undefined);
         cache.set(name, undefined);
       }
     }));
@@ -2045,10 +2091,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       ? [app.target.identity]
       : (await eligibleMembers(app, deps)).filter((name) => !held?.has(name));
     if (candidates.length > 0) {
-      const liveDeps = await freshDepsFor(candidates);
+      const liveDeps = await freshDepsFor(candidates, { auto: reserve >= 100 });
       picked = await pickCapable(app, liveDeps, held, model, false, pinned, rr);
       if ("reject" in picked && (picked.reject === "no-headroom" || picked.reject === "reserve") && reserve >= 100) {
         // Default reserve (100%): never refuse from usage readings alone; ask the provider directly.
+        fellThroughToAllowFull = true;
         picked = await pickCapable(app, liveDeps, held, model, true, pinned, rr);
       }
     }
@@ -2099,7 +2146,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         .sort((a, b) => (sharedHoldDeadlines.get(scopedKey(a) ?? "") ?? 0) - (sharedHoldDeadlines.get(scopedKey(b) ?? "") ?? 0));
       if (candidates.length > 0) {
         if (reserve < 100) {
-          const liveDeps = await freshDepsFor(candidates);
+          const liveDeps = await freshDepsFor(candidates, { auto: reserve >= 100 });
           const recheckNowMs = deps.now().getTime();
           for (const candidate of candidates) {
             const current = usageForModel(await liveDeps.usageFor(app.provider, candidate).catch(() => undefined), model);
@@ -3395,11 +3442,39 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           const next = await whileRecovering(async () => {
             const excluded = new Set([...(await exhaustedNames()), ...tried, ...overloaded]);
             const candidate = await pickCapable(app, deps, excluded, model, false, undefined, rr);
-            if ("identity" in candidate || candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
+            if ("identity" in candidate) {
+              // When explicit reserve < 100 is configured, validate failover candidates live via freshDepsFor
+              // so a stale/cached low reading never bypasses the reserve.
+              if (reserve < 100 && !cachedQuotaProbe && app.provider !== "gemini") {
+                let liveCandidate: Awaited<ReturnType<typeof pickCapable>> = candidate;
+                const liveExcluded = new Set(excluded);
+                while ("identity" in liveCandidate) {
+                  const candidateName = liveCandidate.identity;
+                  const liveDeps = await freshDepsFor([candidateName], { force: true });
+                  const recheckNowMs = deps.now().getTime();
+                  const current = usageForModel(await liveDeps.usageFor(app.provider, candidateName).catch(() => undefined), model);
+                  const currentUtil = reserveUtilisationOf(current, recheckNowMs);
+                  if (currentUtil === undefined || currentUtil < reserve || creditsCoverFullWindow(app, current, recheckNowMs, candidateName)) {
+                    return liveCandidate;
+                  }
+                  liveExcluded.add(candidateName);
+                  liveCandidate = await pickCapable(app, deps, liveExcluded, model, false, undefined, rr);
+                }
+                if (liveCandidate.reject !== "no-headroom") return liveCandidate;
+                const remaining = (await eligibleMembers(app, deps)).filter((n) => !liveExcluded.has(n));
+                if (remaining.length === 0) return liveCandidate;
+                const liveDeps = await freshDepsFor(remaining, { auto: false, force: true });
+                return pickCapable(app, liveDeps, liveExcluded, model, false, undefined, rr);
+              }
+              return candidate;
+            }
+            if (candidate.reject !== "no-headroom" || cachedQuotaProbe || app.provider === "gemini") return candidate;
+            // Under default reserve >= 100 after initial selection already fell through to allowFull, do not re-poll remaining members.
+            if (fellThroughToAllowFull && reserve >= 100) return pickCapable(app, deps, excluded, model, true, undefined, rr);
             // Never skip an untried pool member based on a cached reading alone: refresh live or allow full when reserve >= 100.
             const remaining = (await eligibleMembers(app, deps)).filter((n) => !excluded.has(n));
             if (remaining.length === 0) return candidate;
-            const liveDeps = await freshDepsFor(remaining);
+            const liveDeps = await freshDepsFor(remaining, { auto: reserve >= 100, force: reserve < 100 });
             const refreshed = await pickCapable(app, liveDeps, excluded, model, false, undefined, rr);
             if ("identity" in refreshed || reserve < 100) return refreshed;
             return pickCapable(app, liveDeps, excluded, model, true, undefined, rr);

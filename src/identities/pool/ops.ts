@@ -309,6 +309,7 @@ function accountWindows(usage: PoolUsage): NonNullable<PoolUsage["windows"]> {
 }
 
 function knownResetOrCooldown(usage: PoolUsage, now: number, cooldownMs: number): number {
+  if (usage.stale === true || usage.status === "unavailable") return now + cooldownMs;
   const windows = accountWindows(usage);
   const exhausted = windows.filter((window) => window.utilization >= 100);
   const resets = exhausted.map((window) => typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) : Number.NaN)
@@ -317,6 +318,7 @@ function knownResetOrCooldown(usage: PoolUsage, now: number, cooldownMs: number)
 }
 
 function exhaustedResetAt(usage: PoolUsage, now: number): number | undefined {
+  if (usage.stale === true || usage.status === "unavailable") return undefined;
   const exhausted = accountWindows(usage).filter((window) => window.utilization >= 100);
   if (!exhausted.length) return undefined;
   const resets = exhausted.map((window) => typeof window.resetsAt === "string" ? Date.parse(window.resetsAt) : Number.NaN);

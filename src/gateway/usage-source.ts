@@ -18,6 +18,7 @@ import { redactLinks, redactText } from "./upstream-error.ts";
 import { formatResetLabel } from "../shared/limit-times.ts";
 import { parseResetMs } from "./select.ts";
 import { unknownUltraUsage } from "./opencode-ultra-usage.ts";
+import { clearClaudeUsageBackoff } from "../identities/claude-usage-api.ts";
 
 /**
  * True when a cached reading has a non-zero window whose reset boundary was crossed since `anchorMs`
@@ -41,6 +42,15 @@ export function hasCrossedResetBoundary(reading: PoolUsage | undefined, nowMs: n
 export const USAGE_TTL_MS = 45_000;
 /** A manual refresh keeps the reading of an upstream read younger than this. */
 export const MANUAL_REFRESH_MIN_AGE_MS = 15_000;
+/** An automatic proxy-path refresh keeps a fresh non-stale reading younger than this (and exhausted readings up to `USAGE_TTL_MS`). */
+export const AUTO_REFRESH_MIN_AGE_MS = 15_000;
+
+function isReadingExhausted(reading: PoolUsage | undefined): boolean {
+  if (!reading || reading.stale || reading.status === "unavailable") return false;
+  if (typeof reading.maxUtilization === "number" && Number.isFinite(reading.maxUtilization) && reading.maxUtilization >= 100) return true;
+  if (reading.windows?.some((w) => typeof w.utilization === "number" && Number.isFinite(w.utilization) && w.utilization >= 100)) return true;
+  return false;
+}
 
 export interface CodexResetSource {
   (identity: string): Promise<ManualResetInfo | undefined>;
@@ -400,6 +410,8 @@ interface Entry {
   freshnessAt?: number;
   /** An observation time from shared storage. Local readings without a store clock have no order in that clock. */
   observedAtMs?: number;
+  /** Monotonic refresh sequence of the write that produced this entry, preventing older concurrent refreshes from overwriting newer ones. */
+  writtenBySeq?: number;
   fromStore?: boolean;
 }
 
@@ -436,13 +448,22 @@ export function createUsageSource(opts: {
   claimHoldMs?: number;
   /** 0 to 1, for the expiry jitter (tests). */
   random?: () => number;
+  /** Minimum age (ms) before an automatic proxy-path refresh polls upstream again (default `AUTO_REFRESH_MIN_AGE_MS`). */
+  autoRefreshMinAgeMs?: number;
+  /** Clears the pod-local Claude 429 backoff file when a newer fresh shared reading is accepted (tests). */
+  clearClaudeBackoff?: (identity: string, newerThanMs?: number) => Promise<void> | void;
 }) {
   const ttl = opts.ttlMs ?? USAGE_TTL_MS;
+  const autoMinAgeMs = opts.autoRefreshMinAgeMs ?? AUTO_REFRESH_MIN_AGE_MS;
+  const clearClaudeBackoff = opts.clearClaudeBackoff ?? ((identity: string, newerThanMs?: number) => clearClaudeUsageBackoff(identity, undefined, newerThanMs));
   const now = opts.now ?? Date.now;
   const entries = new Map<string, Entry>();
   const inflight = new Map<string, Promise<void>>();
-  /** Fresh reads in flight: one per member, so a burst of quota answers asks the source once. */
+  /** Fresh reads in flight: one per member, unconditional reads never coalesce onto claim-gated quota refreshes. */
   const freshInflight = new Map<string, Promise<void>>();
+  /** Claim-gated post-quota reads in flight: separate from `freshInflight` so forced reads bypass failure claims. */
+  const quotaInflight = new Map<string, Promise<void>>();
+  let nextRefreshSeq = 0;
   const keyOf = (p: string, i: string): string => `${p}\u0000${i}`;
   const staleOf = (v: PoolUsage | undefined): PoolUsage | undefined => (v ? { ...v, stale: true } : undefined);
   const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && (v.geminiUltra !== undefined || (v.windows?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
@@ -578,38 +599,126 @@ export function createUsageSource(opts: {
     notifyReading("gemini", identity, value);
   };
 
-  const refresh = (provider: GatewayProvider, identity: string, fresh = false): Promise<void> => {
+  const autoFreshLocal = (provider: GatewayProvider, identity: string, entry: Entry | undefined): boolean => {
+    if (!entry?.value || !hasFigure(entry.value) || entry.value.stale) return false;
+    const readNow = now();
+    const sampleAt = entry.freshnessAt ?? entry.at;
+    if (hasCrossedResetBoundary(entry.value, readNow, sampleAt)) return false;
+    const ageMs = readNow - sampleAt;
+    if (ageMs >= 0 && ageMs < autoMinAgeMs) return true;
+    return ageMs >= 0 && ageMs < ttl && isReadingExhausted(entry.value) && !(provider === "gemini" && entry.value.geminiUltra);
+  };
+  const autoFreshShared = (provider: GatewayProvider, identity: string, s: SharedSample | undefined): boolean => {
+    if (!s || !usableShared(provider, s.reading) || s.reading.stale || s.ageMs < 0) return false;
+    const readNow = now();
+    const sampleAt = sharedSampleTime(s, readNow);
+    if (hasCrossedResetBoundary(s.reading, readNow, sampleAt)) return false;
+    if (provider === "gemini" && (!validGeminiObservation(identity, s) || readNow - earliestLocalTime(s) >= ttl)) return false;
+    if (s.ageMs < autoMinAgeMs) return true;
+    return s.ageMs < ttl && isReadingExhausted(s.reading);
+  };
+  const clearBackoffIfClaude = (provider: GatewayProvider, identity: string, reading: PoolUsage | undefined, sampleAtMs?: number): void => {
+    if (provider !== "claude" || !reading || !hasFigure(reading) || reading.stale) return;
+    const key = keyOf(provider, identity);
+    const readingAtMs = sampleAtMs ?? capturedMs(reading);
+    const failure = lastFailure.get(key);
+    const failureAtMs = failure ? Date.parse(failure.at) : NaN;
+    if (Number.isFinite(failureAtMs) && !(readingAtMs > failureAtMs)) return;
+    void Promise.resolve(clearClaudeBackoff(identity, readingAtMs > 0 ? readingAtMs : undefined)).catch(() => {});
+  };
+
+  const refresh = (provider: GatewayProvider, identity: string, freshOrMode: boolean | "plain" | "auto" | "fresh" | "quota" = false): Promise<void> => {
+    const mode = freshOrMode === true ? "fresh" : freshOrMode === false ? "plain" : freshOrMode;
+    const fresh = mode === "fresh";
+    const auto = mode === "auto";
+    const quota = mode === "quota";
+    const bypassCache = fresh || quota;
     const key = keyOf(provider, identity);
     const running = inflight.get(key);
-    if (running && !fresh) return running;
+    if (running && !bypassCache) return running;
     const runningFresh = freshInflight.get(key);
     if (runningFresh) return runningFresh;
+    if (quota) {
+      const runningQuota = quotaInflight.get(key);
+      if (runningQuota) return runningQuota;
+    }
+    if (auto) {
+      const current = entries.get(key);
+      if (autoFreshLocal(provider, identity, current)) return Promise.resolve();
+      const last = lastUpstream.get(key);
+      const crossed = current ? hasCrossedResetBoundary(current.value, now(), current.freshnessAt ?? current.at) : false;
+      if (last !== undefined && now() - last < autoMinAgeMs && !crossed) return Promise.resolve();
+    }
     const started = performance.now();
-    const write = (value: PoolUsage | undefined, at: number, freshnessAt = at) => {
-      const publishedAt = entries.get(key)?.publishedAt;
-      entries.set(key, { value, at, freshnessAt, publishedAt });
+    const refreshSeq = ++nextRefreshSeq;
+    let observedAtMs: number | undefined;
+    let pollStartedAtMs: number | undefined;
+    const write = (value: PoolUsage | undefined, at: number, freshnessAt = at, entryObservedAtMs = observedAtMs) => {
+      const prevEntry = entries.get(key);
+      entries.set(key, {
+        value,
+        at,
+        freshnessAt,
+        observedAtMs: entryObservedAtMs ?? prevEntry?.observedAtMs,
+        publishedAt: prevEntry?.publishedAt,
+        writtenBySeq: Math.max(prevEntry?.writtenBySeq ?? 0, refreshSeq),
+      });
       notifyReading(provider, identity, value);
     };
     const newerPublication = () => (entries.get(key)?.publishedAt ?? -Infinity) >= started;
-    const outdated = (reading: PoolUsage | undefined) => {
+    const outdated = (reading: PoolUsage | undefined, readingObservedAtMs: number | undefined = observedAtMs, readingTimeAtMs: number | undefined = pollStartedAtMs) => {
       if (newerPublication()) return true;
-      if (fresh) return false;
       const current = entries.get(key);
+      if ((current?.writtenBySeq ?? 0) > refreshSeq) return true;
+      if (readingObservedAtMs !== undefined && current?.observedAtMs !== undefined && current.observedAtMs > readingObservedAtMs) return true;
+      if (readingObservedAtMs === undefined && readingTimeAtMs !== undefined && current?.freshnessAt !== undefined && current.freshnessAt > readingTimeAtMs) return true;
+      if (bypassCache) return false;
       return current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value);
     };
+    const inflightMap = fresh ? freshInflight : quota ? quotaInflight : inflight;
     const run = (async () => {
       // A plain read already in flight may answer from before the quota answer: let it land, then read again.
       if (running) await running;
       let shared: SharedSample | undefined;
       let loaded = false;
       let claimed = false;
+      let claimToken: string | undefined;
+      let failedPoll = false;
+      const acquireClaim = async (): Promise<boolean> => {
+        if (opts.shared?.claimOwned) {
+          const sentinel = "\u0000error";
+          const token = await guarded((s) => s.claimOwned!(provider, identity, claimHoldMs), sentinel);
+          if (token === sentinel) {
+            claimed = false;
+            claimToken = undefined;
+            return true; // store error: poll anyway
+          }
+          if (!token) return false;
+          claimed = !sharedDown;
+          claimToken = claimed ? token : undefined;
+          return true;
+        }
+        const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true);
+        if (!won) return false;
+        claimed = !sharedDown;
+        claimToken = undefined;
+        return true;
+      };
       const useShared = (s: SharedSample): void => {
-        if (outdated(s.reading)) return;
+        const readNow = now();
+        const sampleAt = sharedSampleTime(s, readNow);
+        if (outdated(s.reading, s.observedAtMs, sampleAt)) return;
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
+        if (provider === "claude") {
+          const failure = lastFailure.get(key);
+          const failureAtMs = failure ? Date.parse(failure.at) : NaN;
+          // An older shared reading must never clear a newer local 429 backoff or log a false recovery.
+          if (Number.isFinite(failureAtMs) && !(sampleAt > failureAtMs)) return;
+          clearBackoffIfClaude(provider, identity, s.reading, sampleAt);
+        }
         opts.onRead?.(provider, "shared");
         if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
-        const readNow = now();
-        write(s.reading, readNow - s.ageMs + jitter(), sharedSampleTime(s, readNow));
+        write(s.reading, readNow - s.ageMs + jitter(), sampleAt, s.observedAtMs);
       };
       /** No figure upstream: the newer of the local figure and the shared one, always stale (display only). */
       const noFigure = async (prev: PoolUsage | undefined): Promise<PoolUsage | undefined> => {
@@ -626,18 +735,55 @@ export function createUsageSource(opts: {
         if (opts.shared) {
           shared = await loadShared(provider, identity);
           loaded = true;
-          // A young shared reading answers a plain refresh: the fleet polls each identity about once per ttl.
+          // A young shared reading answers a plain/auto refresh: the fleet polls each identity about once per ttl
+          // (and an automatic proxy-path refresh also reuses readings within `autoMinAgeMs` or exhausted readings within `ttl`).
           if (!fresh) {
-            if (young(provider, identity, shared)) return useShared(shared);
-            // One replica claims the poll. The others wait a little for its reading, then poll themselves.
-            const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true); // a store error: poll
-            claimed = won && !sharedDown;
+            if (!quota && (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared))) return useShared(shared!);
+            const beforeClaimObservedAtMs = shared?.observedAtMs;
+            const beforeClaimCapturedAtMs = capturedMs(shared?.reading);
+            const quotaStartedAt = now();
+            const newerQuotaShared = (s: SharedSample | undefined): s is SharedSample => {
+              if (!s || !usableShared(provider, s.reading) || s.reading.stale || s.ageMs < 0) return false;
+              const readNow = now();
+              const sampleAt = sharedSampleTime(s, readNow);
+              if (hasCrossedResetBoundary(s.reading, readNow, sampleAt)) return false;
+              if (provider === "gemini" && (!validGeminiObservation(identity, s) || readNow - earliestLocalTime(s) >= ttl)) return false;
+              if (s.ageMs >= ttl) return false;
+              const obsNewer = s.observedAtMs !== undefined && beforeClaimObservedAtMs !== undefined
+                ? s.observedAtMs > beforeClaimObservedAtMs
+                : false;
+              const capNewer = capturedMs(s.reading) > beforeClaimCapturedAtMs;
+              if (obsNewer || capNewer) return true;
+              // Only fall back to wall-clock start time when there was no prior reading to compare against.
+              if (beforeClaimObservedAtMs === undefined && beforeClaimCapturedAtMs === 0) {
+                return sampleAt >= quotaStartedAt || (s.observedAtMs !== undefined && s.observedAtMs >= quotaStartedAt);
+              }
+              return false;
+            };
+            // One replica claims the poll. The others wait a little for its reading, then re-check the claim so at most one replica polls.
+            const won = await acquireClaim();
             if (!won) {
               const end = Date.now() + claimWaitMs;
               while (Date.now() < end) {
                 await new Promise((r) => setTimeout(r, Math.min(100, claimWaitMs)));
                 shared = await loadShared(provider, identity);
-                if (young(provider, identity, shared)) return useShared(shared);
+                if (quota) {
+                  if (newerQuotaShared(shared)) return useShared(shared!);
+                } else if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) {
+                  return useShared(shared!);
+                }
+              }
+              const rewon = await acquireClaim();
+              if (!rewon) return;
+            }
+            // Re-check shared freshness after acquiring the claim so a poll that just completed and released
+            // does not trigger a duplicate upstream request (e.g. overlapping reset refreshes).
+            if (claimed) {
+              shared = await loadShared(provider, identity);
+              if (quota) {
+                if (newerQuotaShared(shared)) return useShared(shared!);
+              } else if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) {
+                return useShared(shared!);
               }
             }
           }
@@ -648,13 +794,14 @@ export function createUsageSource(opts: {
         const futureAtReadMs = sharedGemini && shared && !validGeminiObservation(identity, shared)
           ? shared.observedAtMs
           : undefined;
-        const observedAtMs = sharedGemini
-          ? await guarded((s) => s.observationTime?.() ?? Promise.resolve(undefined), undefined)
+        observedAtMs = (sharedGemini || (opts.shared && (fresh || auto || quota))) && opts.shared?.observationTime
+          ? await guarded((s) => s.observationTime!(), undefined)
           : undefined;
-        const readStartedAt = sharedGemini ? now() : undefined;
+        pollStartedAtMs = now();
+        const readStartedAt = sharedGemini ? pollStartedAtMs : undefined;
         let u: PoolUsage | undefined;
         try {
-          u = await opts.fetchUsage(provider, identity, fresh ? { fresh: true } : undefined);
+          u = await opts.fetchUsage(provider, identity, fresh || auto || quota ? { fresh: true } : undefined);
         } finally {
           if (!newerPublication()) lastUpstream.set(key, now());
         }
@@ -666,13 +813,16 @@ export function createUsageSource(opts: {
           // Use one timestamp per request, even if writing the observation takes longer.
           let reading = u;
           if (!hasFigure(u) && u.quotaUnknown !== true) {
+            failedPoll = true;
             const error = redactText(redactLinks(u.error ?? u.status));
             const lastGood = shared && validGeminiObservation(identity, shared) && hasFigure(shared.reading) ? shared.reading : prev;
             reading = lastGood && hasFigure(lastGood)
               ? { ...lastGood, stale: true, error }
               : { ...u, status: "unavailable", windows: [], error };
           }
-          if (observedAtMs !== undefined) await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs, futureAtReadMs), undefined);
+          if (observedAtMs !== undefined) {
+            await guarded((s) => s.save(provider, identity, reading, 0, observedAtMs, futureAtReadMs), undefined);
+          }
           // The store can have a later result or more recent last-good windows.
           const beforeLoad = entries.get(key);
           const latest = await loadShared(provider, identity);
@@ -691,39 +841,60 @@ export function createUsageSource(opts: {
         // For claude, "rate-limited" with a figure is the usage endpoint's 429 backoff repeating the last good read: old
         // figures, so stale (shown, never refused on). Codex says "rate-limited" for a live reading at 100%: that one stands.
         const backoff = provider === "claude" && u?.status === "rate-limited";
+        if (backoff || (!hasFigure(u) && u?.quotaUnknown !== true)) failedPoll = true;
         noteOutcome(provider, identity, u, backoff);
         const at = now();
         let value: PoolUsage | undefined;
         if (hasFigure(u)) {
-          value = backoff ? staleOf(u) : u;
+          if (backoff) {
+            // Keep whichever figure has the newer capture time: never let older disk windows regress a newer shared reading.
+            value = hasFigure(prev) && capturedMs(prev) >= capturedMs(u) ? staleOf(prev) : staleOf(u);
+          } else {
+            value = u;
+          }
           if (opts.shared && !backoff) {
             // A last-good read (claude's one-minute file) is older than now: share it with its real age, up to one ttl.
-            // A forced fresh read saves with age 0 and force-overwrites so upgraded accounts replace stale windows at once.
-            const age = fresh ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
-            await guarded((s) => s.save(provider, identity, u!, age, undefined, undefined, fresh), undefined);
+            // A forced fresh read saves with its poll-start observation time (or elapsed age if the store clock failed)
+            // and force-overwrites equal timestamps so upgraded accounts replace stale windows without letting an older poll win.
+            const elapsedAge = pollStartedAtMs !== undefined ? Math.max(0, at - pollStartedAtMs) : 0;
+            const age = fresh || auto || quota
+              ? (observedAtMs !== undefined ? 0 : elapsedAge)
+              : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
+            const saveObservedAtMs = fresh || auto || quota ? observedAtMs : undefined;
+            await guarded((s) => s.save(provider, identity, u!, age, saveObservedAtMs, undefined, fresh), undefined);
           }
         } else if (u?.quotaUnknown === true) {
           // The login changed route (Antigravity to Ultra): the old route's windows stand for nothing now. Keep no last-good figure.
           value = u;
-          if (opts.shared) await guarded((s) => s.save(provider, identity, u, 0, undefined, undefined, fresh), undefined);
+          if (opts.shared) {
+            const elapsedAge = pollStartedAtMs !== undefined ? Math.max(0, at - pollStartedAtMs) : 0;
+            const age = observedAtMs !== undefined ? 0 : elapsedAge;
+            const saveObservedAtMs = fresh || auto || quota ? observedAtMs : undefined;
+            await guarded((s) => s.save(provider, identity, u, age, saveObservedAtMs, undefined, fresh), undefined);
+          }
         } else {
           value = await noFigure(prev);
         }
         if (!outdated(value)) write(value, at);
       } catch (err) {
+        failedPoll = true;
         if (newerPublication()) return;
         noteOutcome(provider, identity, { status: "unavailable", error: err instanceof Error ? err.message : String(err), capturedAt: "" } as PoolUsage, false);
         // Keep the old figure; retry after the next ttl.
         const value = await noFigure(entries.get(key)?.value);
         if (!outdated(value)) write(value, now());
       } finally {
-        // A poll that left no reading must not make the others wait for the hold to run out.
-        if (claimed && (newerPublication() || !hasFigure(entries.get(key)?.value))) await guarded((s) => s.release(provider, identity), undefined);
-        if (fresh) freshInflight.delete(key);
-        else inflight.delete(key);
+        // Release the claim once a poll succeeds (saved or no-failure) so autoMinAgeMs/ttl throttle non-reset calls
+        // while a crossed reset boundary can immediately claim a coordinated refresh without waiting out claimHoldMs.
+        // Keeping the claim on failed polls (429, 5xx, errors) across all providers prevents follower storms.
+        if (claimed && (newerPublication() || !failedPoll)) {
+          const token = claimToken;
+          await guarded((s) => s.release(provider, identity, token), undefined);
+        }
+        inflightMap.delete(key);
       }
     })();
-    (fresh ? freshInflight : inflight).set(key, run);
+    inflightMap.set(key, run);
     return run;
   };
 
@@ -745,12 +916,23 @@ export function createUsageSource(opts: {
               const sampleAt = sharedSampleTime(latest, readNow);
               const crossedShared = hasCrossedResetBoundary(latest.reading, readNow, sampleAt);
               const freshShared = latest.ageMs < ttl && !latest.reading.stale && !crossedShared;
-              const value = freshShared ? latest.reading : staleOf(latest.reading);
-              const at = freshShared ? readNow - latest.ageMs + jitter() : readNow - ttl;
-              entries.set(key, { value, at, freshnessAt: sampleAt, publishedAt: current?.publishedAt });
-              if (freshShared) {
+              const failure = provider === "claude" ? lastFailure.get(key) : undefined;
+              const failureAtMs = failure ? Date.parse(failure.at) : NaN;
+              const isRecovery = !Number.isFinite(failureAtMs) || sampleAt > failureAtMs;
+              const value = freshShared && isRecovery ? latest.reading : staleOf(latest.reading);
+              const at = freshShared && isRecovery ? readNow - latest.ageMs + jitter() : readNow - ttl;
+              entries.set(key, {
+                value,
+                at,
+                freshnessAt: sampleAt,
+                observedAtMs: latest.observedAtMs,
+                publishedAt: current?.publishedAt,
+                writtenBySeq: current?.writtenBySeq,
+              });
+              if (freshShared && isRecovery) {
                 opts.onRead?.(provider, "shared");
                 if (USAGE_READER_PROVIDERS.has(provider)) setState(provider, identity, "ok");
+                clearBackoffIfClaude(provider, identity, latest.reading, sampleAt);
               }
               notifyReading(provider, identity, value);
             }
@@ -832,13 +1014,26 @@ export function createUsageSource(opts: {
         const seedNow = now();
         const sampleAt = sharedSampleTime(r, seedNow);
         const crossed = hasCrossedResetBoundary(r.reading, seedNow, sampleAt);
-        if (r.ageMs >= 0 && r.ageMs < ttl && !crossed) entries.set(key, { value: r.reading, at: seedNow - r.ageMs + jitter(), freshnessAt: sampleAt });
-        else entries.set(key, { value: staleOf(r.reading), at: seedNow - ttl, freshnessAt: sampleAt });
+        if (r.ageMs >= 0 && r.ageMs < ttl && !crossed) {
+          entries.set(key, { value: r.reading, at: seedNow - r.ageMs + jitter(), freshnessAt: sampleAt });
+          clearBackoffIfClaude(r.provider, r.identity, r.reading, sampleAt);
+        } else entries.set(key, { value: staleOf(r.reading), at: seedNow - ttl, freshnessAt: sampleAt });
       }
     },
     /** Fetches now and waits; used at warm-up. */
     prefill: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity),
-    /** Reads the source now (past any shared short-lived cache) and waits; single-flight per member. Used after a quota answer. */
+    /**
+     * Automatic proxy-path refresh: coordinates across replicas via `shared.claim()`, reuses fresh readings
+     * within `autoRefreshMinAgeMs` (or exhausted readings within `ttl`), and never hammers upstream in parallel.
+     */
+    refreshAuto: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity, "auto"),
+    /**
+     * Post-quota refresh: bypasses `autoMinAgeMs` / young cached readings so partial readings (e.g. 95%)
+     * update immediately after a quota 429, while still coordinating via `shared.claim()` so concurrent
+     * replicas never storm upstream or bypass an active failure claim.
+     */
+    refreshAfterQuota: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity, "quota"),
+    /** Reads the source now (past any shared short-lived cache) and waits; single-flight per member. Used after a quota answer or post-reset reconciliation. */
     refreshNow: (provider: GatewayProvider, identity: string): Promise<void> => refresh(provider, identity, true),
     /** Waits for an older fresh read, then starts a distinct read for a post-action reconciliation. */
     refreshNowAfterInflight: (provider: GatewayProvider, identity: string): Promise<void> => {
@@ -889,7 +1084,9 @@ export function createUsageSource(opts: {
     },
     /** Waits for fetches in flight (tests). */
     async idle(): Promise<void> {
-      while (inflight.size > 0 || freshInflight.size > 0) await Promise.all([...inflight.values(), ...freshInflight.values()]);
+      while (inflight.size > 0 || freshInflight.size > 0 || quotaInflight.size > 0) {
+        await Promise.all([...inflight.values(), ...freshInflight.values(), ...quotaInflight.values()]);
+      }
     },
   };
 }

@@ -60,6 +60,8 @@ export interface MemberUsage {
   error?: string;
   retryAfterSeconds?: number;
   capturedAt: string;
+  /** True when carrying forward last-good windows after a usage API 429 backoff. */
+  stale?: boolean;
   /** The last raw provider usage body of the member, redacted by `redactUsageBody` (no ids, tokens or emails). Admin and raw views only. */
   providerBody?: unknown;
   /** When `providerBody` was read from the provider. */
@@ -236,7 +238,7 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
   try {
     await mkdir(join(cacheDir, "claude-usage-backoff"), { recursive: true });
     const tmp = `${path}.${process.pid}.tmp`;
-    await writeFile(tmp, JSON.stringify({ until: nowMs + seconds * 1000 }));
+    await writeFile(tmp, JSON.stringify({ until: nowMs + seconds * 1000, recordedAt: nowMs }));
     await rename(tmp, path);
   } catch {
     // Bookkeeping only; never fail a fetch over it.
@@ -244,7 +246,22 @@ async function recordBackoff(member: Identity, cacheDir: string, nowMs: number, 
   return seconds;
 }
 
-const clearBackoff = (member: Identity, cacheDir: string) => rm(backoffPath(member, cacheDir), { force: true }).catch(() => {});
+export async function clearClaudeUsageBackoff(member: string | Identity, cacheDir: string = aisCacheDir(), newerThanMs?: number): Promise<void> {
+  const name = typeof member === "string" ? member : member.name;
+  const path = backoffPath({ name } as Identity, cacheDir);
+  if (newerThanMs !== undefined) {
+    try {
+      const parsed = JSON.parse(await readFile(path, "utf8")) as { until?: unknown; recordedAt?: unknown };
+      const recordedAt = typeof parsed.recordedAt === "number" && Number.isFinite(parsed.recordedAt) ? parsed.recordedAt : undefined;
+      if (recordedAt !== undefined && newerThanMs <= recordedAt) return;
+    } catch {
+      // Missing or unreadable file: nothing newer to preserve.
+    }
+  }
+  await rm(path, { force: true }).catch(() => {});
+}
+
+const clearBackoff = (member: Identity, cacheDir: string) => clearClaudeUsageBackoff(member, cacheDir);
 
 // Redaction of a raw provider body before it is stored or shown. This is an ALLOWLIST: a value stays only where the usage schema
 // names its key, and only when it fits that key's shape (a number, a flag, an ISO time or a strict label). Every other value becomes
@@ -607,7 +624,8 @@ async function fetchMemberUsageRead(member: Identity, deps: FetchUsageDeps, cach
   const usage = cachedPlan ? { ...read, plan: cachedPlan } : read;
   if (usage.status === "live") return usage;
   const last = await loadLastGood(member, cacheDir);
-  const age = Date.parse(usage.capturedAt) - Date.parse(last?.capturedAt ?? "");
+  const nowMs = deps.now?.() ?? Date.now();
+  const age = nowMs - Date.parse(last?.capturedAt ?? "");
   if (!last?.extraUsage || !(age <= EXTRA_USAGE_MAX_AGE_MS)) return usage;
   return { ...usage, extraUsage: { ...last.extraUsage, stale: true, capturedAt: last.capturedAt } };
 }
@@ -620,9 +638,10 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
   const until = await backoffUntil(member, cacheDir);
   if (until > nowMs) {
     const last = usageFromLastGood(await loadLastGood(member, cacheDir));
+    // Preserve last.capturedAt on carried-forward windows so old readings never pose as newer than a shared read.
     // extraUsage is left out: fetchMemberUsage re-adds it with its 6h age rule.
-    const { status: _live, error: _e, capturedAt: _c, extraUsage: _x, ...data } = last ?? { status: "live" as const, capturedAt };
-    return { ...data, status: "rate-limited", error: "usage endpoint answered HTTP 429", retryAfterSeconds: Math.ceil((until - nowMs) / 1000), capturedAt };
+    const { status: _live, error: _e, extraUsage: _x, ...data } = last ?? { status: "live" as const, capturedAt };
+    return { ...data, status: "rate-limited", stale: true, error: "usage endpoint answered HTTP 429", retryAfterSeconds: Math.ceil((until - nowMs) / 1000) };
   }
   const { token, error } = await usableAccessToken(member, deps);
   if (!token) return { status: "unavailable", error: error ?? "no token", capturedAt };
@@ -636,7 +655,11 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
   if (response.status === 429) {
     const retry = num(response.headers.get("retry-after"));
     await recordBackoff(member, cacheDir, nowMs, retry);
-    return { status: "rate-limited", error: "usage endpoint answered HTTP 429", ...(retry !== undefined ? { retryAfterSeconds: retry } : {}), capturedAt };
+    const last = usageFromLastGood(await loadLastGood(member, cacheDir));
+    // Preserve last.capturedAt on carried-forward windows so old readings never pose as newer than a shared read.
+    // extraUsage is left out: fetchMemberUsage re-adds it with its 6h age rule.
+    const { status: _live, error: _e, extraUsage: _x, ...data } = last ?? { status: "live" as const, capturedAt };
+    return { ...data, status: "rate-limited", stale: true, error: "usage endpoint answered HTTP 429", ...(retry !== undefined ? { retryAfterSeconds: retry } : {}) };
   }
   if (!response.ok) return { status: "unavailable", error: `usage endpoint answered HTTP ${response.status}`, capturedAt };
   let body: unknown;
