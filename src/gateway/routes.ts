@@ -64,12 +64,12 @@ export type Route =
  * to the provider with the REAL login of the member the app maps to (pin: that identity; pool: the member owning the resource,
  * else the one the pool would route to now), see account.ts. The member's token never reaches the client. Counted as a side call.
  * - `forward`: as is, to `url` (plus the query string).
- * - `forward` of `GET /api/oauth/profile` on a claude pool app is not forwarded: the gateway answers with a profile made up from the app name (no upstream call, no member login), so each pool is its own account in a client such as T3 Code.
+ * - `claude-profile`: pool serves a synthetic profile from the app name (no upstream call, no member login), so each pool is its own account in a client such as T3 Code; pin SWR-caches the member's profile in KV.
  * - `claude-usage`: pin forwards; pool serves the windows and merges the chosen member's `cedar_ember` when asked for.
  * - `claude-org`: `/api/organizations/<org>/...`; the org is rewritten to the member's, and a reset redeem goes to the member owning the grant.
  * - `codex-consume`: spending a Codex reset credit through the app's authenticated member; admin spending pins a stored identity directly.
  */
-export type AccountOp = "forward" | "claude-usage" | "claude-org" | "codex-consume";
+export type AccountOp = "forward" | "claude-usage" | "claude-profile" | "claude-org" | "codex-consume";
 
 export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile" | "app-style" | "grokbuild-exchange";
 
@@ -395,6 +395,7 @@ function specialRoute(provider: GatewayProvider, style: ApiStyle, m: string, pat
   }
   if (provider === "claude") {
     if (m === "GET" && path === "/api/oauth/usage") return { kind: "account", op: "claude-usage", url: "https://api.anthropic.com/api/oauth/usage" };
+    if (m === "GET" && path === "/api/oauth/profile") return { kind: "account", op: "claude-profile", url: "https://api.anthropic.com/api/oauth/profile" };
     // Anything on the Claude host that is not a model call (account API, telemetry, settings, hello) is an account call: no
     // allowlist, no pool hold, no failover, no forced refresh beyond the locked account one.
     if (!CLAUDE_MODEL_PATH.test(path)) {

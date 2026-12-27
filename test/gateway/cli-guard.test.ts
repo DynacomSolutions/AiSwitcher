@@ -534,4 +534,62 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
     expect(blockedMsg.status).toBe(403);
     expect(blockedMsg.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
   });
+
+  test("read-only Claude OAuth profile and usage metadata pass for ais t3 sync (Bun/missing UA) while non-GET and other account paths stay blocked (mo-g198uo)", async () => {
+    const h = await harness();
+
+    // 1. Pool app (demo-claude) GET /api/oauth/profile with Bun UA (ais t3 sync), missing UA, and normalised slash variants pass with 0 upstream calls
+    for (const [path, headers] of [
+      ["/demo-claude/api/oauth/profile", { authorization: `Bearer ${h.tokens.productClaudeTok}`, "user-agent": "Bun/1.2.0", "anthropic-beta": "oauth-2025-04-20" }],
+      ["/demo-claude/api/oauth/profile", { authorization: `Bearer ${h.tokens.productClaudeTok}`, "anthropic-beta": "oauth-2025-04-20" }],
+      ["/demo-claude/api/oauth//profile", { authorization: `Bearer ${h.tokens.productClaudeTok}`, "user-agent": "Bun/1.2.0" }],
+      ["/demo-claude//api/oauth/profile", { authorization: `Bearer ${h.tokens.productClaudeTok}`, "user-agent": "Bun/1.2.0" }],
+    ] as const) {
+      const r = await h.app.fetch(new Request(`http://gw.test${path}`, { method: "GET", headers }));
+      expect(r.status).toBe(200);
+      expect(((await r.json()) as { account?: { uuid?: string } }).account?.uuid).toBeTruthy();
+    }
+    expect(h.upstreamCalls.length).toBe(0);
+
+    // 2. Pool app GET /api/oauth/usage with Bun UA passes
+    const poolUsageRes = await h.app.fetch(new Request("http://gw.test/demo-claude/api/oauth/usage", {
+      method: "GET",
+      headers: { authorization: `Bearer ${h.tokens.productClaudeTok}`, "user-agent": "Bun/1.2.0" },
+    }));
+    expect(poolUsageRes.status).toBe(200);
+
+    // 3. Pinned app (agents-claude) GET /api/oauth/profile and GET /api/oauth/usage with Bun UA pass (matches t3-claude-* pinned apps)
+    const pinnedProfileRes = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/profile", {
+      method: "GET",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0", "anthropic-beta": "oauth-2025-04-20" },
+    }));
+    expect(pinnedProfileRes.status).toBe(200);
+
+    const pinnedUsageRes = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/usage", {
+      method: "GET",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0" },
+    }));
+    expect(pinnedUsageRes.status).toBe(200);
+
+    // 4. Non-GET on /api/oauth/profile and other Claude account endpoints still fail closed on non-CLI UA
+    const postProfile = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/profile", {
+      method: "POST",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0", "content-type": "application/json" },
+      body: "{}",
+    }));
+    expect(postProfile.status).toBe(403);
+    expect(postProfile.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+
+    const otherAccount = await h.app.fetch(new Request("http://gw.test/agents-claude/api/oauth/account", {
+      method: "GET",
+      headers: { authorization: `Bearer ${h.tokens.claudeTok}`, "user-agent": "Bun/1.2.0" },
+    }));
+    expect(otherAccount.status).toBe(403);
+    expect(otherAccount.headers.get("x-ais-gateway-error")).toBe("official_cli_required");
+
+    // Only the two genuinely disallowed calls incremented the counter
+    const rendered = h.metrics.render();
+    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="claude",reason="non_cli_user_agent"} 2');
+    expect(rendered).toContain('ais_gateway_blocked_non_cli_total{provider="claude",reason="missing_user_agent"} 0');
+  });
 });

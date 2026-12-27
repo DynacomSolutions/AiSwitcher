@@ -1232,8 +1232,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             ? "plain"
             : "model";
   // Fail-closed OAuth official-CLI and protocol-type guard: runs before any body read, credential lookup or upstream call.
-  // Gateway-served local metadata (`serve`, including `/ais/app`) and gateway model-list union endpoints (`route.models`) stay exempt.
-  const cliGuardExempt = route?.kind === "serve" || (route?.kind === "upstream" && route.models !== undefined);
+  // Gateway-served local metadata (`serve`, including `/ais/app`), gateway model-list union endpoints (`route.models`),
+  // and read-only Claude OAuth profile/usage metadata (`claude-profile`, `claude-usage`, matching Codex's served
+  // `accounts/check` and `wham/usage` routes) stay exempt so `ais t3 sync` and limits probes never trigger false 403s.
+  const cliGuardExempt = route?.kind === "serve"
+    || (route?.kind === "upstream" && route.models !== undefined)
+    || (route?.kind === "account" && (route.op === "claude-profile" || route.op === "claude-usage"));
   if (!cliGuardExempt) {
     const geminiRoute = app.provider !== "gemini"
       ? undefined
