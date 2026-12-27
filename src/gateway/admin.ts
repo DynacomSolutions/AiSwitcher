@@ -29,7 +29,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, GEMINI_POOL_ROUTES, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type GeminiPoolRoute, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
-import { computePeakConcurrencySeries, parseConcurrencyParams } from "./concurrency.ts";
+import { CONCURRENCY_SAMPLE_RETENTION_MS, computePeakConcurrencySeries, parseConcurrencyParams } from "./concurrency.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
 import type { AutoResetStore } from "./auto-reset-store.ts";
@@ -1170,7 +1170,39 @@ export function createAdminApp(deps: AdminDeps): Hono {
 
   const MAX_SAMPLE_COUNT = 1_000_000;
   const MAX_SAMPLE_PROVIDERS = 64;
-  const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+  const MAX_SAMPLE_FUTURE_SKEW_MS = 5 * 60_000;
+  const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+  function parseStrictSampleTimestamp(raw: string): Date | null {
+    const match = ISO_TIMESTAMP_RE.exec(raw);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const tz = match[7]!;
+    // Validate calendar date/time components so impossible dates like Feb 30 are rejected.
+    const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day ||
+      check.getUTCHours() !== hour ||
+      check.getUTCMinutes() !== minute ||
+      check.getUTCSeconds() !== second
+    ) {
+      return null;
+    }
+    if (tz !== "Z") {
+      const tzHour = Number(tz.slice(1, 3));
+      const tzMin = Number(tz.slice(4, 6));
+      if (tzHour > 23 || tzMin > 59) return null;
+    }
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? new Date(ms) : null;
+  }
 
   // Records a live-parity running-agent concurrency snapshot (including idle K8s pods and host agents)
   // truncated to the 30-second boundary so HA console replicas coalesce via GREATEST.
@@ -1194,13 +1226,22 @@ export function createAdminApp(deps: AdminDeps): Hono {
     ) {
       return err(400, `total must be an integer between 0 and ${MAX_SAMPLE_COUNT}`);
     }
+    const serverNow = deps.now();
+    const serverNowMs = serverNow.getTime();
     let sampledAt: Date;
     if (body.sampledAt === undefined) {
-      sampledAt = deps.now();
-    } else if (typeof body.sampledAt === "string" && ISO_TIMESTAMP_RE.test(body.sampledAt)) {
-      const ms = Date.parse(body.sampledAt);
-      if (!Number.isFinite(ms)) return err(400, "sampledAt must be a valid ISO timestamp");
-      sampledAt = new Date(ms);
+      sampledAt = serverNow;
+    } else if (typeof body.sampledAt === "string") {
+      const parsedTs = parseStrictSampleTimestamp(body.sampledAt);
+      if (!parsedTs) return err(400, "sampledAt must be a valid ISO timestamp");
+      const ms = parsedTs.getTime();
+      if (ms > serverNowMs + MAX_SAMPLE_FUTURE_SKEW_MS) {
+        return err(400, "sampledAt must not be more than 5 minutes in the future");
+      }
+      if (ms < serverNowMs - CONCURRENCY_SAMPLE_RETENTION_MS) {
+        return err(400, "sampledAt must not be older than 35 days");
+      }
+      sampledAt = parsedTs;
     } else {
       return err(400, "sampledAt must be a valid ISO timestamp");
     }
@@ -1214,18 +1255,23 @@ export function createAdminApp(deps: AdminDeps): Hono {
         return err(400, `byProvider must have at most ${MAX_SAMPLE_PROVIDERS} entries`);
       }
       byProvider = {};
+      let sum = 0;
       for (const [key, val] of entries) {
-        if (!key || key.length > 64 || /[\u0000-\u001f\u007f]/u.test(key)) {
-          return err(400, "byProvider keys must be non-empty strings up to 64 characters");
+        if (!PROVIDERS.includes(key as GatewayProvider)) {
+          return err(400, `unknown provider "${key}" in byProvider`);
         }
         if (
           typeof val !== "number" ||
           !Number.isFinite(val) ||
           !Number.isInteger(val) ||
           val < 0 ||
-          val > MAX_SAMPLE_COUNT
+          val > body.total
         ) {
-          return err(400, `byProvider["${key}"] must be an integer between 0 and ${MAX_SAMPLE_COUNT}`);
+          return err(400, `byProvider["${key}"] must be an integer between 0 and total (${body.total})`);
+        }
+        sum += val;
+        if (sum > body.total) {
+          return err(400, `sum of byProvider values must not exceed total (${body.total})`);
         }
         byProvider[key] = val;
       }
@@ -1235,6 +1281,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
       total: body.total,
       ...(byProvider ? { byProvider } : {}),
     });
+    // Invalidate cached concurrency series so newly recorded peaks appear immediately.
+    concurrencyCache.clear();
     return c.json({ ok: true });
   });
 
@@ -1272,32 +1320,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
             ...(provider ? { provider } : {}),
           }),
         ]);
-        const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom });
-        if (samplePeaks.size > 0 && series.buckets.length > 0) {
-          let mergedAny = false;
-          for (const b of series.buckets) {
-            const samplePeak = samplePeaks.get(Date.parse(b.ts));
-            if (samplePeak !== undefined && samplePeak > b.peak) {
-              b.peak = samplePeak;
-              mergedAny = true;
-            }
-          }
-          if (mergedAny) {
-            let rangePeak = 0;
-            let rangePeakAt: string | null = null;
-            let sumPeak = 0;
-            for (const b of series.buckets) {
-              sumPeak += b.peak;
-              if (b.peak > rangePeak) {
-                rangePeak = b.peak;
-                rangePeakAt = b.ts;
-              }
-            }
-            series.rangePeak = rangePeak;
-            series.rangePeakAt = rangePeakAt;
-            series.averagePeak = Math.round((sumPeak / series.buckets.length) * 10) / 10;
-          }
-        }
+        const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom, samplePeaks });
         const body: ConcurrencyResponseBody = { asOf: now.toISOString(), ...series };
         concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
         return body;

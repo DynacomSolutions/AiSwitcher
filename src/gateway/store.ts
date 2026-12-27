@@ -236,6 +236,8 @@ export class MemoryGatewayStore implements GatewayStore {
   private concurrencySamples = new Map<string, { sampledAtMs: number; provider: string; runningCount: number }>();
   private lastConcurrencyPruneMs = 0;
 
+  constructor(private readonly now: () => number = Date.now) {}
+
   async getApp(name: string): Promise<GatewayApp | undefined> {
     const app = this.apps.get(name);
     return app ? { ...app } : undefined;
@@ -1134,6 +1136,18 @@ export class MemoryGatewayStore implements GatewayStore {
       if (r.app === HISTORICAL_INGEST_APP) continue;
       if (r.identity === "-") continue;
       if (r.routeKind && r.routeKind !== "model") continue;
+      if (
+        r.routeKind !== "model" &&
+        !(
+          (r.model && r.model.length > 0) ||
+          r.inputTokens > 0 ||
+          r.outputTokens > 0 ||
+          r.cacheReadTokens > 0 ||
+          r.cacheWriteTokens > 0
+        )
+      ) {
+        continue;
+      }
       if (opts.provider && r.provider !== opts.provider) continue;
       const tsMs = Date.parse(r.ts);
       if (!Number.isFinite(tsMs) || tsMs < lookbackStartMs || tsMs >= untilMs || tsMs > clipEndMs) continue;
@@ -1173,7 +1187,7 @@ export class MemoryGatewayStore implements GatewayStore {
         upsert(provider, count);
       }
     }
-    const nowMs = Date.now();
+    const nowMs = Math.max(this.now(), sampledAtMs);
     if (nowMs - this.lastConcurrencyPruneMs >= CONCURRENCY_SAMPLE_PRUNE_INTERVAL_MS) {
       this.lastConcurrencyPruneMs = nowMs;
       const cutoffMs = nowMs - CONCURRENCY_SAMPLE_RETENTION_MS;

@@ -54,6 +54,7 @@ export async function loadHistoricalPodFloor(
   try {
     const parsed = new URL(baseUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.search || parsed.hash) return null;
     normalizedBase = baseUrl.replace(/\/+$/, "");
   } catch {
     return null;
@@ -79,12 +80,19 @@ export async function loadHistoricalPodFloor(
   const queryEndSec = Math.floor(params.until.getTime() / 1000);
   if (queryEndSec < queryStartSec) return null;
 
-  const promql = `max_over_time(count(kube_pod_status_phase{namespace="agents",phase="Running"}==1)[${bucketSec}s:])`;
+  const innerStepSec = bucketSec <= 900 ? 30 : 60;
+  const sanitizedGroup = podGroup.replace(/[^a-zA-Z0-9_]/g, "_");
+  const promql =
+    `max_over_time(count(((kube_pod_status_phase{namespace="agents",phase="Running"}==1)` +
+    ` * on(namespace, pod) group_left()` +
+    ` (kube_pod_labels{namespace="agents",label_app_kubernetes_io_name="agent",label_app_kubernetes_io_managed_by="agent-runtime",label_${sanitizedGroup}_provider!="exec"}==1))` +
+    ` unless on(namespace, pod) (kube_pod_deletion_timestamp{namespace="agents"}>0))[${bucketSec}s:${innerStepSec}s])`;
   const queryUrl = `${normalizedBase}/api/v1/query_range?query=${encodeURIComponent(promql)}&start=${queryStartSec}&end=${queryEndSec}&step=${bucketSec}`;
 
   const doFetch = deps.fetch ?? fetch;
   try {
     const res = await doFetch(queryUrl, {
+      redirect: "error",
       signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
     });
     if (!res.ok) {

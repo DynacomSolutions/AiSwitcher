@@ -65,8 +65,33 @@ describe("metrics-concurrency loadHistoricalPodFloor", () => {
     );
     expect(seenUrl).toContain("http://metrics.example.test/api/v1/query_range?");
     expect(seenUrl).toContain("kube_pod_status_phase");
+    expect(seenUrl).toContain("kube_pod_labels");
+    expect(seenUrl).toContain("label_app_kubernetes_io_managed_by");
+    expect(seenUrl).toContain("label_example_test_provider");
+    expect(seenUrl).toContain("kube_pod_deletion_timestamp");
+    expect(seenUrl).toContain(encodeURIComponent("[3600s:60s]"));
     expect(peaks?.get(Date.parse(bucketStartIso))).toBe(182);
     expect(peaks?.get(Date.parse("2026-12-26T18:00:00.000Z"))).toBe(205);
+  });
+
+  test("rejects AIS_METRICS_QUERY_URL with query string, fragment, or non-http protocol", async () => {
+    let called = 0;
+    const fakeFetch = async () => {
+      called += 1;
+      return Response.json({ status: "success", data: { result: [] } });
+    };
+    const base = { range: "24h" as const, granularity: "1h" as const, since: SINCE, until: UNTIL, bucketMs: HOUR_MS };
+    for (const badUrl of [
+      "ftp://metrics.example.test",
+      "http://metrics.example.test?extra=1",
+      "http://metrics.example.test#frag",
+    ]) {
+      expect(await loadHistoricalPodFloor(base, {
+        env: { AIS_METRICS_QUERY_URL: badUrl, AIS_AGENT_PODS_GROUP: "example.test" },
+        fetch: fakeFetch,
+      })).toBeNull();
+    }
+    expect(called).toBe(0);
   });
 
   test("returns null gracefully on 500, malformed JSON, and network errors", async () => {
@@ -249,5 +274,35 @@ describe("concurrency-sampler", () => {
       s.stop();
     }
     expect(calls).toBe(0);
+  });
+
+  test("does not post sample if stop() is called while readAgents() is in flight", async () => {
+    let posted = 0;
+    let resolveRead: ((v: GatewayAgentsDto) => void) | undefined;
+    const sampler = startConcurrencySampler({
+      readAgents: () => new Promise<GatewayAgentsDto>((resolve) => { resolveRead = resolve; }),
+      postSample: async () => { posted += 1; return { ok: true, configured: true }; },
+      intervalMs: 60_000,
+    });
+    const pendingTick = sampler.tick();
+    sampler.stop();
+    resolveRead?.({
+      source: "gateway-sessions",
+      rule: "test",
+      windowMinutes: 10,
+      asOf: NOW.toISOString(),
+      total: 42,
+      noSessionId: 0,
+      truncated: false,
+      sessions: [],
+      unlisted: [],
+      idle: [],
+      projects: [],
+      notes: [],
+      error: null,
+      groups: [],
+    });
+    await pendingTick;
+    expect(posted).toBe(0);
   });
 });

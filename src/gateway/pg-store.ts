@@ -1638,7 +1638,19 @@ export class PgGatewayStore implements GatewayStore {
             AND ts <= ${clipEnd}::timestamptz
             AND app <> ${HISTORICAL_INGEST_APP}
             AND identity <> '-'
-            AND (route_kind IS NULL OR route_kind = 'model')
+            AND (
+              route_kind = 'model'
+              OR (
+                route_kind IS NULL
+                AND (
+                  COALESCE(model, '') <> ''
+                  OR COALESCE(input_tokens, 0) > 0
+                  OR COALESCE(output_tokens, 0) > 0
+                  OR COALESCE(cache_read_tokens, 0) > 0
+                  OR COALESCE(cache_write_tokens, 0) > 0
+                )
+              )
+            )
             AND (${provider}::text IS NULL OR provider = ${provider}::text)
         ),
         ordered AS (

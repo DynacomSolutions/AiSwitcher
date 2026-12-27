@@ -304,6 +304,8 @@ export function computePeakConcurrencySeries(
   opts: {
     /** Current live running count to fold into the latest bucket if higher than sweep-line peak. */
     currentLiveRunning?: number;
+    /** Optional persisted sample peaks keyed by bucket start epoch ms. */
+    samplePeaks?: ReadonlyMap<number, number>;
     truncated?: boolean;
     coveredFrom?: string | null;
   } = {},
@@ -415,13 +417,29 @@ export function computePeakConcurrencySeries(
     }
   }
 
+  // Merge persisted sample peaks before truncation filtering so valid stored samples
+  // in buckets earlier than `coveredFrom` are preserved honestly.
+  const samplePeaks = opts.samplePeaks;
+  if (samplePeaks && samplePeaks.size > 0) {
+    for (const b of buckets) {
+      const samplePeak = samplePeaks.get(Date.parse(b.ts));
+      if (samplePeak !== undefined && samplePeak > b.peak) {
+        b.peak = samplePeak;
+      }
+    }
+  }
+
   // When truncated, exclude uncovered and partially uncovered buckets (ts < coveredFrom)
-  // so summaries and rendered lines never include false zeros for dropped intervals.
+  // unless a persisted live-parity sample exists for that bucket, so summaries and rendered
+  // lines never include false zeros for dropped intervals while preserving real snapshots.
   const isTruncated = opts.truncated === true;
   const coveredFrom = isTruncated ? (opts.coveredFrom ?? null) : null;
   const coveredFromMs = coveredFrom ? Date.parse(coveredFrom) : NaN;
   const coveredBuckets = Number.isFinite(coveredFromMs)
-    ? buckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
+    ? buckets.filter((b) => {
+        const bMs = Date.parse(b.ts);
+        return bMs >= coveredFromMs || (samplePeaks?.has(bMs) === true);
+      })
     : buckets;
 
   let rangePeak: number | null = null;

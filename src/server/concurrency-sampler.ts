@@ -63,6 +63,7 @@ export function startConcurrencySampler(deps: StartConcurrencySamplerDeps): Conc
     running = true;
     try {
       const agents = await deps.readAgents();
+      if (stopped) return;
       if (!agents || agents.total === null || agents.error || agents.truncated) return;
       if (typeof agents.total !== "number" || !Number.isFinite(agents.total) || agents.total < 0) return;
       const byProvider = providerCountsFromAgents(agents);
