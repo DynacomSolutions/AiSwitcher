@@ -2494,6 +2494,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     httpStatus: number,
     member: string,
     observed?: { counts: UsageCounts; streamed: boolean },
+    latencyMsOverride?: number,
   ): void => {
     if (recorded || !meta || recordedAttemptKeys.has(meta.attemptKey)) return;
     const c = observed?.counts ?? { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
@@ -2518,7 +2519,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         ...(cost !== undefined ? { estCostUsd: cost } : {}),
         status: "upstream_error",
         httpStatus,
-        latencyMs: Math.max(0, Math.round(performance.now() - meta.startedAt)),
+        latencyMs: latencyMsOverride ?? Math.max(0, Math.round(performance.now() - meta.startedAt)),
         streamed: observed?.streamed ?? false,
         ...(inference && sessionKey ? { sessionKey } : {}),
         ...(client ? { client } : {}),
@@ -3118,10 +3119,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     let headersTimeoutErr: UpstreamHeadersTimeoutError | undefined;
     let headersTimeouts = 0;
     let lastHeadersTimeoutFrom: string | undefined;
-    let pendingTimeoutAttempt: { meta: UpstreamAttemptMeta; identity: string } | undefined;
+    let pendingTimeoutAttempt: { meta: UpstreamAttemptMeta; identity: string; latencyMs: number } | undefined;
+    const capturePendingTimeout = (meta: UpstreamAttemptMeta | undefined, ident: string): void => {
+      if (!meta) return;
+      if (pendingTimeoutAttempt) {
+        recordRetryAttempt(pendingTimeoutAttempt.meta, 504, pendingTimeoutAttempt.identity, undefined, pendingTimeoutAttempt.latencyMs);
+      }
+      pendingTimeoutAttempt = {
+        meta,
+        identity: ident,
+        latencyMs: Math.max(0, Math.round(performance.now() - meta.startedAt)),
+      };
+    };
     const flushPendingTimeout = (): void => {
       if (!pendingTimeoutAttempt) return;
-      recordRetryAttempt(pendingTimeoutAttempt.meta, 504, pendingTimeoutAttempt.identity);
+      recordRetryAttempt(pendingTimeoutAttempt.meta, 504, pendingTimeoutAttempt.identity, undefined, pendingTimeoutAttempt.latencyMs);
       pendingTimeoutAttempt = undefined;
     };
     try {
@@ -3150,7 +3162,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         headersTimeoutErr = err;
         headersTimeouts++;
         lastHeadersTimeoutFrom = identity;
-        if (lastAttemptMeta) pendingTimeoutAttempt = { meta: lastAttemptMeta, identity };
+        capturePendingTimeout(lastAttemptMeta, identity);
       } else if (!poolReplay || ctrl.signal.aborted || req.signal.aborted || !isCredentialFailure(err)) {
         throw err;
       } else {
@@ -3242,7 +3254,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               headersTimeouts++;
               const targetIdentity = await canon(attemptedTarget).catch(() => attemptedTarget);
               lastHeadersTimeoutFrom = targetIdentity;
-              if (lastAttemptMeta) pendingTimeoutAttempt = { meta: lastAttemptMeta, identity: targetIdentity };
+              capturePendingTimeout(lastAttemptMeta, targetIdentity);
               overloaded.add(attemptedTarget);
               tried.add(prevServedBy);
               tried.add(attemptedTarget);
@@ -3278,7 +3290,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                   headersTimeouts++;
                   const retryIdentity = await canon(retryName).catch(() => retryName);
                   lastHeadersTimeoutFrom = retryIdentity;
-                  if (lastAttemptMeta) pendingTimeoutAttempt = { meta: lastAttemptMeta, identity: retryIdentity };
+                  capturePendingTimeout(lastAttemptMeta, retryIdentity);
                   overloaded.add(retryName);
                   tried.add(retryName);
                 } else {
@@ -3366,7 +3378,6 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             break;
           }
           name = next.identity;
-          flushPendingTimeout();
           // If the next identity cannot even be tried, it is skipped; the client keeps the last upstream answer.
           let second: Response;
           let secondAttempt: UpstreamAttemptMeta | undefined;
@@ -3389,7 +3400,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
               headersTimeouts++;
               const secondIdentity = await whileRecovering(() => canon(name)).catch(() => name);
               lastHeadersTimeoutFrom = secondIdentity;
-              if (lastAttemptMeta) pendingTimeoutAttempt = { meta: lastAttemptMeta, identity: secondIdentity };
+              capturePendingTimeout(lastAttemptMeta, secondIdentity);
               overloaded.add(name);
               tried.add(name);
               activeAttempt = curAttempt;
@@ -3438,7 +3449,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                 headersTimeouts++;
                 const targetIdentity = await whileRecovering(() => canon(attemptedTarget)).catch(() => attemptedTarget);
                 lastHeadersTimeoutFrom = targetIdentity;
-                if (lastAttemptMeta) pendingTimeoutAttempt = { meta: lastAttemptMeta, identity: targetIdentity };
+                capturePendingTimeout(lastAttemptMeta, targetIdentity);
                 overloaded.add(attemptedTarget);
                 tried.add(prevName);
                 tried.add(attemptedTarget);
@@ -3481,7 +3492,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
                     headersTimeouts++;
                     const retryIdentity = await whileRecovering(() => canon(name)).catch(() => name);
                     lastHeadersTimeoutFrom = retryIdentity;
-                    if (lastAttemptMeta) pendingTimeoutAttempt = { meta: lastAttemptMeta, identity: retryIdentity };
+                    capturePendingTimeout(lastAttemptMeta, retryIdentity);
                     overloaded.add(name);
                     tried.add(name);
                     activeAttempt = curAttempt;
@@ -3609,6 +3620,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         }
       } catch (err) {
         if (!recoverySignal?.aborted || ctrl.signal.aborted) {
+          flushPendingTimeout();
           if (cur) void discard(cur);
           throw err;
         }
@@ -3627,8 +3639,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
           }
           throw headersTimeoutErr;
         }
+        flushPendingTimeout();
         throw credErr;
       }
+      // Flush any earlier timed-out attempt before another upstream answer becomes final.
+      flushPendingTimeout();
       // An enabled recovery still needs fresh proof from members with failed credentials.
       // A burst 429 (short hold) is not a quota exhaustion and must not be replaced by an earlier credential error (502).
       if (quota && !burst && credErr && !firstQuota && app.provider !== "gemini") {

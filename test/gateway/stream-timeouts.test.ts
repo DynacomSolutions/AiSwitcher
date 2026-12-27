@@ -838,7 +838,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
 
   test("quota 429 followed by headers timeout returns 504 upstream_headers_timeout, never a false 429", async () => {
     let calls = 0;
-    const { gw, token, metrics } = await setup(
+    const { gw, token, metrics, rows } = await setup(
       { ...claudeApp("claude-quota-then-stall"), target: { kind: "pool" } },
       ((_input, init) => {
         calls++;
@@ -875,11 +875,17 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
     expect(calls).toBe(3); // 1 quota + 2 stalled attempts (bounded by MAX_HEADERS_TIMEOUT_FAILOVERS = 1)
     expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
+    expect(rows).toHaveLength(3);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(3);
+    expect(rows.every((r) => Boolean(r.attemptKey))).toBe(true);
+    expect(rows.filter((r) => r.httpStatus === 429)).toHaveLength(1);
+    expect(rows.filter((r) => r.httpStatus === 504)).toHaveLength(2);
+    expect(rows.filter((r) => r.status === "upstream_headers_timeout")).toHaveLength(1);
   });
 
   test("headers timeout followed by quota 429 returns 504 upstream_headers_timeout, never a false 429", async () => {
     let calls = 0;
-    const { gw, token, metrics } = await setup(
+    const { gw, token, metrics, rows } = await setup(
       { ...claudeApp("claude-stall-then-quota"), target: { kind: "pool" } },
       ((_input, init) => {
         calls++;
@@ -916,6 +922,206 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
     expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
     expect(calls).toBe(2);
     expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey))).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 429 && r.identity === "acct-b")).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_headers_timeout" && r.httpStatus === 504 && r.identity === "acct-a")).toBe(true);
+  });
+
+  test("headers timeout followed by credential failure writes exactly 1 row with unique attemptKey", async () => {
+    let calls = 0;
+    const { gw, token, metrics, rows } = await setup(
+      { ...claudeApp("claude-stall-then-cred"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+        credFailFor: ["acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/claude-stall-then-cred/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "claude-cli/2.1.321",
+      },
+      body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(calls).toBe(1);
+    expect(metricValue(metrics.render(), "claude", "headers")).toBe(1);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.status).toBe("upstream_headers_timeout");
+    expect(rows[0]?.httpStatus).toBe(504);
+    expect(rows[0]?.identity).toBe("acct-a");
+    expect(rows[0]?.attemptKey).toBeTruthy();
+  });
+
+  test("Codex unsupported-model 400 followed by headers timeout flushes pending timeout row with unique attemptKeys", async () => {
+    let calls = 0;
+    const { gw, token, rows } = await setup(
+      { ...codexApp("codex-unsupported-then-stall"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ detail: "The 'gpt-5.3-codex' model is not supported when using Codex with a ChatGPT account." }),
+              { status: 400, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/codex-unsupported-then-stall/v1/responses", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "codex_cli_rs/0.114.0",
+      },
+      body: JSON.stringify({ model: "gpt-5.3-codex", stream: true, input: [] }),
+    });
+
+    expect(res.status).toBe(400);
+    await res.text();
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBeNull();
+    expect(calls).toBe(2);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey))).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 400 && r.identity === "acct-a")).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 504 && r.identity === "acct-b")).toBe(true);
+  });
+
+  test("Gemini long capacity 503 followed by headers timeout flushes pending timeout row with unique attemptKeys", async () => {
+    let calls = 0;
+    const { gw, token, rows } = await setup(
+      { ...geminiApp("gemini-caplong-then-stall"), target: { kind: "pool" } },
+      ((_input, init) => {
+        calls++;
+        if (calls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                error: {
+                  code: 503,
+                  status: "UNAVAILABLE",
+                  message: "m",
+                  details: [
+                    { "@type": "type.googleapis.com/google.rpc.ErrorInfo", reason: "MODEL_CAPACITY_EXHAUSTED", domain: "cloudcode-pa.googleapis.com" },
+                    { "@type": "type.googleapis.com/google.rpc.RetryInfo", retryDelay: "120s" },
+                  ],
+                },
+              }),
+              { status: 503, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-caplong-then-stall/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+    });
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBeNull();
+    expect(calls).toBe(2);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey))).toBe(true);
+    expect(rows.some((r) => r.httpStatus === 503 && r.identity === "acct-a")).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 504 && r.identity === "acct-b")).toBe(true);
+  });
+
+  test("Gemini 404 retry followed by headers timeout records exact rows with unique attemptKeys", async () => {
+    let modelCalls = 0;
+    const { gw, token, metrics, rows } = await setup(
+      { ...geminiApp("gemini-404-then-stall"), target: { kind: "pool" } },
+      ((input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("fetchAvailableModels")) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ models: { "gemini-2.5-pro": {} } }),
+              { status: 200, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        modelCalls++;
+        if (modelCalls === 1) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({ error: { code: 404, status: "NOT_FOUND", message: "model not found" } }),
+              { status: 404, headers: { "content-type": "application/json" } },
+            ),
+          );
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")), { once: true });
+        });
+      }) as typeof fetch,
+      {
+        upstreamHeadersTimeoutMs: 40,
+        streamIdleTimeoutMs: 200,
+        poolMembers: ["acct-a", "acct-b"],
+      },
+    );
+
+    const res = await gw.request("http://gw.test/gemini-404-then-stall/v1internal:streamGenerateContent?alt=sse", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/1.5.20",
+      },
+      body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
+    });
+
+    expect(res.status).toBe(504);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("upstream_headers_timeout");
+    expect(modelCalls).toBe(2);
+    expect(metricValue(metrics.render(), "gemini", "headers")).toBe(1);
+    expect(rows).toHaveLength(2);
+    expect(new Set(rows.map((r) => r.attemptKey)).size).toBe(2);
+    expect(rows.every((r) => Boolean(r.attemptKey))).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_error" && r.httpStatus === 404 && r.identity === "acct-a")).toBe(true);
+    expect(rows.some((r) => r.status === "upstream_headers_timeout" && r.httpStatus === 504 && r.identity === "acct-b")).toBe(true);
   });
 
   test("headers timeout followed by provider 500 passes the 500 through", async () => {
