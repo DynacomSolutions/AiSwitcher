@@ -583,6 +583,24 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
       truncated: true,
       coveredFrom: "not-a-date",
     })).toBeNull();
+    // Rejects non-boolean truncated values instead of silently coercing to false.
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: "true" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: 1 })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: null })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: undefined })).toBeNull();
+    // Rejects numeric strings, impossible calendar dates, and out-of-window coveredFrom.
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: "0" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: false, coveredFrom: "0" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: "2026-02-31T00:00:00Z" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: "2026-02-29T00:00:00.000Z" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, since: "2026-02-31T00:00:00Z" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: "2026-12-26T06:59:59.999Z" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: "2026-12-27T07:00:00.001Z" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: false, coveredFrom: "2026-12-26T06:59:59.999Z" })).toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: false, coveredFrom: "2026-12-27T07:00:00.001Z" })).toBeNull();
+    // Allows exact series window boundary values for coveredFrom.
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: baseValid.since })).not.toBeNull();
+    expect(mapGatewayConcurrency({ ...baseValid, truncated: true, coveredFrom: baseValid.until })).not.toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: null })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: "" })).toBeNull();
     expect(mapGatewayConcurrency({ ...baseValid, totalSessions: false })).toBeNull();

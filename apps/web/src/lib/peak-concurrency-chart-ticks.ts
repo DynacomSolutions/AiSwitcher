@@ -118,3 +118,85 @@ export function formatPeakConcurrencySummary(data: {
       : "No session buckets returned for this window.",
   };
 }
+
+export interface CurrentRunningCandidate {
+  value: number | null | undefined;
+  asOf?: string | null;
+  /** Optional provider scope represented by this candidate (undefined/null/"" means all providers). */
+  provider?: string | null;
+}
+
+export interface SelectCurrentRunningInput {
+  /** Selected provider filter for the chart (undefined/null/"" means all providers). */
+  provider?: string | null;
+  /** Live 3s Processes snapshot (from `/api/processes`). */
+  live: CurrentRunningCandidate | null | undefined;
+  /** History 60s snapshot (from `/api/dashboard/concurrency`). */
+  history: CurrentRunningCandidate | null | undefined;
+  /** Whether the most recent history refresh failed. */
+  historyIsError?: boolean;
+}
+
+export interface CurrentRunningSelection {
+  value: number | null;
+  source: "live" | "history" | "none";
+  stale: boolean;
+}
+
+function normalizeProviderScope(provider: string | null | undefined): string | null {
+  if (typeof provider !== "string") return null;
+  const trimmed = provider.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+function isValidRunningCount(value: number | null | undefined): value is number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function parseSnapshotMs(asOf: string | null | undefined): number | null {
+  if (typeof asOf !== "string" || asOf.trim() === "") return null;
+  const ms = Date.parse(asOf);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * Selects the freshest valid current running agent count for the active provider scope.
+ * Prioritises the live snapshot when both are valid and timestamps tie or are missing,
+ * and falls back honestly to history or null (`—`) when scoped live data is unavailable.
+ */
+export function selectCurrentRunning(input: SelectCurrentRunningInput): CurrentRunningSelection {
+  const scope = normalizeProviderScope(input.provider);
+  const liveScope = normalizeProviderScope(input.live?.provider);
+  const historyScope = normalizeProviderScope(input.history?.provider);
+
+  const liveMatchesScope = liveScope === scope;
+  const historyMatchesScope = historyScope === scope;
+
+  const liveValid = liveMatchesScope && isValidRunningCount(input.live?.value);
+  const historyValid = historyMatchesScope && isValidRunningCount(input.history?.value);
+
+  if (liveValid && !historyValid) {
+    return { value: input.live!.value as number, source: "live", stale: false };
+  }
+  if (!liveValid && historyValid) {
+    return {
+      value: input.history!.value as number,
+      source: "history",
+      stale: input.historyIsError === true,
+    };
+  }
+  if (!liveValid && !historyValid) {
+    return { value: null, source: "none", stale: false };
+  }
+
+  const liveMs = parseSnapshotMs(input.live?.asOf);
+  const historyMs = parseSnapshotMs(input.history?.asOf);
+  if (liveMs !== null && historyMs !== null && historyMs > liveMs) {
+    return {
+      value: input.history!.value as number,
+      source: "history",
+      stale: input.historyIsError === true,
+    };
+  }
+  return { value: input.live!.value as number, source: "live", stale: false };
+}

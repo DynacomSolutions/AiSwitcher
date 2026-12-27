@@ -483,8 +483,45 @@ function isFiniteNumber(v: unknown): v is number {
   return typeof v === "number" && Number.isFinite(v);
 }
 
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseStrictIsoTimestamp(v: unknown): number | null {
+  if (typeof v !== "string") return null;
+  const match = STRICT_ISO_TIMESTAMP_RE.exec(v);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (match[8] !== "Z") {
+    const offHour = Number(match[10]);
+    const offMin = Number(match[11]);
+    if (offHour > 23 || offMin > 59) return null;
+  }
+  // Round-trip calendar fields in UTC to reject impossible dates (e.g. 2026-02-31).
+  const utcCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  utcCheck.setUTCFullYear(year);
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day ||
+    utcCheck.getUTCHours() !== hour ||
+    utcCheck.getUTCMinutes() !== minute ||
+    utcCheck.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? ms : null;
+}
+
 function isValidIsoTimestamp(v: unknown): v is string {
-  return typeof v === "string" && v.trim() !== "" && Number.isFinite(Date.parse(v));
+  return parseStrictIsoTimestamp(v) !== null;
 }
 
 /** Maps the admin `GET /usage/concurrency` body into a typed result, returning null if malformed (never fabricates zeros). */
@@ -492,14 +529,19 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
   const r = json as Record<string, unknown> | null | undefined;
   if (!r || typeof r !== "object" || !Array.isArray(r.buckets)) return null;
   if (typeof r.range !== "string" || typeof r.granularity !== "string") return null;
-  if (!isValidIsoTimestamp(r.since) || !isValidIsoTimestamp(r.until)) return null;
+  const sinceMs = parseStrictIsoTimestamp(r.since);
+  const untilMs = parseStrictIsoTimestamp(r.until);
+  if (typeof r.since !== "string" || typeof r.until !== "string" || sinceMs === null || untilMs === null || sinceMs > untilMs) return null;
   if (r.asOf !== undefined && !isValidIsoTimestamp(r.asOf)) return null;
   if (!isFiniteNumber(r.bucketMs) || r.bucketMs <= 0) return null;
-  const isTruncated = r.truncated === true;
+  if (typeof r.truncated !== "boolean") return null;
+  const isTruncated = r.truncated;
   if (isTruncated) {
-    if (!isValidIsoTimestamp(r.coveredFrom)) return null;
-  } else if (r.coveredFrom !== null && r.coveredFrom !== undefined && !isValidIsoTimestamp(r.coveredFrom)) {
-    return null;
+    const coveredFromMs = parseStrictIsoTimestamp(r.coveredFrom);
+    if (coveredFromMs === null || coveredFromMs < sinceMs || coveredFromMs > untilMs) return null;
+  } else if (r.coveredFrom !== null && r.coveredFrom !== undefined) {
+    const coveredFromMs = parseStrictIsoTimestamp(r.coveredFrom);
+    if (coveredFromMs === null || coveredFromMs < sinceMs || coveredFromMs > untilMs) return null;
   }
   if (!isTruncated && r.buckets.length === 0) return null;
   const allowNullSummary = isTruncated && r.buckets.length === 0;

@@ -10,6 +10,7 @@ import {
   computePeakConcurrencyXTicks,
   formatPeakConcurrencySummary,
   PEAK_CONCURRENCY_PAD_LEFT,
+  selectCurrentRunning,
 } from "@/lib/peak-concurrency-chart-ticks";
 import type { ConcurrencyGranularity, ConcurrencyRange, PeakConcurrencyBucket } from "@/types/api";
 
@@ -87,7 +88,15 @@ function formatPeakTimestamp(iso: string | null, granularity: ConcurrencyGranula
 }
 
 export interface PeakConcurrencyChartProps {
-  /** Optional fallback current running count from `/api/processes` if concurrency endpoint omits it. */
+  /** Live current running count from the 3s `/api/processes` query. */
+  liveCurrentRunning?: number | null;
+  /** Timestamp (`asOf`) of the live `/api/processes` snapshot. */
+  liveAsOf?: string | null;
+  /** Provider scope represented by `liveCurrentRunning` (omit/null for all providers). */
+  liveProvider?: string | null;
+  /** Optional provider filter for the concurrency history query (omit for all providers). */
+  provider?: string;
+  /** Optional fallback current running count from `/api/processes` (legacy prop alias). */
   currentRunningFallback?: number | null;
   className?: string;
 }
@@ -97,7 +106,14 @@ export interface PeakConcurrencyChartProps {
  * Strictly a line graph (never a bar chart), with range/granularity selectors, KPI summary cards,
  * interactive tooltip, and honest loading/error/unsupported states.
  */
-export function PeakConcurrencyChart({ currentRunningFallback = null, className }: PeakConcurrencyChartProps) {
+export function PeakConcurrencyChart({
+  liveCurrentRunning,
+  liveAsOf = null,
+  liveProvider = null,
+  provider,
+  currentRunningFallback = null,
+  className,
+}: PeakConcurrencyChartProps) {
   const [range, setRange] = React.useState<ConcurrencyRange>("24h");
   const [granularity, setGranularity] = React.useState<ConcurrencyGranularity>("1h");
   const [hoverIdx, setHoverIdx] = React.useState<number | null>(null);
@@ -106,7 +122,7 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
   const gradientId = `peak-area-${React.useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   const rangeSpec = RANGE_OPTIONS.find((r) => r.value === range) ?? RANGE_OPTIONS[0]!;
-  const query = usePeakConcurrencyQuery(range, granularity, true);
+  const query = usePeakConcurrencyQuery(range, granularity, true, provider);
   const data = query.data;
 
   const handleRangeChange = (next: ConcurrencyRange) => {
@@ -184,7 +200,22 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
   });
 
   const hoveredBucket = hoverIdx !== null && hoverIdx >= 0 && hoverIdx < buckets.length ? buckets[hoverIdx] : null;
-  const currentRunning = data?.currentRunning ?? currentRunningFallback;
+  const currentRunningSelection = selectCurrentRunning({
+    provider,
+    live: {
+      value: liveCurrentRunning !== undefined ? liveCurrentRunning : currentRunningFallback,
+      asOf: liveAsOf,
+      provider: liveProvider,
+    },
+    history: data
+      ? {
+          value: data.currentRunning,
+          asOf: data.asOf,
+          provider: provider ?? null,
+        }
+      : null,
+    historyIsError: query.isError,
+  });
   const peakAtLabel = formatPeakTimestamp(data?.rangePeakAt ?? null, granularity);
 
   const handlePointerMove = (e: React.MouseEvent<SVGSVGElement>) => {
@@ -282,9 +313,17 @@ export function PeakConcurrencyChart({ currentRunningFallback = null, className 
             <div className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">Current running</div>
             <div className="mt-0.5 flex items-baseline gap-2">
               <span className="text-xl font-semibold tabular-nums" data-slot="peak-concurrency-current">
-                {currentRunning !== null && currentRunning !== undefined ? currentRunning : "—"}
+                {currentRunningSelection.value !== null ? currentRunningSelection.value : "—"}
               </span>
-              <span className="truncate text-xs text-muted-foreground">live</span>
+              <span className="truncate text-xs text-muted-foreground">
+                {currentRunningSelection.stale
+                  ? "stale"
+                  : currentRunningSelection.source === "live"
+                    ? "live"
+                    : currentRunningSelection.source === "history"
+                      ? "history"
+                      : "unavailable"}
+              </span>
             </div>
           </div>
         </div>

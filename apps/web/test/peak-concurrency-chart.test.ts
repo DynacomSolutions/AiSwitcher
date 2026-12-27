@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { formatPeakConcurrencySummary } from "../src/lib/peak-concurrency-chart-ticks.ts";
+import { formatPeakConcurrencySummary, selectCurrentRunning } from "../src/lib/peak-concurrency-chart-ticks.ts";
 import type { PeakConcurrencyResponse } from "../src/types/api.ts";
 
 describe("PeakConcurrencyChart truncated empty summaries", () => {
@@ -41,5 +41,69 @@ describe("PeakConcurrencyChart truncated empty summaries", () => {
     expect(labels.rangePeak).toBe("4");
     expect(labels.averagePeak).toBe("1.5");
     expect(labels.emptyMessage).toBe("No session buckets returned for this window.");
+  });
+});
+
+describe("selectCurrentRunning", () => {
+  test("prefers fresher live Processes count over stale 60s history count", () => {
+    const selected = selectCurrentRunning({
+      live: { value: 7, asOf: "2026-12-27T06:35:03.000Z" },
+      history: { value: 2, asOf: "2026-12-27T06:34:00.000Z" },
+    });
+    expect(selected).toEqual({ value: 7, source: "live", stale: false });
+  });
+
+  test("prefers live on equal or missing timestamps", () => {
+    expect(selectCurrentRunning({
+      live: { value: 5, asOf: "2026-12-27T06:35:00.000Z" },
+      history: { value: 3, asOf: "2026-12-27T06:35:00.000Z" },
+    })).toEqual({ value: 5, source: "live", stale: false });
+
+    expect(selectCurrentRunning({
+      live: { value: 4, asOf: null },
+      history: { value: 2, asOf: "2026-12-27T06:35:00.000Z" },
+    })).toEqual({ value: 4, source: "live", stale: false });
+  });
+
+  test("uses history when its timestamp is strictly newer than live", () => {
+    const selected = selectCurrentRunning({
+      live: { value: 4, asOf: "2026-12-27T06:34:50.000Z" },
+      history: { value: 6, asOf: "2026-12-27T06:35:00.000Z" },
+    });
+    expect(selected).toEqual({ value: 6, source: "history", stale: false });
+  });
+
+  test("keeps fresh live count when history refresh fails, and marks history fallback stale", () => {
+    expect(selectCurrentRunning({
+      live: { value: 7, asOf: "2026-12-27T06:35:03.000Z" },
+      history: { value: 2, asOf: "2026-12-27T06:34:00.000Z" },
+      historyIsError: true,
+    })).toEqual({ value: 7, source: "live", stale: false });
+
+    expect(selectCurrentRunning({
+      live: { value: null, asOf: null },
+      history: { value: 2, asOf: "2026-12-27T06:34:00.000Z" },
+      historyIsError: true,
+    })).toEqual({ value: 2, source: "history", stale: true });
+  });
+
+  test("never leaks unscoped live count into a provider-filtered chart", () => {
+    expect(selectCurrentRunning({
+      provider: "codex",
+      live: { value: 7, asOf: "2026-12-27T06:35:03.000Z", provider: null },
+      history: { value: 2, asOf: "2026-12-27T06:34:00.000Z", provider: "codex" },
+    })).toEqual({ value: 2, source: "history", stale: false });
+
+    expect(selectCurrentRunning({
+      provider: "codex",
+      live: { value: 7, asOf: "2026-12-27T06:35:03.000Z", provider: null },
+      history: null,
+    })).toEqual({ value: null, source: "none", stale: false });
+
+    expect(selectCurrentRunning({
+      provider: "codex",
+      live: { value: 3, asOf: "2026-12-27T06:35:03.000Z", provider: "codex" },
+      history: { value: 1, asOf: "2026-12-27T06:34:00.000Z", provider: "codex" },
+    })).toEqual({ value: 3, source: "live", stale: false });
   });
 });
