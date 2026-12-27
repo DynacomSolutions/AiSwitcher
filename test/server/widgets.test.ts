@@ -58,6 +58,7 @@ const GATEWAY_AGENTS: GatewayAgentsDto = {
   unlisted: [],
   truncated: false,
   idle: [],
+  projects: [{ project: null, total: 5, working: 0, waiting: 5, idle: 0 }],
   notes: [],
   error: null,
   asOf: "2026-11-20T10:00:00.000Z",

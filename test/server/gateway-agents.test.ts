@@ -6,7 +6,7 @@ import { createApp } from "../../src/server/app.ts";
 import { loadGatewayAppRoutes, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, mapGatewayAppProviders, mapGatewayAppRoutes, type GatewayAppRoutesView, type GatewayInflightView, type GatewayRecentUsageView, type GatewaySessionsView } from "../../src/gateway/usage-view.ts";
 import { TOOL_CONFIGS, type LoadedFile } from "../../src/cli/identities/resolve-tool.ts";
 import type { InflightRequestRow, ModelUsageRow, SessionUsage } from "../../src/gateway/types.ts";
-import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, INFLIGHT_UNSUPPORTED_NOTE, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
+import { AGENT_ACTIVE_RULE, AGENT_ACTIVE_WINDOW_MS, INFLIGHT_UNSUPPORTED_NOTE, LEDGER_SETTLE_MS, POOL_NAMES_UNREADABLE_NOTE, buildAgentProjectBreakdown, createGatewayAgentsSource, mergeAgentPods, poolNameUnknownNote, summariseGatewayAgents, withAppPoolNames } from "../../src/server/gateway-agents.ts";
 import { loadPoolsByProvider, poolRefsWithRetired, poolsByProvider, type PoolRefWithRetired } from "../../src/server/pools-usage.ts";
 import { WidgetService, type PanelModel } from "../../src/server/widgets.ts";
 import type { GatewayAgentsDto } from "../../src/server/types.ts";
@@ -928,5 +928,99 @@ describe("live in-flight request tracking (mo-frnft9)", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("per-project breakdown sums exactly to total, lists every project individually without an Other bucket, and tracks unattributed agents honestly", () => {
+    const manySessions: SessionUsage[] = Array.from({ length: 18 }, (_, i) => ({
+      ...session(`sess-proj-${i}-SYNTHETIC_FIXTURE`, "agents-claude", "claude", "alice", 1),
+      project: `example-org/project-${String(i + 1).padStart(2, "0")}`,
+    }));
+    const unattributedSessions: SessionUsage[] = [
+      session("sess-unattr-1-synthetic", "agents-codex", "codex", "bob", 2),
+      { ...session("sess-unattr-2-synthetic", "agents-codex", "codex", "bob", 3), project: "   " },
+    ];
+    const inflight: GatewayInflightView = {
+      configured: true,
+      inflight: [
+        {
+          requestId: "req-1-synthetic",
+          replicaId: "rep-1",
+          app: "agents-claude",
+          provider: "claude",
+          identity: "alice",
+          sessionKey: "sess-proj-0-SYNTHETIC_FIXTURE",
+          model: "synthetic-model",
+          project: "example-org/live-override",
+          startedAt: ago(0),
+          heartbeatAt: ago(0),
+        },
+        {
+          requestId: "req-2-synthetic",
+          replicaId: "rep-1",
+          app: "agents-claude",
+          provider: "claude",
+          identity: "carol",
+          sessionKey: "sess-brand-new-SYNTHETIC_FIXTURE",
+          model: "synthetic-model",
+          project: "example-org/project-02",
+          startedAt: ago(0),
+          heartbeatAt: ago(0),
+        },
+      ],
+    };
+    const dto = summariseGatewayAgents(view([...manySessions, ...unattributedSessions]), NOW, NO_REQUESTS, APPS, inflight);
+    const sum = dto.projects.reduce((n, p) => n + p.total, 0);
+    expect(dto.total).toBe(21);
+    expect(sum).toBe(dto.total!);
+    // No "Other" catch-all bucket.
+    expect(dto.projects.some((p) => (p.project ?? "").toLowerCase() === "other")).toBe(false);
+    // 17 remaining original projects + live-override = 18 distinct named projects + 1 unattributed row = 19 rows.
+    expect(dto.projects).toHaveLength(19);
+    // project-02 has 1 waiting session + 1 working in-flight session.
+    expect(dto.projects[0]).toEqual({ project: "example-org/project-02", total: 2, working: 1, waiting: 1, idle: 0 });
+    // Live in-flight project overrides sess-proj-0's ledger project.
+    expect(dto.projects.find((p) => p.project === "example-org/live-override")).toEqual({ project: "example-org/live-override", total: 1, working: 1, waiting: 0, idle: 0 });
+    expect(dto.projects.find((p) => p.project === "example-org/project-01")).toBeUndefined();
+    // Unattributed agents sort last with project: null.
+    expect(dto.projects[dto.projects.length - 1]).toEqual({ project: null, total: 2, working: 0, waiting: 2, idle: 0 });
+
+    // Merging idle pods adds them honestly under project: null so sum still equals total.
+    const merged = mergeAgentPods(dto, {
+      configured: true,
+      cut: false,
+      pods: [
+        ...Array.from({ length: 19 }, (_, i) => ({ app: "agents-claude", provider: "claude", identity: "alice", startedAt: ago(10 + i) })),
+        { app: "agents-claude", provider: "claude", identity: "dave", startedAt: ago(1) },
+        { app: "agents-claude", provider: "claude", identity: "eve", startedAt: ago(0) },
+      ],
+    }, APPS);
+    expect(merged.idle).toHaveLength(2);
+    expect(merged.total).toBe(23);
+    expect(merged.projects.reduce((n, p) => n + p.total, 0)).toBe(merged.total!);
+    expect(merged.projects[merged.projects.length - 1]).toEqual({ project: null, total: 4, working: 0, waiting: 2, idle: 2 });
+
+    // Non-truncated remainder is accounted under project: null waiting so sum === total.
+    const remainder = buildAgentProjectBreakdown(10, [
+      { project: "example-org/alpha", state: "working" },
+      { project: "example-org/beta", state: "waiting" },
+    ], []);
+    expect(remainder.reduce((n, p) => n + p.total, 0)).toBe(10);
+    expect(remainder[remainder.length - 1]).toEqual({ project: null, total: 8, working: 0, waiting: 8, idle: 0 });
+
+    // Truncated session list remainder uses a separate unlisted row with unknown project and state.
+    const truncated = buildAgentProjectBreakdown(10, [
+      { project: "example-org/alpha", state: "working" },
+      { project: null, state: "waiting" },
+    ], [], true);
+    expect(truncated.reduce((n, p) => n + p.total, 0)).toBe(10);
+    expect(truncated).toEqual([
+      { project: "example-org/alpha", total: 1, working: 1, waiting: 0, idle: 0 },
+      { project: null, total: 1, working: 0, waiting: 1, idle: 0 },
+      { project: null, unlisted: true, total: 8, working: 0, waiting: 0, idle: 0 },
+    ]);
+
+    // Error / zero states return empty arrays.
+    expect(buildAgentProjectBreakdown(null, [], [])).toEqual([]);
+    expect(buildAgentProjectBreakdown(0, [], [])).toEqual([]);
   });
 });

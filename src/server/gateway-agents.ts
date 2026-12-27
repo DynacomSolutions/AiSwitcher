@@ -1,6 +1,6 @@
 import { loadGatewayAppRoutes, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, type GatewayAppRoutesView, type GatewayInflightView, type GatewayRecentUsageView, type GatewaySessionsView, type PoolMembership } from "../gateway/usage-view.ts";
 import type { InflightRequestRow, ModelUsageRow } from "../gateway/types.ts";
-import type { GatewayAgentGroupDto, GatewayAgentIdleDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
+import type { GatewayAgentGroupDto, GatewayAgentIdleDto, GatewayAgentProjectDto, GatewayAgentSessionDto, GatewayAgentsDto, GatewayAgentUnlistedDto } from "./types.ts";
 import type { AgentPodsView } from "./agent-pods.ts";
 
 /**
@@ -96,6 +96,76 @@ export function agentRoute(app: string, apps: GatewayAppRoutesView | undefined, 
 
 const groupKey = (app: string, provider: string, identity: string): string => `${app}\u0000${provider}\u0000${identity}`;
 
+/** Normalises an optional project label for agent attribution: trimmed non-empty string, else null. */
+function normalizeAgentProject(value: string | null | undefined): string | null {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed === "" ? null : trimmed;
+}
+
+/**
+ * Aggregates running agents into a per-project breakdown with the strict invariant:
+ *   sum(projects.map(p => p.total)) === total (when total !== null).
+ *
+ * Every distinct project is listed individually (never grouped into an "Other" bucket).
+ * Unattributed agents are counted honestly under `project: null`. When the gateway truncated
+ * its session list (`truncated`), agents not listed by the gateway have unknown project and
+ * state and are placed in a separate `{ project: null, unlisted: true, working: 0, waiting: 0, idle: 0 }`
+ * row rather than being mixed into unattributed waiting agents.
+ * Named projects sort by count descending then alphabetically; `project: null` sorts next,
+ * and `unlisted: true` sorts last.
+ */
+export function buildAgentProjectBreakdown(
+  total: number | null,
+  sessions: readonly Pick<GatewayAgentSessionDto, "project" | "state">[],
+  idle: readonly Pick<GatewayAgentIdleDto, "project">[],
+  truncated = false,
+): GatewayAgentProjectDto[] {
+  if (total === null || total <= 0) return [];
+  const buckets = new Map<string, GatewayAgentProjectDto>();
+  const add = (project: string | null, kind: "working" | "waiting" | "idle"): void => {
+    const key = project ?? "";
+    let entry = buckets.get(key);
+    if (!entry) {
+      entry = { project, total: 0, working: 0, waiting: 0, idle: 0 };
+      buckets.set(key, entry);
+    }
+    entry.total += 1;
+    entry[kind] += 1;
+  };
+  let accounted = 0;
+  for (const s of sessions) {
+    const kind = s.state === "working" ? "working" : "waiting";
+    add(normalizeAgentProject(s.project), kind);
+    accounted += 1;
+  }
+  for (const p of idle) {
+    add(normalizeAgentProject(p.project), "idle");
+    accounted += 1;
+  }
+  const unaccounted = total - accounted;
+  if (unaccounted > 0) {
+    if (truncated) {
+      buckets.set("__unlisted__", { project: null, unlisted: true, total: unaccounted, working: 0, waiting: 0, idle: 0 });
+    } else {
+      let entry = buckets.get("");
+      if (!entry) {
+        entry = { project: null, total: 0, working: 0, waiting: 0, idle: 0 };
+        buckets.set("", entry);
+      }
+      entry.total += unaccounted;
+      entry.waiting += unaccounted;
+    }
+  }
+  return [...buckets.values()].sort((a, b) => {
+    if (a.unlisted && !b.unlisted) return 1;
+    if (!a.unlisted && b.unlisted) return -1;
+    if (a.project === null && b.project !== null) return 1;
+    if (a.project !== null && b.project === null) return -1;
+    return b.total - a.total || (a.project ?? "").localeCompare(b.project ?? "");
+  });
+}
+
 /**
  * Counts the running agents of one gateway read (sessions, requests and live in-flight requests). A session counts when its newest
  * request is inside the window (checked again here, so an admin that returns older sessions cannot inflate the count) or when it has
@@ -107,7 +177,7 @@ const groupKey = (app: string, provider: string, identity: string): string => `$
 export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, requests: GatewayRecentUsageView, apps?: GatewayAppRoutesView, inflight?: GatewayInflightView): GatewayAgentsDto {
   const base = { source: "gateway-sessions" as const, rule: AGENT_ACTIVE_RULE, windowMinutes: AGENT_ACTIVE_WINDOW_MS / 60_000, asOf: now.toISOString() };
   const reason = failureReason(view) ?? requestFailureReason(requests);
-  if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], notes: [], error: reason };
+  if (reason !== undefined) return { ...base, total: null, noSessionId: 0, groups: [], sessions: [], unlisted: [], truncated: false, idle: [], projects: [], notes: [], error: reason };
 
   const since = now.getTime() - AGENT_ACTIVE_WINDOW_MS;
   const byGroup = new Map<string, { app: string; provider: string; sessions: number; noSessionId: number; lastAt: number; identities: Map<string, number> }>();
@@ -157,6 +227,8 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     const effectiveIdentity = latestLive ? latestLive.identity : s.activeIdentity;
     const effectiveLastAt = Math.max(Number.isFinite(at) ? at : 0, latestLive ? Date.parse(latestLive.startedAt) : 0);
     const effectiveLastTs = latestLive && Date.parse(latestLive.startedAt) > (Number.isFinite(at) ? at : 0) ? latestLive.startedAt : s.lastTs;
+    const liveProject = latestLive ? normalizeAgentProject(latestLive.project) : null;
+    const effectiveProject = liveProject ?? normalizeAgentProject(s.project);
     counted += 1;
     sessions.push({
       sessionId: s.sessionKey,
@@ -168,6 +240,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       requests: s.turns + liveCount,
       state: liveCount > 0 ? "working" : "waiting",
       inFlight: liveCount,
+      project: effectiveProject,
       ...agentRoute(s.app, apps, effectiveIdentity),
       accounts: s.identities.map((i) => ({ identity: i.identity, turns: i.turns, inputTokens: i.inputTokens, outputTokens: i.outputTokens, cacheReadTokens: i.cacheReadTokens, cacheWriteTokens: i.cacheWriteTokens, firstSeen: i.firstTs, lastSeen: i.lastTs })),
     });
@@ -207,7 +280,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   // A session whose requests all failed is no session of the admin list. Its failed requests still sit in the request ledger, so they
   // are explained by it, and it is a running agent with an id (a session on a second account of a listed session is not a new agent).
   const listed = new Set(view.sessions.map((s) => `${s.provider}\u0000${s.sessionKey}`));
-  const failedSessions = new Map<string, { sessionKey: string; app: string; provider: string; identity: string; firstTs: string; lastTs: string; lastAt: number; requests: number }>();
+  const failedSessions = new Map<string, { sessionKey: string; app: string; provider: string; identity: string; project: string | null; firstTs: string; lastTs: string; lastAt: number; requests: number }>();
   for (const g of view.failedOnly ?? []) {
     const at = Date.parse(g.lastTs);
     if (!Number.isFinite(at) || at < since) continue;
@@ -215,9 +288,10 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     explained.set(k, (explained.get(k) ?? 0) + g.failedRequests);
     const sk = `${g.provider}\u0000${g.sessionKey}`;
     if (listed.has(sk)) continue;
+    const gProject = normalizeAgentProject(g.project);
     const f = failedSessions.get(sk);
     if (!f) {
-      failedSessions.set(sk, { sessionKey: g.sessionKey, app: g.app, provider: g.provider, identity: g.identity, firstTs: g.firstTs, lastTs: g.lastTs, lastAt: at, requests: g.failedRequests });
+      failedSessions.set(sk, { sessionKey: g.sessionKey, app: g.app, provider: g.provider, identity: g.identity, project: gProject, firstTs: g.firstTs, lastTs: g.lastTs, lastAt: at, requests: g.failedRequests });
       continue;
     }
     f.requests += g.failedRequests;
@@ -227,6 +301,9 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       f.lastTs = g.lastTs;
       f.identity = g.identity;
       f.app = g.app;
+      if (gProject) f.project = gProject;
+    } else if (!f.project && gProject) {
+      f.project = gProject;
     }
   }
   for (const [sk, f] of failedSessions) {
@@ -237,6 +314,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
     const effectiveIdentity = latestLive ? latestLive.identity : f.identity;
     const effectiveLastAt = Math.max(f.lastAt, latestLive ? Date.parse(latestLive.startedAt) : 0);
     const effectiveLastTs = latestLive && Date.parse(latestLive.startedAt) > f.lastAt ? latestLive.startedAt : f.lastTs;
+    const effectiveProject = (latestLive ? normalizeAgentProject(latestLive.project) : null) ?? f.project;
     counted += 1;
     sessions.push({
       sessionId: f.sessionKey,
@@ -248,6 +326,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       requests: f.requests + liveCount,
       state: liveCount > 0 ? "working" : "waiting",
       inFlight: liveCount,
+      project: effectiveProject,
       ...agentRoute(f.app, apps, effectiveIdentity),
       accounts: [{ identity: f.identity, turns: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0, firstSeen: f.firstTs, lastSeen: f.lastTs }],
     });
@@ -273,6 +352,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       requests: live.length,
       state: "working",
       inFlight: live.length,
+      project: normalizeAgentProject(latest.project),
       ...agentRoute(latest.app, apps, latest.identity),
       accounts: [],
     });
@@ -296,6 +376,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       requests: 1,
       state: "working",
       inFlight: 1,
+      project: normalizeAgentProject(r.project),
       ...agentRoute(r.app, apps, r.identity),
       accounts: [],
     });
@@ -330,6 +411,7 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
       requests: left,
       state: "waiting",
       inFlight: 0,
+      project: null,
       ...agentRoute(f.app, apps, f.identity),
       accounts: [],
     });
@@ -356,7 +438,8 @@ export function summariseGatewayAgents(view: GatewaySessionsView, now: Date, req
   if (apps !== undefined && (!apps.configured || apps.error !== undefined)) notes.push(APPS_UNREADABLE_NOTE);
   if (inflight?.unsupported) notes.push(INFLIGHT_UNSUPPORTED_NOTE);
   else if (inflight?.error !== undefined) notes.push(`in-flight requests unreadable: ${inflight.error}`);
-  return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, idle: [], notes, error: null };
+  const projects = buildAgentProjectBreakdown(total, sessions, [], truncated);
+  return { ...base, total, noSessionId, groups, sessions, unlisted, truncated, idle: [], projects, notes, error: null };
 }
 
 /** The note for an older gateway admin that does not expose `GET /usage/inflight` yet. */
@@ -441,7 +524,7 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
       if (n <= (ledger.get(pod.app) ?? 0)) continue;
     }
     const provider = apps?.providers?.get(pod.app) ?? pod.provider;
-    idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt, state: "idle", inFlight: 0 });
+    idle.push({ app: pod.app, provider, identity: pod.identity, ...agentRoute(pod.app, apps), startedAt: pod.startedAt, state: "idle", inFlight: 0, project: null });
   }
   if (idle.length === 0) return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, notes };
 
@@ -455,7 +538,9 @@ export function mergeAgentPods(dto: GatewayAgentsDto, pods: AgentPodsView, apps?
     g.sessions += 1;
   }
   groups.sort((a, b) => b.sessions - a.sessions || a.app.localeCompare(b.app) || a.provider.localeCompare(b.provider));
-  return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, total: dto.total + idle.length, groups, idle, notes };
+  const total = dto.total + idle.length;
+  const projects = buildAgentProjectBreakdown(total, dto.sessions, idle, dto.truncated);
+  return { ...dto, rule: dto.rule + AGENT_POD_RULE_SUFFIX, total, groups, idle, projects, notes };
 }
 
 export interface GatewayAgentsSourceDeps {

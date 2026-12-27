@@ -50,6 +50,7 @@ describe("gateway inflight request tracking (mo-frnft9)", () => {
       identity: "subq-a",
       sessionKey: null,
       model: "subq-1",
+      project: "example-org/live-repo",
       startedAt: t0.toISOString(),
       heartbeatAt: t0.toISOString(),
     });
@@ -66,6 +67,7 @@ describe("gateway inflight request tracking (mo-frnft9)", () => {
       provider: "subq",
       identity: "subq-a",
       sessionKey: null,
+      project: "example-org/live-repo",
       heartbeatAt: tFresh.toISOString(),
     });
 

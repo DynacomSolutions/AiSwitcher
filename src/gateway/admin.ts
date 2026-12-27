@@ -1137,7 +1137,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
     // A group with no served request is no session of the list and no part of `totals`. It comes apart as `failedOnly`, so a client can
     // tell that its failed requests (they are in the request ledger) belong to a client session.
     const all = foldSessionUsage(rows.filter((r) => r.turns > 0));
-    const failedOnly = rows.filter((r) => r.turns === 0).map((r) => ({ sessionKey: r.sessionKey, provider: r.provider, app: r.app, identity: r.identity, failedRequests: r.failedRequests, firstTs: r.firstTs, lastTs: r.lastTs }));
+    const failedOnly = rows.filter((r) => r.turns === 0).map((r) => ({ sessionKey: r.sessionKey, provider: r.provider, app: r.app, identity: r.identity, ...(r.project ? { project: r.project } : {}), failedRequests: r.failedRequests, firstTs: r.firstTs, lastTs: r.lastTs }));
     // The cap keeps the newest sessions. The totals always cover every session of the window, so a client never adds up a cut list.
     const cap = deps.maxSessionRows ?? MAX_SESSION_ROWS;
     const truncated = all.length > cap;

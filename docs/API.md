@@ -146,7 +146,8 @@ session, and it can hold a user name or id, which the console shows as it is.
   groups add up to `total`.
 - `gateway.sessions`: the running sessions themselves, newest request first: `sessionId` (`null` for an agent with no
   session id, which also has `noSessionId: true`), `app`,
-  `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`
+  `provider`, `identity` (the account that served the latest request), `startedAt`, `lastRequestAt`,
+  `project` (the validated `org/repo` project label when known, or `null` when unattributed),
   and `requests` (for an agent with no session id: the requests no session explains), plus `route` and `pool` (see below) and
   `accounts` (each account of the session with `turns`, token counts and `firstSeen`/`lastSeen`; empty for an agent with no session id).
   It is the list behind `total` and `groups`. `route` is `pool` when the gateway app serves a pool (then `pool` is the NAME OF THE AIS POOL, never the app name: the app is
@@ -174,12 +175,18 @@ session, and it can hold a user name or id, which the console shows as it is.
   provider). With P pods and L ledger agents (sessions and agents with no session id) of an app, the first L pods (oldest first) are
   the ledger agents and the other P - L pods are idle: each is one entry of `gateway.idle` (`app`, `provider` the provider of the
   app from the app list, the pod label only when the app list does not hold the app, `identity` the pod was started with, `route`
-  and `pool` by the rule of `sessions`, and `startedAt` the pod creation time). `total` and `groups` include them; `sessions` does
+  and `pool` by the rule of `sessions`, `startedAt` the pod creation time, and `project: null`). `total` and `groups` include them; `sessions` does
   not. An idle pod adds no identity to its group and no `lastSeen` (a group of idle pods only has `lastSeen: null`). Nothing is
   counted twice, a pod with traffic keeps its ledger entry, and ledger agents that match no pod (agents on a host) stay. A host
   agent of the same app as an idle pod can hide that pod, so the count is a floor. A pod with no gateway-app annotation is always
   idle, with the app `""` and an unknown route. With pods read, `rule` ends with `, plus one per running agent pod with no recent
   request`. The console needs a Role in the namespace `agents` that gives `list` on `pods` to its service account.
+- `gateway.projects`: live per-project breakdown of running agents (`sum(projects.total) === total` whenever `total !== null`).
+  Each entry holds `project` (`org/repo` or `null`), `total`, `working`, `waiting`, `idle`, and optional `unlisted: true`.
+  Every distinct project appears individually (never grouped into an `"Other"` bucket). Agents without a reported project appear under
+  `project: null`. When `gateway.truncated` is true, agents omitted by the gateway's session cap have unknown project and state and appear
+  in a separate entry `{ project: null, unlisted: true, working: 0, waiting: 0, idle: 0 }` instead of being merged into unattributed waiting agents.
+  Named projects sort by `total` descending then alphabetically; unattributed sorts next and unlisted sorts last.
 - `gateway.notes`: short facts that limit the count. Empty when nothing limits it. `agent pods not read: <reason>` (inside a
   cluster only: `no pod label group configured`, `access denied by the cluster`, `timeout`, `unreachable`, `HTTP <code>`): the count is the ledgers only. A console outside a cluster adds no note. `agent pods not
   matched: the gateway cut its session list`: a cut list cannot be matched against pods. `agent pod list cut: some pods are not

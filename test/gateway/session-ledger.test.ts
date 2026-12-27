@@ -377,3 +377,46 @@ describe("multi-provider session aggregation (H7)", () => {
     expect(agg.providers.map((p) => p.provider)).toEqual(["claude", "bedrock"]);
   });
 });
+
+describe("session project attribution (mo-hqmckd)", () => {
+  test("foldSessionUsage picks the project from the latest row with a non-empty project and ignores blanks", () => {
+    const folded = foldSessionUsage([
+      { sessionKey: SID, provider: "claude", app: "pool-a", client: "claude-cli", identity: "alice", project: "example-org/old", turns: 2, inputTokens: 10, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.1, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: ["sonnet-x"], firstTs: at(1), lastTs: at(2) },
+      { sessionKey: SID, provider: "claude", app: "pool-a", client: "claude-cli", identity: "bob", project: "  example-org/current  ", turns: 3, inputTokens: 20, outputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.2, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: ["sonnet-x"], firstTs: at(3), lastTs: at(5) },
+      { sessionKey: SID, provider: "claude", app: "pool-a", client: "claude-cli", identity: "carol", project: "   ", turns: 1, inputTokens: 5, outputTokens: 5, cacheReadTokens: 0, cacheWriteTokens: 0, estCostUsd: 0.05, unpricedRequests: 0, failedRequests: 0, toolCalls: 0, toolErrors: 0, models: ["sonnet-x"], firstTs: at(6), lastTs: at(7) },
+    ]);
+    expect(folded).toHaveLength(1);
+    expect(folded[0]!.project).toBe("example-org/current");
+  });
+
+  test("MemoryGatewayStore.usageBySession selects latest non-empty project for ok and failed-only rows", async () => {
+    const store = new MemoryGatewayStore();
+    const baseRow = {
+      app: "agents-claude",
+      provider: "claude" as const,
+      identity: "alice",
+      model: "claude-sonnet-4-5",
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      estCostUsd: 0.01,
+      latencyMs: 100,
+      httpStatus: 200,
+      streamed: false,
+    };
+    await store.appendUsage([
+      { ...baseRow, ts: at(1), status: "ok", sessionKey: SID, project: "example-org/early" },
+      { ...baseRow, ts: at(3), status: "ok", sessionKey: SID, project: "  example-org/latest  " },
+      { ...baseRow, ts: at(5), status: "ok", sessionKey: SID, project: "   " },
+      { ...baseRow, ts: at(6), status: "upstream_500", sessionKey: CODEX_SID, project: "example-org/fail-old" },
+      { ...baseRow, ts: at(8), status: "upstream_500", sessionKey: CODEX_SID, project: "example-org/fail-new" },
+    ]);
+
+    const rows = await store.usageBySession(new Date(Date.UTC(2026, 10, 22)), undefined, { includeFailedOnly: true });
+    const okRow = rows.find((r) => r.sessionKey === SID);
+    const failedRow = rows.find((r) => r.sessionKey === CODEX_SID);
+    expect(okRow?.project).toBe("example-org/latest");
+    expect(failedRow?.project).toBe("example-org/fail-new");
+  });
+});

@@ -91,6 +91,7 @@ import historicalReconcileV150085 from "./migrations/0085_historical_reconcile_v
 import inflightRequests0086 from "./migrations/0086_inflight_requests.sql" with { type: "text" };
 import agyTelemetryIngest0087 from "./migrations/0087_agy_telemetry_ingest.sql" with { type: "text" };
 import usageThoughtLevel0088 from "./migrations/0088_usage_thought_level.sql" with { type: "text" };
+import inflightProject0089 from "./migrations/0089_inflight_project.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
@@ -199,6 +200,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0086_inflight_requests", sql: inflightRequests0086 },
   { version: "0087_agy_telemetry_ingest", sql: agyTelemetryIngest0087 },
   { version: "0088_usage_thought_level", sql: usageThoughtLevel0088 },
+  { version: "0089_inflight_project", sql: inflightProject0089 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -727,7 +729,9 @@ export class PgGatewayStore implements GatewayStore {
         MIN(ts) FILTER (WHERE status = 'ok') AS first_ts,
         MAX(ts) FILTER (WHERE status = 'ok') AS last_ts,
         MIN(ts) AS first_any_ts,
-        MAX(ts) AS last_any_ts
+        MAX(ts) AS last_any_ts,
+        (ARRAY_AGG(project ORDER BY ts DESC) FILTER (WHERE status = 'ok' AND COALESCE(trim(project), '') <> ''))[1] AS project,
+        (ARRAY_AGG(project ORDER BY ts DESC) FILTER (WHERE COALESCE(trim(project), '') <> ''))[1] AS any_project
       FROM gateway_usage
       WHERE ts >= ${from}::timestamptz AND (${to}::timestamptz IS NULL OR ts < ${to}::timestamptz)
         AND app <> ${HISTORICAL_INGEST_APP}
@@ -742,6 +746,8 @@ export class PgGatewayStore implements GatewayStore {
     const models = new Map<string, Set<string>>();
     // Times of the requests of any status, per group: they date a group with failed requests only.
     const anyTs = new Map<string, { first: string; last: string }>();
+    const projectAt = new Map<string, number>();
+    const anyProject = new Map<string, { project: string; at: number }>();
     for (const r of rows as Row[]) {
       const key = `${String(r.session_key)}\u0000${String(r.provider)}\u0000${String(r.app)}\u0000${String(r.identity)}`;
       let a = by.get(key);
@@ -753,14 +759,25 @@ export class PgGatewayStore implements GatewayStore {
       a.failedRequests += Number(r.failed);
       const anyFirst = iso(r.first_any_ts);
       const anyLast = iso(r.last_any_ts);
+      const anyLastMs = Date.parse(anyLast);
       const any = anyTs.get(key);
       if (!any) anyTs.set(key, { first: anyFirst, last: anyLast });
       else {
         if (Date.parse(anyFirst) < Date.parse(any.first)) any.first = anyFirst;
-        if (Date.parse(anyLast) > Date.parse(any.last)) any.last = anyLast;
+        if (anyLastMs > Date.parse(any.last)) any.last = anyLast;
+      }
+      if (r.any_project !== null && r.any_project !== undefined && String(r.any_project).trim() !== "") {
+        const curAny = anyProject.get(key);
+        if (!curAny || anyLastMs >= curAny.at) anyProject.set(key, { project: String(r.any_project).trim(), at: anyLastMs });
       }
       const turns = Number(r.turns);
       if (turns === 0) continue;
+      const last = iso(r.last_ts);
+      const lastMs = Date.parse(last);
+      if (r.project !== null && r.project !== undefined && String(r.project).trim() !== "" && lastMs >= (projectAt.get(key) ?? -Infinity)) {
+        a.project = String(r.project).trim();
+        projectAt.set(key, lastMs);
+      }
       a.turns += turns;
       a.inputTokens += Number(r.input_tokens);
       a.outputTokens += Number(r.output_tokens);
@@ -772,9 +789,8 @@ export class PgGatewayStore implements GatewayStore {
       if (r.model !== null && r.model !== undefined && String(r.model) !== "") models.get(key)!.add(String(r.model));
       if (r.client != null && (a.client === null || String(r.client) > a.client)) a.client = String(r.client);
       const first = iso(r.first_ts);
-      const last = iso(r.last_ts);
       if (a.firstTs === "" || Date.parse(first) < Date.parse(a.firstTs)) a.firstTs = first;
-      if (a.lastTs === "" || Date.parse(last) > Date.parse(a.lastTs)) a.lastTs = last;
+      if (a.lastTs === "" || lastMs > Date.parse(a.lastTs)) a.lastTs = last;
       // Served rows stored without a cost are priced from tokens and model at read time, like usageByModel does.
       const priced = priceNullCostGroup({
         provider: String(r.provider) as GatewayProvider,
@@ -800,6 +816,8 @@ export class PgGatewayStore implements GatewayStore {
         const any = anyTs.get(key)!;
         a.firstTs = any.first;
         a.lastTs = any.last;
+        const proj = anyProject.get(key);
+        if (proj) a.project = proj.project;
       }
       a.models = [...models.get(key)!].sort();
       out.push(a);
@@ -1521,9 +1539,9 @@ export class PgGatewayStore implements GatewayStore {
 
   async recordInflightStart(row: InflightRequestRow): Promise<void> {
     await this.sql`
-      INSERT INTO gateway_inflight_requests (request_id, replica_id, app, provider, identity, session_key, model, started_at, heartbeat_at)
+      INSERT INTO gateway_inflight_requests (request_id, replica_id, app, provider, identity, session_key, model, project, started_at, heartbeat_at)
       VALUES (${row.requestId}, ${row.replicaId}, ${row.app}, ${row.provider}, ${row.identity},
-              ${row.sessionKey ?? null}, ${row.model ?? null}, ${row.startedAt}::timestamptz, ${row.heartbeatAt}::timestamptz)
+              ${row.sessionKey ?? null}, ${row.model ?? null}, ${row.project ?? null}, ${row.startedAt}::timestamptz, ${row.heartbeatAt}::timestamptz)
       ON CONFLICT (request_id) DO UPDATE SET
         replica_id = EXCLUDED.replica_id,
         app = EXCLUDED.app,
@@ -1531,6 +1549,7 @@ export class PgGatewayStore implements GatewayStore {
         identity = EXCLUDED.identity,
         session_key = EXCLUDED.session_key,
         model = EXCLUDED.model,
+        project = EXCLUDED.project,
         heartbeat_at = EXCLUDED.heartbeat_at`;
   }
 
@@ -1551,7 +1570,7 @@ export class PgGatewayStore implements GatewayStore {
     const cutoff = staleBefore.toISOString();
     await this.sql`DELETE FROM gateway_inflight_requests WHERE heartbeat_at < ${cutoff}::timestamptz`;
     const rows = await this.sql`
-      SELECT request_id, replica_id, app, provider, identity, session_key, model, started_at, heartbeat_at
+      SELECT request_id, replica_id, app, provider, identity, session_key, model, project, started_at, heartbeat_at
       FROM gateway_inflight_requests
       WHERE heartbeat_at >= ${cutoff}::timestamptz
       ORDER BY started_at DESC, request_id ASC`;
@@ -1563,6 +1582,7 @@ export class PgGatewayStore implements GatewayStore {
       identity: String(r.identity),
       sessionKey: r.session_key === null || r.session_key === undefined ? null : String(r.session_key),
       model: r.model === null || r.model === undefined ? null : String(r.model),
+      project: r.project === null || r.project === undefined || String(r.project).trim() === "" ? null : String(r.project).trim(),
       startedAt: iso(r.started_at),
       heartbeatAt: iso(r.heartbeat_at),
     }));
