@@ -564,11 +564,13 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
     if (!b || !isValidIsoTimestamp(b.ts) || !isValidIsoTimestamp(b.endTs)) return null;
     if (!isFiniteNumber(b.peak) || b.peak < 0) return null;
     if (!isFiniteNumber(b.sessions) || b.sessions < 0) return null;
+    if (b.sampled !== undefined && typeof b.sampled !== "boolean") return null;
     buckets.push({
       ts: b.ts,
       endTs: b.endTs,
       peak: Math.round(b.peak),
       sessions: Math.round(b.sessions),
+      ...(b.sampled === true ? { sampled: true } : {}),
     });
   }
   return {

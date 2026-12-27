@@ -756,13 +756,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       };
       return c.json(dto);
     }
-    // Exclude uncovered / partially uncovered buckets when truncated so summaries never include false zeros.
+    // Exclude uncovered / partially uncovered buckets when truncated so summaries never include false zeros,
+    // while preserving buckets backed by persisted live-parity snapshots (`b.sampled === true`).
     const isTruncated = view.series.truncated === true;
     const coveredFrom = isTruncated ? (view.series.coveredFrom ?? null) : null;
     const coveredFromMs = coveredFrom ? Date.parse(coveredFrom) : NaN;
     const rawBuckets = view.series.buckets.map((b) => ({ ...b }));
     const buckets = Number.isFinite(coveredFromMs)
-      ? rawBuckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
+      ? rawBuckets.filter((b) => b.sampled === true || Date.parse(b.ts) >= coveredFromMs)
       : rawBuckets;
     // Merge optional historical K8s running-pod floor from VictoriaMetrics/Prometheus (`AIS_METRICS_QUERY_URL`)
     // for all-provider views before folding live count and computing range summaries.

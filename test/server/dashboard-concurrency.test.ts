@@ -305,4 +305,72 @@ describe("concurrency-sampler", () => {
     await pendingTick;
     expect(posted).toBe(0);
   });
+
+  test("filters unrecognised pod fallback provider labels while preserving total", () => {
+    const counts = providerCountsFromAgents({
+      groups: [
+        { app: "agents-claude", provider: "claude", sessions: 204, noSessionId: 0, identities: [], lastSeen: null },
+        { app: "", provider: "pi", sessions: 1, noSessionId: 0, identities: [], lastSeen: null },
+        { app: "", provider: "zcode", sessions: 2, noSessionId: 0, identities: [], lastSeen: null },
+      ],
+    });
+    expect(counts).toEqual({ claude: 204 });
+  });
+
+  test("rejects AIS_METRICS_QUERY_URL with empty query or fragment delimiter", async () => {
+    let called = false;
+    for (const badUrl of ["http://metrics.example.test:8427?", "http://metrics.example.test:8427#"]) {
+      const res = await loadHistoricalPodFloor(
+        { range: "24h", granularity: "1h", since: SINCE, until: UNTIL, bucketMs: HOUR_MS },
+        {
+          env: { AIS_METRICS_QUERY_URL: badUrl, AIS_AGENT_PODS_GROUP: "agents.example.test" },
+          fetch: async () => { called = true; return new Response("ok"); },
+        },
+      );
+      expect(res).toBeNull();
+    }
+    expect(called).toBe(false);
+  });
+
+  test("preserves sampled buckets before coveredFrom in GET /api/dashboard/concurrency", async () => {
+    const token = "SYNTHETIC_FIXTURE_console_token_12345";
+    const app = createApp({
+      token,
+      port: 47129,
+      startedAt: NOW.getTime(),
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: {
+          asOf: NOW.toISOString(),
+          range: "24h",
+          granularity: "1h",
+          since: "2026-12-26T07:00:00.000Z",
+          until: "2026-12-27T07:00:00.000Z",
+          bucketMs: HOUR_MS,
+          rangePeak: 205,
+          rangePeakAt: "2026-12-26T10:00:00.000Z",
+          averagePeak: 68.3,
+          totalSessions: 1,
+          truncated: true,
+          coveredFrom: "2026-12-27T05:00:00.000Z",
+          buckets: [
+            { ts: "2026-12-26T10:00:00.000Z", endTs: "2026-12-26T11:00:00.000Z", peak: 205, sessions: 0, sampled: true },
+            { ts: "2026-12-27T05:00:00.000Z", endTs: "2026-12-27T06:00:00.000Z", peak: 0, sessions: 0 },
+            { ts: "2026-12-27T06:00:00.000Z", endTs: "2026-12-27T07:00:00.000Z", peak: 0, sessions: 0 },
+          ],
+        },
+      }),
+      gatewayAgents: async () => null as unknown as GatewayAgentsDto,
+    });
+    const res = await app.request("/api/dashboard/concurrency?range=24h&granularity=1h", {
+      headers: { host: "127.0.0.1:47129", authorization: `Bearer ${token}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { rangePeak: number | null; averagePeak: number | null; truncated: boolean; buckets: Array<{ ts: string; peak: number; sampled?: boolean }> };
+    expect(body.truncated).toBe(true);
+    expect(body.rangePeak).toBe(205);
+    expect(body.averagePeak).toBe(68.3);
+    expect(body.buckets.length).toBe(3);
+    expect(body.buckets[0]?.sampled).toBe(true);
+  });
 });

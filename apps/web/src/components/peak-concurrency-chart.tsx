@@ -148,11 +148,12 @@ export function PeakConcurrencyChart({
     return Number.isFinite(ms) ? ms : null;
   }, [data?.coveredFrom, data?.truncated]);
 
-  // Exclude uncovered / partially uncovered buckets from the rendered line graph so false zeros are never plotted.
+  // Exclude uncovered / partially uncovered buckets from the rendered line graph so false zeros are never plotted,
+  // while preserving buckets backed by persisted live-parity snapshots (`b.sampled === true`).
   const buckets = React.useMemo(() => {
     const raw = data?.buckets ?? [];
     if (coveredFromMs === null) return raw;
-    return raw.filter((b) => Date.parse(b.ts) >= coveredFromMs);
+    return raw.filter((b) => b.sampled === true || Date.parse(b.ts) >= coveredFromMs);
   }, [coveredFromMs, data?.buckets]);
   const rawMax = React.useMemo(() => buckets.reduce((m, b) => Math.max(m, b.peak), 0), [buckets]);
   const yScale = React.useMemo(() => niceYMax(rawMax), [rawMax]);

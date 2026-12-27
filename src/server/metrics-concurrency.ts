@@ -52,6 +52,7 @@ export async function loadHistoricalPodFloor(
 
   let normalizedBase: string;
   try {
+    if (baseUrl.includes("?") || baseUrl.includes("#")) return null;
     const parsed = new URL(baseUrl);
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
     if (parsed.search || parsed.hash) return null;

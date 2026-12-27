@@ -209,6 +209,8 @@ export interface ConcurrencyBucket {
   peak: number;
   /** Number of distinct sessions overlapping `[ts, endTs)`. */
   sessions: number;
+  /** True when backed by a persisted live-parity concurrency snapshot (preserved even if ledger history was truncated). */
+  sampled?: boolean;
 }
 
 export interface ConcurrencySeriesResult {
@@ -423,8 +425,11 @@ export function computePeakConcurrencySeries(
   if (samplePeaks && samplePeaks.size > 0) {
     for (const b of buckets) {
       const samplePeak = samplePeaks.get(Date.parse(b.ts));
-      if (samplePeak !== undefined && samplePeak > b.peak) {
-        b.peak = samplePeak;
+      if (samplePeak !== undefined) {
+        b.sampled = true;
+        if (samplePeak > b.peak) {
+          b.peak = samplePeak;
+        }
       }
     }
   }

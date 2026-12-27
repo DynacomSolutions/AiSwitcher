@@ -1316,11 +1316,61 @@ describe("no-session-id interval parity and live concurrency samples", () => {
     expect(series.truncated).toBe(true);
     expect(series.coveredFrom).toBe("2026-12-27T05:00:00.000Z");
     expect(series.buckets.find((b) => Date.parse(b.ts) === earlyBucketMs)?.peak).toBe(205);
+    expect(series.buckets.find((b) => Date.parse(b.ts) === earlyBucketMs)?.sampled).toBe(true);
     expect(series.rangePeak).toBe(205);
     expect(series.rangePeakAt).toBe("2026-12-26T10:00:00.000Z");
     // 1 early bucket with sample + 2 covered buckets (05:00, 06:00).
     expect(series.buckets.length).toBe(3);
     expect(series.averagePeak).toBe(Math.round((205 / 3) * 10) / 10);
+  });
+
+  test("overlapping GET cannot repopulate stale concurrency cache after POST /usage/concurrency/sample", async () => {
+    const store = new MemoryGatewayStore(() => NOW.getTime());
+    let releaseFirstRead: (() => void) | undefined;
+    const origSamplePeaks = store.concurrencySamplePeaks.bind(store);
+    let readCount = 0;
+    store.concurrencySamplePeaks = async (...args) => {
+      readCount += 1;
+      const res = await origSamplePeaks(...args);
+      if (readCount === 1) {
+        await new Promise<void>((resolve) => { releaseFirstRead = resolve; });
+      }
+      return res;
+    };
+    const admin = createAdminApp({
+      store,
+      adminToken: "SYNTHETIC_FIXTURE_admin_token_12345",
+      now: () => NOW,
+    });
+    const auth = { authorization: "Bearer SYNTHETIC_FIXTURE_admin_token_12345" };
+
+    const firstGetPromise = admin.request("/usage/concurrency?range=24h&granularity=1h", {
+      headers: { authorization: auth.authorization },
+    });
+    // Wait until the first GET is paused inside concurrencySamplePeaks.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(releaseFirstRead).toBeDefined();
+
+    // POST a sample of 205 while the first GET is in flight.
+    const postRes = await admin.request("/usage/concurrency/sample", {
+      method: "POST",
+      headers: { authorization: auth.authorization, "content-type": "application/json" },
+      body: JSON.stringify({ sampledAt: "2026-12-27T06:15:00.000Z", total: 205 }),
+    });
+    expect(postRes.status).toBe(200);
+
+    // Release the paused first GET; it returns its pre-POST snapshot but must NOT poison the cache.
+    releaseFirstRead?.();
+    const firstBody = (await (await firstGetPromise).json()) as { rangePeak: number };
+    expect(firstBody.rangePeak).toBe(0);
+
+    // Subsequent GET must observe 205 immediately without waiting for TTL expiry.
+    const secondRes = await admin.request("/usage/concurrency?range=24h&granularity=1h", {
+      headers: { authorization: auth.authorization },
+    });
+    expect(secondRes.status).toBe(200);
+    const secondBody = (await secondRes.json()) as { rangePeak: number };
+    expect(secondBody.rangePeak).toBe(205);
   });
 
   test("excludes legacy null-route probe rows with no model and zero tokens from historical concurrency", async () => {

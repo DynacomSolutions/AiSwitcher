@@ -1,5 +1,8 @@
+import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { postGatewayConcurrencySample } from "../gateway/usage-view.ts";
 import type { GatewayAgentsDto } from "./types.ts";
+
+const KNOWN_GATEWAY_PROVIDERS = new Set<string>(GATEWAY_PROVIDERS);
 
 /** Default sampling cadence (30 s, matching `CONCURRENCY_SAMPLE_STEP_MS`). */
 export const CONCURRENCY_SAMPLER_INTERVAL_MS = 30_000;
@@ -29,7 +32,7 @@ export function providerCountsFromAgents(agents: Pick<GatewayAgentsDto, "groups"
   const byProvider: Record<string, number> = {};
   if (!Array.isArray(agents.groups)) return byProvider;
   for (const g of agents.groups) {
-    if (!g || typeof g.provider !== "string" || !g.provider) continue;
+    if (!g || typeof g.provider !== "string" || !KNOWN_GATEWAY_PROVIDERS.has(g.provider)) continue;
     if (typeof g.sessions !== "number" || !Number.isFinite(g.sessions) || g.sessions < 0) continue;
     byProvider[g.provider] = (byProvider[g.provider] ?? 0) + Math.trunc(g.sessions);
   }

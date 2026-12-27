@@ -1165,6 +1165,7 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // count never spills across a bucket boundary rollover.
   type ConcurrencyResponseBody = { asOf: string } & ReturnType<typeof computePeakConcurrencySeries>;
   const CONCURRENCY_CACHE_TTL_MS = 20_000;
+  let concurrencyCacheVersion = 0;
   const concurrencyCache = new Map<string, { expiresAt: number; body: ConcurrencyResponseBody }>();
   const concurrencyInflight = new Map<string, Promise<ConcurrencyResponseBody>>();
 
@@ -1281,8 +1282,11 @@ export function createAdminApp(deps: AdminDeps): Hono {
       total: body.total,
       ...(byProvider ? { byProvider } : {}),
     });
-    // Invalidate cached concurrency series so newly recorded peaks appear immediately.
+    // Invalidate cached and in-flight concurrency reads so newly recorded peaks appear immediately
+    // and an older in-flight read cannot repopulate stale data into the cache.
+    concurrencyCacheVersion += 1;
     concurrencyCache.clear();
+    concurrencyInflight.clear();
     return c.json({ ok: true });
   });
 
@@ -1310,7 +1314,8 @@ export function createAdminApp(deps: AdminDeps): Hono {
     }
     let inflight = concurrencyInflight.get(cacheKey);
     if (!inflight) {
-      inflight = (async () => {
+      const readVersion = concurrencyCacheVersion;
+      const promise = (async () => {
         const [{ intervals, truncated, coveredFrom }, samplePeaks] = await Promise.all([
           store.sessionActivityIntervals(parsed.since, parsed.until, {
             ...(provider ? { provider } : {}),
@@ -1322,12 +1327,17 @@ export function createAdminApp(deps: AdminDeps): Hono {
         ]);
         const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom, samplePeaks });
         const body: ConcurrencyResponseBody = { asOf: now.toISOString(), ...series };
-        concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+        if (readVersion === concurrencyCacheVersion) {
+          concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+        }
         return body;
       })().finally(() => {
-        concurrencyInflight.delete(cacheKey);
+        if (concurrencyInflight.get(cacheKey) === promise) {
+          concurrencyInflight.delete(cacheKey);
+        }
       });
-      concurrencyInflight.set(cacheKey, inflight);
+      inflight = promise;
+      concurrencyInflight.set(cacheKey, promise);
     }
     const body = await inflight;
     return c.json(body);
