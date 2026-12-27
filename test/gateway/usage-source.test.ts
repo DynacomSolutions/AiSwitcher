@@ -2054,4 +2054,163 @@ describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", ()
     expect(polls).toBe(2);
     expect((await r2.get("codex", "acct-1"))?.maxUtilization).toBe(0);
   });
+
+  test("concurrent refreshNow does not coalesce onto a claim-blocked refreshAfterQuota", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    // Hold an active failure claim so refreshAfterQuota blocks waiting for the claim.
+    expect(await shared.claim("codex", "acct-1", 60_000)).toBe(true);
+    let polls = 0;
+    const src = createUsageSource({
+      fetchUsage: async () => {
+        polls++;
+        return readingAt("codex", 95, c.now());
+      },
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      claimWaitMs: 120,
+      claimHoldMs: 60_000,
+      random: () => 0,
+    });
+    const quotaPromise = src.refreshAfterQuota("codex", "acct-1");
+    await Bun.sleep(10);
+    await src.refreshNow("codex", "acct-1");
+    expect(polls).toBe(1);
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(95);
+    await quotaPromise;
+    expect(polls).toBe(1);
+  });
+
+  test("six replicas calling refreshAfterQuota when upstream returns 95% poll upstream once", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    await shared.save("codex", "acct-1", readingAt("codex", 90, c.now()), 0);
+    c.advance(2_000);
+    let polls = 0;
+    const replicas = Array.from({ length: 6 }, () =>
+      createUsageSource({
+        fetchUsage: async () => {
+          polls++;
+          await Bun.sleep(30);
+          return readingAt("codex", 95, c.now());
+        },
+        shared,
+        now: c.now,
+        ttlMs: USAGE_TTL_MS,
+        claimWaitMs: 300,
+        claimHoldMs: 5_000,
+        random: () => 0,
+      }),
+    );
+    await Promise.all(replicas.map((r) => r.refreshAfterQuota("codex", "acct-1")));
+    expect(polls).toBe(1);
+    for (const r of replicas) {
+      expect((await r.get("codex", "acct-1"))?.maxUtilization).toBe(95);
+    }
+  });
+
+  test("slow poll finishing after claim expiry does not release another replica's newer failure claim", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    let releaseSlowPoll!: () => void;
+    const slowPollGate = new Promise<void>((resolve) => { releaseSlowPoll = resolve; });
+    const slowReplica = createUsageSource({
+      fetchUsage: async () => {
+        await slowPollGate;
+        return readingAt("codex", 25, c.now());
+      },
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      claimWaitMs: 50,
+      claimHoldMs: 5_000,
+      random: () => 0,
+    });
+    let failingPolls = 0;
+    const failingReplica = createUsageSource({
+      fetchUsage: async () => {
+        failingPolls++;
+        return { status: "rate-limited", error: "usage endpoint answered HTTP 429", capturedAt: new Date(c.now()).toISOString() };
+      },
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      claimWaitMs: 50,
+      claimHoldMs: 5_000,
+      random: () => 0,
+    });
+    // Start slow poll (claims with hold=5s).
+    const slowPromise = slowReplica.refreshAuto("codex", "acct-1");
+    await Bun.sleep(20);
+    // Advance past slow poll's 5s claim hold so failingReplica acquires a new claim and leaves it held on 429.
+    c.advance(6_000);
+    await failingReplica.refreshAuto("codex", "acct-1");
+    expect(failingPolls).toBe(1);
+    // Slow poll now finishes and succeeds; its conditional release MUST NOT clear failingReplica's newer claim.
+    releaseSlowPoll();
+    await slowPromise;
+    expect(await shared.claim("codex", "acct-1", 5_000)).toBe(false);
+  });
+
+  test("overlapping reset refreshes across a reset boundary poll upstream only once", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const resetAtMs = c.now() + 5_000;
+    await shared.save("codex", "acct-1", {
+      status: "live",
+      maxUtilization: 100,
+      windows: [{ label: "five-hour", utilization: 100, resetsAt: new Date(resetAtMs).toISOString() }],
+      capturedAt: new Date(c.now()).toISOString(),
+    }, 0);
+    // Advance past the reset boundary.
+    c.advance(6_000);
+
+    // Simulate replica 2 acquiring the claim immediately after replica 1 saved & released.
+    let polls = 0;
+    let firstDone = false;
+    const origClaimOwned = shared.claimOwned.bind(shared);
+    let r2ClaimIntercepted = false;
+    const customShared: UsageReadings = {
+      load: (p, i) => shared.load(p, i),
+      loadAll: () => shared.loadAll(),
+      save: (p, i, r, a, o, f, force) => shared.save(p, i, r, a, o, f, force),
+      claim: (p, i, h) => shared.claim(p, i, h),
+      release: (p, i, t) => shared.release(p, i, t),
+      async claimOwned(p, i, h) {
+        // When the second replica tries to claim after seeing the pre-reset reading, let the first save complete first.
+        if (!firstDone && r2ClaimIntercepted) {
+          await Bun.sleep(40);
+        }
+        r2ClaimIntercepted = true;
+        return origClaimOwned(p, i, h);
+      },
+    };
+    const makeReplica = () =>
+      createUsageSource({
+        fetchUsage: async () => {
+          polls++;
+          await Bun.sleep(20);
+          firstDone = true;
+          return {
+            status: "live",
+            maxUtilization: 0,
+            windows: [{ label: "five-hour", utilization: 0, resetsAt: new Date(resetAtMs + 5 * 3600_000).toISOString() }],
+            capturedAt: new Date(c.now()).toISOString(),
+          };
+        },
+        shared: customShared,
+        now: c.now,
+        ttlMs: USAGE_TTL_MS,
+        autoRefreshMinAgeMs: 15_000,
+        claimWaitMs: 50,
+        claimHoldMs: 30_000,
+        random: () => 0,
+      });
+    const r1 = makeReplica();
+    const r2 = makeReplica();
+    await Promise.all([r1.refreshAuto("codex", "acct-1"), r2.refreshAuto("codex", "acct-1")]);
+    expect(polls).toBe(1);
+    expect((await r2.get("codex", "acct-1"))?.maxUtilization).toBe(0);
+  });
 });

@@ -457,8 +457,10 @@ export function createUsageSource(opts: {
   const now = opts.now ?? Date.now;
   const entries = new Map<string, Entry>();
   const inflight = new Map<string, Promise<void>>();
-  /** Fresh reads in flight: one per member, so a burst of quota answers asks the source once. */
+  /** Fresh reads in flight: one per member, unconditional reads never coalesce onto claim-gated quota refreshes. */
   const freshInflight = new Map<string, Promise<void>>();
+  /** Claim-gated post-quota reads in flight: separate from `freshInflight` so forced reads bypass failure claims. */
+  const quotaInflight = new Map<string, Promise<void>>();
   const keyOf = (p: string, i: string): string => `${p}\u0000${i}`;
   const staleOf = (v: PoolUsage | undefined): PoolUsage | undefined => (v ? { ...v, stale: true } : undefined);
   const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && (v.geminiUltra !== undefined || (v.windows?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
@@ -633,6 +635,10 @@ export function createUsageSource(opts: {
     if (running && !bypassCache) return running;
     const runningFresh = freshInflight.get(key);
     if (runningFresh) return runningFresh;
+    if (quota) {
+      const runningQuota = quotaInflight.get(key);
+      if (runningQuota) return runningQuota;
+    }
     if (auto) {
       const current = entries.get(key);
       if (autoFreshLocal(provider, identity, current)) return Promise.resolve();
@@ -653,13 +659,35 @@ export function createUsageSource(opts: {
       const current = entries.get(key);
       return current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value);
     };
+    const inflightMap = fresh ? freshInflight : quota ? quotaInflight : inflight;
     const run = (async () => {
       // A plain read already in flight may answer from before the quota answer: let it land, then read again.
       if (running) await running;
       let shared: SharedSample | undefined;
       let loaded = false;
       let claimed = false;
+      let claimToken: string | undefined;
       let failedPoll = false;
+      const acquireClaim = async (): Promise<boolean> => {
+        if (opts.shared?.claimOwned) {
+          const sentinel = "\u0000error";
+          const token = await guarded((s) => s.claimOwned!(provider, identity, claimHoldMs), sentinel);
+          if (token === sentinel) {
+            claimed = false;
+            claimToken = undefined;
+            return true; // store error: poll anyway
+          }
+          if (!token) return false;
+          claimed = !sharedDown;
+          claimToken = claimed ? token : undefined;
+          return true;
+        }
+        const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true);
+        if (!won) return false;
+        claimed = !sharedDown;
+        claimToken = undefined;
+        return true;
+      };
       const useShared = (s: SharedSample): void => {
         if (outdated(s.reading)) return;
         if (provider === "gemini") return useGeminiObservation(identity, s, true);
@@ -695,23 +723,53 @@ export function createUsageSource(opts: {
           // (and an automatic proxy-path refresh also reuses readings within `autoMinAgeMs` or exhausted readings within `ttl`).
           if (!fresh) {
             if (!quota && (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared))) return useShared(shared!);
+            const beforeClaimObservedAtMs = shared?.observedAtMs;
+            const beforeClaimCapturedAtMs = capturedMs(shared?.reading);
+            const quotaStartedAt = now();
+            const newerQuotaShared = (s: SharedSample | undefined): s is SharedSample => {
+              if (!s || !usableShared(provider, s.reading) || s.reading.stale || s.ageMs < 0) return false;
+              const readNow = now();
+              const sampleAt = sharedSampleTime(s, readNow);
+              if (hasCrossedResetBoundary(s.reading, readNow, sampleAt)) return false;
+              if (provider === "gemini" && (!validGeminiObservation(identity, s) || readNow - earliestLocalTime(s) >= ttl)) return false;
+              if (s.ageMs >= ttl) return false;
+              if (isReadingExhausted(s.reading)) return true;
+              const obsNewer = s.observedAtMs !== undefined && beforeClaimObservedAtMs !== undefined
+                ? s.observedAtMs > beforeClaimObservedAtMs
+                : false;
+              const capNewer = capturedMs(s.reading) > beforeClaimCapturedAtMs;
+              if (obsNewer || capNewer) return true;
+              // Only fall back to wall-clock start time when there was no prior reading to compare against.
+              if (beforeClaimObservedAtMs === undefined && beforeClaimCapturedAtMs === 0) {
+                return sampleAt >= quotaStartedAt || (s.observedAtMs !== undefined && s.observedAtMs >= quotaStartedAt);
+              }
+              return false;
+            };
             // One replica claims the poll. The others wait a little for its reading, then re-check the claim so at most one replica polls.
-            const won = await guarded((s) => s.claim(provider, identity, claimHoldMs), true); // a store error: poll
-            claimed = won && !sharedDown;
+            const won = await acquireClaim();
             if (!won) {
               const end = Date.now() + claimWaitMs;
               while (Date.now() < end) {
                 await new Promise((r) => setTimeout(r, Math.min(100, claimWaitMs)));
                 shared = await loadShared(provider, identity);
                 if (quota) {
-                  if (autoFreshShared(provider, identity, shared) && isReadingExhausted(shared!.reading)) return useShared(shared!);
+                  if (newerQuotaShared(shared)) return useShared(shared!);
                 } else if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) {
                   return useShared(shared!);
                 }
               }
-              const rewon = await guarded((s) => s.claim(provider, identity, claimHoldMs), true);
+              const rewon = await acquireClaim();
               if (!rewon) return;
-              claimed = !sharedDown;
+            }
+            // Re-check shared freshness after acquiring the claim so a poll that just completed and released
+            // does not trigger a duplicate upstream request (e.g. overlapping reset refreshes).
+            if (claimed) {
+              shared = await loadShared(provider, identity);
+              if (quota) {
+                if (newerQuotaShared(shared)) return useShared(shared!);
+              } else if (auto ? autoFreshShared(provider, identity, shared) : young(provider, identity, shared)) {
+                return useShared(shared!);
+              }
             }
           }
         }
@@ -805,12 +863,14 @@ export function createUsageSource(opts: {
         // Release the claim once a poll succeeds (saved or no-failure) so autoMinAgeMs/ttl throttle non-reset calls
         // while a crossed reset boundary can immediately claim a coordinated refresh without waiting out claimHoldMs.
         // Keeping the claim on failed polls (429, 5xx, errors) across all providers prevents follower storms.
-        if (claimed && (newerPublication() || !failedPoll)) await guarded((s) => s.release(provider, identity), undefined);
-        if (bypassCache) freshInflight.delete(key);
-        else inflight.delete(key);
+        if (claimed && (newerPublication() || !failedPoll)) {
+          const token = claimToken;
+          await guarded((s) => s.release(provider, identity, token), undefined);
+        }
+        inflightMap.delete(key);
       }
     })();
-    (bypassCache ? freshInflight : inflight).set(key, run);
+    inflightMap.set(key, run);
     return run;
   };
 
@@ -993,7 +1053,9 @@ export function createUsageSource(opts: {
     },
     /** Waits for fetches in flight (tests). */
     async idle(): Promise<void> {
-      while (inflight.size > 0 || freshInflight.size > 0) await Promise.all([...inflight.values(), ...freshInflight.values()]);
+      while (inflight.size > 0 || freshInflight.size > 0 || quotaInflight.size > 0) {
+        await Promise.all([...inflight.values(), ...freshInflight.values(), ...quotaInflight.values()]);
+      }
     },
   };
 }

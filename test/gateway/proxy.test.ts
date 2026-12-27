@@ -1053,23 +1053,27 @@ describe("failover and refresh", () => {
     const { clock, who } = await burstSetup("pair");
     const capturedAt = new Date(clock.ms).toISOString();
     const resetsAt = new Date(clock.ms + 3600_000).toISOString();
-    // Initial selection sees a at 20% (dispatched first) and b at 90% >= 80% (cached).
-    usage.a = { status: "live", maxUtilization: 20, capturedAt, windows: [{ label: "seven-day", utilization: 20, resetsAt }] };
+    // Both start cached at 90% >= 80%, forcing initial selection to refresh BOTH a and b to 20%
+    // so b is recorded in refreshedThisRequest before a is dispatched.
+    usage.a = { status: "live", maxUtilization: 90, capturedAt, windows: [{ label: "seven-day", utilization: 90, resetsAt }] };
     usage.b = { status: "live", maxUtilization: 90, capturedAt, windows: [{ label: "seven-day", utilization: 90, resetsAt }] };
     let bPolls = 0;
-    let bShared = 20;
+    let aInFlight = false;
     deps.refreshUsage = async (_p, id) => {
-      if (id === "b") {
+      if (id === "a") {
+        usage.a = { status: "live", maxUtilization: 20, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: 20, resetsAt }] };
+      } else if (id === "b") {
         bPolls++;
-        usage.b = { status: "live", maxUtilization: bShared, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: bShared, resetsAt }] };
+        // Initial pre-flight refresh sees b at 20%; while a runs, b's shared reading jumps to 95%.
+        const pct = aInFlight ? 95 : 20;
+        usage.b = { status: "live", maxUtilization: pct, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: pct, resetsAt }] };
       }
     };
     const gw = createGatewayApp(deps);
     const t = await addApp(baseApp({ name: "pool-no-headroom-force", target: { kind: "pool" }, reservePercent: 80 }));
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
-    // While a runs, b's shared reading jumps to 95% >= 80%.
     handler = () => {
-      bShared = 95;
+      aInFlight = true;
       return new Response("{}", {
         status: 429,
         headers: {
@@ -1087,10 +1091,10 @@ describe("failover and refresh", () => {
     await r.arrayBuffer();
     await settle();
     expect(r.status).toBe(429);
-    // Because b is cached >= 80%, pickCapable returns { reject: "no-headroom" }; the fallback refresh MUST pass
-    // force: true so b is re-polled live (95%) and never dispatched on a stale 20% pre-flight reading.
+    // b was already refreshed to 20% during initial selection; failover hits no-headroom and MUST pass
+    // force: true so b is re-polled live (95%) and never dispatched on its stale pre-flight reading.
     expect(who()).toEqual(["Bearer tok-a"]);
-    expect(bPolls).toBeGreaterThanOrEqual(1);
+    expect(bPolls).toBeGreaterThanOrEqual(2);
     expect(usage.b?.maxUtilization).toBe(95);
   });
 
