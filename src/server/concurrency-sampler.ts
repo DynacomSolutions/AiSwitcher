@@ -24,9 +24,15 @@ export interface StartConcurrencySamplerDeps {
   warn?: (message: string) => void;
 }
 
+export interface ConcurrencySamplePayload {
+  sampledAt: string;
+  total: number;
+  byProvider?: Record<string, number>;
+}
+
 /**
  * Extracts a per-provider running agent count map from `agents.groups`.
- * Only valid non-negative finite integers are emitted.
+ * Only valid non-negative finite integers for known `GATEWAY_PROVIDERS` are emitted.
  */
 export function providerCountsFromAgents(agents: Pick<GatewayAgentsDto, "groups">): Record<string, number> {
   const byProvider: Record<string, number> = {};
@@ -37,6 +43,27 @@ export function providerCountsFromAgents(agents: Pick<GatewayAgentsDto, "groups"
     byProvider[g.provider] = (byProvider[g.provider] ?? 0) + Math.trunc(g.sessions);
   }
   return byProvider;
+}
+
+/**
+ * Builds a validated concurrency sample payload from a live `GatewayAgentsDto` snapshot,
+ * or returns `null` when the snapshot is errored, truncated, or lacks a valid total.
+ */
+export function buildConcurrencySample(
+  agents: GatewayAgentsDto | null | undefined,
+  fallbackNow: () => Date = () => new Date(),
+): ConcurrencySamplePayload | null {
+  if (!agents || agents.total === null || agents.error || agents.truncated) return null;
+  if (typeof agents.total !== "number" || !Number.isFinite(agents.total) || agents.total < 0) return null;
+  const byProvider = providerCountsFromAgents(agents);
+  const sampledAt = typeof agents.asOf === "string" && Number.isFinite(Date.parse(agents.asOf))
+    ? agents.asOf
+    : fallbackNow().toISOString();
+  return {
+    sampledAt,
+    total: Math.trunc(agents.total),
+    ...(Object.keys(byProvider).length > 0 ? { byProvider } : {}),
+  };
 }
 
 /**
@@ -67,17 +94,9 @@ export function startConcurrencySampler(deps: StartConcurrencySamplerDeps): Conc
     try {
       const agents = await deps.readAgents();
       if (stopped) return;
-      if (!agents || agents.total === null || agents.error || agents.truncated) return;
-      if (typeof agents.total !== "number" || !Number.isFinite(agents.total) || agents.total < 0) return;
-      const byProvider = providerCountsFromAgents(agents);
-      const sampledAt = typeof agents.asOf === "string" && Number.isFinite(Date.parse(agents.asOf))
-        ? agents.asOf
-        : now().toISOString();
-      const res = await postSample({
-        sampledAt,
-        total: Math.trunc(agents.total),
-        ...(Object.keys(byProvider).length > 0 ? { byProvider } : {}),
-      });
+      const sample = buildConcurrencySample(agents, now);
+      if (!sample) return;
+      const res = await postSample(sample);
       if (!res.ok && res.configured) {
         logRateLimited(res.error ?? "failed to record sample");
       }

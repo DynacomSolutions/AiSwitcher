@@ -33,10 +33,14 @@ describe("metrics-concurrency loadHistoricalPodFloor", () => {
     expect(called).toBe(0);
   });
 
-  test("parses VictoriaMetrics query_range response and maps bucket end timestamps to bucket start ms", async () => {
+  test("parses VictoriaMetrics query_range response with half-open subquery bounds so exact-boundary peaks stay in the next bucket", async () => {
     let seenUrl = "";
     const bucketStartIso = "2026-12-26T17:00:00.000Z";
-    const bucketEndSec = Date.parse("2026-12-26T18:00:00.000Z") / 1000;
+    const nextBucketStartIso = "2026-12-26T18:00:00.000Z";
+    // Subquery `[3540s:60s]` evaluated at `bucketStart + 3540` covers `[bucketStart, bucketStart + 3540]`
+    // (strictly `< nextBucketStart`), so a peak at `18:00:00Z` only lands in `[18:00, 19:00)`.
+    const eval1Sec = Date.parse(bucketStartIso) / 1000 + 3540;
+    const eval2Sec = Date.parse(nextBucketStartIso) / 1000 + 3540;
     const peaks = await loadHistoricalPodFloor(
       { range: "24h", granularity: "1h", since: SINCE, until: UNTIL, bucketMs: HOUR_MS },
       {
@@ -53,8 +57,8 @@ describe("metrics-concurrency loadHistoricalPodFloor", () => {
               result: [
                 {
                   values: [
-                    [bucketEndSec, "182"],
-                    [bucketEndSec + 3600, "205"],
+                    [eval1Sec, "182"],
+                    [eval2Sec, "205"],
                   ],
                 },
               ],
@@ -63,15 +67,18 @@ describe("metrics-concurrency loadHistoricalPodFloor", () => {
         },
       },
     );
+    const parsedUrl = new URL(seenUrl);
     expect(seenUrl).toContain("http://metrics.example.test/api/v1/query_range?");
     expect(seenUrl).toContain("kube_pod_status_phase");
     expect(seenUrl).toContain("kube_pod_labels");
     expect(seenUrl).toContain("label_app_kubernetes_io_managed_by");
     expect(seenUrl).toContain("label_example_test_provider");
     expect(seenUrl).toContain("kube_pod_deletion_timestamp");
-    expect(seenUrl).toContain(encodeURIComponent("[3600s:60s]"));
+    expect(seenUrl).toContain(encodeURIComponent("[3540s:60s]"));
+    expect(Number(parsedUrl.searchParams.get("start"))).toBe(SINCE.getTime() / 1000 + 3540);
+    expect(Number(parsedUrl.searchParams.get("end"))).toBe(UNTIL.getTime() / 1000 - 60);
     expect(peaks?.get(Date.parse(bucketStartIso))).toBe(182);
-    expect(peaks?.get(Date.parse("2026-12-26T18:00:00.000Z"))).toBe(205);
+    expect(peaks?.get(Date.parse(nextBucketStartIso))).toBe(205);
   });
 
   test("rejects AIS_METRICS_QUERY_URL with query string, fragment, or non-http protocol", async () => {
@@ -194,6 +201,77 @@ describe("metrics-concurrency loadHistoricalPodFloor", () => {
     expect(resFallback.status).toBe(200);
     const fallbackBody = (await resFallback.json()) as { rangePeak: number };
     expect(fallbackBody.rangePeak).toBe(110);
+  });
+
+  test("GET /api/dashboard/concurrency persists observed live peaks so transient spikes between sampler ticks do not revert", async () => {
+    const token = "SYNTHETIC_FIXTURE_console_token_live_peak";
+    const headers = { host: "127.0.0.1:47129", authorization: `Bearer ${token}` };
+    const b1 = "2026-12-27T06:00:00.000Z";
+    const b1End = "2026-12-27T07:00:00.000Z";
+    let persistedPeak = 190;
+    let liveTotal = 207;
+    const posted: Array<{ sampledAt: string; total: number; byProvider?: Record<string, number> }> = [];
+    const app = createApp({
+      token,
+      port: 47129,
+      startedAt: NOW.getTime(),
+      gatewayConcurrency: async () => ({
+        configured: true,
+        series: {
+          asOf: NOW.toISOString(),
+          range: "24h",
+          granularity: "1h",
+          since: b1,
+          until: b1End,
+          bucketMs: HOUR_MS,
+          rangePeak: persistedPeak,
+          rangePeakAt: b1,
+          averagePeak: persistedPeak,
+          totalSessions: 50,
+          truncated: false,
+          coveredFrom: null,
+          buckets: [{ ts: b1, endTs: b1End, peak: persistedPeak, sessions: 50, sampled: true }],
+        },
+      }),
+      gatewayAgents: async () => ({
+        source: "gateway-sessions",
+        rule: "test",
+        windowMinutes: 10,
+        asOf: NOW.toISOString(),
+        total: liveTotal,
+        noSessionId: 0,
+        truncated: false,
+        sessions: [],
+        unlisted: [],
+        idle: [],
+        projects: [],
+        notes: [],
+        error: null,
+        groups: [{ app: "a", provider: "claude", sessions: liveTotal, noSessionId: 0, lastSeen: NOW.toISOString(), identities: [] }],
+      }),
+      postConcurrencySample: async (sample) => {
+        posted.push(sample);
+        persistedPeak = Math.max(persistedPeak, sample.total);
+        return { ok: true, configured: true };
+      },
+    });
+
+    // Request 1 observes live spike 207 > 190 and persists it.
+    const r1 = await app.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+    expect(r1.status).toBe(200);
+    const body1 = (await r1.json()) as { rangePeak: number; buckets: Array<{ peak: number }> };
+    expect(body1.rangePeak).toBe(207);
+    expect(body1.buckets[0]?.peak).toBe(207);
+    expect(posted).toEqual([{ sampledAt: NOW.toISOString(), total: 207, byProvider: { claude: 207 } }]);
+
+    // Request 2 sees live drop back to 190 — peak stays at 207 and does not revert.
+    liveTotal = 190;
+    const r2 = await app.request("http://127.0.0.1:47129/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+    expect(r2.status).toBe(200);
+    const body2 = (await r2.json()) as { rangePeak: number; buckets: Array<{ peak: number }> };
+    expect(body2.rangePeak).toBe(207);
+    expect(body2.buckets[0]?.peak).toBe(207);
+    expect(posted.length).toBe(1);
   });
 });
 

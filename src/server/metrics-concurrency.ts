@@ -76,18 +76,23 @@ export async function loadHistoricalPodFloor(
   }
 
   const startSec = Math.floor(params.since.getTime() / 1000);
-  // Query bucket end instants (start + bucketSec) so `[<bucketSec>s:]` covers each full bucket [t, t + bucketMs).
-  const queryStartSec = startSec + bucketSec;
-  const queryEndSec = Math.floor(params.until.getTime() / 1000);
+  const untilSec = Math.floor(params.until.getTime() / 1000);
+  const innerStepSec = Math.min(bucketSec <= 900 ? 30 : 60, Math.max(1, Math.floor(bucketSec / 2)));
+  // PromQL subqueries `[D:S]` evaluated at `E` cover the closed interval `[E - D, E]`.
+  // Evaluate each half-open bucket `[t, t + bucketSec)` at `E = t + bucketSec - innerStepSec`
+  // with `D = bucketSec - innerStepSec` so `[E - D, E] = [t, t + bucketSec - innerStepSec]`
+  // never pulls a peak at the next bucket's exact boundary `t + bucketSec` into bucket `t`.
+  const subqueryRangeSec = bucketSec - innerStepSec;
+  const queryStartSec = startSec + subqueryRangeSec;
+  const queryEndSec = untilSec - innerStepSec;
   if (queryEndSec < queryStartSec) return null;
 
-  const innerStepSec = bucketSec <= 900 ? 30 : 60;
   const sanitizedGroup = podGroup.replace(/[^a-zA-Z0-9_]/g, "_");
   const promql =
     `max_over_time(count(((kube_pod_status_phase{namespace="agents",phase="Running"}==1)` +
     ` * on(namespace, pod) group_left()` +
     ` (kube_pod_labels{namespace="agents",label_app_kubernetes_io_name="agent",label_app_kubernetes_io_managed_by="agent-runtime",label_${sanitizedGroup}_provider!="exec"}==1))` +
-    ` unless on(namespace, pod) (kube_pod_deletion_timestamp{namespace="agents"}>0))[${bucketSec}s:${innerStepSec}s])`;
+    ` unless on(namespace, pod) (kube_pod_deletion_timestamp{namespace="agents"}>0))[${subqueryRangeSec}s:${innerStepSec}s])`;
   const queryUrl = `${normalizedBase}/api/v1/query_range?query=${encodeURIComponent(promql)}&start=${queryStartSec}&end=${queryEndSec}&step=${bucketSec}`;
 
   const doFetch = deps.fetch ?? fetch;
@@ -116,8 +121,8 @@ export async function loadHistoricalPodFloor(
         const tsSec = Number(pair[0]);
         const val = Number(pair[1]);
         if (!Number.isFinite(tsSec) || !Number.isFinite(val) || val < 0) continue;
-        // Map bucket end timestamp back to bucket start epoch ms.
-        const bucketStartMs = Math.round(tsSec * 1000) - params.bucketMs;
+        // Map subquery evaluation timestamp `t + subqueryRangeSec` back to bucket start epoch ms `t`.
+        const bucketStartMs = Math.round((tsSec - subqueryRangeSec) * 1000);
         const count = Math.round(val);
         const prev = peaks.get(bucketStartMs);
         if (prev === undefined || count > prev) {

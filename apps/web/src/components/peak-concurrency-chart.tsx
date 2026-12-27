@@ -7,6 +7,8 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { usePeakConcurrencyQuery } from "@/hooks/queries";
 import { cn } from "@/lib/utils";
 import {
+  computeBucketXPositions,
+  computePeakConcurrencyPaths,
   computePeakConcurrencyXTicks,
   formatPeakConcurrencySummary,
   PEAK_CONCURRENCY_PAD_LEFT,
@@ -162,12 +164,14 @@ export function PeakConcurrencyChart({
   const plotW = Math.max(100, svgWidth - PAD_LEFT - PAD_RIGHT);
   const plotH = CHART_HEIGHT - PAD_TOP - PAD_BOTTOM;
 
+  const bucketXs = React.useMemo(
+    () => computeBucketXPositions(buckets, plotW, PAD_LEFT),
+    [buckets, plotW],
+  );
+
   const xOf = React.useCallback(
-    (index: number) => {
-      if (buckets.length <= 1) return PAD_LEFT + plotW / 2;
-      return PAD_LEFT + (index / (buckets.length - 1)) * plotW;
-    },
-    [buckets.length, plotW],
+    (index: number) => bucketXs[index] ?? PAD_LEFT + plotW / 2,
+    [bucketXs, plotW],
   );
 
   const yOf = React.useCallback(
@@ -175,20 +179,17 @@ export function PeakConcurrencyChart({
     [plotH, yScale.max],
   );
 
-  const linePath = React.useMemo(() => {
-    if (buckets.length === 0) return "";
-    return buckets
-      .map((b, i) => `${i === 0 ? "M" : "L"}${xOf(i).toFixed(1)},${yOf(b.peak).toFixed(1)}`)
-      .join(" ");
-  }, [buckets, xOf, yOf]);
-
-  const areaPath = React.useMemo(() => {
-    if (buckets.length === 0) return "";
-    const baseline = (PAD_TOP + plotH).toFixed(1);
-    const firstX = xOf(0).toFixed(1);
-    const lastX = xOf(buckets.length - 1).toFixed(1);
-    return `${linePath} L${lastX},${baseline} L${firstX},${baseline} Z`;
-  }, [buckets.length, linePath, plotH, xOf]);
+  const { linePath, areaPath, isolatedIndices } = React.useMemo(
+    () =>
+      computePeakConcurrencyPaths({
+        buckets,
+        xs: bucketXs,
+        yOf,
+        baselineY: PAD_TOP + plotH,
+        bucketMs: data?.bucketMs ?? null,
+      }),
+    [bucketXs, buckets, data?.bucketMs, plotH, yOf],
+  );
 
   const xTicks = React.useMemo(
     () => computePeakConcurrencyXTicks(buckets, granularity, range, plotW, PAD_LEFT),
@@ -229,9 +230,16 @@ export function PeakConcurrencyChart({
     const relX = e.clientX - rect.left;
     const scaledX = (relX / Math.max(1, rect.width)) * svgWidth;
     const clamped = Math.max(PAD_LEFT, Math.min(PAD_LEFT + plotW, scaledX));
-    const idx =
-      buckets.length === 1 ? 0 : Math.round(((clamped - PAD_LEFT) / Math.max(1, plotW)) * (buckets.length - 1));
-    setHoverIdx(Math.max(0, Math.min(buckets.length - 1, idx)));
+    let nearestIdx = 0;
+    let nearestDist = Infinity;
+    for (let i = 0; i < bucketXs.length; i++) {
+      const dist = Math.abs(bucketXs[i]! - clamped);
+      if (dist < nearestDist) {
+        nearestDist = dist;
+        nearestIdx = i;
+      }
+    }
+    setHoverIdx(nearestIdx);
   };
 
   const tooltipLeftPct =
@@ -247,7 +255,7 @@ export function PeakConcurrencyChart({
               Peak concurrent agents
             </CardTitle>
             <CardDescription>
-              Highest number of simultaneously active agent sessions in each time bucket (10 min active window per request, idle gaps split). Historical counts exclude agents without a <code>session_id</code>.
+              Highest number of simultaneously running agents in each time bucket, combining persisted live snapshots (including idle agent pods) with gateway request history (10 min active window per request, idle gaps split).
             </CardDescription>
           </div>
           <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -447,7 +455,7 @@ export function PeakConcurrencyChart({
                 {/* Subtle area fill underneath the line */}
                 {areaPath ? <path d={areaPath} fill={`url(#${gradientId})`} data-slot="peak-concurrency-area" /> : null}
 
-                {/* Primary line path (strictly a line graph) */}
+                {/* Primary line path (strictly a line graph, broken across missing-bucket gaps) */}
                 {linePath ? (
                   <path
                     d={linePath}
@@ -459,6 +467,18 @@ export function PeakConcurrencyChart({
                     data-slot="peak-concurrency-line"
                   />
                 ) : null}
+
+                {/* Isolated single-bucket points separated by missing-bucket gaps */}
+                {isolatedIndices.map((idx) => (
+                  <circle
+                    key={`iso-${buckets[idx]!.ts}`}
+                    cx={xOf(idx)}
+                    cy={yOf(buckets[idx]!.peak)}
+                    r={3.5}
+                    fill="var(--primary)"
+                    data-slot="peak-concurrency-isolated-point"
+                  />
+                ))}
 
                 {/* Hover vertical guide line */}
                 {hoverIdx !== null ? (

@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
+  computeBucketXPositions,
+  computePeakConcurrencyPaths,
   computePeakConcurrencyXTicks,
   estimateTickLabelWidthPx,
   PEAK_CONCURRENCY_MIN_TICK_GAP_PX,
@@ -52,4 +54,33 @@ describe("computePeakConcurrencyXTicks", () => {
       }
     });
   }
+});
+
+describe("computeBucketXPositions & computePeakConcurrencyPaths", () => {
+  test("positions truncated/gapped buckets proportionally by timestamp and breaks line/area across missing buckets", () => {
+    const HOUR_MS = 3600_000;
+    const buckets = [
+      { ts: "2026-12-26T00:00:00.000Z", endTs: "2026-12-26T01:00:00.000Z", peak: 205 },
+      { ts: "2026-12-26T19:00:00.000Z", endTs: "2026-12-26T20:00:00.000Z", peak: 120 },
+      { ts: "2026-12-26T20:00:00.000Z", endTs: "2026-12-26T21:00:00.000Z", peak: 140 },
+    ];
+    const plotW = 618; // 680 - 42 - 20
+    const xs = computeBucketXPositions(buckets, plotW, PAD_LEFT);
+    expect(xs[0]).toBeCloseTo(42, 3);
+    // 19h / 20h of plotW = 42 + 0.95 * 618 = 629.1 (not uniform midpoint 351).
+    expect(xs[1]).toBeCloseTo(42 + (19 / 20) * plotW, 3);
+    expect(xs[2]).toBeCloseTo(660, 3);
+
+    const { linePath, areaPath, isolatedIndices } = computePeakConcurrencyPaths({
+      buckets,
+      xs,
+      yOf: (v) => 200 - v,
+      baselineY: 210,
+      bucketMs: HOUR_MS,
+    });
+    // Isolated 00:00 bucket must NOT be connected across the 19h gap to 19:00.
+    expect(isolatedIndices).toEqual([0]);
+    expect(linePath).toBe("M629.1,80.0 L660.0,60.0");
+    expect(areaPath).toBe("M629.1,80.0 L660.0,60.0 L660.0,210.0 L629.1,210.0 Z");
+  });
 });

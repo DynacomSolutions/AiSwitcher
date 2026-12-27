@@ -3334,7 +3334,7 @@ The gateway runs in pods and saves raw numbers; the pod rolls them up; nothing d
   lookback widened by 25 min before `since`), merges overlapping intervals per `(provider, session_key)` via gap-and-island SQL
   (`PgGatewayStore`) or `mergeSessionRequestIntervals` (`MemoryGatewayStore`), orders newest first (`last_ts DESC`) so row-cap truncation
   preserves recent buckets and surfaces `coveredFrom`, and caches responses per `(range, granularity, provider)` for 20s in-memory.
-  Uses `SET LOCAL statement_timeout = 10000` inside `sql.begin(...)` (transaction-pooler safe). Historical counts exclude requests with no `session_key`.
+  Uses `SET LOCAL statement_timeout = 10000` inside `sql.begin(...)` (transaction-pooler safe). Historical counts include model requests without a `session_key` (grouped by `(provider, app, identity, client)` to match `summariseGatewayAgents`), merge persisted 30 s live-parity snapshots from `gateway_agent_concurrency_samples` (`POST /usage/concurrency/sample`), and optionally apply a VictoriaMetrics/Prometheus running-pod floor via `AIS_METRICS_QUERY_URL`.
 - Admin `GET /usage/sessions` (same window rules as `/usage/models`; filters `provider`, `app`, and `session` up to 500
   ids): `{ since, sessions: [{ sessionKey, provider, app, client, activeIdentity, identities: [{ identity, turns,
   inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, firstTs, lastTs }], turns, firstTs, lastTs }] }`.

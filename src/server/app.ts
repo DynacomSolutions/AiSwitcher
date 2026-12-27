@@ -96,7 +96,8 @@ import {
   updateIdentityInRegistry,
 } from "./registries.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
-import { loadGatewayConcurrency, type GatewayConcurrencyView } from "../gateway/usage-view.ts";
+import { buildConcurrencySample, type ConcurrencySamplePayload } from "./concurrency-sampler.ts";
+import { loadGatewayConcurrency, postGatewayConcurrencySample, type GatewayConcurrencyView } from "../gateway/usage-view.ts";
 import { parseConcurrencyParams, type ConcurrencyGranularity, type ConcurrencyRange } from "../gateway/concurrency.ts";
 import { loadHistoricalPodFloor, type MetricsPodFloorParams } from "./metrics-concurrency.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
@@ -164,6 +165,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayConcurrency?: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }) => Promise<GatewayConcurrencyView>;
   /** Optional historical pod-count floor from `AIS_METRICS_QUERY_URL` (VictoriaMetrics/Prometheus). */
   historicalPodFloor?: (params: MetricsPodFloorParams) => Promise<Map<number, number> | null>;
+  /** Optional seam for persisting observed live concurrency peaks (defaults to `postGatewayConcurrencySample`). */
+  postConcurrencySample?: (sample: ConcurrencySamplePayload) => Promise<{ ok: boolean; error?: string; configured: boolean }>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
   gatewayAutoReset?: GatewayAutoResetDeps;
@@ -796,6 +799,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         currentRunning > last.peak
       ) {
         last.peak = currentRunning;
+        // Persist the observed live peak so a transient spike between 30 s sampler ticks
+        // never reverts on subsequent reloads (gateway GREATEST upsert keeps the slot max).
+        const sample = buildConcurrencySample(agents, () => now);
+        if (sample) {
+          const persistSample =
+            deps.postConcurrencySample ?? ((s) => postGatewayConcurrencySample(s, { timeoutMs: 2_000 }));
+          await persistSample(sample).catch(() => undefined);
+        }
       }
     }
     let rangePeak: number | null = null;
