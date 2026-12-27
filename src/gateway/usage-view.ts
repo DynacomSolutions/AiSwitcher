@@ -564,11 +564,13 @@ export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult &
     if (!b || !isValidIsoTimestamp(b.ts) || !isValidIsoTimestamp(b.endTs)) return null;
     if (!isFiniteNumber(b.peak) || b.peak < 0) return null;
     if (!isFiniteNumber(b.sessions) || b.sessions < 0) return null;
+    if (b.sampled !== undefined && typeof b.sampled !== "boolean") return null;
     buckets.push({
       ts: b.ts,
       endTs: b.endTs,
       peak: Math.round(b.peak),
       sessions: Math.round(b.sessions),
+      ...(b.sampled === true ? { sampled: true } : {}),
     });
   }
   return {
@@ -611,6 +613,32 @@ export async function loadGatewayConcurrency(
     return { configured: true, series: mapped };
   } catch {
     return { configured: true, series: null, error: "admin unreachable" };
+  }
+}
+
+/** Posts a live-parity running-agent concurrency snapshot to admin `POST /usage/concurrency/sample`. Never throws. */
+export async function postGatewayConcurrencySample(
+  sample: { sampledAt?: string; total: number; byProvider?: Record<string, number> },
+  deps: LoadGatewayUsageDeps = {},
+): Promise<{ ok: boolean; error?: string; configured: boolean }> {
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  if (!url || !token) return { ok: false, configured: false, error: "gateway admin is not configured" };
+  const doFetch = deps.fetch ?? fetch;
+  try {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/concurrency/sample`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(sample),
+      signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
+    });
+    if (!res.ok) return { ok: false, configured: true, error: `admin answered ${res.status}` };
+    return { ok: true, configured: true };
+  } catch {
+    return { ok: false, configured: true, error: "admin unreachable" };
   }
 }
 

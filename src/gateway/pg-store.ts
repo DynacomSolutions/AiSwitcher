@@ -92,12 +92,17 @@ import inflightRequests0086 from "./migrations/0086_inflight_requests.sql" with 
 import agyTelemetryIngest0087 from "./migrations/0087_agy_telemetry_ingest.sql" with { type: "text" };
 import usageThoughtLevel0088 from "./migrations/0088_usage_thought_level.sql" with { type: "text" };
 import inflightProject0089 from "./migrations/0089_inflight_project.sql" with { type: "text" };
+import agentConcurrencySamples0090 from "./migrations/0090_agent_concurrency_samples.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import {
+  CONCURRENCY_SAMPLE_PRUNE_INTERVAL_MS,
+  CONCURRENCY_SAMPLE_RETENTION_MS,
   SESSION_INTERVAL_IDLE_CAP_MS,
   SESSION_INTERVAL_LOOKBACK_MS,
   SESSION_INTERVAL_MAX_LATENCY_MS,
+  truncateConcurrencySampleTime,
+  type ConcurrencySampleInput,
   type SessionActivityInterval,
   type SessionActivityIntervalsResult,
 } from "./concurrency.ts";
@@ -208,6 +213,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0087_agy_telemetry_ingest", sql: agyTelemetryIngest0087 },
   { version: "0088_usage_thought_level", sql: usageThoughtLevel0088 },
   { version: "0089_inflight_project", sql: inflightProject0089 },
+  { version: "0090_agent_concurrency_samples", sql: agentConcurrencySamples0090 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -435,6 +441,7 @@ export class PgGatewayStore implements GatewayStore {
   private readonly rollupMode: "auto" | "off";
   private rollupReady = false;
   private rollupRetryAt = 0;
+  private lastConcurrencyPruneMs = 0;
 
   constructor(url: string, opts: PgGatewayStoreOptions = {}) {
     this.ownsSql = !opts.sql;
@@ -1622,7 +1629,7 @@ export class PgGatewayStore implements GatewayStore {
         WITH reqs AS (
           SELECT
             provider,
-            session_key,
+            COALESCE(NULLIF(session_key, ''), 'no-session:' || chr(31) || app || chr(31) || identity) AS session_key,
             ts - (LEAST(GREATEST(COALESCE(latency_ms, 0), 0), ${maxLatencyMs}) * INTERVAL '1 millisecond') AS start_ts,
             LEAST(${clipEnd}::timestamptz, ts + (${idleCapMs} * INTERVAL '1 millisecond')) AS end_ts
           FROM gateway_usage
@@ -1630,9 +1637,20 @@ export class PgGatewayStore implements GatewayStore {
             AND ts < ${to}::timestamptz
             AND ts <= ${clipEnd}::timestamptz
             AND app <> ${HISTORICAL_INGEST_APP}
-            AND session_key IS NOT NULL
             AND identity <> '-'
-            AND (route_kind IS NULL OR route_kind = 'model')
+            AND (
+              route_kind = 'model'
+              OR (
+                route_kind IS NULL
+                AND (
+                  COALESCE(model, '') <> ''
+                  OR COALESCE(input_tokens, 0) > 0
+                  OR COALESCE(output_tokens, 0) > 0
+                  OR COALESCE(cache_read_tokens, 0) > 0
+                  OR COALESCE(cache_write_tokens, 0) > 0
+                )
+              )
+            )
             AND (${provider}::text IS NULL OR provider = ${provider}::text)
         ),
         ordered AS (
@@ -1696,5 +1714,71 @@ export class PgGatewayStore implements GatewayStore {
       coveredFrom = new Date(Math.max(sinceMs, oldestKeptEnd)).toISOString();
     }
     return { intervals, truncated, coveredFrom };
+  }
+
+  async recordConcurrencySample(sample: ConcurrencySampleInput): Promise<void> {
+    const sampledAtIso = truncateConcurrencySampleTime(sample.sampledAt).toISOString();
+    const entries: Array<{ provider: string; count: number }> = [];
+    if (Number.isFinite(sample.total) && sample.total >= 0) {
+      entries.push({ provider: "", count: Math.trunc(sample.total) });
+    }
+    if (sample.byProvider) {
+      for (const [provider, count] of Object.entries(sample.byProvider)) {
+        if (!provider || !Number.isFinite(count) || count < 0) continue;
+        entries.push({ provider, count: Math.trunc(count) });
+      }
+    }
+    if (entries.length === 0) return;
+    const nowMs = Date.now();
+    const shouldPrune = nowMs - this.lastConcurrencyPruneMs >= CONCURRENCY_SAMPLE_PRUNE_INTERVAL_MS;
+    if (shouldPrune) this.lastConcurrencyPruneMs = nowMs;
+    const cutoffIso = new Date(nowMs - CONCURRENCY_SAMPLE_RETENTION_MS).toISOString();
+    await this.sql.begin(async (tx: TransactionSQL) => {
+      await tx.unsafe("SET LOCAL statement_timeout = 10000");
+      for (const e of entries) {
+        await tx`
+          INSERT INTO gateway_agent_concurrency_samples (sampled_at, provider, running_count)
+          VALUES (${sampledAtIso}::timestamptz, ${e.provider}, ${e.count})
+          ON CONFLICT (sampled_at, provider) DO UPDATE
+            SET running_count = GREATEST(gateway_agent_concurrency_samples.running_count, EXCLUDED.running_count)`;
+      }
+      if (shouldPrune) {
+        await tx`DELETE FROM gateway_agent_concurrency_samples WHERE sampled_at < ${cutoffIso}::timestamptz`;
+      }
+    });
+  }
+
+  async concurrencySamplePeaks(
+    since: Date,
+    until: Date,
+    bucketMs: number,
+    opts: { provider?: string } = {},
+  ): Promise<Map<number, number>> {
+    const out = new Map<number, number>();
+    if (!Number.isFinite(bucketMs) || bucketMs <= 0) return out;
+    const sinceMs = since.getTime();
+    const sinceIso = since.toISOString();
+    const untilIso = until.toISOString();
+    const targetProvider = opts.provider ?? "";
+    const bucketSec = bucketMs / 1000;
+    const rows = await this.sql.begin(async (tx: TransactionSQL) => {
+      await tx.unsafe("SET LOCAL statement_timeout = 10000");
+      return await tx`
+        SELECT
+          FLOOR(EXTRACT(EPOCH FROM (sampled_at - ${sinceIso}::timestamptz)) / ${bucketSec})::bigint AS bucket_idx,
+          MAX(running_count)::integer AS peak
+        FROM gateway_agent_concurrency_samples
+        WHERE provider = ${targetProvider}
+          AND sampled_at >= ${sinceIso}::timestamptz
+          AND sampled_at < ${untilIso}::timestamptz
+        GROUP BY bucket_idx`;
+    });
+    for (const r of rows as Row[]) {
+      const idx = Number(r.bucket_idx);
+      const peak = Number(r.peak);
+      if (!Number.isFinite(idx) || idx < 0 || !Number.isFinite(peak) || peak < 0) continue;
+      out.set(sinceMs + idx * bucketMs, peak);
+    }
+    return out;
   }
 }

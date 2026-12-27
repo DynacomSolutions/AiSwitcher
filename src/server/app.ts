@@ -96,8 +96,10 @@ import {
   updateIdentityInRegistry,
 } from "./registries.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
-import { loadGatewayConcurrency, type GatewayConcurrencyView } from "../gateway/usage-view.ts";
+import { buildConcurrencySample, type ConcurrencySamplePayload } from "./concurrency-sampler.ts";
+import { loadGatewayConcurrency, postGatewayConcurrencySample, type GatewayConcurrencyView } from "../gateway/usage-view.ts";
 import { parseConcurrencyParams, type ConcurrencyGranularity, type ConcurrencyRange } from "../gateway/concurrency.ts";
+import { loadHistoricalPodFloor, type MetricsPodFloorParams } from "./metrics-concurrency.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import type { PeakConcurrencyDto } from "./types.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
@@ -161,6 +163,10 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewayAgents?: () => Promise<GatewayAgentsDto>;
   /** Peak concurrent running agents over time (`GET /api/dashboard/concurrency`). Default: admin `GET /usage/concurrency`. */
   gatewayConcurrency?: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }) => Promise<GatewayConcurrencyView>;
+  /** Optional historical pod-count floor from `AIS_METRICS_QUERY_URL` (VictoriaMetrics/Prometheus). */
+  historicalPodFloor?: (params: MetricsPodFloorParams) => Promise<Map<number, number> | null>;
+  /** Optional seam for persisting observed live concurrency peaks (defaults to `postGatewayConcurrencySample`). */
+  postConcurrencySample?: (sample: ConcurrencySamplePayload) => Promise<{ ok: boolean; error?: string; configured: boolean }>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
   gatewayAutoReset?: GatewayAutoResetDeps;
@@ -675,11 +681,21 @@ export function createApp(deps: ConsoleAppDeps): Hono {
     }
     const readConcurrency = portable?.concurrency ?? deps.gatewayConcurrency ?? ((p) => loadGatewayConcurrency(p));
     const readAgents = portable?.agents ?? deps.gatewayAgents ?? defaultGatewayAgents;
-    const [view, agents] = await Promise.all([
+    const readPodFloor = deps.historicalPodFloor ?? loadHistoricalPodFloor;
+    const [view, agents, podFloor] = await Promise.all([
       readConcurrency({ range: parsed.range, granularity: parsed.granularity, ...(provider ? { provider } : {}) }).catch(
         (): GatewayConcurrencyView => ({ configured: true, series: null, error: "admin unreachable" }),
       ),
       readAgents().catch(() => null),
+      provider === undefined
+        ? readPodFloor({
+            range: parsed.range,
+            granularity: parsed.granularity,
+            since: parsed.since,
+            until: parsed.until,
+            bucketMs: parsed.bucketMs,
+          }).catch(() => null)
+        : Promise.resolve(null),
     ]);
     let currentRunning: number | null = null;
     if (agents) {
@@ -743,14 +759,25 @@ export function createApp(deps: ConsoleAppDeps): Hono {
       };
       return c.json(dto);
     }
-    // Exclude uncovered / partially uncovered buckets when truncated so summaries never include false zeros.
+    // Exclude uncovered / partially uncovered buckets when truncated so summaries never include false zeros,
+    // while preserving buckets backed by persisted live-parity snapshots (`b.sampled === true`).
     const isTruncated = view.series.truncated === true;
     const coveredFrom = isTruncated ? (view.series.coveredFrom ?? null) : null;
     const coveredFromMs = coveredFrom ? Date.parse(coveredFrom) : NaN;
     const rawBuckets = view.series.buckets.map((b) => ({ ...b }));
     const buckets = Number.isFinite(coveredFromMs)
-      ? rawBuckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
+      ? rawBuckets.filter((b) => b.sampled === true || Date.parse(b.ts) >= coveredFromMs)
       : rawBuckets;
+    // Merge optional historical K8s running-pod floor from VictoriaMetrics/Prometheus (`AIS_METRICS_QUERY_URL`)
+    // for all-provider views before folding live count and computing range summaries.
+    if (podFloor && podFloor.size > 0 && buckets.length > 0) {
+      for (const b of buckets) {
+        const floor = podFloor.get(Date.parse(b.ts));
+        if (floor !== undefined && floor > b.peak) {
+          b.peak = floor;
+        }
+      }
+    }
     // Fold live running count into the latest bucket when `currentRunning` is scoped to the same provider filter
     // (or all providers) and the cached snapshot timestamp (`agents.asOf`) falls strictly within `[latestBucketStartMs, latestBucketStartMs + bucketMs)`.
     const agentsAsOfMs = agents && typeof agents.asOf === "string" ? Date.parse(agents.asOf) : NaN;
@@ -772,6 +799,14 @@ export function createApp(deps: ConsoleAppDeps): Hono {
         currentRunning > last.peak
       ) {
         last.peak = currentRunning;
+        // Persist the observed live peak so a transient spike between 30 s sampler ticks
+        // never reverts on subsequent reloads (gateway GREATEST upsert keeps the slot max).
+        const sample = buildConcurrencySample(agents, () => now);
+        if (sample) {
+          const persistSample =
+            deps.postConcurrencySample ?? ((s) => postGatewayConcurrencySample(s, { timeoutMs: 2_000 }));
+          await persistSample(sample).catch(() => undefined);
+        }
       }
     }
     let rangePeak: number | null = null;

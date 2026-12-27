@@ -47,6 +47,110 @@ function tickSpan(x: number, width: number, anchor: "start" | "middle" | "end"):
 }
 
 /**
+ * Computes timestamp-proportional x positions for chart buckets so missing-bucket gaps
+ * (for example, an older preserved sampled bucket before a truncation gap) are never
+ * visually compressed to uniform index spacing.
+ */
+export function computeBucketXPositions(
+  buckets: ReadonlyArray<{ ts: string }>,
+  plotW: number,
+  padLeft = PEAK_CONCURRENCY_PAD_LEFT,
+): number[] {
+  if (buckets.length === 0) return [];
+  if (buckets.length === 1) return [padLeft + plotW / 2];
+  const lastIdx = buckets.length - 1;
+  const tsMs = buckets.map((b) => Date.parse(b.ts));
+  const minTs = tsMs[0]!;
+  const maxTs = tsMs[lastIdx]!;
+  const allFinite = tsMs.every((t) => Number.isFinite(t));
+  const spanMs = maxTs - minTs;
+  if (allFinite && spanMs > 0) {
+    return tsMs.map((t) => padLeft + ((t - minTs) / spanMs) * plotW);
+  }
+  return buckets.map((_, idx) => padLeft + (idx / lastIdx) * plotW);
+}
+
+export interface PeakConcurrencyPaths {
+  linePath: string;
+  areaPath: string;
+  /** Bucket indices that sit alone in a 1-point segment (bounded by gaps on both sides). */
+  isolatedIndices: number[];
+}
+
+/**
+ * Builds SVG line and area path strings split into contiguous runs so missing buckets
+ * break the line instead of bridging across gaps.
+ */
+export function computePeakConcurrencyPaths(params: {
+  buckets: ReadonlyArray<{ ts: string; endTs?: string; peak: number }>;
+  xs: ReadonlyArray<number>;
+  yOf: (value: number) => number;
+  baselineY: number;
+  bucketMs?: number | null;
+}): PeakConcurrencyPaths {
+  const { buckets, xs, yOf, baselineY } = params;
+  if (buckets.length === 0) {
+    return { linePath: "", areaPath: "", isolatedIndices: [] };
+  }
+  const inferredBucketMs =
+    typeof params.bucketMs === "number" && Number.isFinite(params.bucketMs) && params.bucketMs > 0
+      ? params.bucketMs
+      : (() => {
+          const first = buckets[0]!;
+          if (first.endTs) {
+            const span = Date.parse(first.endTs) - Date.parse(first.ts);
+            if (Number.isFinite(span) && span > 0) return span;
+          }
+          return null;
+        })();
+  const maxContiguousGapMs = inferredBucketMs !== null ? inferredBucketMs * 1.05 : null;
+
+  const segments: number[][] = [];
+  let current: number[] = [0];
+  for (let i = 1; i < buckets.length; i++) {
+    const prevTs = Date.parse(buckets[i - 1]!.ts);
+    const curTs = Date.parse(buckets[i]!.ts);
+    const hasGap =
+      maxContiguousGapMs !== null &&
+      Number.isFinite(prevTs) &&
+      Number.isFinite(curTs) &&
+      curTs - prevTs > maxContiguousGapMs;
+    if (hasGap) {
+      segments.push(current);
+      current = [i];
+    } else {
+      current.push(i);
+    }
+  }
+  segments.push(current);
+
+  const lineParts: string[] = [];
+  const areaParts: string[] = [];
+  const isolatedIndices: number[] = [];
+  const baseline = baselineY.toFixed(1);
+
+  for (const seg of segments) {
+    if (seg.length === 1) {
+      isolatedIndices.push(seg[0]!);
+      continue;
+    }
+    const segLine = seg
+      .map((idx, pos) => `${pos === 0 ? "M" : "L"}${xs[idx]!.toFixed(1)},${yOf(buckets[idx]!.peak).toFixed(1)}`)
+      .join(" ");
+    lineParts.push(segLine);
+    const firstX = xs[seg[0]!]!.toFixed(1);
+    const lastX = xs[seg[seg.length - 1]!]!.toFixed(1);
+    areaParts.push(`${segLine} L${lastX},${baseline} L${firstX},${baseline} Z`);
+  }
+
+  return {
+    linePath: lineParts.join(" "),
+    areaPath: areaParts.join(" "),
+    isolatedIndices,
+  };
+}
+
+/**
  * Computes non-overlapping x-axis ticks for the peak concurrency line chart using
  * actual formatted label bounding boxes. Guarantees zero overlap at any plot width
  * while keeping the first and last buckets labelled whenever space permits.
@@ -65,7 +169,8 @@ export function computePeakConcurrencyXTicks(
     return [{ idx: 0, label: labels[0]!, anchor: "middle" }];
   }
 
-  const xAt = (idx: number) => padLeft + (idx / lastIdx) * plotW;
+  const xs = computeBucketXPositions(buckets, plotW, padLeft);
+  const xAt = (idx: number) => xs[idx]!;
   const minGapPx = PEAK_CONCURRENCY_MIN_TICK_GAP_PX;
   const firstTick: PeakConcurrencyXTick = { idx: 0, label: labels[0]!, anchor: "start" };
   const lastTick: PeakConcurrencyXTick = { idx: lastIdx, label: labels[lastIdx]!, anchor: "end" };

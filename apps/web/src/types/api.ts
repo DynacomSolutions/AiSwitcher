@@ -250,6 +250,8 @@ export interface PeakConcurrencyBucket {
   endTs: string;
   peak: number;
   sessions: number;
+  /** True when backed by a persisted live-parity concurrency snapshot (preserved even if ledger history was truncated). */
+  sampled?: boolean;
 }
 
 /** `GET /api/dashboard/concurrency`: sweep-line peak concurrent running agents over time. */

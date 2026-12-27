@@ -56,6 +56,8 @@ export interface PeakConcurrencyBucketDto {
   endTs: string;
   peak: number;
   sessions: number;
+  /** True when backed by a persisted live-parity concurrency snapshot (preserved even if ledger history was truncated). */
+  sampled?: boolean;
 }
 
 /** Response for `GET /api/dashboard/concurrency`. Never fabricates zeros when unavailable. */

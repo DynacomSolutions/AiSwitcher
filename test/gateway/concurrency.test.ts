@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   computePeakConcurrencySeries,
   mergeSessionRequestIntervals,
+  noSessionIntervalKey,
   parseConcurrencyParams,
   SESSION_INTERVAL_IDLE_CAP_MS,
   type SessionActivityInterval,
@@ -1096,5 +1097,309 @@ describe("console GET /api/dashboard/concurrency and loadGatewayConcurrency", ()
     expect(jsonNull.asOf).toBe(seriesAsOf);
     expect(jsonNull.currentRunning).toBeNull();
     expect(jsonNull.currentRunningAsOf).toBeNull();
+  });
+});
+
+describe("no-session-id interval parity and live concurrency samples", () => {
+  test("MemoryGatewayStore includes null/empty sessionKey as 1 synthetic interval per (app, provider, identity)", async () => {
+    const store = new MemoryGatewayStore();
+    const rowBase = {
+      model: "claude-sonnet-4",
+      routeKind: "model" as const,
+      inputTokens: 10,
+      outputTokens: 5,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      estCostUsd: 0.001,
+      status: "ok" as const,
+      httpStatus: 200,
+      latencyMs: 500,
+      streamed: true,
+    };
+    await store.appendUsage([
+      { ...rowBase, ts: "2026-12-26T15:00:00.000Z", app: "app-a", provider: "claude", identity: "acct-1" },
+      { ...rowBase, ts: "2026-12-26T15:02:00.000Z", app: "app-a", provider: "claude", identity: "acct-1", sessionKey: "" },
+      { ...rowBase, ts: "2026-12-26T15:01:00.000Z", app: "app-b", provider: "claude", identity: "acct-1" },
+      { ...rowBase, ts: "2026-12-26T15:01:00.000Z", app: "app-a", provider: "claude", identity: "-" },
+      { ...rowBase, ts: "2026-12-26T15:01:00.000Z", app: "app-a", provider: "claude", identity: "acct-1", routeKind: "side" },
+    ]);
+    const res = await store.sessionActivityIntervals(
+      new Date("2026-12-26T14:00:00.000Z"),
+      new Date("2026-12-26T16:00:00.000Z"),
+      { clipEnd: NOW },
+    );
+    const keys = res.intervals.map((i) => i.sessionKey).sort();
+    expect(keys).toEqual([
+      `claude\u0000${noSessionIntervalKey("app-a", "acct-1")}`,
+      `claude\u0000${noSessionIntervalKey("app-b", "acct-1")}`,
+    ]);
+  });
+
+  test("PgGatewayStore SQL removes session_key IS NOT NULL and coalesces null/empty via chr(31)", async () => {
+    let capturedSql = "";
+    const fakeTx = Object.assign(
+      async (strings: TemplateStringsArray, ..._values: unknown[]) => {
+        capturedSql = strings.join("?");
+        return [
+          {
+            provider: "claude",
+            session_key: noSessionIntervalKey("app-a", "acct-1"),
+            first_ts: "2026-12-26T15:00:00.000Z",
+            last_ts: "2026-12-26T15:12:00.000Z",
+          },
+        ];
+      },
+      { unsafe: async () => [] },
+    );
+    const pgStore = new PgGatewayStore("", { sql: { begin: async (fn: (tx: typeof fakeTx) => Promise<unknown>) => fn(fakeTx) } as never });
+    const res = await pgStore.sessionActivityIntervals(
+      new Date("2026-12-26T14:00:00.000Z"),
+      new Date("2026-12-26T16:00:00.000Z"),
+      { clipEnd: NOW },
+    );
+    expect(capturedSql).not.toContain("session_key IS NOT NULL");
+    expect(capturedSql).toContain("COALESCE(NULLIF(session_key, ''), 'no-session:' || chr(31) || app || chr(31) || identity)");
+    expect(res.intervals.map((i) => i.sessionKey)).toEqual([`claude\u0000${noSessionIntervalKey("app-a", "acct-1")}`]);
+  });
+
+  test("recordConcurrencySample uses GREATEST on 30s slots and concurrencySamplePeaks buckets by provider", async () => {
+    const store = new MemoryGatewayStore();
+    await store.recordConcurrencySample({
+      sampledAt: new Date("2026-12-26T15:00:10.000Z"),
+      total: 180,
+      byProvider: { claude: 150, codex: 30 },
+    });
+    // Same 30s slot, lower total must NOT lower peak; higher codex raises codex peak.
+    await store.recordConcurrencySample({
+      sampledAt: new Date("2026-12-26T15:00:25.000Z"),
+      total: 120,
+      byProvider: { claude: 100, codex: 45 },
+    });
+    // Next slot in same hour with higher total.
+    await store.recordConcurrencySample({
+      sampledAt: new Date("2026-12-26T15:05:00.000Z"),
+      total: 205,
+      byProvider: { claude: 165, codex: 40 },
+    });
+
+    const since = new Date("2026-12-26T14:00:00.000Z");
+    const until = new Date("2026-12-26T17:00:00.000Z");
+    const allPeaks = await store.concurrencySamplePeaks(since, until, 3600_000);
+    expect(allPeaks.get(Date.parse("2026-12-26T15:00:00.000Z"))).toBe(205);
+    expect(allPeaks.get(Date.parse("2026-12-26T16:00:00.000Z"))).toBeUndefined();
+
+    const codexPeaks = await store.concurrencySamplePeaks(since, until, 3600_000, { provider: "codex" });
+    expect(codexPeaks.get(Date.parse("2026-12-26T15:00:00.000Z"))).toBe(45);
+  });
+
+  test("POST /usage/concurrency/sample validates payloads and GET /usage/concurrency merges sample peaks", async () => {
+    const store = new MemoryGatewayStore(() => NOW.getTime());
+    const admin = createAdminApp({
+      store,
+      adminToken: "SYNTHETIC_FIXTURE_admin_token_12345",
+      now: () => NOW,
+    });
+    const auth = { authorization: "Bearer SYNTHETIC_FIXTURE_admin_token_12345", "content-type": "application/json" };
+
+    // Reject invalid payloads.
+    for (const payload of [
+      {},
+      { total: -1 },
+      { total: 1.5 },
+      { total: 10, sampledAt: "not-a-date" },
+      { total: 10, sampledAt: "2026-02-30T12:00:00.000Z" },
+      { total: 10, sampledAt: "2026-12-27T06:41:00.000Z" }, // > 5 min in the future relative to NOW
+      { total: 10, sampledAt: "2026-11-20T06:34:00.000Z" }, // > 35 days old relative to NOW
+      { total: 10, byProvider: { claude: -5 } },
+      { total: 10, byProvider: { unknown_vendor: 1 } },
+      { total: 10, byProvider: { claude: 11 } },
+      { total: 10, byProvider: { claude: 6, codex: 5 } },
+      { total: 10, byProvider: "bad" },
+    ]) {
+      const bad = await admin.request("/usage/concurrency/sample", {
+        method: "POST",
+        headers: auth,
+        body: JSON.stringify(payload),
+      });
+      expect(bad.status).toBe(400);
+    }
+
+    // Synthetic fixture: seed 1 active session (~1 peak) in 15:00 bucket, then post a snapshot of 205.
+    await store.appendUsage([
+      {
+        ts: "2026-12-26T15:10:00.000Z",
+        app: "agents-claude",
+        provider: "claude",
+        identity: "acct-a",
+        sessionKey: "s1",
+        model: "claude-sonnet-4",
+        routeKind: "model",
+        inputTokens: 10,
+        outputTokens: 5,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 0.001,
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 500,
+        streamed: true,
+      },
+    ]);
+    const okPost = await admin.request("/usage/concurrency/sample", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        sampledAt: "2026-12-26T15:59:00.000Z",
+        total: 205,
+        byProvider: { claude: 182, codex: 23 },
+      }),
+    });
+    expect(okPost.status).toBe(200);
+
+    const res = await admin.request("/usage/concurrency?range=24h&granularity=1h", {
+      headers: { authorization: auth.authorization },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      rangePeak: number;
+      rangePeakAt: string;
+      averagePeak: number;
+      buckets: Array<{ ts: string; peak: number; sessions: number }>;
+    };
+    const b15 = body.buckets.find((b) => b.ts === "2026-12-26T15:00:00.000Z");
+    expect(b15?.peak).toBe(205);
+    expect(b15?.sessions).toBe(1);
+    expect(body.rangePeak).toBe(205);
+    expect(body.rangePeakAt).toBe("2026-12-26T15:00:00.000Z");
+    expect(body.averagePeak).toBe(Math.round((205 / 24) * 10) / 10);
+
+    // Posting a higher sample for the same bucket immediately invalidates concurrencyCache.
+    const higherPost = await admin.request("/usage/concurrency/sample", {
+      method: "POST",
+      headers: auth,
+      body: JSON.stringify({
+        sampledAt: "2026-12-26T15:59:30.000Z",
+        total: 210,
+        byProvider: { claude: 185, codex: 25 },
+      }),
+    });
+    expect(higherPost.status).toBe(200);
+    const refreshed = (await (await admin.request("/usage/concurrency?range=24h&granularity=1h", {
+      headers: { authorization: auth.authorization },
+    })).json()) as { rangePeak: number };
+    expect(refreshed.rangePeak).toBe(210);
+
+    const codexRes = await admin.request("/usage/concurrency?range=24h&granularity=1h&provider=codex", {
+      headers: { authorization: auth.authorization },
+    });
+    expect(codexRes.status).toBe(200);
+    const codexBody = (await codexRes.json()) as { rangePeak: number };
+    expect(codexBody.rangePeak).toBe(25);
+  });
+
+  test("preserves persisted samplePeaks in buckets earlier than coveredFrom when intervals are truncated", () => {
+    const params = parseConcurrencyParams("24h", "1h", NOW);
+    expect(typeof params).toBe("object");
+    if (typeof params === "string") return;
+
+    const earlyBucketMs = Date.parse("2026-12-26T10:00:00.000Z");
+    const samplePeaks = new Map<number, number>([[earlyBucketMs, 205]]);
+    const series = computePeakConcurrencySeries(
+      [],
+      params,
+      {
+        truncated: true,
+        coveredFrom: "2026-12-27T05:00:00.000Z",
+        samplePeaks,
+      },
+    );
+    expect(series.truncated).toBe(true);
+    expect(series.coveredFrom).toBe("2026-12-27T05:00:00.000Z");
+    expect(series.buckets.find((b) => Date.parse(b.ts) === earlyBucketMs)?.peak).toBe(205);
+    expect(series.buckets.find((b) => Date.parse(b.ts) === earlyBucketMs)?.sampled).toBe(true);
+    expect(series.rangePeak).toBe(205);
+    expect(series.rangePeakAt).toBe("2026-12-26T10:00:00.000Z");
+    // 1 early bucket with sample + 2 covered buckets (05:00, 06:00).
+    expect(series.buckets.length).toBe(3);
+    expect(series.averagePeak).toBe(Math.round((205 / 3) * 10) / 10);
+  });
+
+  test("overlapping GET cannot repopulate stale concurrency cache after POST /usage/concurrency/sample", async () => {
+    const store = new MemoryGatewayStore(() => NOW.getTime());
+    let releaseFirstRead: (() => void) | undefined;
+    const origSamplePeaks = store.concurrencySamplePeaks.bind(store);
+    let readCount = 0;
+    store.concurrencySamplePeaks = async (...args) => {
+      readCount += 1;
+      const res = await origSamplePeaks(...args);
+      if (readCount === 1) {
+        await new Promise<void>((resolve) => { releaseFirstRead = resolve; });
+      }
+      return res;
+    };
+    const admin = createAdminApp({
+      store,
+      adminToken: "SYNTHETIC_FIXTURE_admin_token_12345",
+      now: () => NOW,
+    });
+    const auth = { authorization: "Bearer SYNTHETIC_FIXTURE_admin_token_12345" };
+
+    const firstGetPromise = admin.request("/usage/concurrency?range=24h&granularity=1h", {
+      headers: { authorization: auth.authorization },
+    });
+    // Wait until the first GET is paused inside concurrencySamplePeaks.
+    await new Promise((r) => setTimeout(r, 10));
+    expect(releaseFirstRead).toBeDefined();
+
+    // POST a sample of 205 while the first GET is in flight.
+    const postRes = await admin.request("/usage/concurrency/sample", {
+      method: "POST",
+      headers: { authorization: auth.authorization, "content-type": "application/json" },
+      body: JSON.stringify({ sampledAt: "2026-12-27T06:15:00.000Z", total: 205 }),
+    });
+    expect(postRes.status).toBe(200);
+
+    // Release the paused first GET; it returns its pre-POST snapshot but must NOT poison the cache.
+    releaseFirstRead?.();
+    const firstBody = (await (await firstGetPromise).json()) as { rangePeak: number };
+    expect(firstBody.rangePeak).toBe(0);
+
+    // Subsequent GET must observe 205 immediately without waiting for TTL expiry.
+    const secondRes = await admin.request("/usage/concurrency?range=24h&granularity=1h", {
+      headers: { authorization: auth.authorization },
+    });
+    expect(secondRes.status).toBe(200);
+    const secondBody = (await secondRes.json()) as { rangePeak: number };
+    expect(secondBody.rangePeak).toBe(205);
+  });
+
+  test("excludes legacy null-route probe rows with no model and zero tokens from historical concurrency", async () => {
+    const store = new MemoryGatewayStore(() => NOW.getTime());
+    await store.appendUsage([
+      {
+        ts: "2026-12-26T15:10:00.000Z",
+        app: "agents-claude",
+        provider: "claude",
+        identity: "acct-probe",
+        model: undefined,
+        routeKind: undefined,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+        estCostUsd: 0,
+        status: "ok",
+        httpStatus: 200,
+        latencyMs: 50,
+        streamed: false,
+      },
+    ]);
+    const params = parseConcurrencyParams("24h", "1h", NOW);
+    expect(typeof params).toBe("object");
+    if (typeof params === "string") return;
+    const { intervals } = await store.sessionActivityIntervals(params.since, params.until, { clipEnd: NOW });
+    expect(intervals).toEqual([]);
+    const series = computePeakConcurrencySeries(intervals, params);
+    expect(series.rangePeak).toBe(0);
   });
 });

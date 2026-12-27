@@ -29,7 +29,7 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { CONSUMER_PATTERN, GATEWAY_PROVIDERS, GEMINI_POOL_ROUTES, appConsumer, consumerOf, type ApiStyle, type GatewayApp, type GatewayProvider, type GeminiPoolRoute, type IdentityUsageRow, type TokenRecord, type UsageHistoryRow } from "./types.ts";
 import { TOKSCALE_TIME_ZONE_NAMES } from "../cli/usage/tokscale-zones.ts";
-import { computePeakConcurrencySeries, parseConcurrencyParams } from "./concurrency.ts";
+import { CONCURRENCY_SAMPLE_RETENTION_MS, computePeakConcurrencySeries, parseConcurrencyParams } from "./concurrency.ts";
 import { USAGE_READER_PROVIDERS } from "./usage-source.ts";
 import { registerPoolResetAdmin, type PoolResetAdmin } from "./admin-pool-reset.ts";
 import type { AutoResetStore } from "./auto-reset-store.ts";
@@ -1165,10 +1165,133 @@ export function createAdminApp(deps: AdminDeps): Hono {
   // count never spills across a bucket boundary rollover.
   type ConcurrencyResponseBody = { asOf: string } & ReturnType<typeof computePeakConcurrencySeries>;
   const CONCURRENCY_CACHE_TTL_MS = 20_000;
+  let concurrencyCacheVersion = 0;
   const concurrencyCache = new Map<string, { expiresAt: number; body: ConcurrencyResponseBody }>();
   const concurrencyInflight = new Map<string, Promise<ConcurrencyResponseBody>>();
 
-  // Peak concurrent running agents over time (sweep-line over active session intervals in gateway_usage).
+  const MAX_SAMPLE_COUNT = 1_000_000;
+  const MAX_SAMPLE_PROVIDERS = 64;
+  const MAX_SAMPLE_FUTURE_SKEW_MS = 5 * 60_000;
+  const ISO_TIMESTAMP_RE = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d+)?(Z|[+-]\d{2}:\d{2})$/;
+
+  function parseStrictSampleTimestamp(raw: string): Date | null {
+    const match = ISO_TIMESTAMP_RE.exec(raw);
+    if (!match) return null;
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    const hour = Number(match[4]);
+    const minute = Number(match[5]);
+    const second = Number(match[6]);
+    const tz = match[7]!;
+    // Validate calendar date/time components so impossible dates like Feb 30 are rejected.
+    const check = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+    if (
+      check.getUTCFullYear() !== year ||
+      check.getUTCMonth() !== month - 1 ||
+      check.getUTCDate() !== day ||
+      check.getUTCHours() !== hour ||
+      check.getUTCMinutes() !== minute ||
+      check.getUTCSeconds() !== second
+    ) {
+      return null;
+    }
+    if (tz !== "Z") {
+      const tzHour = Number(tz.slice(1, 3));
+      const tzMin = Number(tz.slice(4, 6));
+      if (tzHour > 23 || tzMin > 59) return null;
+    }
+    const ms = Date.parse(raw);
+    return Number.isFinite(ms) ? new Date(ms) : null;
+  }
+
+  // Records a live-parity running-agent concurrency snapshot (including idle K8s pods and host agents)
+  // truncated to the 30-second boundary so HA console replicas coalesce via GREATEST.
+  hono.post("/usage/concurrency/sample", async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return err(400, "invalid JSON body");
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return err(400, "body must be a JSON object");
+    }
+    const body = raw as Record<string, unknown>;
+    if (
+      typeof body.total !== "number" ||
+      !Number.isFinite(body.total) ||
+      !Number.isInteger(body.total) ||
+      body.total < 0 ||
+      body.total > MAX_SAMPLE_COUNT
+    ) {
+      return err(400, `total must be an integer between 0 and ${MAX_SAMPLE_COUNT}`);
+    }
+    const serverNow = deps.now();
+    const serverNowMs = serverNow.getTime();
+    let sampledAt: Date;
+    if (body.sampledAt === undefined) {
+      sampledAt = serverNow;
+    } else if (typeof body.sampledAt === "string") {
+      const parsedTs = parseStrictSampleTimestamp(body.sampledAt);
+      if (!parsedTs) return err(400, "sampledAt must be a valid ISO timestamp");
+      const ms = parsedTs.getTime();
+      if (ms > serverNowMs + MAX_SAMPLE_FUTURE_SKEW_MS) {
+        return err(400, "sampledAt must not be more than 5 minutes in the future");
+      }
+      if (ms < serverNowMs - CONCURRENCY_SAMPLE_RETENTION_MS) {
+        return err(400, "sampledAt must not be older than 35 days");
+      }
+      sampledAt = parsedTs;
+    } else {
+      return err(400, "sampledAt must be a valid ISO timestamp");
+    }
+    let byProvider: Record<string, number> | undefined;
+    if (body.byProvider !== undefined) {
+      if (!body.byProvider || typeof body.byProvider !== "object" || Array.isArray(body.byProvider)) {
+        return err(400, "byProvider must be an object mapping provider names to integers");
+      }
+      const entries = Object.entries(body.byProvider as Record<string, unknown>);
+      if (entries.length > MAX_SAMPLE_PROVIDERS) {
+        return err(400, `byProvider must have at most ${MAX_SAMPLE_PROVIDERS} entries`);
+      }
+      byProvider = {};
+      let sum = 0;
+      for (const [key, val] of entries) {
+        if (!PROVIDERS.includes(key as GatewayProvider)) {
+          return err(400, `unknown provider "${key}" in byProvider`);
+        }
+        if (
+          typeof val !== "number" ||
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < 0 ||
+          val > body.total
+        ) {
+          return err(400, `byProvider["${key}"] must be an integer between 0 and total (${body.total})`);
+        }
+        sum += val;
+        if (sum > body.total) {
+          return err(400, `sum of byProvider values must not exceed total (${body.total})`);
+        }
+        byProvider[key] = val;
+      }
+    }
+    await store.recordConcurrencySample({
+      sampledAt,
+      total: body.total,
+      ...(byProvider ? { byProvider } : {}),
+    });
+    // Invalidate cached and in-flight concurrency reads so newly recorded peaks appear immediately
+    // and an older in-flight read cannot repopulate stale data into the cache.
+    concurrencyCacheVersion += 1;
+    concurrencyCache.clear();
+    concurrencyInflight.clear();
+    return c.json({ ok: true });
+  });
+
+  // Peak concurrent running agents over time (sweep-line over active session intervals in gateway_usage,
+  // merged with live-parity snapshots from gateway_agent_concurrency_samples).
   // Query params: `range` (24h | 7d | 30d, default 24h), `granularity` (15m | 1h | 6h | 1d, range-checked),
   // optional `provider`. Returns 400 for invalid range/granularity/provider.
   hono.get("/usage/concurrency", async (c) => {
@@ -1191,19 +1314,30 @@ export function createAdminApp(deps: AdminDeps): Hono {
     }
     let inflight = concurrencyInflight.get(cacheKey);
     if (!inflight) {
-      inflight = (async () => {
-        const { intervals, truncated, coveredFrom } = await store.sessionActivityIntervals(parsed.since, parsed.until, {
-          ...(provider ? { provider } : {}),
-          clipEnd: now,
-        });
-        const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom });
+      const readVersion = concurrencyCacheVersion;
+      const promise = (async () => {
+        const [{ intervals, truncated, coveredFrom }, samplePeaks] = await Promise.all([
+          store.sessionActivityIntervals(parsed.since, parsed.until, {
+            ...(provider ? { provider } : {}),
+            clipEnd: now,
+          }),
+          store.concurrencySamplePeaks(parsed.since, parsed.until, parsed.bucketMs, {
+            ...(provider ? { provider } : {}),
+          }),
+        ]);
+        const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom, samplePeaks });
         const body: ConcurrencyResponseBody = { asOf: now.toISOString(), ...series };
-        concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+        if (readVersion === concurrencyCacheVersion) {
+          concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
+        }
         return body;
       })().finally(() => {
-        concurrencyInflight.delete(cacheKey);
+        if (concurrencyInflight.get(cacheKey) === promise) {
+          concurrencyInflight.delete(cacheKey);
+        }
       });
-      concurrencyInflight.set(cacheKey, inflight);
+      inflight = promise;
+      concurrencyInflight.set(cacheKey, promise);
     }
     const body = await inflight;
     return c.json(body);
