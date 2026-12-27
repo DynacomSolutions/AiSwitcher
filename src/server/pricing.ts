@@ -123,7 +123,7 @@ export function inferPricingProvider(model: string): string {
   const slash = trimmed.indexOf("/");
   if (slash !== -1) {
     const prefix = trimmed.slice(0, slash);
-    if (prefix in PROVIDER_ALIASES) return PROVIDER_ALIASES[prefix]!;
+    if (Object.hasOwn(PROVIDER_ALIASES, prefix)) return PROVIDER_ALIASES[prefix]!;
     if (CORE_PROVIDERS.includes(prefix)) return prefix;
   }
   const id = slash === -1 ? trimmed : trimmed.slice(slash + 1);
@@ -178,7 +178,7 @@ export function inferPricingProvider(model: string): string {
 export function normalisePricingProvider(rawProvider: string, model: string): string {
   const cleaned = rawProvider.trim().toLowerCase();
   if (!cleaned) return inferPricingProvider(model);
-  return PROVIDER_ALIASES[cleaned] ?? cleaned;
+  return Object.hasOwn(PROVIDER_ALIASES, cleaned) ? PROVIDER_ALIASES[cleaned]! : cleaned;
 }
 
 function providerRank(provider: string): number {
@@ -269,9 +269,14 @@ function resolveChatModelTarget(
   litellmPrices: Readonly<Record<string, readonly [number, number, number, number]>>,
   sources?: Readonly<Record<string, DynamicPricingSource>>,
 ): string {
-  const exact = stripModelPrefix(rawModel).replace(/(?:-\d{8}|@\d{8})$/, "");
+  const exact = stripModelPrefix(rawModel);
   const exactAliased = hasOwn(CHAT_MODEL_ALIASES, exact) ?? exact;
   if (lookupChatPrice(exactAliased, litellmPrices, sources)) return exactAliased;
+  const undated = exact.replace(/(?:-\d{8}|@\d{8})$/, "");
+  if (undated !== exact) {
+    const undatedAliased = hasOwn(CHAT_MODEL_ALIASES, undated) ?? undated;
+    if (lookupChatPrice(undatedAliased, litellmPrices, sources)) return undatedAliased;
+  }
   const normalised = normaliseChatModelId(rawModel);
   if (lookupChatPrice(normalised, litellmPrices, sources)) return normalised;
   if (normalised.startsWith("gemini-")) {
@@ -364,10 +369,31 @@ export function buildPricingResponse(
 
   // 5. OpenCode Go rows: vendor chat list price FIRST (owner rule, 5 Dec 2026),
   // OpenCode Go live catalog / offline table as fallback only.
+  // Free/variant suffixes (e.g. `glm-5.2:free`, `glm-5.3-free`) match the
+  // gateway's authoritative Z.ai/Go rates when targeting a GLM model so page
+  // and ledger agree on cached-input rates.
+  const lookupOpencodeVendor = (model: string) => {
+    const vendorTarget = resolveChatModelTarget(model, snapshot.prices, dynamicSources);
+    const goTarget = normaliseOpencodeGoModelId(model);
+    if (goTarget.startsWith("glm-") && hasOwn(OPENCODE_GO_MODEL_PRICES, goTarget)) {
+      const p = OPENCODE_GO_MODEL_PRICES[goTarget]!;
+      return {
+        target: goTarget,
+        price: {
+          usdPer1mInput: p.cost_per_1m_in,
+          usdPer1mOutput: p.cost_per_1m_out,
+          usdPer1mCacheRead: p.cost_per_1m_in_cached,
+          usdPer1mCacheWrite: p.cost_per_1m_out_cached > 0 ? p.cost_per_1m_out_cached : p.cost_per_1m_in,
+        },
+        source: "fallback" as const,
+      };
+    }
+    const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
+    return vendor ? { target: vendorTarget, price: vendor.price, source: vendor.source } : undefined;
+  };
   const dynamicOpencode = snapshot.opencodePrices ?? {};
   for (const [model, tuple] of Object.entries(dynamicOpencode)) {
-    const vendorTarget = resolveChatModelTarget(model, snapshot.prices, dynamicSources);
-    const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
+    const vendor = lookupOpencodeVendor(model);
     if (vendor) {
       setRow({
         model,
@@ -376,8 +402,8 @@ export function buildPricingResponse(
         outputPer1M: vendor.price.usdPer1mOutput,
         cacheReadPer1M: vendor.price.usdPer1mCacheRead,
         cacheWritePer1M: vendor.price.usdPer1mCacheWrite,
-        source: vendorTarget !== model.toLowerCase() ? "alias" : vendor.source,
-        ...(vendorTarget !== model.toLowerCase() ? { resolvedTo: vendorTarget } : {}),
+        source: vendor.target !== model.toLowerCase() ? "alias" : vendor.source,
+        ...(vendor.target !== model.toLowerCase() ? { resolvedTo: vendor.target } : {}),
       });
     } else if (tuple[0] > 0 || tuple[1] > 0) {
       setRow({
@@ -394,8 +420,7 @@ export function buildPricingResponse(
   for (const [model, price] of Object.entries(OPENCODE_GO_MODEL_PRICES)) {
     const key = `opencode\0${model.toLowerCase()}`;
     if (rows.has(key)) continue;
-    const vendorTarget = resolveChatModelTarget(model, snapshot.prices, dynamicSources);
-    const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
+    const vendor = lookupOpencodeVendor(model);
     if (vendor) {
       setRow({
         model,
@@ -404,10 +429,10 @@ export function buildPricingResponse(
         outputPer1M: vendor.price.usdPer1mOutput,
         cacheReadPer1M: vendor.price.usdPer1mCacheRead,
         cacheWritePer1M: vendor.price.usdPer1mCacheWrite,
-        source: vendorTarget !== model.toLowerCase() ? "alias" : vendor.source,
-        ...(vendorTarget !== model.toLowerCase() ? { resolvedTo: vendorTarget } : {}),
+        source: vendor.target !== model.toLowerCase() ? "alias" : vendor.source,
+        ...(vendor.target !== model.toLowerCase() ? { resolvedTo: vendor.target } : {}),
       });
-    } else {
+    } else if (model.toLowerCase().startsWith("glm-")) {
       setRow({
         model,
         provider: "opencode",
@@ -477,7 +502,7 @@ export function buildPricingResponse(
     // A Claude name sent to a Z.ai or Kimi route is what the client sent, not what ran: show the price of the model the route serves.
     const upstream = routeUpstreamModel(provider, model);
     if (upstream !== model) {
-      const zaiPrice = provider === "zai" ? ZAI_MODEL_PRICES[upstream] : undefined;
+      const zaiPrice = provider === "zai" ? hasOwn(ZAI_MODEL_PRICES, upstream) : undefined;
       const chat = zaiPrice ? undefined : lookupChatPrice(resolveChatModelTarget(upstream, snapshot.prices, dynamicSources), snapshot.prices, dynamicSources);
       const price = zaiPrice
         ? { in: zaiPrice.cost_per_1m_in, out: zaiPrice.cost_per_1m_out, cr: zaiPrice.cost_per_1m_in_cached, cw: zaiPrice.cost_per_1m_in }
@@ -499,7 +524,7 @@ export function buildPricingResponse(
 
     if (provider === "zai") {
       const norm = stripModelPrefix(model);
-      const zaiPrice = ZAI_MODEL_PRICES[norm];
+      const zaiPrice = hasOwn(ZAI_MODEL_PRICES, norm);
       if (zaiPrice) {
         if (norm !== model.toLowerCase()) {
           setRow({
@@ -520,10 +545,9 @@ export function buildPricingResponse(
 
     if (provider === "opencode") {
       // Vendor chat list price FIRST (owner rule, 5 Dec 2026); OpenCode Go is fallback only.
-      const vendorTarget = resolveChatModelTarget(model, snapshot.prices, dynamicSources);
-      const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
+      const vendor = lookupOpencodeVendor(model);
       if (vendor) {
-        const isAliased = vendorTarget !== model.toLowerCase();
+        const isAliased = vendor.target !== model.toLowerCase();
         setRow({
           model,
           provider,
@@ -532,7 +556,7 @@ export function buildPricingResponse(
           cacheReadPer1M: vendor.price.usdPer1mCacheRead,
           cacheWritePer1M: vendor.price.usdPer1mCacheWrite,
           source: isAliased ? "alias" : vendor.source,
-          ...(isAliased ? { resolvedTo: vendorTarget } : {}),
+          ...(isAliased ? { resolvedTo: vendor.target } : {}),
         });
         continue;
       }
@@ -564,7 +588,7 @@ export function buildPricingResponse(
         }
         continue;
       }
-      if (goPrice) {
+      if (goPrice && norm.startsWith("glm-")) {
         if (norm !== model.toLowerCase()) {
           setRow({
             model,

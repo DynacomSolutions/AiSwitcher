@@ -647,6 +647,52 @@ describe("GET /api/pricing", () => {
     expect(res.models.find((m) => m.provider === "bedrock" && m.model === "us.amazon.ll-only")?.source).toBe("litellm");
   });
 
+  test("guards PROVIDER_ALIASES and Z.ai lookup against prototype keys like constructor", () => {
+    expect(inferPricingProvider("constructor/x")).toBe("other");
+    expect(normalisePricingProvider("constructor", "openai/constructor/x")).toBe("constructor");
+    const res = buildPricingResponse(
+      { fetchedAt: 0, prices: {} },
+      [
+        { provider: "openai", model: "openai/constructor/x" },
+        { provider: "constructor", model: "synth-model" },
+        { provider: "zai", model: "constructor" },
+      ],
+    );
+    expect(res.models.some((m) => m.model === "openai/constructor/x")).toBe(true);
+    expect(res.models.some((m) => m.provider === "constructor" && m.model === "synth-model")).toBe(true);
+    expect(res.models.some((m) => m.provider === "zai" && m.model === "constructor")).toBe(true);
+  });
+
+  test("resolves dated-only model IDs before stripping date suffixes and keeps GLM cached input parity", () => {
+    const res = buildPricingResponse(
+      {
+        fetchedAt: Date.UTC(2026, 11, 27, 0, 0, 0),
+        prices: {
+          "synth-new-20270101": [4, 16, 0.4, 5],
+          "anthropic.claude-haiku-4-5@20251001": [1.2, 6, 0.12, 1.5],
+          "glm-5.2": [1.4, 4.4, 0.28, 1.4],
+          "glm-5.3": [1.4, 4.4, 0.28, 1.4],
+        },
+        sources: {
+          "synth-new-20270101": "litellm",
+          "anthropic.claude-haiku-4-5@20251001": "litellm",
+          "glm-5.2": "litellm",
+          "glm-5.3": "litellm",
+        },
+      },
+      [
+        { provider: "openai", model: "synth-new-20270101" },
+        { provider: "anthropic", model: "anthropic.claude-haiku-4-5@20251001" },
+        { provider: "opencode", model: "glm-5.2:free" },
+        { provider: "opencode", model: "glm-5.3-free" },
+      ],
+    );
+    expect(res.models.find((m) => m.model === "synth-new-20270101")?.inputPer1M).toBe(4);
+    expect(res.models.find((m) => m.model === "anthropic.claude-haiku-4-5@20251001")?.inputPer1M).toBe(1.2);
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.2:free")?.cacheReadPer1M).toBe(0.26);
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.3-free")?.cacheReadPer1M).toBe(0.26);
+  });
+
   test("HA snapshot times out one hung pricing source independently while healthy sources succeed", async () => {
     const clock = testClock();
     const path = "console/pricing/snapshot-v1.json";

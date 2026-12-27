@@ -159,10 +159,12 @@ describe("dynamic multi-source parsers and merge priority", () => {
     expect(merged.sources["shared-model"]).toBe("litellm");
     expect(merged.prices["modelsdev-only"]).toEqual([2, 8, 0.2, 2]);
     expect(merged.sources["modelsdev-only"]).toBe("models-dev");
-    expect(merged.prices["zero-placeholder"]).toEqual([0.3, 1.2, 0.006, 0.3]);
-    expect(merged.sources["zero-placeholder"]).toBe("opencode-go");
-    expect(merged.prices["go-only"]).toEqual([0.1, 0.5, 0.01, 0.1]);
-    expect(merged.sources["go-only"]).toBe("opencode-go");
+    expect(merged.prices["zero-placeholder"]).toBeUndefined();
+    expect(merged.opencodePrices["zero-placeholder"]).toEqual([0.3, 1.2, 0.006, 0.3]);
+    expect(merged.opencodeSources["zero-placeholder"]).toBe("opencode-go");
+    expect(merged.prices["go-only"]).toBeUndefined();
+    expect(merged.opencodePrices["go-only"]).toEqual([0.1, 0.5, 0.01, 0.1]);
+    expect(merged.opencodeSources["go-only"]).toBe("opencode-go");
   });
 
   test("normalises chained Gemini tier/thinking/control suffixes when base exists", () => {
@@ -210,8 +212,9 @@ describe("ModelPriceSource", () => {
     expect(src.lookup("claude-opus-5-5")).toBeUndefined(); // never blocks: list not loaded yet
     await src.idle();
     setFetchedChatPriceLookup((id) => src.lookup(id));
-    // dated snapshot maps to base; fixture says 4/20, not the dated 9/90 entry
-    expect(estimateChatModelTokenCost("claude-opus-5-5-20261101", 1_000_000, 1_000_000, 0, 0)).toBeCloseTo(24, 6);
+    // exact dated snapshot matches its own entry (9/90); undated snapshot maps to base (4/20)
+    expect(estimateChatModelTokenCost("claude-opus-5-5-20261101", 1_000_000, 1_000_000, 0, 0)).toBeCloseTo(99, 6);
+    expect(estimateChatModelTokenCost("claude-opus-5-5-20261201", 1_000_000, 1_000_000, 0, 0)).toBeCloseTo(24, 6);
     // not in fetched list: hand table
     expect(estimateChatModelTokenCost("claude-sonnet-4-6", 1_000_000, 0, 0, 0)).toBeCloseTo(3, 6);
     expect(estimateChatModelTokenCost("claude-nope-9", 1, 1, 0, 0)).toBeUndefined();
@@ -239,13 +242,24 @@ describe("ModelPriceSource", () => {
     const calls = { n: 0 };
     const path = join(dir(), "p.json");
     let t = 1_700_000_000_000;
-    const a = new ModelPriceSource({ fetch: okFetch(FIXTURE, calls), cachePath: path, now: () => t });
+    const allOk = (async (input: Parameters<typeof fetch>[0]) => {
+      calls.n += 1;
+      const url = String(input);
+      if (url.includes("models.dev")) {
+        return Response.json({ openai: { models: { "md-ok": { cost: { input: 2, output: 8 } } } } });
+      }
+      if (url.includes("opencode")) {
+        return Response.json({ data: [{ id: "go-ok", type: "chat", cost: { text: { input: { price: 0.4 }, output: { price: 1.6 } } } }] });
+      }
+      return Response.json(FIXTURE);
+    }) as typeof fetch;
+    const a = new ModelPriceSource({ fetch: allOk, cachePath: path, now: () => t });
     a.lookup("x");
     await a.idle();
     expect(calls.n).toBe(3);
     t += 3_600_000;
     a.lookup("x");
-    const b = new ModelPriceSource({ fetch: okFetch(FIXTURE, calls), cachePath: path, now: () => t });
+    const b = new ModelPriceSource({ fetch: allOk, cachePath: path, now: () => t });
     b.lookup("x");
     await Promise.all([a.idle(), b.idle()]);
     expect(calls.n).toBe(3);
@@ -329,8 +343,15 @@ describe("security review #1 fixes (mo-wmra4j)", () => {
     // Go-only model still falls back to OpenCode Go live catalog.
     const goOnly = estimateCost("opencode", { model: "synth-go-only", inputTokens: 1_000_000, outputTokens: 1_000_000, cacheReadTokens: 0, cacheWriteTokens: 0 });
     expect(goOnly).toBeCloseTo(0.6, 6);
-    // Direct opencode-go call does not override vendor price either.
-    expect(estimateDetailedModelTokenCost("opencode-go", "deepseek-v4.1-flash", 1_000_000, 0, 0, 0)).toBeUndefined();
+    // Direct opencode-go call returns vendor list price first (never undefined/$0 or Go plan price).
+    expect(estimateDetailedModelTokenCost("opencode-go", "deepseek-v4.1-flash", 1_000_000, 0, 0, 0)).toBeCloseTo(0.3, 6);
+    expect(estimateDetailedModelTokenCost("opencode-go", "gpt-5.6-luna", 300_000, 100_000, 0, 0))
+      .toBeCloseTo((300_000 * 0.4 + 100_000 * 1.8) / 1_000_000, 6);
+    // Offline Go-only models (e.g. mimo-v2-pro / mimo-v2-omni) price identically on opencode-go.
+    expect(estimateDetailedModelTokenCost("opencode-go", "mimo-v2-pro", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(4.2, 6);
+    expect(estimateDetailedModelTokenCost("opencode-go", "mimo-v2-omni", 1_000_000, 1_000_000, 1_000_000, 0)).toBeCloseTo(2.48, 6);
+    // Gateway `opencode` ledger keeps non-glm offline Go rows undefined when absent from vendor & live Go catalogs.
+    expect(estimateDetailedModelTokenCost("opencode", "mimo-v2-pro", 1_000_000, 1_000_000, 1_000_000, 0)).toBeUndefined();
   });
 
   test("drops $0 placeholder tuples from models.dev, opencode-go, litellm, and bedrock", () => {
@@ -481,7 +502,8 @@ describe("security review #1 fixes (mo-wmra4j)", () => {
     expect(failedSources).toEqual(["litellm"]);
     expect(errors[0]).toContain("litellm");
     expect(merged.prices["healthy-md"]).toEqual([2, 6, 2, 2]);
-    expect(merged.prices["healthy-go"]).toEqual([0.4, 1.6, 0.4, 0.4]);
+    expect(merged.prices["healthy-go"]).toBeUndefined();
+    expect(merged.opencodePrices["healthy-go"]).toEqual([0.4, 1.6, 0.4, 0.4]);
   });
 
   test("preserves exact model ids at parse time and checks exact id before suffix stripping", () => {
@@ -503,5 +525,98 @@ describe("security review #1 fixes (mo-wmra4j)", () => {
     // Suffixed model with no exact entry still falls back to its base.
     expect(normaliseChatModelId("gemini-synth-high")).toBe("gemini-synth");
     expect(estimateChatModelTokenCost("gemini-synth-high", 1_000_000, 0, 0, 0)).toBeCloseTo(1, 6);
+  });
+});
+
+describe("security review #2 fixes (mo-wmra4j)", () => {
+  test("HTTP 200 empty catalogue is treated as failed, preserves previous prices, and retries in 1 hour", async () => {
+    const path = join(dir(), "empty-cat.json");
+    const logs: string[] = [];
+    let t = 1_700_000_000_000;
+    let litellmEmpty = false;
+    let calls = 0;
+    const doFetch = (async (input: Parameters<typeof fetch>[0]) => {
+      calls += 1;
+      const url = String(input);
+      if (url.includes("litellm")) {
+        if (litellmEmpty) return Response.json({ error: "rate limited" });
+        return Response.json({ "ll-kept-model": { input_cost_per_token: 2e-6, output_cost_per_token: 8e-6, mode: "chat" } });
+      }
+      if (url.includes("models.dev")) {
+        return Response.json({ openai: { models: { "md-ok-model": { cost: { input: 3, output: 12 } } } } });
+      }
+      return Response.json({ data: [{ id: "go-ok-model", type: "chat", cost: { text: { input: { price: 0.5 }, output: { price: 2 } } } }] });
+    }) as typeof fetch;
+
+    const src = new ModelPriceSource({
+      fetch: doFetch,
+      cachePath: path,
+      url: "https://example.invalid/litellm.json",
+      modelsDevUrl: "https://example.invalid/models.dev.json",
+      opencodeGoUrl: "https://example.invalid/opencode.json",
+      now: () => t,
+      log: (l) => logs.push(l),
+    });
+    src.lookup("x");
+    await src.idle();
+    expect(src.lookup("ll-kept-model")?.usdPer1mInput).toBe(2);
+
+    t += REFRESH_INTERVAL_MS + 1;
+    litellmEmpty = true;
+    src.lookup("x");
+    await src.idle();
+    expect(src.lookup("ll-kept-model")?.usdPer1mInput).toBe(2);
+    expect(src.lookup("md-ok-model")?.usdPer1mInput).toBe(3);
+    expect(logs.join("")).toContain("model_prices_partial_refresh");
+    expect(logs.join("")).toContain("litellm");
+    expect(logs.join("")).toContain("empty catalog");
+    const callsAfterEmpty = calls;
+
+    t += RETRY_INTERVAL_MS / 2;
+    src.lookup("x");
+    await src.idle();
+    expect(calls).toBe(callsAfterEmpty);
+
+    t += RETRY_INTERVAL_MS / 2 + 1;
+    litellmEmpty = false;
+    src.lookup("x");
+    await src.idle();
+    expect(calls).toBe(callsAfterEmpty + 3);
+  });
+
+  test("checks full dated model ID before stripping -YYYYMMDD / @YYYYMMDD", () => {
+    setFetchedChatPriceLookup((id) => {
+      if (id === "synth-new-20270101") return { usdPer1mInput: 4, usdPer1mOutput: 16, usdPer1mCacheRead: 0.4, usdPer1mCacheWrite: 5 };
+      if (id === "anthropic.claude-haiku-4-5@20251001") return { usdPer1mInput: 1.2, usdPer1mOutput: 6, usdPer1mCacheRead: 0.12, usdPer1mCacheWrite: 1.5 };
+      return undefined;
+    });
+    expect(normaliseChatModelId("synth-new-20270101")).toBe("synth-new-20270101");
+    expect(estimateChatModelTokenCost("synth-new-20270101", 1_000_000, 0, 0, 0)).toBeCloseTo(4, 6);
+    expect(normaliseChatModelId("anthropic.claude-haiku-4-5@20251001")).toBe("anthropic.claude-haiku-4-5@20251001");
+    expect(estimateChatModelTokenCost("anthropic.claude-haiku-4-5@20251001", 1_000_000, 0, 0, 0)).toBeCloseTo(1.2, 6);
+  });
+
+  test("cold start with only OpenCode Go loaded does not override built-in vendor rates", () => {
+    const merged = mergeDynamicPrices({
+      opencodeGo: { "gpt-5.6-luna": [0.01, 0.02, 0.001, 0.01] },
+      modelsDev: { chat: {}, bedrock: {}, opencode: { "deepseek-v4.1-flash": [0.05, 0.1, 0.001, 0.05] } },
+    });
+    expect(merged.prices["gpt-5.6-luna"]).toBeUndefined();
+    expect(merged.prices["deepseek-v4.1-flash"]).toBeUndefined();
+    expect(merged.opencodePrices["gpt-5.6-luna"]).toEqual([0.01, 0.02, 0.001, 0.01]);
+    expect(merged.opencodePrices["deepseek-v4.1-flash"]).toEqual([0.05, 0.1, 0.001, 0.05]);
+  });
+
+  test("image models use cache_read_input_image_token_cost instead of text cache rate", () => {
+    const parsed = parseLitellmPrices({
+      "gpt-image-2": {
+        mode: "image_generation",
+        input_cost_per_image_token: 8e-6,
+        output_cost_per_image_token: 32e-6,
+        cache_read_input_image_token_cost: 2e-6,
+        cache_read_input_token_cost: 1.25e-6,
+      },
+    });
+    expect(parsed["gpt-image-2"]).toEqual([8, 32, 2, 8]);
   });
 });

@@ -132,9 +132,11 @@ function litellmEntryToTuple(e: Record<string, unknown>): PriceTuple | undefined
   if (typeof inp !== "number" || typeof outp !== "number" || !Number.isFinite(inp) || !Number.isFinite(outp) || inp < 0 || outp < 0) {
     return undefined;
   }
-  const cr = typeof e.cache_read_input_token_cost === "number" && Number.isFinite(e.cache_read_input_token_cost) && e.cache_read_input_token_cost >= 0
-    ? e.cache_read_input_token_cost
-    : inp;
+  const cr = isImage && typeof e.cache_read_input_image_token_cost === "number" && Number.isFinite(e.cache_read_input_image_token_cost) && e.cache_read_input_image_token_cost >= 0
+    ? e.cache_read_input_image_token_cost
+    : typeof e.cache_read_input_token_cost === "number" && Number.isFinite(e.cache_read_input_token_cost) && e.cache_read_input_token_cost >= 0
+      ? e.cache_read_input_token_cost
+      : inp;
   const cw = typeof e.cache_creation_input_token_cost === "number" && Number.isFinite(e.cache_creation_input_token_cost) && e.cache_creation_input_token_cost > 0
     ? e.cache_creation_input_token_cost
     : inp;
@@ -318,9 +320,11 @@ export interface MergedDynamicPrices {
   opencodeSources: Record<string, DynamicPricingSource>;
 }
 
-/** Merges LiteLLM, models.dev, and OpenCode Go catalogs with deterministic
- * first-party priority: LiteLLM > models.dev first-party > OpenCode Go >
- * models.dev opencode-go. Drops `$0` placeholder tuples everywhere. */
+/** Merges LiteLLM and models.dev first-party catalogs into the shared vendor
+ * chat table (LiteLLM > models.dev first-party), Bedrock into bedrockPrices,
+ * and OpenCode Go / models.dev opencode-go strictly into opencodePrices so
+ * Go-plan rates never override built-in vendor rates on a cold start. Drops
+ * `$0` placeholder tuples everywhere. */
 export function mergeDynamicPrices(input: {
   litellm?: Record<string, PriceTuple>;
   litellmBedrock?: Record<string, PriceTuple>;
@@ -346,8 +350,6 @@ export function mergeDynamicPrices(input: {
 
   applyChat(input.litellm, "litellm");
   applyChat(input.modelsDev?.chat, "models-dev");
-  applyChat(input.opencodeGo, "opencode-go");
-  applyChat(input.modelsDev?.opencode, "models-dev");
 
   const applyBedrock = (table: Record<string, PriceTuple> | undefined, source: DynamicPricingSource) => {
     if (!table) return;
@@ -490,6 +492,12 @@ export async function fetchMergedDynamicPrices(
     try {
       litellm = parseLitellmPrices(litellmRes.value);
       litellmBedrock = parseLitellmBedrockPrices(litellmRes.value);
+      if (Object.keys(litellm).length === 0 && Object.keys(litellmBedrock).length === 0) {
+        litellm = undefined;
+        litellmBedrock = undefined;
+        failedSources.push("litellm");
+        errors.push("litellm: empty catalog (0 valid rows)");
+      }
     } catch (e) {
       litellm = undefined;
       litellmBedrock = undefined;
@@ -504,6 +512,15 @@ export async function fetchMergedDynamicPrices(
   if (modelsDevRes.status === "fulfilled" && modelsDevRes.value !== undefined) {
     try {
       modelsDev = parseModelsDevPrices(modelsDevRes.value);
+      if (
+        Object.keys(modelsDev.chat).length === 0 &&
+        Object.keys(modelsDev.bedrock).length === 0 &&
+        Object.keys(modelsDev.opencode).length === 0
+      ) {
+        modelsDev = undefined;
+        failedSources.push("models-dev");
+        errors.push("models-dev: empty catalog (0 valid rows)");
+      }
     } catch (e) {
       modelsDev = undefined;
       failedSources.push("models-dev");
@@ -517,6 +534,11 @@ export async function fetchMergedDynamicPrices(
   if (opencodeRes.status === "fulfilled" && opencodeRes.value !== undefined) {
     try {
       opencodeGo = parseOpencodeGoPrices(opencodeRes.value);
+      if (Object.keys(opencodeGo).length === 0) {
+        opencodeGo = undefined;
+        failedSources.push("opencode-go");
+        errors.push("opencode-go: empty catalog (0 valid rows)");
+      }
     } catch (e) {
       opencodeGo = undefined;
       failedSources.push("opencode-go");
@@ -529,15 +551,27 @@ export async function fetchMergedDynamicPrices(
 
   const configuredCount = 1 + (modelsDevUrl ? 1 : 0) + (opencodeGoUrl ? 1 : 0);
   if (failedSources.length >= configuredCount) {
-    throw new Error(errors.length > 0 ? errors.join("; ") : "all price sources failed");
+    const err = new Error(errors.length > 0 ? errors.join("; ") : "all price sources failed") as Error & {
+      failedSources?: DynamicPricingSource[];
+      errors?: string[];
+    };
+    err.failedSources = failedSources;
+    err.errors = errors;
+    throw err;
   }
 
   const merged = failedSources.length > 0 && options?.previous
     ? preserveFailedSourcePrices(options.previous, new Set(failedSources), { litellm, litellmBedrock, modelsDev, opencodeGo })
     : mergeDynamicPrices({ litellm, litellmBedrock, modelsDev, opencodeGo });
 
-  if (Object.keys(merged.prices).length === 0) {
-    throw new Error(errors.length > 0 ? errors.join("; ") : "empty price list");
+  if (Object.keys(merged.prices).length === 0 && Object.keys(merged.opencodePrices).length === 0) {
+    const err = new Error(errors.length > 0 ? errors.join("; ") : "empty price list") as Error & {
+      failedSources?: DynamicPricingSource[];
+      errors?: string[];
+    };
+    err.failedSources = failedSources;
+    err.errors = errors;
+    throw err;
   }
   return { merged, errors, failedSources };
 }
@@ -693,7 +727,8 @@ export class ModelPriceSource {
 
   private async refresh(): Promise<void> {
     try {
-      const previous: DynamicPriceSnapshot | undefined = Object.keys(this.prices).length > 0
+      const hasPrevious = Object.keys(this.prices).length > 0 || Object.keys(this.bedrockPrices).length > 0 || Object.keys(this.opencodePrices).length > 0;
+      const previous: DynamicPriceSnapshot | undefined = hasPrevious
         ? {
             fetchedAt: this.fetchedAt,
             prices: this.prices,

@@ -136,7 +136,10 @@ async function readPrices(
         rates.every((rate) => Number.isFinite(rate) && rate >= 0) && (rates[0] > 0 || rates[1] > 0)),
     );
   const prices = cleanTable(merged.prices);
-  if (Object.keys(prices).length === 0) throw new Error("Price list has no valid rates");
+  const opencodePrices = cleanTable(merged.opencodePrices);
+  if (Object.keys(prices).length === 0 && Object.keys(opencodePrices).length === 0) {
+    throw new Error("Price list has no valid rates");
+  }
   return {
     prices: {
       fetchedAt: now(),
@@ -144,7 +147,7 @@ async function readPrices(
       sources: merged.sources,
       bedrockPrices: cleanTable(merged.bedrockPrices),
       bedrockSources: merged.bedrockSources,
-      opencodePrices: cleanTable(merged.opencodePrices),
+      opencodePrices,
       opencodeSources: merged.opencodeSources,
     },
     partial: errors.length > 0,
@@ -168,7 +171,11 @@ async function refreshPrices(
     return { prices, pricesRefreshAfter: prices.fetchedAt + (partial ? RETRY_INTERVAL_MS : REFRESH_INTERVAL_MS) };
   } catch (error) {
     if (!snapshot) throw error;
-    logFailure("pricing_price_refresh_failed", error);
+    const meta = error as { failedSources?: unknown; errors?: unknown };
+    const extra: Record<string, unknown> = {};
+    if (Array.isArray(meta.failedSources)) extra.failedSources = meta.failedSources;
+    if (Array.isArray(meta.errors)) extra.errors = meta.errors;
+    logFailure("pricing_price_refresh_failed", error, extra);
     return { prices: snapshot.prices, pricesRefreshAfter: now() + RETRY_INTERVAL_MS };
   }
 }
