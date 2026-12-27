@@ -1074,6 +1074,9 @@ describe("failover and refresh", () => {
     const resetAt = Math.floor((clock.ms + 6 * 86_400_000) / 1000);
     handler = () => {
       aInFlight = true;
+      // Member b's cached reading rises to 95% (>= 80% reserve) while a is in flight so failover hits the
+      // no-headroom branch rather than returning b from pickCapable directly.
+      usage.b = { status: "live", maxUtilization: 95, capturedAt: new Date(clock.ms).toISOString(), windows: [{ label: "seven-day", utilization: 95, resetsAt }] };
       return new Response("{}", {
         status: 429,
         headers: {

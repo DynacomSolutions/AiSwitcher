@@ -410,6 +410,8 @@ interface Entry {
   freshnessAt?: number;
   /** An observation time from shared storage. Local readings without a store clock have no order in that clock. */
   observedAtMs?: number;
+  /** Monotonic refresh sequence of the write that produced this entry, preventing older concurrent refreshes from overwriting newer ones. */
+  writtenBySeq?: number;
   fromStore?: boolean;
 }
 
@@ -461,6 +463,7 @@ export function createUsageSource(opts: {
   const freshInflight = new Map<string, Promise<void>>();
   /** Claim-gated post-quota reads in flight: separate from `freshInflight` so forced reads bypass failure claims. */
   const quotaInflight = new Map<string, Promise<void>>();
+  let nextRefreshSeq = 0;
   const keyOf = (p: string, i: string): string => `${p}\u0000${i}`;
   const staleOf = (v: PoolUsage | undefined): PoolUsage | undefined => (v ? { ...v, stale: true } : undefined);
   const hasFigure = (v: PoolUsage | undefined): boolean => !!v && (v.noPlan === true || (v.status !== "unavailable" && (v.geminiUltra !== undefined || (v.windows?.length ?? 0) > 0 || typeof v.maxUtilization === "number")));
@@ -647,16 +650,24 @@ export function createUsageSource(opts: {
       if (last !== undefined && now() - last < autoMinAgeMs && !crossed) return Promise.resolve();
     }
     const started = performance.now();
+    const refreshSeq = ++nextRefreshSeq;
     const write = (value: PoolUsage | undefined, at: number, freshnessAt = at) => {
-      const publishedAt = entries.get(key)?.publishedAt;
-      entries.set(key, { value, at, freshnessAt, publishedAt });
+      const prevEntry = entries.get(key);
+      entries.set(key, {
+        value,
+        at,
+        freshnessAt,
+        publishedAt: prevEntry?.publishedAt,
+        writtenBySeq: Math.max(prevEntry?.writtenBySeq ?? 0, refreshSeq),
+      });
       notifyReading(provider, identity, value);
     };
     const newerPublication = () => (entries.get(key)?.publishedAt ?? -Infinity) >= started;
     const outdated = (reading: PoolUsage | undefined) => {
       if (newerPublication()) return true;
-      if (bypassCache) return false;
       const current = entries.get(key);
+      if ((current?.writtenBySeq ?? 0) > refreshSeq) return true;
+      if (bypassCache) return false;
       return current?.publishedAt !== undefined && capturedMs(reading) < capturedMs(current.value);
     };
     const inflightMap = fresh ? freshInflight : quota ? quotaInflight : inflight;
@@ -733,7 +744,6 @@ export function createUsageSource(opts: {
               if (hasCrossedResetBoundary(s.reading, readNow, sampleAt)) return false;
               if (provider === "gemini" && (!validGeminiObservation(identity, s) || readNow - earliestLocalTime(s) >= ttl)) return false;
               if (s.ageMs >= ttl) return false;
-              if (isReadingExhausted(s.reading)) return true;
               const obsNewer = s.observedAtMs !== undefined && beforeClaimObservedAtMs !== undefined
                 ? s.observedAtMs > beforeClaimObservedAtMs
                 : false;
@@ -779,8 +789,8 @@ export function createUsageSource(opts: {
         const futureAtReadMs = sharedGemini && shared && !validGeminiObservation(identity, shared)
           ? shared.observedAtMs
           : undefined;
-        const observedAtMs = sharedGemini
-          ? await guarded((s) => s.observationTime?.() ?? Promise.resolve(undefined), undefined)
+        const observedAtMs = (sharedGemini || (opts.shared && (fresh || auto || quota))) && opts.shared?.observationTime
+          ? await guarded((s) => s.observationTime!(), undefined)
           : undefined;
         const readStartedAt = sharedGemini ? now() : undefined;
         let u: PoolUsage | undefined;
@@ -838,15 +848,18 @@ export function createUsageSource(opts: {
           }
           if (opts.shared && !backoff) {
             // A last-good read (claude's one-minute file) is older than now: share it with its real age, up to one ttl.
-            // A forced fresh read saves with age 0 and force-overwrites so upgraded accounts replace stale windows at once.
+            // A forced fresh read saves with its poll-start observation time and force-overwrites equal timestamps so
+            // upgraded accounts replace stale windows at once without allowing an older poll to overwrite a newer one.
             const age = fresh || auto || quota ? 0 : Math.min(ttl, Math.max(0, at - (Date.parse(u!.capturedAt) || at)));
-            await guarded((s) => s.save(provider, identity, u!, age, undefined, undefined, bypassCache), undefined);
+            const saveObservedAtMs = fresh || auto || quota ? observedAtMs : undefined;
+            await guarded((s) => s.save(provider, identity, u!, age, saveObservedAtMs, undefined, fresh), undefined);
           }
         } else if (u?.quotaUnknown === true) {
           // The login changed route (Antigravity to Ultra): the old route's windows stand for nothing now. Keep no last-good figure.
           value = u;
           if (opts.shared) {
-            await guarded((s) => s.save(provider, identity, u, 0, undefined, undefined, bypassCache), undefined);
+            const saveObservedAtMs = fresh || auto || quota ? observedAtMs : undefined;
+            await guarded((s) => s.save(provider, identity, u, 0, saveObservedAtMs, undefined, fresh), undefined);
           }
         } else {
           value = await noFigure(prev);

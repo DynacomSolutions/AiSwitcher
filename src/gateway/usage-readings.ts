@@ -54,11 +54,14 @@ export class MemoryUsageReadings implements UsageReadings {
     const cur = this.rows.get(k);
     const now = this.clock();
     const readAt = observedAtMs ?? now - ageMs;
-    if (!force && cur && cur.readAt <= now && cur.readAt !== futureAtReadMs) {
-      const failure = keepsGeminiHistory(provider, reading, observedAtMs);
-      const recovery = readAt === cur.readAt && !failure && keepsGeminiHistory(provider, cur.reading, observedAtMs);
-      if (readAt < cur.readAt || (readAt === cur.readAt && !recovery)) return;
-      if (failure && cur.reading.windows?.length) reading = { ...cur.reading, stale: true, error: reading.error };
+    if (cur && cur.readAt <= now && cur.readAt !== futureAtReadMs) {
+      if (readAt < cur.readAt) return;
+      if (!force) {
+        const failure = keepsGeminiHistory(provider, reading, observedAtMs);
+        const recovery = readAt === cur.readAt && !failure && keepsGeminiHistory(provider, cur.reading, observedAtMs);
+        if (readAt === cur.readAt && !recovery) return;
+        if (failure && cur.reading.windows?.length) reading = { ...cur.reading, stale: true, error: reading.error };
+      }
     }
     this.rows.set(k, { provider, identity, reading, readAt, claimedAt: cur?.claimedAt, claimToken: cur?.claimToken });
   }
@@ -140,7 +143,9 @@ export class PgUsageReadings implements UsageReadings {
               ELSE EXCLUDED.reading END
             FROM (SELECT ${priorReading} AS reading) AS prior
           ) ELSE EXCLUDED.reading END
-        WHERE ${force}::boolean OR usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()
+        WHERE usage_readings.read_at < EXCLUDED.read_at
+          OR (${force}::boolean AND usage_readings.read_at = EXCLUDED.read_at)
+          OR usage_readings.read_at > now()
           OR usage_readings.read_at = to_timestamp(${futureAtReadSecs}::float8)
           OR (usage_readings.provider = 'gemini' AND usage_readings.read_at = EXCLUDED.read_at AND NOT ${keepHistory}::boolean
             AND EXISTS (SELECT 1 FROM (SELECT ${priorReading} AS reading) AS prior
@@ -150,7 +155,9 @@ export class PgUsageReadings implements UsageReadings {
     const secs = Math.max(0, ageMs) / 1000;
     await this.sql`INSERT INTO usage_readings (provider, identity, reading, read_at) VALUES (${provider}, ${identity}, ${reading}::jsonb, now() - make_interval(secs => ${secs}::float8))
       ON CONFLICT (provider, identity) DO UPDATE SET reading = EXCLUDED.reading, read_at = EXCLUDED.read_at
-      WHERE ${force}::boolean OR usage_readings.read_at < EXCLUDED.read_at OR usage_readings.read_at > now()`;
+      WHERE usage_readings.read_at < EXCLUDED.read_at
+        OR (${force}::boolean AND usage_readings.read_at = EXCLUDED.read_at)
+        OR usage_readings.read_at > now()`;
   }
   async claim(provider: GatewayProvider, identity: string, holdMs: number): Promise<boolean> {
     return (await this.claimOwned(provider, identity, holdMs)) !== undefined;

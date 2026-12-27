@@ -2213,4 +2213,84 @@ describe("refreshAuto cross-replica coordination and throttling (mo-3zo0de)", ()
     expect(polls).toBe(1);
     expect((await r2.get("codex", "acct-1"))?.maxUtilization).toBe(0);
   });
+
+  test("late refreshAfterQuota does not overwrite a newer refreshNow reset reading locally or in shared storage", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    let releaseQuotaPoll!: () => void;
+    const quotaGate = new Promise<void>((resolve) => { releaseQuotaPoll = resolve; });
+    let call = 0;
+    const src = createUsageSource({
+      fetchUsage: async () => {
+        call++;
+        if (call === 1) {
+          // Older slow quota poll returning 100%
+          await quotaGate;
+          return readingAt("codex", 100, c.now());
+        }
+        // Newer refreshNow poll after reset returning 0%
+        return readingAt("codex", 0, c.now());
+      },
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      claimWaitMs: 50,
+      claimHoldMs: 5_000,
+      random: () => 0,
+    });
+
+    const quotaPromise = src.refreshAfterQuota("codex", "acct-1");
+    await Bun.sleep(15);
+    c.advance(2_000);
+    await src.refreshNow("codex", "acct-1");
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(0);
+    expect((await shared.load("codex", "acct-1"))?.reading.maxUtilization).toBe(0);
+
+    // Now the older quota poll finishes; it must not overwrite the newer 0% reading locally or in shared storage.
+    releaseQuotaPoll();
+    await quotaPromise;
+    expect((await src.get("codex", "acct-1"))?.maxUtilization).toBe(0);
+    expect((await shared.load("codex", "acct-1"))?.reading.maxUtilization).toBe(0);
+  });
+
+  test("refreshAfterQuota polls upstream when account is 100% exhausted and a model window is still 95% (unchanged exhaustion)", async () => {
+    const c = clock();
+    const shared = new MemoryUsageReadings(c.now);
+    const resetAt = new Date(c.now() + 3600_000).toISOString();
+    await shared.save("claude", "acct-1", {
+      status: "live",
+      maxUtilization: 100,
+      capturedAt: new Date(c.now()).toISOString(),
+      windows: [
+        { label: "seven-day", utilization: 100, resetsAt: resetAt },
+        { label: "seven-day-sonnet", utilization: 95, resetsAt: resetAt },
+      ],
+    }, 0);
+    c.advance(2_000);
+    let polls = 0;
+    const src = createUsageSource({
+      fetchUsage: async () => {
+        polls++;
+        return {
+          status: "live" as const,
+          maxUtilization: 100,
+          capturedAt: new Date(c.now()).toISOString(),
+          windows: [
+            { label: "seven-day", utilization: 100, resetsAt: resetAt },
+            { label: "seven-day-sonnet", utilization: 100, resetsAt: resetAt },
+          ],
+        };
+      },
+      shared,
+      now: c.now,
+      ttlMs: USAGE_TTL_MS,
+      claimWaitMs: 50,
+      claimHoldMs: 5_000,
+      random: () => 0,
+    });
+    await src.refreshAfterQuota("claude", "acct-1");
+    expect(polls).toBe(1);
+    const after = await src.get("claude", "acct-1");
+    expect(after?.windows?.find((w) => w.label === "seven-day-sonnet")?.utilization).toBe(100);
+  });
 });
