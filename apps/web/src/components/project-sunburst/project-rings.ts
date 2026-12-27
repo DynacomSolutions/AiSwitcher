@@ -9,7 +9,7 @@ import type { GatewayAgents } from "../../types/api.ts";
 import { inkOn, mixColour } from "../agents-sunburst/contrast.ts";
 import {
   CENTRE,
-  nodeAngles,
+  MIN_NODE_ANGLE,
   percent,
   RADIUS,
   RING_GAP,
@@ -19,6 +19,15 @@ import { colourAt, type SunburstMode } from "../agents-sunburst/palette.ts";
 
 /** Inner org ring outer boundary as a fraction of `RADIUS` (outer repo ring runs to `1.0`). */
 export const PROJECT_ORG_RING_END = 0.73;
+
+/** Minimum angle of an outer repo arc inside its parent org span (radians, ~3.4 deg). */
+export const MIN_REPO_ANGLE = 0.06;
+
+/** Per-repo angular budget used when computing minimum org spans (radians). */
+const MIN_ORG_REPO_FLOOR = 0.025;
+
+/** Default stroke width between sunburst arcs in viewBox units. */
+export const MAX_PROJECT_ARC_STROKE = 0.9;
 
 /** Control-character prefixed keys so real orgs with matching labels never collide. */
 export const UNATTRIBUTED_ORG_KEY = "\u0001unattributed";
@@ -340,10 +349,68 @@ export function buildProjectSunburstModel(gateway: GatewayAgents | undefined): P
 }
 
 /**
+ * Allocate angles summing strictly to `totalAngle`, lifting small items to their minimum
+ * floors (scaled down proportionally if floors exceed half of `totalAngle`) while scaling
+ * larger items proportionally to make room.
+ */
+export function allocateBoundedAngles(
+  spans: ReadonlyArray<number>,
+  totalAngle: number,
+  minAngles: number | ReadonlyArray<number>,
+): number[] {
+  const positive = spans.map((v) => (Number.isFinite(v) && v > 0 ? v : 0));
+  const total = positive.reduce((s, v) => s + v, 0);
+  if (positive.length === 0 || total <= 0 || totalAngle <= 0) {
+    return positive.map(() => 0);
+  }
+  const rawFloors = positive.map((_, i) => {
+    const f = typeof minAngles === "number" ? minAngles : (minAngles[i] ?? 0);
+    return Number.isFinite(f) && f > 0 ? f : 0;
+  });
+  const floorSum = rawFloors.reduce((s, f) => s + f, 0);
+  const maxFloorTotal = totalAngle / 2;
+  const floorScale = floorSum > maxFloorTotal && floorSum > 0 ? maxFloorTotal / floorSum : 1;
+  const floors = rawFloors.map((f) => f * floorScale);
+
+  const small = new Set<number>();
+  let angles = positive.map((v) => (v / total) * totalAngle);
+  for (let pass = 0; pass <= positive.length; pass++) {
+    let smallSum = 0;
+    let big = 0;
+    for (let i = 0; i < positive.length; i++) {
+      if (small.has(i)) smallSum += floors[i]!;
+      else big += positive[i]!;
+    }
+    const room = totalAngle - smallSum;
+    angles = positive.map((v, i) =>
+      small.has(i) ? floors[i]! : big > 0 ? (v / big) * room : 0,
+    );
+    const next = angles.findIndex((a, i) => !small.has(i) && a < floors[i]!);
+    if (next < 0) break;
+    small.add(next);
+  }
+  return angles;
+}
+
+/**
+ * Keep divider strokes from swallowing narrow outer wedges while leaving normal slices
+ * at the full `maxStroke` width.
+ */
+export function projectArcStrokeWidth(
+  arc: Pick<ProjectArcShape, "start" | "end" | "outer">,
+  maxStroke = MAX_PROJECT_ARC_STROKE,
+): number {
+  const outerArcLen = Math.max(0, arc.end - arc.start) * arc.outer;
+  return Math.min(maxStroke, Math.max(0.15, outerArcLen * 0.25));
+}
+
+/**
  * Compute 2-ring arc shapes (`org` inner ring, `repo` outer ring).
- * - Inner org angles sum strictly to `TAU`, using `nodeAngles` so small orgs stay clickable.
- * - Outer repo arcs are strictly nested inside their parent org's `[start, end]` span and
- *   sum exactly to `org.end - org.start`.
+ * - Inner org angles sum strictly to `TAU`, using bounded minimum-angle allocation
+ *   (including per-repo floor weighting for multi-repo orgs) so small orgs and dense
+ *   repo clusters stay clickable.
+ * - Outer repo arcs use bounded minimum-angle allocation inside their parent org's
+ *   `[start, end]` span and sum exactly to `org.end - org.start`.
  */
 export function layoutProjectArcs(
   orgs: ReadonlyArray<ProjectOrgSlice>,
@@ -352,7 +419,16 @@ export function layoutProjectArcs(
   const validOrgs = orgs.filter((o) => Number.isFinite(o.total) && o.total > 0);
   if (validOrgs.length === 0) return [];
 
-  const angles = nodeAngles(validOrgs.map((o) => o.total));
+  const baseOrgFloor = Math.min(MIN_NODE_ANGLE, TAU / (2 * validOrgs.length));
+  const orgFloors = validOrgs.map((o) => {
+    const repoCount = o.repos.filter((r) => Number.isFinite(r.total) && r.total > 0).length;
+    return Math.max(baseOrgFloor, repoCount * MIN_ORG_REPO_FLOOR);
+  });
+  const angles = allocateBoundedAngles(
+    validOrgs.map((o) => o.total),
+    TAU,
+    orgFloors,
+  );
   const centre = radius * CENTRE;
   const orgEndRadius = radius * PROJECT_ORG_RING_END;
   const innerOuter = orgEndRadius - RING_GAP / 2;
@@ -389,12 +465,16 @@ export function layoutProjectArcs(
     });
 
     const validRepos = org.repos.filter((r) => Number.isFinite(r.total) && r.total > 0);
-    const repoTotal = validRepos.reduce((sum, r) => sum + r.total, 0);
-    if (repoTotal > 0) {
+    if (validRepos.length > 0) {
+      const repoAngles = allocateBoundedAngles(
+        validRepos.map((r) => r.total),
+        end - start,
+        MIN_REPO_ANGLE,
+      );
       let rat = start;
       for (const [ri, repo] of validRepos.entries()) {
         const isLastRepo = ri === validRepos.length - 1;
-        const rSpan = isLastRepo ? end - rat : (repo.total / repoTotal) * (end - start);
+        const rSpan = isLastRepo ? end - rat : repoAngles[ri]!;
         const rEnd = isLastRepo ? end : rat + rSpan;
         arcs.push({
           kind: "repo",
@@ -519,8 +599,9 @@ export function projectArcText(
 }
 
 /**
- * Resolve active hover/pick against the current arcs so a stale selection removed
- * by a live poll never dims the chart.
+ * Resolve active hover/pick against the current arcs using exact arc IDs so a stale
+ * selection removed by a live poll clears cleanly instead of falling back to its parent
+ * org or auto-repinning when it later returns.
  */
 export function resolveProjectSelection(
   arcs: ReadonlyArray<ProjectArcShape>,
@@ -531,19 +612,15 @@ export function resolveProjectSelection(
   activeId: string | null;
   shownArc: ProjectArcShape | undefined;
 } {
-  const resolveArc = (id: string | null): ProjectArcShape | undefined => {
-    if (!id) return undefined;
-    const exact = arcs.find((a) => projectArcId(a) === id);
-    if (exact) return exact;
-    const orgId = projectOrgArcId(projectOrgKeyOfArcId(id));
-    return arcs.find((a) => projectArcId(a) === orgId);
-  };
-  const activePicked = picked && resolveArc(picked) ? picked : null;
-  const candidate = hovered ?? activePicked;
-  const shownArc = resolveArc(candidate);
+  const findExact = (id: string | null): ProjectArcShape | undefined =>
+    id ? arcs.find((a) => projectArcId(a) === id) : undefined;
+  const activePicked = picked && findExact(picked) ? picked : null;
+  const hoveredArc = findExact(hovered);
+  const shownArc = hoveredArc ?? findExact(activePicked);
+  const activeId = hoveredArc ? hovered : activePicked;
   return {
     activePicked,
-    activeId: shownArc ? candidate : null,
+    activeId,
     shownArc,
   };
 }

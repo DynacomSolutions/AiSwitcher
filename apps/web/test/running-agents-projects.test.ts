@@ -8,8 +8,11 @@ import type { GatewayAgents } from "../src/types/api.ts";
 
 function gateway(overrides: Partial<GatewayAgents> = {}): GatewayAgents {
   return {
+    source: "gateway-sessions",
     total: 0,
-    windowS: 600,
+    windowMinutes: 10,
+    noSessionId: 0,
+    truncated: false,
     rule: "active within 10m",
     asOf: "2026-12-27T08:00:00.000Z",
     groups: [],

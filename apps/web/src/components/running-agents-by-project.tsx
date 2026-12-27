@@ -17,6 +17,7 @@ import {
   buildProjectSunburstModel,
   layoutProjectArcs,
   projectArcId,
+  projectArcStrokeWidth,
   projectArcText,
   projectOrgArcId,
   projectOrgKeyOfArcId,
@@ -115,12 +116,12 @@ export function RunningAgentsByProjectCard({
   const shownInfo = shownArc ? projectArcText(shownArc, total) : undefined;
   const activeOrgKey = shownArc ? shownArc.orgKey : null;
 
-  // Clear stale selection/hover when a live poll removes the arc.
+  // Clear stale selection/hover when a live poll removes the exact arc.
   React.useEffect(() => {
-    if (picked !== null && !arcIds.has(picked) && !arcIds.has(projectOrgArcId(projectOrgKeyOfArcId(picked)))) {
+    if (picked !== null && !arcIds.has(picked)) {
       setPicked(null);
     }
-    if (hovered !== null && !arcIds.has(hovered) && !arcIds.has(projectOrgArcId(projectOrgKeyOfArcId(hovered)))) {
+    if (hovered !== null && !arcIds.has(hovered)) {
       setHovered(null);
     }
   }, [arcIds, picked, hovered]);
@@ -337,7 +338,7 @@ export function RunningAgentsByProjectCard({
                       fill={painted.fill}
                       fillRule="evenodd"
                       stroke={stroke}
-                      strokeWidth={0.9}
+                      strokeWidth={projectArcStrokeWidth(a)}
                       opacity={dim ? 0.35 : 1}
                       data-arc={a.kind}
                       data-org={a.orgKey}

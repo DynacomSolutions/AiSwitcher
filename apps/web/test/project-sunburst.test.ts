@@ -3,7 +3,9 @@ import { RADIUS, TAU } from "../src/components/agents-sunburst/geometry.ts";
 import {
   buildProjectSunburstModel,
   layoutProjectArcs,
+  MIN_REPO_ANGLE,
   projectArcId,
+  projectArcStrokeWidth,
   projectArcText,
   projectOrgArcId,
   projectPaint,
@@ -17,8 +19,11 @@ import type { GatewayAgents } from "../src/types/api.ts";
 
 function makeGateway(overrides: Partial<GatewayAgents> = {}): GatewayAgents {
   return {
+    source: "gateway-sessions",
     total: 0,
-    windowS: 600,
+    windowMinutes: 10,
+    noSessionId: 0,
+    truncated: false,
     rule: "active within 10m",
     asOf: "2026-12-27T08:00:00.000Z",
     groups: [],
@@ -183,6 +188,82 @@ describe("layoutProjectArcs", () => {
       }
     }
   });
+
+  test("keeps skewed 500-agent outer repo arcs strictly nested with usable width and stroke", () => {
+    const projects = [
+      { project: "alpha/many", total: 440, working: 200, waiting: 140, idle: 100 },
+      ...Array.from({ length: 30 }, (_, i) => ({
+        project: `beta/repo-${i}`,
+        total: 1,
+        working: 1,
+        waiting: 0,
+        idle: 0,
+      })),
+      ...Array.from({ length: 30 }, (_, i) => ({
+        project: `other-${i}/repo-${i}`,
+        total: 1,
+        working: 1,
+        waiting: 0,
+        idle: 0,
+      })),
+    ];
+
+    const model = buildProjectSunburstModel(makeGateway({ total: 500, projects }));
+    expect(model.sumOfOrgs).toBe(500);
+    expect(model.sumOfRepos).toBe(500);
+    expect(model.orgs.length).toBe(32);
+    expect(model.repoCount).toBe(61);
+    expect(model.orgs.some((o) => /^(other|misc)$/i.test(o.label))).toBe(false);
+
+    const arcs = layoutProjectArcs(model.orgs, RADIUS);
+    const orgArcs = arcs.filter((a) => a.kind === "org");
+    const repoArcs = arcs.filter((a) => a.kind === "repo");
+
+    const orgAngleSum = orgArcs.reduce((sum, a) => sum + (a.end - a.start), 0);
+    expect(Math.abs(orgAngleSum - TAU)).toBeLessThan(1e-9);
+
+    for (const org of orgArcs) {
+      const children = repoArcs.filter((r) => r.orgKey === org.orgKey);
+      const childSpan = children.reduce((sum, r) => sum + (r.end - r.start), 0);
+      expect(Math.abs(childSpan - (org.end - org.start))).toBeLessThan(1e-9);
+      for (const child of children) {
+        expect(child.start).toBeGreaterThanOrEqual(org.start - 1e-9);
+        expect(child.end).toBeLessThanOrEqual(org.end + 1e-9);
+        const angle = child.end - child.start;
+        expect(angle).toBeGreaterThan(0);
+        const outerArcLen = angle * child.outer;
+        expect(outerArcLen).toBeGreaterThan(projectArcStrokeWidth(child));
+      }
+    }
+
+    const betaRepos = repoArcs.filter((r) => r.orgKey === "org:beta");
+    expect(betaRepos.length).toBe(30);
+    for (const repo of betaRepos) {
+      const angle = repo.end - repo.start;
+      expect(angle).toBeGreaterThan(0.015);
+      expect(angle * repo.outer).toBeGreaterThan(projectArcStrokeWidth(repo) * 2);
+    }
+  });
+
+  test("applies bounded minimum angle to skewed repos inside a single org", () => {
+    const model = buildProjectSunburstModel(
+      makeGateway({
+        total: 441,
+        projects: [
+          { project: "alpha/huge", total: 440, working: 440, waiting: 0, idle: 0 },
+          { project: "alpha/tiny", total: 1, working: 1, waiting: 0, idle: 0 },
+        ],
+      }),
+    );
+
+    const arcs = layoutProjectArcs(model.orgs, RADIUS);
+    const orgArc = arcs.find((a) => a.kind === "org")!;
+    const tiny = arcs.find((a) => a.kind === "repo" && a.fullLabel === "alpha/tiny")!;
+    const huge = arcs.find((a) => a.kind === "repo" && a.fullLabel === "alpha/huge")!;
+
+    expect(tiny.end - tiny.start).toBeGreaterThanOrEqual(MIN_REPO_ANGLE - 1e-9);
+    expect(Math.abs((huge.end - huge.start) + (tiny.end - tiny.start) - (orgArc.end - orgArc.start))).toBeLessThan(1e-9);
+  });
 });
 
 describe("projectPaint, projectArcText, resolveProjectSelection", () => {
@@ -233,6 +314,99 @@ describe("projectPaint, projectArcText, resolveProjectSelection", () => {
       text: "DynacomSolutions/AiSwitcher: 3 agents (60%), 2 working · 1 waiting",
     });
     expect(projectArcText(unlistedArc, 5).state).toBe("state unknown");
+  });
+
+  test("clears pinned repo when removed while sibling stays and does not re-pin when it returns", () => {
+    const initial = layoutProjectArcs(
+      buildProjectSunburstModel(
+        makeGateway({
+          total: 2,
+          projects: [
+            { project: "alpha/a", total: 1, working: 1, waiting: 0, idle: 0 },
+            { project: "beta/c", total: 1, working: 1, waiting: 0, idle: 0 },
+          ],
+        }),
+      ).orgs,
+      RADIUS,
+    );
+    const alphaAId = projectArcId(initial.find((a) => a.kind === "repo" && a.fullLabel === "alpha/a")!);
+    expect(resolveProjectSelection(initial, alphaAId, null).activePicked).toBe(alphaAId);
+
+    const polledWithoutA = layoutProjectArcs(
+      buildProjectSunburstModel(
+        makeGateway({
+          total: 2,
+          projects: [
+            { project: "alpha/b", total: 1, working: 1, waiting: 0, idle: 0 },
+            { project: "beta/c", total: 1, working: 1, waiting: 0, idle: 0 },
+          ],
+        }),
+      ).orgs,
+      RADIUS,
+    );
+    const cleared = resolveProjectSelection(polledWithoutA, alphaAId, null);
+    expect(cleared).toEqual({
+      activePicked: null,
+      activeId: null,
+      shownArc: undefined,
+    });
+
+    // After cleanup stores activePicked (null), alpha/a returning must not auto-repin.
+    const returned = resolveProjectSelection(initial, cleared.activePicked, null);
+    expect(returned).toEqual({
+      activePicked: null,
+      activeId: null,
+      shownArc: undefined,
+    });
+  });
+
+  test("keeps pinned org while it exists and clears it when removed", () => {
+    const initial = layoutProjectArcs(
+      buildProjectSunburstModel(
+        makeGateway({
+          total: 2,
+          projects: [
+            { project: "alpha/a", total: 1, working: 1, waiting: 0, idle: 0 },
+            { project: "beta/c", total: 1, working: 1, waiting: 0, idle: 0 },
+          ],
+        }),
+      ).orgs,
+      RADIUS,
+    );
+    const alphaOrgId = projectOrgArcId("org:alpha");
+    expect(resolveProjectSelection(initial, alphaOrgId, null).activePicked).toBe(alphaOrgId);
+
+    const siblingSwapped = layoutProjectArcs(
+      buildProjectSunburstModel(
+        makeGateway({
+          total: 2,
+          projects: [
+            { project: "alpha/b", total: 1, working: 1, waiting: 0, idle: 0 },
+            { project: "beta/c", total: 1, working: 1, waiting: 0, idle: 0 },
+          ],
+        }),
+      ).orgs,
+      RADIUS,
+    );
+    const kept = resolveProjectSelection(siblingSwapped, alphaOrgId, null);
+    expect(kept.activePicked).toBe(alphaOrgId);
+    expect(kept.activeId).toBe(alphaOrgId);
+    expect(kept.shownArc?.orgKey).toBe("org:alpha");
+
+    const alphaRemoved = layoutProjectArcs(
+      buildProjectSunburstModel(
+        makeGateway({
+          total: 1,
+          projects: [{ project: "beta/c", total: 1, working: 1, waiting: 0, idle: 0 }],
+        }),
+      ).orgs,
+      RADIUS,
+    );
+    expect(resolveProjectSelection(alphaRemoved, alphaOrgId, null)).toEqual({
+      activePicked: null,
+      activeId: null,
+      shownArc: undefined,
+    });
   });
 
   test("clears stale picked selection when live poll removes an arc", () => {
