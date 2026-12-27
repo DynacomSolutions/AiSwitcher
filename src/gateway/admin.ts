@@ -1168,7 +1168,78 @@ export function createAdminApp(deps: AdminDeps): Hono {
   const concurrencyCache = new Map<string, { expiresAt: number; body: ConcurrencyResponseBody }>();
   const concurrencyInflight = new Map<string, Promise<ConcurrencyResponseBody>>();
 
-  // Peak concurrent running agents over time (sweep-line over active session intervals in gateway_usage).
+  const MAX_SAMPLE_COUNT = 1_000_000;
+  const MAX_SAMPLE_PROVIDERS = 64;
+  const ISO_TIMESTAMP_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+  // Records a live-parity running-agent concurrency snapshot (including idle K8s pods and host agents)
+  // truncated to the 30-second boundary so HA console replicas coalesce via GREATEST.
+  hono.post("/usage/concurrency/sample", async (c) => {
+    let raw: unknown;
+    try {
+      raw = await c.req.json();
+    } catch {
+      return err(400, "invalid JSON body");
+    }
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      return err(400, "body must be a JSON object");
+    }
+    const body = raw as Record<string, unknown>;
+    if (
+      typeof body.total !== "number" ||
+      !Number.isFinite(body.total) ||
+      !Number.isInteger(body.total) ||
+      body.total < 0 ||
+      body.total > MAX_SAMPLE_COUNT
+    ) {
+      return err(400, `total must be an integer between 0 and ${MAX_SAMPLE_COUNT}`);
+    }
+    let sampledAt: Date;
+    if (body.sampledAt === undefined) {
+      sampledAt = deps.now();
+    } else if (typeof body.sampledAt === "string" && ISO_TIMESTAMP_RE.test(body.sampledAt)) {
+      const ms = Date.parse(body.sampledAt);
+      if (!Number.isFinite(ms)) return err(400, "sampledAt must be a valid ISO timestamp");
+      sampledAt = new Date(ms);
+    } else {
+      return err(400, "sampledAt must be a valid ISO timestamp");
+    }
+    let byProvider: Record<string, number> | undefined;
+    if (body.byProvider !== undefined) {
+      if (!body.byProvider || typeof body.byProvider !== "object" || Array.isArray(body.byProvider)) {
+        return err(400, "byProvider must be an object mapping provider names to integers");
+      }
+      const entries = Object.entries(body.byProvider as Record<string, unknown>);
+      if (entries.length > MAX_SAMPLE_PROVIDERS) {
+        return err(400, `byProvider must have at most ${MAX_SAMPLE_PROVIDERS} entries`);
+      }
+      byProvider = {};
+      for (const [key, val] of entries) {
+        if (!key || key.length > 64 || /[\u0000-\u001f\u007f]/u.test(key)) {
+          return err(400, "byProvider keys must be non-empty strings up to 64 characters");
+        }
+        if (
+          typeof val !== "number" ||
+          !Number.isFinite(val) ||
+          !Number.isInteger(val) ||
+          val < 0 ||
+          val > MAX_SAMPLE_COUNT
+        ) {
+          return err(400, `byProvider["${key}"] must be an integer between 0 and ${MAX_SAMPLE_COUNT}`);
+        }
+        byProvider[key] = val;
+      }
+    }
+    await store.recordConcurrencySample({
+      sampledAt,
+      total: body.total,
+      ...(byProvider ? { byProvider } : {}),
+    });
+    return c.json({ ok: true });
+  });
+
+  // Peak concurrent running agents over time (sweep-line over active session intervals in gateway_usage,
+  // merged with live-parity snapshots from gateway_agent_concurrency_samples).
   // Query params: `range` (24h | 7d | 30d, default 24h), `granularity` (15m | 1h | 6h | 1d, range-checked),
   // optional `provider`. Returns 400 for invalid range/granularity/provider.
   hono.get("/usage/concurrency", async (c) => {
@@ -1192,11 +1263,41 @@ export function createAdminApp(deps: AdminDeps): Hono {
     let inflight = concurrencyInflight.get(cacheKey);
     if (!inflight) {
       inflight = (async () => {
-        const { intervals, truncated, coveredFrom } = await store.sessionActivityIntervals(parsed.since, parsed.until, {
-          ...(provider ? { provider } : {}),
-          clipEnd: now,
-        });
+        const [{ intervals, truncated, coveredFrom }, samplePeaks] = await Promise.all([
+          store.sessionActivityIntervals(parsed.since, parsed.until, {
+            ...(provider ? { provider } : {}),
+            clipEnd: now,
+          }),
+          store.concurrencySamplePeaks(parsed.since, parsed.until, parsed.bucketMs, {
+            ...(provider ? { provider } : {}),
+          }),
+        ]);
         const series = computePeakConcurrencySeries(intervals, parsed, { truncated, coveredFrom });
+        if (samplePeaks.size > 0 && series.buckets.length > 0) {
+          let mergedAny = false;
+          for (const b of series.buckets) {
+            const samplePeak = samplePeaks.get(Date.parse(b.ts));
+            if (samplePeak !== undefined && samplePeak > b.peak) {
+              b.peak = samplePeak;
+              mergedAny = true;
+            }
+          }
+          if (mergedAny) {
+            let rangePeak = 0;
+            let rangePeakAt: string | null = null;
+            let sumPeak = 0;
+            for (const b of series.buckets) {
+              sumPeak += b.peak;
+              if (b.peak > rangePeak) {
+                rangePeak = b.peak;
+                rangePeakAt = b.ts;
+              }
+            }
+            series.rangePeak = rangePeak;
+            series.rangePeakAt = rangePeakAt;
+            series.averagePeak = Math.round((sumPeak / series.buckets.length) * 10) / 10;
+          }
+        }
         const body: ConcurrencyResponseBody = { asOf: now.toISOString(), ...series };
         concurrencyCache.set(cacheKey, { expiresAt: nowMs + CONCURRENCY_CACHE_TTL_MS, body });
         return body;

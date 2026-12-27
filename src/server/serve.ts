@@ -24,6 +24,8 @@ import { startModelPriceRefresh } from "../identities/model-price-source.ts";
 import { ServerLifecycle, stopServerAfterDrain, trackResponseBody } from "./lifecycle.ts";
 import { consoleHaConfig, consoleHaEnabled, consoleHostReceiver } from "./console-ha.ts";
 import { startConsoleHistoricalIngestFromEnv } from "./historical-ingest.ts";
+import { startConcurrencySampler } from "./concurrency-sampler.ts";
+import { postGatewayConcurrencySample } from "../gateway/usage-view.ts";
 
 export interface ServeOptions {
   port?: number;
@@ -240,6 +242,23 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
   }
 
   const historicalIngest = options.managed !== false ? startConsoleHistoricalIngestFromEnv(process.env) : undefined;
+  const concurrencySampler = options.managed !== false
+    ? startConcurrencySampler({
+        readAgents: async () => {
+          const res = await app.fetch(createConsoleWarmRequest("/api/processes", port, token));
+          if (!res.ok) return null;
+          const body = (await res.json()) as { gateway?: import("./types.ts").GatewayAgentsDto } | null;
+          return body?.gateway ?? null;
+        },
+        postSample: (sample) => {
+          const settings = deps.ha?.storeSettings();
+          return postGatewayConcurrencySample(
+            sample,
+            settings ? { admin: { url: settings.url, token: settings.token } } : {},
+          );
+        },
+      })
+    : undefined;
 
   if (options.managed !== false) {
     if (local) {
@@ -269,6 +288,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
       shutdownStarted = true;
       lifecycle.beginDrain();
       consoleEvents.abort();
+      concurrencySampler?.stop();
       void historicalIngest?.stop();
       local?.stop(true);
       void widgetsServer?.stop(false);
@@ -297,6 +317,7 @@ export async function startConsoleServer(options: ServeOptions = {}): Promise<{ 
 
   return { port: server.port ?? port, token, stop: () => {
     consoleEvents.abort();
+    concurrencySampler?.stop();
     void historicalIngest?.stop();
     local?.stop(false);
     void widgetsServer?.stop(true);

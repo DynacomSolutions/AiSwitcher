@@ -93,6 +93,39 @@ export interface SessionRequestSample {
   latencyMs?: number;
 }
 
+/** Exact live-parity running-agent count snapshot stored in `gateway_agent_concurrency_samples`. */
+export interface ConcurrencySampleInput {
+  sampledAt: Date;
+  total: number;
+  byProvider?: Record<string, number>;
+}
+
+/** Resolution of stored live concurrency snapshots (30 s). HA replicas coalesce onto the same slot. */
+export const CONCURRENCY_SAMPLE_STEP_MS = 30_000;
+
+/** Retention window for `gateway_agent_concurrency_samples` (35 days, covers the 30d chart + margin). */
+export const CONCURRENCY_SAMPLE_RETENTION_MS = 35 * 24 * 3600_000;
+
+/** Minimum interval between automatic retention prune passes on each writer process (1 hour). */
+export const CONCURRENCY_SAMPLE_PRUNE_INTERVAL_MS = 3600_000;
+
+/** Truncates a timestamp to the 30-second boundary so HA replicas coalesce onto one row. */
+export function truncateConcurrencySampleTime(date: Date): Date {
+  const ms = date.getTime();
+  return new Date(Math.floor(ms / CONCURRENCY_SAMPLE_STEP_MS) * CONCURRENCY_SAMPLE_STEP_MS);
+}
+
+/**
+ * Deterministic synthetic session key for model requests that carry no `session_key`.
+ * Groups by `(app, identity)` (alongside `provider` in the caller's partition key) so
+ * no-session-id clients count as 1 active agent per `(app, provider, identity)`, matching
+ * live `summariseGatewayAgents`. Uses ASCII unit separator (`\u001f` / Postgres `chr(31)`)
+ * because Postgres `text` forbids NUL (`\u0000`) bytes.
+ */
+export function noSessionIntervalKey(app: string, identity: string): string {
+  return `no-session:\u001f${app}\u001f${identity}`;
+}
+
 /**
  * Converts raw gateway requests into merged active session intervals using the live running rule:
  * each request keeps its session active over `[ts - clampedLatencyMs, min(clipEndMs, ts + idleCapMs)]`.
