@@ -8,6 +8,7 @@ import {
   OPENCODE_GO_MODEL_PRICES,
   ZAI_MODEL_PRICES,
   isClaudeModelLabel,
+  normaliseBedrockModelId,
   normaliseChatModelId,
   normaliseOpencodeGoModelId,
   routeUpstreamModel,
@@ -369,25 +370,8 @@ export function buildPricingResponse(
 
   // 5. OpenCode Go rows: vendor chat list price FIRST (owner rule, 5 Dec 2026),
   // OpenCode Go live catalog / offline table as fallback only.
-  // Free/variant suffixes (e.g. `glm-5.2:free`, `glm-5.3-free`) match the
-  // gateway's authoritative Z.ai/Go rates when targeting a GLM model so page
-  // and ledger agree on cached-input rates.
   const lookupOpencodeVendor = (model: string) => {
     const vendorTarget = resolveChatModelTarget(model, snapshot.prices, dynamicSources);
-    const goTarget = normaliseOpencodeGoModelId(model);
-    if (goTarget.startsWith("glm-") && hasOwn(OPENCODE_GO_MODEL_PRICES, goTarget)) {
-      const p = OPENCODE_GO_MODEL_PRICES[goTarget]!;
-      return {
-        target: goTarget,
-        price: {
-          usdPer1mInput: p.cost_per_1m_in,
-          usdPer1mOutput: p.cost_per_1m_out,
-          usdPer1mCacheRead: p.cost_per_1m_in_cached,
-          usdPer1mCacheWrite: p.cost_per_1m_out_cached > 0 ? p.cost_per_1m_out_cached : p.cost_per_1m_in,
-        },
-        source: "fallback" as const,
-      };
-    }
     const vendor = lookupChatPrice(vendorTarget, snapshot.prices, dynamicSources);
     return vendor ? { target: vendorTarget, price: vendor.price, source: vendor.source } : undefined;
   };
@@ -524,9 +508,12 @@ export function buildPricingResponse(
 
     if (provider === "zai") {
       const norm = stripModelPrefix(model);
-      const zaiPrice = hasOwn(ZAI_MODEL_PRICES, norm);
+      const stripped = norm.replace(/(?:-\d{8}|@\d{8})$/, "").replace(/(-free|:free|:global)+$/, "");
+      const directPrice = hasOwn(ZAI_MODEL_PRICES, norm);
+      const zaiTarget = directPrice ? norm : stripped;
+      const zaiPrice = directPrice ?? hasOwn(ZAI_MODEL_PRICES, stripped);
       if (zaiPrice) {
-        if (norm !== model.toLowerCase()) {
+        if (zaiTarget !== model.toLowerCase()) {
           setRow({
             model,
             provider,
@@ -535,12 +522,57 @@ export function buildPricingResponse(
             cacheReadPer1M: zaiPrice.cost_per_1m_in_cached,
             cacheWritePer1M: zaiPrice.cost_per_1m_in,
             source: "alias",
-            resolvedTo: norm,
+            resolvedTo: zaiTarget,
           });
         }
         continue;
       }
       // A Z.ai model that the Z.ai table lacks falls to the vendor chat list below, as the gateway cost does.
+    }
+
+    if (provider === "bedrock") {
+      const full = model.trim().toLowerCase();
+      const strippedRegion = normaliseBedrockModelId(model);
+      const strippedVendor = strippedRegion.replace(/^(openai|anthropic|meta|amazon)\./, "");
+      const candidates = [full, strippedRegion, strippedVendor];
+      let matched = false;
+      for (const candidate of candidates) {
+        const dyn = hasOwn(dynamicBedrock, candidate);
+        if (dyn && (dyn[0] > 0 || dyn[1] > 0)) {
+          setRow({
+            model,
+            provider,
+            inputPer1M: dyn[0],
+            outputPer1M: dyn[1],
+            cacheReadPer1M: dyn[2],
+            cacheWritePer1M: dyn[3],
+            source: candidate !== full ? "alias" : (hasOwn(dynamicBedrockSources, candidate) ?? hasOwn(dynamicSources, candidate) ?? "litellm"),
+            ...(candidate !== full ? { resolvedTo: candidate } : {}),
+          });
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        for (const candidate of candidates) {
+          const staticBedrock = hasOwn(AWS_BEDROCK_MODEL_PRICES, candidate);
+          if (staticBedrock) {
+            setRow({
+              model,
+              provider,
+              inputPer1M: staticBedrock.usdPer1mInput,
+              outputPer1M: staticBedrock.usdPer1mOutput,
+              cacheReadPer1M: staticBedrock.usdPer1mCacheRead,
+              cacheWritePer1M: staticBedrock.usdPer1mCacheWrite,
+              source: candidate !== full ? "alias" : "fallback",
+              ...(candidate !== full ? { resolvedTo: candidate } : {}),
+            });
+            matched = true;
+            break;
+          }
+        }
+      }
+      if (matched) continue;
     }
 
     if (provider === "opencode") {

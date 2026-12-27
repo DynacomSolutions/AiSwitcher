@@ -549,14 +549,6 @@ export function estimateDetailedModelTokenCost(
   // live catalog / offline table is fallback only when no vendor price exists.
   if (provider === "opencode-go" || provider === "opencode") {
     const target = normaliseOpencodeGoModelId(model);
-    if (target.startsWith("glm-") && Object.hasOwn(prices, target)) {
-      const p = prices[target]!;
-      return (
-        (inputTokens + cacheWriteTokens) * p.cost_per_1m_in +
-        outputTokens * p.cost_per_1m_out +
-        cacheReadTokens * p.cost_per_1m_in_cached
-      ) / 1_000_000;
-    }
     const vendorCost = estimateChatModelTokenCost(model, inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens);
     if (vendorCost !== undefined) return vendorCost;
     if (target !== normaliseModelId(model)) {

@@ -663,7 +663,7 @@ describe("GET /api/pricing", () => {
     expect(res.models.some((m) => m.provider === "zai" && m.model === "constructor")).toBe(true);
   });
 
-  test("resolves dated-only model IDs before stripping date suffixes and keeps GLM cached input parity", () => {
+  test("resolves dated-only model IDs before stripping date suffixes and keeps Z.ai suffix and Bedrock regional parity", () => {
     const res = buildPricingResponse(
       {
         fetchedAt: Date.UTC(2026, 11, 27, 0, 0, 0),
@@ -679,18 +679,84 @@ describe("GET /api/pricing", () => {
           "glm-5.2": "litellm",
           "glm-5.3": "litellm",
         },
+        bedrockPrices: {
+          "amazon.nova-premier-v1:0": [2.5, 12.5, 0.625, 2.5],
+        },
+        bedrockSources: {
+          "amazon.nova-premier-v1:0": "litellm",
+        },
       },
       [
         { provider: "openai", model: "synth-new-20270101" },
         { provider: "anthropic", model: "anthropic.claude-haiku-4-5@20251001" },
         { provider: "opencode", model: "glm-5.2:free" },
         { provider: "opencode", model: "glm-5.3-free" },
+        { provider: "zai", model: "glm-5.2:free" },
+        { provider: "zai", model: "glm-5.3-free" },
+        { provider: "bedrock", model: "us.amazon.nova-premier-v1:0" },
       ],
     );
     expect(res.models.find((m) => m.model === "synth-new-20270101")?.inputPer1M).toBe(4);
     expect(res.models.find((m) => m.model === "anthropic.claude-haiku-4-5@20251001")?.inputPer1M).toBe(1.2);
-    expect(res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.2:free")?.cacheReadPer1M).toBe(0.26);
-    expect(res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.3-free")?.cacheReadPer1M).toBe(0.26);
+    // OpenCode follows vendor chat catalogue first (owner rule: vendor list price wins over static Go table).
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.2:free")?.cacheReadPer1M).toBe(0.28);
+    expect(res.models.find((m) => m.provider === "opencode" && m.model === "glm-5.3-free")?.cacheReadPer1M).toBe(0.28);
+    // Z.ai suffix-normalised rows match the authoritative ZAI_MODEL_PRICES ledger rate ($0.26).
+    const zaiFreeColon = res.models.find((m) => m.provider === "zai" && m.model === "glm-5.2:free");
+    expect(zaiFreeColon?.cacheReadPer1M).toBe(0.26);
+    expect(zaiFreeColon?.source).toBe("alias");
+    expect(zaiFreeColon?.resolvedTo).toBe("glm-5.2");
+    const zaiFreeDash = res.models.find((m) => m.provider === "zai" && m.model === "glm-5.3-free");
+    expect(zaiFreeDash?.cacheReadPer1M).toBe(0.26);
+    expect(zaiFreeDash?.source).toBe("alias");
+    expect(zaiFreeDash?.resolvedTo).toBe("glm-5.3");
+    // Bedrock regional inference-profile IDs resolve through region prefix stripping.
+    const nova = res.models.find((m) => m.provider === "bedrock" && m.model === "us.amazon.nova-premier-v1:0");
+    expect(nova?.inputPer1M).toBe(2.5);
+    expect(nova?.source).toBe("alias");
+    expect(nova?.resolvedTo).toBe("amazon.nova-premier-v1:0");
+  });
+
+  test("HA cold-start total failure logs failedSources and errors before rethrowing", async () => {
+    const clock = testClock();
+    const path = "console/pricing/snapshot-v1.json";
+    let revision: HomeFileRow | undefined;
+    const store = {
+      list: async () => [],
+      close: async () => {},
+      get: async (paths: string[]) => (revision && paths.includes(path) ? [revision] : []),
+      put: async (name: string, content: Buffer, meta: Pick<HomeFileRow, "account" | "kind"> & { expectedVersion?: number | null }) => {
+        if (meta.expectedVersion !== (revision?.version ?? null)) return { ok: false } as const;
+        const version = (revision?.version ?? 0) + 1;
+        revision = { path: name, content, account: meta.account, kind: meta.kind, version, sha256: "" };
+        return { ok: true, version } as const;
+      },
+    };
+    const logs: string[] = [];
+    const origWarn = console.warn;
+    console.warn = (...args: unknown[]) => { logs.push(args.join(" ")); };
+    try {
+      const doFetch = (async (input) => {
+        const url = new URL(String(input));
+        if (url.pathname === "/models-check") return Response.json(catalogue(catalogueModel, new Date(clock.now()).toISOString()));
+        if (url.pathname === "/usage/models") return Response.json({ models: [] });
+        if (url.pathname === "/usage/models/daily") return Response.json({ days: [] });
+        return new Response("upstream down", { status: 503 });
+      }) as typeof fetch;
+      const app = pricingApp(false, {
+        pricing: { sharedSnapshot: createSharedPricingReader({ adminConfig: gatewayAdmin, store, fetch: doFetch, zone: "Asia/Bangkok", now: clock.now, timeout: clock.timeout }) },
+      });
+      const res = await app.request("/api/pricing", { headers });
+      expect(res.status).toBe(503);
+      const parsed = logs.map((line) => JSON.parse(line) as Record<string, unknown>);
+      const failure = parsed.find((entry) => entry.event === "pricing_price_refresh_failed");
+      expect(failure).toBeDefined();
+      expect(failure?.failedSources).toEqual(["litellm", "models-dev", "opencode-go"]);
+      expect(Array.isArray(failure?.errors)).toBe(true);
+      expect((failure?.errors as string[]).length).toBe(3);
+    } finally {
+      console.warn = origWarn;
+    }
   });
 
   test("HA snapshot times out one hung pricing source independently while healthy sources succeed", async () => {

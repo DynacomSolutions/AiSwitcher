@@ -170,12 +170,12 @@ async function refreshPrices(
     });
     return { prices, pricesRefreshAfter: prices.fetchedAt + (partial ? RETRY_INTERVAL_MS : REFRESH_INTERVAL_MS) };
   } catch (error) {
-    if (!snapshot) throw error;
     const meta = error as { failedSources?: unknown; errors?: unknown };
     const extra: Record<string, unknown> = {};
     if (Array.isArray(meta.failedSources)) extra.failedSources = meta.failedSources;
     if (Array.isArray(meta.errors)) extra.errors = meta.errors;
     logFailure("pricing_price_refresh_failed", error, extra);
+    if (!snapshot) throw error;
     return { prices: snapshot.prices, pricesRefreshAfter: now() + RETRY_INTERVAL_MS };
   }
 }
