@@ -3,7 +3,7 @@ import type { RollupToolsArgs, RollupToolsResult } from "./tools-rollup-pg.ts";
 import type { RollupProjectsArgs, RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
 import type { DeviceBinding, DevicePairing } from "./device/types.ts";
-import type { SessionActivityIntervalsResult } from "./concurrency.ts";
+import type { ConcurrencySampleInput, SessionActivityIntervalsResult } from "./concurrency.ts";
 import { AppRevokedError, type GatewayStore, type SessionUsageFilter } from "./store.ts";
 import type { AgyTelemetryIngestResult, AgyTelemetryStoreEntry, GatewayApp, IdentityUsageRow, InflightRequestRow, ModelDailyUsageRow, ToolsDailyFilter, ToolsDailyView, ToolsRevision, ModelUsageRow, SessionIdentityUsageRow, TokenRecord, UsageHistoryFilter, UsageHistoryRow, UsageHistoryStored, UsageRow } from "./types.ts";
 
@@ -571,5 +571,18 @@ export class CachedGatewayStore implements GatewayStore {
     opts?: { provider?: string; maxRows?: number; clipEnd?: Date },
   ): Promise<SessionActivityIntervalsResult> {
     return this.inner.sessionActivityIntervals(since, until, opts);
+  }
+
+  recordConcurrencySample(sample: ConcurrencySampleInput): Promise<void> {
+    return this.inner.recordConcurrencySample(sample);
+  }
+
+  concurrencySamplePeaks(
+    since: Date,
+    until: Date,
+    bucketMs: number,
+    opts?: { provider?: string },
+  ): Promise<Map<number, number>> {
+    return this.inner.concurrencySamplePeaks(since, until, bucketMs, opts);
   }
 }

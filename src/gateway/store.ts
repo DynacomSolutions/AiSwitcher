@@ -11,8 +11,13 @@ import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
 import {
+  CONCURRENCY_SAMPLE_PRUNE_INTERVAL_MS,
+  CONCURRENCY_SAMPLE_RETENTION_MS,
   mergeSessionRequestIntervals,
+  noSessionIntervalKey,
   SESSION_INTERVAL_LOOKBACK_MS,
+  truncateConcurrencySampleTime,
+  type ConcurrencySampleInput,
   type SessionActivityIntervalsResult,
   type SessionRequestSample,
 } from "./concurrency.ts";
@@ -198,6 +203,22 @@ export interface GatewayStore {
     until: Date,
     opts?: { provider?: string; maxRows?: number; clipEnd?: Date },
   ): Promise<SessionActivityIntervalsResult>;
+  /**
+   * Upserts a live-parity running-agent concurrency snapshot truncated to the 30 s boundary.
+   * Uses `GREATEST` on conflict so HA replicas never lower a recorded peak.
+   * Stores `provider = ''` for `total` plus one row per non-empty provider in `byProvider`.
+   */
+  recordConcurrencySample(sample: ConcurrencySampleInput): Promise<void>;
+  /**
+   * Returns a map of bucket start epoch ms -> max `running_count` within `[since, until)`
+   * for `opts.provider ?? ''`.
+   */
+  concurrencySamplePeaks(
+    since: Date,
+    until: Date,
+    bucketMs: number,
+    opts?: { provider?: string },
+  ): Promise<Map<number, number>>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -212,6 +233,10 @@ export class MemoryGatewayStore implements GatewayStore {
   private agentTokens: AgentTokenRecord[] = [];
   private deviceBindings = new Map<string, DeviceBinding>();
   private devicePairings = new Map<string, DevicePairing>();
+  private concurrencySamples = new Map<string, { sampledAtMs: number; provider: string; runningCount: number }>();
+  private lastConcurrencyPruneMs = 0;
+
+  constructor(private readonly now: () => number = Date.now) {}
 
   async getApp(name: string): Promise<GatewayApp | undefined> {
     const app = this.apps.get(name);
@@ -1109,13 +1134,29 @@ export class MemoryGatewayStore implements GatewayStore {
     const samples: SessionRequestSample[] = [];
     for (const r of this.usage) {
       if (r.app === HISTORICAL_INGEST_APP) continue;
-      if (!r.sessionKey || r.identity === "-") continue;
+      if (r.identity === "-") continue;
       if (r.routeKind && r.routeKind !== "model") continue;
+      if (
+        r.routeKind !== "model" &&
+        !(
+          (r.model && r.model.length > 0) ||
+          r.inputTokens > 0 ||
+          r.outputTokens > 0 ||
+          r.cacheReadTokens > 0 ||
+          r.cacheWriteTokens > 0
+        )
+      ) {
+        continue;
+      }
       if (opts.provider && r.provider !== opts.provider) continue;
       const tsMs = Date.parse(r.ts);
       if (!Number.isFinite(tsMs) || tsMs < lookbackStartMs || tsMs >= untilMs || tsMs > clipEndMs) continue;
+      const effectiveKey =
+        r.sessionKey && r.sessionKey.length > 0
+          ? r.sessionKey
+          : noSessionIntervalKey(r.app, r.identity);
       samples.push({
-        sessionKey: `${r.provider}\u0000${r.sessionKey}`,
+        sessionKey: `${r.provider}\u0000${effectiveKey}`,
         tsMs,
         latencyMs: r.latencyMs,
       });
@@ -1126,5 +1167,56 @@ export class MemoryGatewayStore implements GatewayStore {
       clipEndMs,
       maxRows: opts.maxRows,
     });
+  }
+
+  async recordConcurrencySample(sample: ConcurrencySampleInput): Promise<void> {
+    const sampledAtMs = truncateConcurrencySampleTime(sample.sampledAt).getTime();
+    const upsert = (provider: string, count: number): void => {
+      if (!Number.isFinite(count) || count < 0) return;
+      const value = Math.trunc(count);
+      const key = `${sampledAtMs}\u0000${provider}`;
+      const existing = this.concurrencySamples.get(key);
+      if (!existing || value > existing.runningCount) {
+        this.concurrencySamples.set(key, { sampledAtMs, provider, runningCount: value });
+      }
+    };
+    upsert("", sample.total);
+    if (sample.byProvider) {
+      for (const [provider, count] of Object.entries(sample.byProvider)) {
+        if (!provider) continue;
+        upsert(provider, count);
+      }
+    }
+    const nowMs = Math.max(this.now(), sampledAtMs);
+    if (nowMs - this.lastConcurrencyPruneMs >= CONCURRENCY_SAMPLE_PRUNE_INTERVAL_MS) {
+      this.lastConcurrencyPruneMs = nowMs;
+      const cutoffMs = nowMs - CONCURRENCY_SAMPLE_RETENTION_MS;
+      for (const [k, v] of this.concurrencySamples) {
+        if (v.sampledAtMs < cutoffMs) this.concurrencySamples.delete(k);
+      }
+    }
+  }
+
+  async concurrencySamplePeaks(
+    since: Date,
+    until: Date,
+    bucketMs: number,
+    opts: { provider?: string } = {},
+  ): Promise<Map<number, number>> {
+    const out = new Map<number, number>();
+    if (!Number.isFinite(bucketMs) || bucketMs <= 0) return out;
+    const sinceMs = since.getTime();
+    const untilMs = until.getTime();
+    const targetProvider = opts.provider ?? "";
+    for (const row of this.concurrencySamples.values()) {
+      if (row.provider !== targetProvider) continue;
+      if (row.sampledAtMs < sinceMs || row.sampledAtMs >= untilMs) continue;
+      const bucketStartMs = Math.floor((row.sampledAtMs - sinceMs) / bucketMs) * bucketMs + sinceMs;
+      const prev = out.get(bucketStartMs);
+      if (prev === undefined || row.runningCount > prev) {
+        out.set(bucketStartMs, row.runningCount);
+      }
+    }
+    return out;
   }
 }

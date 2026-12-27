@@ -614,6 +614,32 @@ export async function loadGatewayConcurrency(
   }
 }
 
+/** Posts a live-parity running-agent concurrency snapshot to admin `POST /usage/concurrency/sample`. Never throws. */
+export async function postGatewayConcurrencySample(
+  sample: { sampledAt?: string; total: number; byProvider?: Record<string, number> },
+  deps: LoadGatewayUsageDeps = {},
+): Promise<{ ok: boolean; error?: string; configured: boolean }> {
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  if (!url || !token) return { ok: false, configured: false, error: "gateway admin is not configured" };
+  const doFetch = deps.fetch ?? fetch;
+  try {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/concurrency/sample`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify(sample),
+      signal: AbortSignal.timeout(deps.timeoutMs ?? 8_000),
+    });
+    if (!res.ok) return { ok: false, configured: true, error: `admin answered ${res.status}` };
+    return { ok: true, configured: true };
+  } catch {
+    return { ok: false, configured: true, error: "admin unreachable" };
+  }
+}
+
 /** Live in-flight model requests across gateway replicas (admin `GET /usage/inflight`). Never throws. */
 export async function loadGatewayInflight(deps: LoadGatewayUsageDeps = {}): Promise<GatewayInflightView> {
   const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
