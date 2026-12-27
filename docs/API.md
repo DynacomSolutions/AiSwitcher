@@ -102,6 +102,20 @@ It checks project usage every 120 seconds and the breakdown rollup files (stat o
 }
 ```
 
+### Peak concurrent agents
+
+`GET /api/dashboard/concurrency?range=24h|7d|30d&granularity=15m|1h|6h|1d&provider=<name>`
+
+Returns sweep-line peak concurrent running agents per UTC time bucket by proxying the gateway admin route `GET /usage/concurrency`.
+
+- `range`: `24h` (default; `15m`, `1h`, `6h`), `7d` (`1h`, `6h`, `1d`), or `30d` (`6h`, `1d`).
+- `granularity`: optional; defaults to `1h` for `24h`/`7d` and `1d` for `30d`. Invalid combinations return `400`.
+- `provider`: optional gateway provider filter.
+- Each request keeps its session active over `[ts - clamped_latency_ms, min(now, ts + AGENT_ACTIVE_WINDOW_MS)]` (`AGENT_ACTIVE_WINDOW_MS` = 10 min, `latency_ms` capped at 15 min). Overlapping intervals for the same session merge; gaps longer than 10 minutes split into separate intervals. Historical counts exclude agents without a `session_id`.
+- Fields: `range`, `granularity`, `since`, `until`, `bucketMs`, `rangePeak`, `rangePeakAt`, `averagePeak`, `currentRunning`, `totalSessions`, `truncated`, `coveredFrom`, `buckets` (`ts`, `endTs`, `peak`, `sessions`), `asOf`, optional `unsupported: true` (when admin returns `404`), and `error`.
+- When the store scan hits its row cap, newest intervals are kept first, `truncated` is `true`, and `coveredFrom` gives the earliest ISO UTC timestamp guaranteed complete.
+- Never fabricates zeros on error or malformed upstream responses.
+
 ### Live processes
 
 `GET /api/processes`

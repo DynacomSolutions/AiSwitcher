@@ -94,6 +94,13 @@ import usageThoughtLevel0088 from "./migrations/0088_usage_thought_level.sql" wi
 import inflightProject0089 from "./migrations/0089_inflight_project.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
+import {
+  SESSION_INTERVAL_IDLE_CAP_MS,
+  SESSION_INTERVAL_LOOKBACK_MS,
+  SESSION_INTERVAL_MAX_LATENCY_MS,
+  type SessionActivityInterval,
+  type SessionActivityIntervalsResult,
+} from "./concurrency.ts";
 import usageToolMetadata0023 from "./migrations/0023_usage_tool_metadata.sql" with { type: "text" };
 import resetLog0024 from "./migrations/0024_reset_log.sql" with { type: "text" };
 import transcripts0025 from "./migrations/0025_transcripts.sql" with { type: "text" };
@@ -1586,5 +1593,108 @@ export class PgGatewayStore implements GatewayStore {
       startedAt: iso(r.started_at),
       heartbeatAt: iso(r.heartbeat_at),
     }));
+  }
+
+  async sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts: { provider?: string; maxRows?: number; clipEnd?: Date } = {},
+  ): Promise<SessionActivityIntervalsResult> {
+    const sinceMs = since.getTime();
+    const untilMs = until.getTime();
+    const clipEndMs = opts.clipEnd ? Math.min(untilMs, opts.clipEnd.getTime()) : untilMs;
+    const lookbackFrom = new Date(sinceMs - SESSION_INTERVAL_LOOKBACK_MS).toISOString();
+    const to = until.toISOString();
+    const from = since.toISOString();
+    const clipEnd = new Date(clipEndMs).toISOString();
+    const provider = opts.provider ?? null;
+    const maxRows = Math.max(1, Math.min(Math.trunc(opts.maxRows ?? 50_000), 100_000));
+    const limitPlusOne = maxRows + 1;
+    const idleCapMs = SESSION_INTERVAL_IDLE_CAP_MS;
+    const maxLatencyMs = SESSION_INTERVAL_MAX_LATENCY_MS;
+    // Transaction-pooler safe: SET LOCAL statement_timeout is scoped to this single read-only tx.
+    // Reconstructs each request's active interval [ts - clamped_latency, min(clipEnd, ts + active_window)]
+    // and merges overlapping intervals per session via SQL gap-and-island (LAG + running SUM).
+    // Orders newest first so row-cap truncation always preserves the most recent buckets.
+    const rows = await this.sql.begin(async (tx: TransactionSQL) => {
+      await tx.unsafe("SET LOCAL statement_timeout = 10000");
+      return await tx`
+        WITH reqs AS (
+          SELECT
+            provider,
+            session_key,
+            ts - (LEAST(GREATEST(COALESCE(latency_ms, 0), 0), ${maxLatencyMs}) * INTERVAL '1 millisecond') AS start_ts,
+            LEAST(${clipEnd}::timestamptz, ts + (${idleCapMs} * INTERVAL '1 millisecond')) AS end_ts
+          FROM gateway_usage
+          WHERE ts >= ${lookbackFrom}::timestamptz
+            AND ts < ${to}::timestamptz
+            AND ts <= ${clipEnd}::timestamptz
+            AND app <> ${HISTORICAL_INGEST_APP}
+            AND session_key IS NOT NULL
+            AND identity <> '-'
+            AND (route_kind IS NULL OR route_kind = 'model')
+            AND (${provider}::text IS NULL OR provider = ${provider}::text)
+        ),
+        ordered AS (
+          SELECT
+            provider,
+            session_key,
+            start_ts,
+            end_ts,
+            MAX(end_ts) OVER (
+              PARTITION BY provider, session_key
+              ORDER BY start_ts, end_ts
+              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+            ) AS prev_max_end
+          FROM reqs
+        ),
+        grouped AS (
+          SELECT
+            provider,
+            session_key,
+            start_ts,
+            end_ts,
+            SUM(CASE WHEN prev_max_end IS NULL OR start_ts > prev_max_end THEN 1 ELSE 0 END) OVER (
+              PARTITION BY provider, session_key
+              ORDER BY start_ts, end_ts
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+            ) AS island_id
+          FROM ordered
+        ),
+        merged AS (
+          SELECT
+            provider,
+            session_key,
+            MIN(start_ts) AS first_ts,
+            MAX(end_ts) AS last_ts
+          FROM grouped
+          GROUP BY provider, session_key, island_id
+          HAVING MAX(end_ts) > ${from}::timestamptz AND MIN(start_ts) < ${to}::timestamptz AND MIN(start_ts) <= MAX(end_ts)
+        )
+        SELECT provider, session_key, first_ts, last_ts
+        FROM merged
+        ORDER BY last_ts DESC, first_ts DESC
+        LIMIT ${limitPlusOne}`;
+    });
+    const list = rows as Row[];
+    const truncated = list.length > maxRows;
+    const bounded = truncated ? list.slice(0, maxRows) : list;
+    const intervals: SessionActivityInterval[] = [];
+    for (const r of bounded) {
+      const startMs = new Date(r.first_ts as string | Date).getTime();
+      const endMs = new Date(r.last_ts as string | Date).getTime();
+      if (!Number.isFinite(startMs) || !Number.isFinite(endMs) || endMs < startMs) continue;
+      intervals.push({
+        sessionKey: `${String(r.provider)}\u0000${String(r.session_key)}`,
+        startMs,
+        endMs,
+      });
+    }
+    let coveredFrom: string | null = null;
+    if (truncated && intervals.length > 0) {
+      const oldestKeptEnd = intervals[intervals.length - 1]!.endMs;
+      coveredFrom = new Date(Math.max(sinceMs, oldestKeptEnd)).toISOString();
+    }
+    return { intervals, truncated, coveredFrom };
   }
 }

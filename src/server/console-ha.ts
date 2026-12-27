@@ -162,6 +162,7 @@ export async function dispatchConsoleHost(request: Request, host: HostDispatch):
 export const CONSOLE_HA_READ_ROUTES = [
   "/api/status",
   "/api/processes",
+  "/api/dashboard/concurrency",
   "/api/browsers",
   "/api/identities",
   "/api/events",

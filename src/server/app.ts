@@ -96,6 +96,10 @@ import {
   updateIdentityInRegistry,
 } from "./registries.ts";
 import { createGatewayAgentsSource } from "./gateway-agents.ts";
+import { loadGatewayConcurrency, type GatewayConcurrencyView } from "../gateway/usage-view.ts";
+import { parseConcurrencyParams, type ConcurrencyGranularity, type ConcurrencyRange } from "../gateway/concurrency.ts";
+import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
+import type { PeakConcurrencyDto } from "./types.ts";
 import { createAgentPodsReader } from "./agent-pods.ts";
 import { scanFailureStatus, sessionsSourceOf, storeTranscript, storeTree } from "./sessions-store.ts";
 import { createGatewaySessionsSource, parseQueryList, SESSION_LIST_DEFAULT_DAYS, type GatewaySessionsQuery } from "./gateway-sessions.ts";
@@ -155,6 +159,8 @@ export interface ConsoleAppDeps extends GuardDeps {
   gatewaySessions?: (query: GatewaySessionsQuery) => Promise<GatewaySessionsDto>;
   /** The running agents from the gateway session ledger. Default: the admin API (`server/gateway-agents.ts`). */
   gatewayAgents?: () => Promise<GatewayAgentsDto>;
+  /** Peak concurrent running agents over time (`GET /api/dashboard/concurrency`). Default: admin `GET /usage/concurrency`. */
+  gatewayConcurrency?: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }) => Promise<GatewayConcurrencyView>;
   /** Test seam for the gateway limits merge on GET /api/limits; defaults to the gateway admin API. */
   gatewayLimits?: (options?: { raw?: boolean }) => Promise<GatewayLimitsView>;
   gatewayAutoReset?: GatewayAutoResetDeps;
@@ -655,6 +661,154 @@ export function createApp(deps: ConsoleAppDeps): Hono {
   app.get("/api/processes", async (c) => {
     const gateway = await (portable?.agents ?? deps.gatewayAgents ?? defaultGatewayAgents)();
     return c.json({ gateway });
+  });
+
+  // Peak concurrent running agents over time (sweep-line over gateway session intervals, folded with live running count).
+  // Kept outside `/api/agents/:id` so an agent whose ID is "concurrency" is never shadowed.
+  app.get("/api/dashboard/concurrency", async (c) => {
+    const now = new Date();
+    const parsed = parseConcurrencyParams(queryValue(c, "range"), queryValue(c, "granularity"), now);
+    if (typeof parsed === "string") throw new HttpError(400, parsed);
+    const provider = queryValue(c, "provider");
+    if (provider !== undefined && !(GATEWAY_PROVIDERS as readonly string[]).includes(provider)) {
+      throw new HttpError(400, "unknown provider");
+    }
+    const readConcurrency = portable?.concurrency ?? deps.gatewayConcurrency ?? ((p) => loadGatewayConcurrency(p));
+    const readAgents = portable?.agents ?? deps.gatewayAgents ?? defaultGatewayAgents;
+    const [view, agents] = await Promise.all([
+      readConcurrency({ range: parsed.range, granularity: parsed.granularity, ...(provider ? { provider } : {}) }).catch(
+        (): GatewayConcurrencyView => ({ configured: true, series: null, error: "admin unreachable" }),
+      ),
+      readAgents().catch(() => null),
+    ]);
+    let currentRunning: number | null = null;
+    if (agents) {
+      if (provider === undefined) {
+        currentRunning = typeof agents.total === "number" ? agents.total : null;
+      } else if (!agents.error && !agents.truncated && agents.total !== null && Array.isArray(agents.groups)) {
+        let sum = 0;
+        for (const group of agents.groups) {
+          if (group && group.provider === provider && typeof group.sessions === "number" && Number.isFinite(group.sessions)) {
+            sum += group.sessions;
+          }
+        }
+        currentRunning = sum;
+      }
+    }
+    const currentRunningAsOf =
+      currentRunning !== null && agents && typeof agents.asOf === "string"
+        ? agents.asOf
+        : null;
+    if (view.unsupported) {
+      const dto: PeakConcurrencyDto = {
+        range: parsed.range,
+        granularity: parsed.granularity,
+        since: parsed.since.toISOString(),
+        until: parsed.until.toISOString(),
+        bucketMs: parsed.bucketMs,
+        rangePeak: null,
+        rangePeakAt: null,
+        averagePeak: null,
+        currentRunning,
+        currentRunningAsOf,
+        totalSessions: 0,
+        truncated: false,
+        coveredFrom: null,
+        buckets: [],
+        asOf: now.toISOString(),
+        unsupported: true,
+        error: "Peak concurrency history is unavailable on this gateway version (upgrade gateway admin for /usage/concurrency).",
+      };
+      return c.json(dto);
+    }
+    if (!view.configured || view.error || !view.series) {
+      if (portable) throw sharedReadUnavailable("gateway concurrency");
+      const dto: PeakConcurrencyDto = {
+        range: parsed.range,
+        granularity: parsed.granularity,
+        since: parsed.since.toISOString(),
+        until: parsed.until.toISOString(),
+        bucketMs: parsed.bucketMs,
+        rangePeak: null,
+        rangePeakAt: null,
+        averagePeak: null,
+        currentRunning,
+        currentRunningAsOf,
+        totalSessions: 0,
+        truncated: false,
+        coveredFrom: null,
+        buckets: [],
+        asOf: now.toISOString(),
+        error: !view.configured ? "gateway admin is not configured" : view.error ?? "peak concurrency unavailable",
+      };
+      return c.json(dto);
+    }
+    // Exclude uncovered / partially uncovered buckets when truncated so summaries never include false zeros.
+    const isTruncated = view.series.truncated === true;
+    const coveredFrom = isTruncated ? (view.series.coveredFrom ?? null) : null;
+    const coveredFromMs = coveredFrom ? Date.parse(coveredFrom) : NaN;
+    const rawBuckets = view.series.buckets.map((b) => ({ ...b }));
+    const buckets = Number.isFinite(coveredFromMs)
+      ? rawBuckets.filter((b) => Date.parse(b.ts) >= coveredFromMs)
+      : rawBuckets;
+    // Fold live running count into the latest bucket when `currentRunning` is scoped to the same provider filter
+    // (or all providers) and the cached snapshot timestamp (`agents.asOf`) falls strictly within `[latestBucketStartMs, latestBucketStartMs + bucketMs)`.
+    const agentsAsOfMs = agents && typeof agents.asOf === "string" ? Date.parse(agents.asOf) : NaN;
+    if (
+      currentRunning !== null &&
+      currentRunning > 0 &&
+      buckets.length > 0 &&
+      Number.isFinite(agentsAsOfMs)
+    ) {
+      const last = buckets[buckets.length - 1]!;
+      const latestBucketStartMs = Date.parse(last.ts);
+      const bucketMs = view.series.bucketMs;
+      if (
+        Number.isFinite(latestBucketStartMs) &&
+        Number.isFinite(bucketMs) &&
+        bucketMs > 0 &&
+        agentsAsOfMs >= latestBucketStartMs &&
+        agentsAsOfMs < latestBucketStartMs + bucketMs &&
+        currentRunning > last.peak
+      ) {
+        last.peak = currentRunning;
+      }
+    }
+    let rangePeak: number | null = null;
+    let rangePeakAt: string | null = null;
+    let averagePeak: number | null = null;
+    if (buckets.length > 0) {
+      let peak = 0;
+      let sumPeak = 0;
+      for (const b of buckets) {
+        sumPeak += b.peak;
+        if (b.peak > peak) {
+          peak = b.peak;
+          rangePeakAt = b.ts;
+        }
+      }
+      rangePeak = peak;
+      averagePeak = Math.round((sumPeak / buckets.length) * 10) / 10;
+    }
+    const dto: PeakConcurrencyDto = {
+      range: view.series.range,
+      granularity: view.series.granularity,
+      since: view.series.since,
+      until: view.series.until,
+      bucketMs: view.series.bucketMs,
+      rangePeak,
+      rangePeakAt,
+      averagePeak,
+      currentRunning,
+      currentRunningAsOf,
+      totalSessions: view.series.totalSessions,
+      truncated: isTruncated,
+      coveredFrom,
+      buckets,
+      asOf: view.series.asOf,
+      error: null,
+    };
+    return c.json(dto);
   });
 
   /* ----------------------------- spend guard ------------------------------- */

@@ -124,6 +124,7 @@ A shared source failure gives HTTP 503. The console uses no host filesystem fall
 | --- | --- | --- |
 | `GET /api/status` | Gateway store probe | Report replica mode, archive source and uptime. |
 | `GET /api/processes` | Gateway session and request ledgers, registry rows and Kubernetes metadata | Count active agents and resolve their pools. |
+| `GET /api/dashboard/concurrency` | Gateway concurrency series and live agent ledger | Return sweep-line peak concurrent running agents per time bucket. |
 | `GET /api/browsers` | Gateway browser bindings | List redacted binding state. |
 | `GET /api/identities` | Gateway registry rows and Gemini login metadata | List identities, retirement and pool membership. |
 | `GET /api/events` | Gateway store and portable topic loaders | Check the store before streaming. Poll shared data on the existing intervals. |

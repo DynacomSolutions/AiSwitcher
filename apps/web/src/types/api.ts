@@ -242,6 +242,39 @@ export interface ProcessesResponse {
   gateway: GatewayAgents;
 }
 
+export type ConcurrencyRange = "24h" | "7d" | "30d";
+export type ConcurrencyGranularity = "15m" | "1h" | "6h" | "1d";
+
+export interface PeakConcurrencyBucket {
+  ts: string;
+  endTs: string;
+  peak: number;
+  sessions: number;
+}
+
+/** `GET /api/dashboard/concurrency`: sweep-line peak concurrent running agents over time. */
+export interface PeakConcurrencyResponse {
+  range: ConcurrencyRange;
+  granularity: ConcurrencyGranularity;
+  since: string;
+  until: string;
+  bucketMs: number;
+  rangePeak: number | null;
+  rangePeakAt: string | null;
+  averagePeak: number | null;
+  currentRunning: number | null;
+  /** Timestamp (`asOf`) of the `agents` snapshot that produced `currentRunning` (null when `currentRunning` is null). */
+  currentRunningAsOf: string | null;
+  totalSessions: number;
+  truncated: boolean;
+  /** When `truncated` is true, earliest ISO UTC timestamp with complete coverage (null otherwise). */
+  coveredFrom: string | null;
+  buckets: PeakConcurrencyBucket[];
+  asOf: string;
+  unsupported?: boolean;
+  error: string | null;
+}
+
 /* Spend guard */
 
 export interface SpendGuardAccountState {

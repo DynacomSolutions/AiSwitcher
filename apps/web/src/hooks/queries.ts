@@ -6,7 +6,7 @@ import { adjustRefreshCounts, applyRefreshedLimits, isIdentityRefreshing, limits
 import { keepNewerByTimestamp, type TimestampValue } from "@/lib/monotonic";
 import { resetLogPollMs, resetLogRequest, type ResetLogFilters } from "@/lib/reset-log";
 import { MODELS_POLL_MS } from "@/lib/models-check";
-import type { LimitsResponse, LoginFlowStatus, ResetLogQuery, ResetLogResponse } from "@/types/api";
+import type { ConcurrencyGranularity, ConcurrencyRange, LimitsResponse, LoginFlowStatus, ResetLogQuery, ResetLogResponse } from "@/types/api";
 
 export { POLL, reconcileLimits, limitsRefetchInterval } from "@/lib/limits-reconciliation";
 export { keepNewerByTimestamp } from "@/lib/monotonic";
@@ -26,6 +26,8 @@ function monotonicQueryFn<T>(
 export const qk = {
   status: ["status"] as const,
   processes: ["processes"] as const,
+  peakConcurrency: (range: ConcurrencyRange, granularity: ConcurrencyGranularity, provider?: string) =>
+    ["peak-concurrency", range, granularity, provider ?? ""] as const,
   identities: ["identities"] as const,
   permissions: ["permissions"] as const,
   limits: ["limits"] as const,
@@ -78,6 +80,20 @@ export function useProcessesQuery() {
     queryKey: qk.processes,
     queryFn: monotonicQueryFn(client, qk.processes, () => api.getProcesses(), (data) => data.gateway.asOf),
     refetchInterval: POLL.live,
+  });
+}
+
+export function usePeakConcurrencyQuery(
+  range: ConcurrencyRange,
+  granularity: ConcurrencyGranularity,
+  enabled = true,
+  provider?: string,
+) {
+  return useQuery({
+    queryKey: qk.peakConcurrency(range, granularity, provider),
+    queryFn: ({ signal }) => api.getPeakConcurrency({ range, granularity, provider }, signal),
+    enabled,
+    refetchInterval: POLL.slow,
   });
 }
 

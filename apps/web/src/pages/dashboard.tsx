@@ -2,6 +2,7 @@
 import { Link } from "react-router-dom";
 import { AgentsSunburst } from "@/components/agents-sunburst/AgentsSunburst";
 import { RunningAgentsByProjectCard } from "@/components/running-agents-by-project";
+import { PeakConcurrencyChart } from "@/components/peak-concurrency-chart";
 import { ToolBadge } from "@/components/badges";
 import { PageTabRedirect, PageTabs, usePageTab, type PageTab } from "@/components/page-tabs";
 import { ErrorBanner, PageHeader } from "@/components/page-header";
@@ -322,6 +323,12 @@ export function DashboardPage() {
       ) : null}
 
       {active === "processes" ? (
+      <>
+      <PeakConcurrencyChart
+        liveCurrentRunning={processes.data?.gateway?.total ?? null}
+        liveAsOf={processes.data?.gateway?.asOf ?? null}
+        liveError={processes.isError}
+      />
       <div className="grid min-w-0 grid-cols-1 items-start gap-4 lg:grid-cols-12">
         <Card className="min-w-0 gap-4 overflow-x-clip lg:col-span-7 xl:col-span-8">
           <CardHeader>
@@ -345,6 +352,7 @@ export function DashboardPage() {
           className="lg:col-span-5 xl:col-span-4"
         />
       </div>
+      </>
       ) : null}
     </div>
   );

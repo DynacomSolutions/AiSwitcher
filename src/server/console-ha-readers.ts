@@ -1,6 +1,7 @@
 import { basename } from "node:path";
 import type { HomeFileMeta } from "../gateway/home-store.ts";
-import { loadGatewayAppRoutes, loadGatewayIdentityUsage, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, loadGatewayUsage } from "../gateway/usage-view.ts";
+import { loadGatewayAppRoutes, loadGatewayConcurrency, loadGatewayIdentityUsage, loadGatewayInflight, loadGatewayRecentUsage, loadGatewaySessions, loadGatewayUsage } from "../gateway/usage-view.ts";
+import type { ConcurrencyGranularity, ConcurrencyRange } from "../gateway/concurrency.ts";
 import { GATEWAY_PROVIDERS } from "../gateway/types.ts";
 import { GEMINI_BLOCKED_FILE, GEMINI_REVOKED_FILE } from "../identities/gemini-grant.ts";
 import { GEMINI_POOL_NAME, geminiPoolIdentity } from "../identities/pool/gemini-pool.ts";
@@ -258,6 +259,8 @@ export function createConsoleHaReaders(ha: ConsoleHa, deps: GatewayRegistryDeps,
     gatewayUsage,
     usageCounterInputRate: () => withGatewayStore(store, (client) => readSharedInputRate(client, "subq", SUBQ_COUNTER_ESTIMATE_MODEL)),
     agents,
+    concurrency: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }) =>
+      loadGatewayConcurrency(params, options()),
     sessions: async (query: Parameters<typeof sessions>[0]) => {
       const view = await sessions(query);
       if (view.error || view.total === null) throw sharedReadUnavailable("gateway session ledger");

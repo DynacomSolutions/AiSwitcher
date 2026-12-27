@@ -22,6 +22,9 @@ import type {
   PermissionsDto,
   PatchIdentityBody,
   ProcessesResponse,
+  PeakConcurrencyResponse,
+  ConcurrencyRange,
+  ConcurrencyGranularity,
   RegistriesResponse,
   RegistryDto,
   RetireResultDto,
@@ -170,6 +173,16 @@ export const api = {
   getStatus: () => request<StatusResponse>("/api/status"),
 
   getProcesses: () => request<ProcessesResponse>("/api/processes"),
+
+  getPeakConcurrency: (params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string }, signal?: AbortSignal) =>
+    request<PeakConcurrencyResponse>(
+      withParams("/api/dashboard/concurrency", {
+        range: params.range,
+        granularity: params.granularity,
+        provider: params.provider,
+      }),
+      { signal },
+    ),
 
   getSpendGuard: () => request<SpendGuardResponse>("/api/spend-guard"),
 

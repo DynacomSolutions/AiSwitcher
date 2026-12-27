@@ -1,5 +1,6 @@
 import { readSecretsKey } from "../cli/gateway/secrets-file.ts";
 import { consumerOf, type IdentityUsageRow, type InflightRequestRow, type ModelDailyUsageRow, type ModelUsageRow, type RouteKind, type SessionUsage, type UsageHistoryRow } from "./types.ts";
+import type { ConcurrencyBucket, ConcurrencyGranularity, ConcurrencyRange, ConcurrencySeriesResult } from "./concurrency.ts";
 
 /** One row of the admin `GET /usage` answer: an app's tokens over a window. */
 export interface GatewayAppUsage {
@@ -468,6 +469,149 @@ export function mapGatewayInflight(json: unknown): InflightRequestRow[] {
     });
   }
   return rows;
+}
+
+export interface GatewayConcurrencyView {
+  configured: boolean;
+  series: (ConcurrencySeriesResult & { asOf: string }) | null;
+  /** True when the gateway admin answered 404 (older version without `/usage/concurrency`). */
+  unsupported?: boolean;
+  error?: string;
+}
+
+function isFiniteNumber(v: unknown): v is number {
+  return typeof v === "number" && Number.isFinite(v);
+}
+
+const STRICT_ISO_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+
+function parseStrictIsoTimestamp(v: unknown): number | null {
+  if (typeof v !== "string") return null;
+  const match = STRICT_ISO_TIMESTAMP_RE.exec(v);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+  if (hour > 23 || minute > 59 || second > 59) return null;
+  if (match[8] !== "Z") {
+    const offHour = Number(match[10]);
+    const offMin = Number(match[11]);
+    if (offHour > 23 || offMin > 59) return null;
+  }
+  // Round-trip calendar fields in UTC to reject impossible dates (e.g. 2026-02-31).
+  const utcCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  utcCheck.setUTCFullYear(year);
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day ||
+    utcCheck.getUTCHours() !== hour ||
+    utcCheck.getUTCMinutes() !== minute ||
+    utcCheck.getUTCSeconds() !== second
+  ) {
+    return null;
+  }
+  const ms = Date.parse(v);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function isValidIsoTimestamp(v: unknown): v is string {
+  return parseStrictIsoTimestamp(v) !== null;
+}
+
+/** Maps the admin `GET /usage/concurrency` body into a typed result, returning null if malformed (never fabricates zeros). */
+export function mapGatewayConcurrency(json: unknown): (ConcurrencySeriesResult & { asOf: string }) | null {
+  const r = json as Record<string, unknown> | null | undefined;
+  if (!r || typeof r !== "object" || !Array.isArray(r.buckets)) return null;
+  if (typeof r.range !== "string" || typeof r.granularity !== "string") return null;
+  const sinceMs = parseStrictIsoTimestamp(r.since);
+  const untilMs = parseStrictIsoTimestamp(r.until);
+  if (typeof r.since !== "string" || typeof r.until !== "string" || sinceMs === null || untilMs === null || sinceMs > untilMs) return null;
+  if (r.asOf !== undefined && !isValidIsoTimestamp(r.asOf)) return null;
+  if (!isFiniteNumber(r.bucketMs) || r.bucketMs <= 0) return null;
+  if (typeof r.truncated !== "boolean") return null;
+  const isTruncated = r.truncated;
+  if (isTruncated) {
+    const coveredFromMs = parseStrictIsoTimestamp(r.coveredFrom);
+    if (coveredFromMs === null || coveredFromMs < sinceMs || coveredFromMs > untilMs) return null;
+  } else if (r.coveredFrom !== null && r.coveredFrom !== undefined) {
+    const coveredFromMs = parseStrictIsoTimestamp(r.coveredFrom);
+    if (coveredFromMs === null || coveredFromMs < sinceMs || coveredFromMs > untilMs) return null;
+  }
+  if (!isTruncated && r.buckets.length === 0) return null;
+  const allowNullSummary = isTruncated && r.buckets.length === 0;
+  if (r.rangePeak === null) {
+    if (!allowNullSummary) return null;
+  } else if (!isFiniteNumber(r.rangePeak) || r.rangePeak < 0) {
+    return null;
+  }
+  if (r.averagePeak === null) {
+    if (!allowNullSummary) return null;
+  } else if (!isFiniteNumber(r.averagePeak) || r.averagePeak < 0) {
+    return null;
+  }
+  if (!isFiniteNumber(r.totalSessions) || r.totalSessions < 0) return null;
+  if (r.rangePeakAt !== null && r.rangePeakAt !== undefined && !isValidIsoTimestamp(r.rangePeakAt)) return null;
+
+  const buckets: ConcurrencyBucket[] = [];
+  for (const raw of r.buckets) {
+    const b = raw as Record<string, unknown> | null;
+    if (!b || !isValidIsoTimestamp(b.ts) || !isValidIsoTimestamp(b.endTs)) return null;
+    if (!isFiniteNumber(b.peak) || b.peak < 0) return null;
+    if (!isFiniteNumber(b.sessions) || b.sessions < 0) return null;
+    buckets.push({
+      ts: b.ts,
+      endTs: b.endTs,
+      peak: Math.round(b.peak),
+      sessions: Math.round(b.sessions),
+    });
+  }
+  return {
+    asOf: typeof r.asOf === "string" ? r.asOf : new Date().toISOString(),
+    range: r.range as ConcurrencyRange,
+    granularity: r.granularity as ConcurrencyGranularity,
+    since: r.since,
+    until: r.until,
+    bucketMs: r.bucketMs,
+    rangePeak: r.rangePeak === null ? null : Math.round(r.rangePeak),
+    rangePeakAt: typeof r.rangePeakAt === "string" ? r.rangePeakAt : null,
+    averagePeak: r.averagePeak === null ? null : Math.round(r.averagePeak * 10) / 10,
+    totalSessions: Math.round(r.totalSessions),
+    truncated: isTruncated,
+    coveredFrom: typeof r.coveredFrom === "string" ? r.coveredFrom : null,
+    buckets,
+  };
+}
+
+/** Reads peak concurrent running agents over time from admin `GET /usage/concurrency`. Never throws. */
+export async function loadGatewayConcurrency(
+  params: { range: ConcurrencyRange; granularity: ConcurrencyGranularity; provider?: string },
+  deps: LoadGatewayUsageDeps = {},
+): Promise<GatewayConcurrencyView> {
+  const url = deps.admin?.url ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_URL", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_URL;
+  const token = deps.admin?.token ?? (await readSecretsKey("AIS_GATEWAY_ADMIN_TOKEN", deps.secretsPath)) ?? process.env.AIS_GATEWAY_ADMIN_TOKEN;
+  if (!url || !token) return { configured: false, series: null };
+  const doFetch = deps.fetch ?? fetch;
+  const query = new URLSearchParams({ range: params.range, granularity: params.granularity });
+  if (params.provider) query.set("provider", params.provider);
+  try {
+    const res = await doFetch(`${url.replace(/\/+$/, "")}/usage/concurrency?${query.toString()}`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(deps.timeoutMs ?? 12_000),
+    });
+    if (res.status === 404) return { configured: true, series: null, unsupported: true };
+    if (!res.ok) return { configured: true, series: null, error: `admin answered ${res.status}` };
+    const mapped = mapGatewayConcurrency(await res.json());
+    if (!mapped) return { configured: true, series: null, error: "invalid response from gateway admin" };
+    return { configured: true, series: mapped };
+  } catch {
+    return { configured: true, series: null, error: "admin unreachable" };
+  }
 }
 
 /** Live in-flight model requests across gateway replicas (admin `GET /usage/inflight`). Never throws. */

@@ -10,6 +10,12 @@ import { projectLabelFromSession, PROJECT_SESSION_EVIDENCE_PREVIOUS_DAYS, PROJEC
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyRow, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
+import {
+  mergeSessionRequestIntervals,
+  SESSION_INTERVAL_LOOKBACK_MS,
+  type SessionActivityIntervalsResult,
+  type SessionRequestSample,
+} from "./concurrency.ts";
 
 /** The message for any attempt to reuse or extend a revoked app. */
 export function revokedMessage(name: string): string {
@@ -181,6 +187,17 @@ export interface GatewayStore {
   recordInflightEnd(requestId: string): Promise<void>;
   /** Lists live in-flight requests (`heartbeatAt >= staleBefore`) and opportunistically deletes stale rows older than `staleBefore`. */
   listInflight(staleBefore: Date): Promise<InflightRequestRow[]>;
+  /**
+   * Reads bounded active session intervals overlapping `[since, until)` for peak concurrency
+   * sweep-line calculation, splitting on idle gaps > `AGENT_ACTIVE_WINDOW_MS` (10 min).
+   * Orders newest first so row-cap truncation always preserves the most recent buckets.
+   * Uses `SET LOCAL statement_timeout` on Postgres and stays transaction-pooler safe.
+   */
+  sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts?: { provider?: string; maxRows?: number; clipEnd?: Date },
+  ): Promise<SessionActivityIntervalsResult>;
 }
 
 export class MemoryGatewayStore implements GatewayStore {
@@ -1078,5 +1095,36 @@ export class MemoryGatewayStore implements GatewayStore {
       live.push({ ...row });
     }
     return live.sort((a, b) => Date.parse(b.startedAt) - Date.parse(a.startedAt) || a.requestId.localeCompare(b.requestId));
+  }
+
+  async sessionActivityIntervals(
+    since: Date,
+    until: Date,
+    opts: { provider?: string; maxRows?: number; clipEnd?: Date } = {},
+  ): Promise<SessionActivityIntervalsResult> {
+    const sinceMs = since.getTime();
+    const untilMs = until.getTime();
+    const clipEndMs = opts.clipEnd ? Math.min(untilMs, opts.clipEnd.getTime()) : untilMs;
+    const lookbackStartMs = sinceMs - SESSION_INTERVAL_LOOKBACK_MS;
+    const samples: SessionRequestSample[] = [];
+    for (const r of this.usage) {
+      if (r.app === HISTORICAL_INGEST_APP) continue;
+      if (!r.sessionKey || r.identity === "-") continue;
+      if (r.routeKind && r.routeKind !== "model") continue;
+      if (opts.provider && r.provider !== opts.provider) continue;
+      const tsMs = Date.parse(r.ts);
+      if (!Number.isFinite(tsMs) || tsMs < lookbackStartMs || tsMs >= untilMs || tsMs > clipEndMs) continue;
+      samples.push({
+        sessionKey: `${r.provider}\u0000${r.sessionKey}`,
+        tsMs,
+        latencyMs: r.latencyMs,
+      });
+    }
+    return mergeSessionRequestIntervals(samples, {
+      sinceMs,
+      untilMs,
+      clipEndMs,
+      maxRows: opts.maxRows,
+    });
   }
 }

@@ -199,6 +199,99 @@ test("HA identity, pool, limits and auth readers use shared rows and redact cred
   expect((await getJson(server, "/api/auth/refresh")).hostAvailable).toBe(false);
 });
 
+test("HA dashboard concurrency route returns 200 with shared gateway series", async () => {
+  const fake = fixture();
+  fake.payload["/usage/concurrency"] = {
+    asOf: stamp,
+    range: "24h",
+    granularity: "1h",
+    since: "2026-12-26T00:00:00.000Z",
+    until: "2026-12-27T00:00:00.000Z",
+    bucketMs: 3600_000,
+    rangePeak: 2,
+    rangePeakAt: "2026-12-26T23:00:00.000Z",
+    averagePeak: 1.5,
+    totalSessions: 2,
+    truncated: false,
+    coveredFrom: null,
+    buckets: [
+      { ts: "2026-12-26T22:00:00.000Z", endTs: "2026-12-26T23:00:00.000Z", peak: 1, sessions: 1 },
+      { ts: "2026-12-26T23:00:00.000Z", endTs: "2026-12-27T00:00:00.000Z", peak: 2, sessions: 2 },
+    ],
+  };
+  const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry });
+  const body = await getJson(server, "/api/dashboard/concurrency?range=24h&granularity=1h");
+  expect(body).toMatchObject({
+    error: null,
+    range: "24h",
+    granularity: "1h",
+    rangePeak: 2,
+    averagePeak: 1.5,
+    truncated: false,
+  });
+  expect(body.buckets).toHaveLength(2);
+});
+
+test("HA dashboard concurrency route returns 503 on upstream 502 and malformed gateway payload", async () => {
+  const fakeOutage = fixture();
+  fakeOutage.outages.add("/usage/concurrency");
+  const serverOutage = app({ ha: shared, gatewayRegistry: fakeOutage.gatewayRegistry });
+  const res502 = await serverOutage.request("/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+  expect(res502.status).toBe(503);
+
+  const fakeBad = fixture();
+  fakeBad.payload["/usage/concurrency"] = {
+    asOf: stamp,
+    range: "24h",
+    granularity: "1h",
+    since: "2026-12-26T00:00:00.000Z",
+    until: "2026-12-27T00:00:00.000Z",
+    bucketMs: 3600_000,
+    rangePeak: 0,
+    rangePeakAt: null,
+    averagePeak: 0,
+    totalSessions: 9,
+    truncated: false,
+    coveredFrom: null,
+    buckets: [],
+  };
+  const serverBad = app({ ha: shared, gatewayRegistry: fakeBad.gatewayRegistry });
+  const resBad = await serverBad.request("/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+  expect(resBad.status).toBe(503);
+
+  const validBase = {
+    asOf: stamp,
+    range: "24h",
+    granularity: "1h",
+    since: "2026-12-26T00:00:00.000Z",
+    until: "2026-12-27T00:00:00.000Z",
+    bucketMs: 3600_000,
+    rangePeak: 2,
+    rangePeakAt: "2026-12-26T23:00:00.000Z",
+    averagePeak: 1.5,
+    totalSessions: 2,
+    truncated: false,
+    coveredFrom: null,
+    buckets: [
+      { ts: "2026-12-26T22:00:00.000Z", endTs: "2026-12-26T23:00:00.000Z", peak: 1, sessions: 1 },
+      { ts: "2026-12-26T23:00:00.000Z", endTs: "2026-12-27T00:00:00.000Z", peak: 2, sessions: 2 },
+    ],
+  };
+  for (const invalidPatch of [
+    { truncated: true, coveredFrom: "0" },
+    { truncated: true, coveredFrom: "2026-02-31T00:00:00Z" },
+    { truncated: true, coveredFrom: "2026-12-25T23:59:59.000Z" },
+    { truncated: true, coveredFrom: "2026-12-27T00:00:01.000Z" },
+    { truncated: "true", coveredFrom: "2026-12-26T12:00:00.000Z" },
+  ]) {
+    const fakeInvalid = fixture();
+    fakeInvalid.payload["/usage/concurrency"] = { ...validBase, ...invalidPatch };
+    const serverInvalid = app({ ha: shared, gatewayRegistry: fakeInvalid.gatewayRegistry });
+    const resInvalid = await serverInvalid.request("/api/dashboard/concurrency?range=24h&granularity=1h", { headers });
+    expect(resInvalid.status).toBe(503);
+  }
+});
+
 test("HA usage carries gateway costs, uses one zone and resolves series selectors", async () => {
   const fake = fixture();
   const server = app({ ha: shared, gatewayRegistry: fake.gatewayRegistry, env: { AIS_CONSOLE_USAGE_ZONE: revision.zone } });
