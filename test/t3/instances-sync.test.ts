@@ -272,17 +272,36 @@ describe("hardening", () => {
   test("an existing Claude home path (a pool kept on an identity folder) is not moved back to the gateway folder and receives rotated credentials", async () => {
     await run(APPS);
     const keptHome = join(home, "identities", "pool");
+    await mkdir(keptHome, { recursive: true });
+    await writeFile(
+      join(keptHome, ".credentials.json"),
+      JSON.stringify({ mcpOAuth: { serverA: { accessToken: "mcp-SYNTHETIC_FIXTURE-tok" } } }, null, 2) + "\n",
+    );
     const s = await settings();
     s.providerInstances[POOL_CLAUDE].config.homePath = keptHome;
     await writeFile(settingsPath, JSON.stringify(s, null, 2) + "\n");
     const items = await run(APPS);
     expect(items.find((i) => i.id === POOL_CLAUDE)?.status).toBe("updated");
     expect((await settings()).providerInstances[POOL_CLAUDE].config.homePath).toBe(keptHome);
-    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(TOKEN);
+    const afterFirst = JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8"));
+    expect(afterFirst.claudeAiOauth.accessToken).toBe(TOKEN);
+    expect(afterFirst.mcpOAuth).toEqual({ serverA: { accessToken: "mcp-SYNTHETIC_FIXTURE-tok" } });
+    // Adding another mcpOAuth entry leaves the instance current without dropping mcpOAuth.
+    afterFirst.mcpOAuth.serverB = { accessToken: "mcp-SYNTHETIC_FIXTURE-tok-b" };
+    await writeFile(join(keptHome, ".credentials.json"), JSON.stringify(afterFirst, null, 2) + "\n");
     expect((await run(APPS)).find((i) => i.id === POOL_CLAUDE)?.status).toBe("current");
+    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).mcpOAuth.serverB).toEqual({ accessToken: "mcp-SYNTHETIC_FIXTURE-tok-b" });
     const rotated = await run(APPS, { tokenFor: async () => ROTATED });
     expect(rotated.find((i) => i.id === POOL_CLAUDE)?.status).toBe("updated");
-    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(ROTATED);
+    const afterRotate = JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8"));
+    expect(afterRotate.claudeAiOauth.accessToken).toBe(ROTATED);
+    expect(afterRotate.mcpOAuth.serverB).toEqual({ accessToken: "mcp-SYNTHETIC_FIXTURE-tok-b" });
+
+    // A kept home holding a real (non-gateway) login is never overwritten.
+    const realLogin = { claudeAiOauth: { accessToken: "sk-ant-SYNTHETIC_FIXTURE_real", refreshToken: "sk-ant-rt-SYNTHETIC_FIXTURE_real" } };
+    await writeFile(join(keptHome, ".credentials.json"), JSON.stringify(realLogin, null, 2) + "\n");
+    await run(APPS);
+    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8"))).toEqual(realLogin);
   });
 
   test("pod flavour refreshes claude-pool kept homePath credentials and opencode usage auth.json across token rotations", async () => {
@@ -296,19 +315,39 @@ describe("hardening", () => {
     const usageDir = join(home, ".t3", "gateway", "t3-opencode-pool-usage");
     await mkdir(usageDir, { recursive: true });
     await writeFile(join(usageDir, "token"), "aisg_SYNTHETIC_FIXTURE_expired\n");
+    await writeFile(join(usageDir, "opencode.json"), JSON.stringify({ provider: { gateway: { options: { baseURL: "https://gw.example/gateway/t3-opencode-pool", apiKey: "{file:token}" } } } }) + "\n");
 
     let current = LIVE;
     const first = await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => current });
     expect(first.filter((i) => i.status === "failed")).toEqual([]);
     expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(LIVE);
     expect(JSON.parse(await readFile(join(usageDir, "opencode", "auth.json"), "utf8"))["opencode-go"].key).toBe(LIVE);
+    expect(JSON.parse(await readFile(join(usageDir, "opencode.json"), "utf8")).provider.gateway.options.apiKey).toBe("{env:AIS_GATEWAY_TOKEN}");
     await expect(stat(join(usageDir, "token"))).rejects.toThrow();
 
+    // --check detects stale auth.json or stale folder token without writing.
+    await writeFile(join(usageDir, "token"), "aisg_SYNTHETIC_FIXTURE_stale\n");
     current = ROTATED;
+    const checked = await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", check: true, tokenFor: async () => current });
+    expect(checked.find((i) => i.id === "t3-opencode-pool")?.status).toBe("updated");
+    expect(JSON.parse(await readFile(join(usageDir, "opencode", "auth.json"), "utf8"))["opencode-go"].key).toBe(LIVE);
+    expect(await readFile(join(usageDir, "token"), "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_stale\n");
+
     const second = await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => current });
     expect(second.filter((i) => i.status === "failed")).toEqual([]);
     expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(ROTATED);
     expect(JSON.parse(await readFile(join(usageDir, "opencode", "auth.json"), "utf8"))["opencode-go"].key).toBe(ROTATED);
+    await expect(stat(join(usageDir, "token"))).rejects.toThrow();
+
+    // A pod OpenCode app with no token remains skipped (never failed).
+    const noOpencodeToken = await run(APPS, {
+      flavour: "pod",
+      binaryDir: "/opt/agents",
+      secretsPath: join(home, "no-secrets"),
+      tokenFor: async (appName) => (appName === "t3-opencode-pool" ? undefined : current),
+    });
+    expect(noOpencodeToken.find((i) => i.id === "t3-opencode-pool")?.status).toBe("skipped");
+    expect(noOpencodeToken.filter((i) => i.status === "failed")).toEqual([]);
   });
 });
 

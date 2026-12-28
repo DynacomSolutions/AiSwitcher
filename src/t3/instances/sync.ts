@@ -895,7 +895,12 @@ async function applyOpencodePod(c: Ctx, p: PlannedInstance, url: string): Promis
   const gw = obj(providers.gateway) ?? {};
   const existingOpts = obj(gw.options) ?? {};
   const { apiKey: existingApiKey, ...restOpts } = existingOpts;
-  const safeApiKey = typeof existingApiKey === "string" && !existingApiKey.startsWith(GATEWAY_TOKEN_PREFIX) ? existingApiKey : "{env:AIS_GATEWAY_TOKEN}";
+  const safeApiKey =
+    typeof existingApiKey === "string" &&
+    !existingApiKey.startsWith(GATEWAY_TOKEN_PREFIX) &&
+    !/^\{file:token\}$/i.test(existingApiKey.trim())
+      ? existingApiKey
+      : "{env:AIS_GATEWAY_TOKEN}";
   const options: Json = { ...restOpts, baseURL: url, apiKey: safeApiKey };
   const gwOut: Json = { npm: "@ai-sdk/openai-compatible", name: "OpenCode Go (gateway)", ...gw, options };
   if (p.models?.length) gwOut.models = Object.fromEntries(p.models.map((m) => [m, { name: m }]));
@@ -1103,20 +1108,20 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     for (const id of c.markerClears) await rm(markerOf(c, id), { force: true });
     if (removeQuotaMarker) await rm(removeQuotaMarker, { force: true });
     if (quotaMarker && o.quotaSource) await putFile(quotaMarker, `${quotaKeyHash(o.quotaSource.key)}\n`, 0o600, false);
-    // The usage logins (grok, opencode) read the instances from the file, so they run after it is written.
-    try {
-      const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}) });
-      for (const r of usage) {
-        const item = out.find((i) => i.id === r.id || (flavour === "pod" && `${i.id}-usage` === r.id));
-        if (item && r.status === "updated" && item.status === "current") item.status = "updated";
-        if (r.status === "failed" && item && item.status !== "failed") {
-          item.status = "failed";
-          item.detail = `usage credential: ${r.detail ?? r.file}`;
-        }
+  }
+  // The usage logins (grok, opencode) read the instances from settings.json, so they run after it is written (or in check mode against existing settings.json).
+  try {
+    const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}), ...(c.check ? { check: true } : {}) });
+    for (const r of usage) {
+      const item = out.find((i) => i.id === r.id || (flavour === "pod" && `${i.id}-usage` === r.id));
+      if (item && r.status === "updated" && item.status === "current") item.status = "updated";
+      if (r.status === "failed" && item && item.status !== "failed" && item.status !== "skipped") {
+        item.status = "failed";
+        item.detail = `usage credential: ${r.detail ?? r.file}`;
       }
-    } catch (e) {
-      out.push({ id: "usage-credentials", status: "failed", detail: e instanceof Error ? e.message : String(e) });
     }
+  } catch (e) {
+    out.push({ id: "usage-credentials", status: "failed", detail: e instanceof Error ? e.message : String(e) });
   }
   // The retired gate of the Google form is ignored in a pod: one warning line that names the variable only.
   if (agyPassthroughIgnored({ flavour, ...(o.env ? { env: o.env } : {}) })) out.push({ id: AGY_PASSTHROUGH_GATE, status: "skipped", detail: AGY_PASSTHROUGH_WARNING });

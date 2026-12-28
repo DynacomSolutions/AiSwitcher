@@ -140,6 +140,31 @@ test("opencode in a pod: tokenFor wins over stale folder token and literal apiKe
   expect(JSON.parse(await readFile(join(d.configDir, "opencode.json"), "utf8")).disabled_providers).toContain("opencode-go");
 });
 
+test("opencode in a pod: missing live token keeps existing folder token file intact", async () => {
+  const cfg = {
+    provider: {
+      gateway: {
+        options: {
+          baseURL: "http://gateway.example.test:47130/agents-opencode",
+          apiKey: "{file:token}",
+        },
+      },
+    },
+  };
+  const { s, d } = await withOpencode(cfg, "", async (dirs) => {
+    await writeFile(join(dirs.configDir, "token"), "aisg_SYNTHETIC_FIXTURE_existing_file\n");
+  });
+  const r = await syncT3UsageCredentials({
+    home: s.home,
+    env: {},
+    secretsPath: join(s.home, "none"),
+    agentPod: true,
+    tokenFor: async () => undefined,
+  });
+  expect(r.some((x) => x.status === "failed")).toBe(true);
+  expect(await readFile(join(d.configDir, "token"), "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_existing_file\n");
+});
+
 const grokInstance = (home: string, extra: Env = [], withAuthPath = true) => {
   const dir = join(home, "grok");
   const environment: Env = [

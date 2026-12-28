@@ -214,12 +214,8 @@ async function opencodeInstance(id: string, env: InstanceEnv, opts: UsageOptions
   let token: string | undefined;
   if (opts.agentPod === true) {
     // In a pod the folder `token` of an earlier sync is stale after the token window (a persistent mount): the live token source
-    // comes first, and the old file is removed (a dry run reports it as out of date), matching grokInstance.
+    // comes first, and the old file is removed only after a live token is resolved (a dry run reports it as out of date), matching grokInstance.
     token = await tokenFromSecrets(app, opts);
-    if ((await readText(oldToken).catch(() => undefined)) !== undefined) {
-      if (opts.check !== true) await rm(oldToken, { force: true });
-      out.push({ id, driver: "opencode", file: oldToken, status: "updated", detail: "stale folder token removed (a pod uses its live token source)" });
-    }
   } else {
     token = await tokenFromFile(oldToken);
     if (!token && isToken(apiKey)) token = apiKey;
@@ -232,6 +228,10 @@ async function opencodeInstance(id: string, env: InstanceEnv, opts: UsageOptions
   if (!token) {
     out.push({ id, driver: "opencode", file: authFile, status: "failed", detail: `no gateway token (${GATEWAY_TOKEN_PREFIX}...) for app ${app}` });
     return out;
+  }
+  if (opts.agentPod === true && (await readText(oldToken).catch(() => undefined)) !== undefined) {
+    if (opts.check !== true) await rm(oldToken, { force: true });
+    out.push({ id, driver: "opencode", file: oldToken, status: "updated", detail: "stale folder token removed (a pod uses its live token source)" });
   }
   // auth.json: only the opencode-go entry is ours.
   try {
