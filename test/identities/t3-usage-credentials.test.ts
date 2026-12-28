@@ -107,6 +107,64 @@ test("opencode without OPENCODE_CONFIG_DIR or XDG_DATA_HOME is skipped", async (
   expect(statuses(await syncT3UsageCredentials(s.opts))).toEqual(["a:skipped"]);
 });
 
+test("opencode in a pod: tokenFor wins over stale folder token and literal apiKey, removes stale token file, and reads in-cluster baseURL", async () => {
+  const inClusterCfg = {
+    provider: {
+      gateway: {
+        options: {
+          baseURL: "http://gateway.example.test:47130/agents-opencode",
+          apiKey: "aisg_SYNTHETIC_FIXTURE_stale_inline",
+        },
+      },
+    },
+  };
+  const { s, d } = await withOpencode(inClusterCfg, "", async (dirs) => {
+    await writeFile(join(dirs.configDir, "token"), "aisg_SYNTHETIC_FIXTURE_stale_file\n");
+  });
+  const pod = {
+    home: s.home,
+    env: {},
+    secretsPath: join(s.home, "none"),
+    agentPod: true,
+    tokenFor: async (app: string) => (app === "agents-opencode" ? "aisg_SYNTHETIC_FIXTURE_fresh_pod" : undefined),
+  };
+  const checked = await syncT3UsageCredentials({ ...pod, check: true });
+  expect(checked.some((r) => r.file === join(d.configDir, "token") && r.status === "updated")).toBe(true);
+  expect(await readFile(join(d.configDir, "token"), "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_stale_file\n");
+  await expect(stat(d.authFile)).rejects.toThrow();
+
+  const r = await syncT3UsageCredentials(pod);
+  expect(r.some((x) => x.status === "failed")).toBe(false);
+  await expect(stat(join(d.configDir, "token"))).rejects.toThrow();
+  expect(JSON.parse(await readFile(d.authFile, "utf8"))["opencode-go"].key).toBe("aisg_SYNTHETIC_FIXTURE_fresh_pod");
+  expect(JSON.parse(await readFile(join(d.configDir, "opencode.json"), "utf8")).disabled_providers).toContain("opencode-go");
+});
+
+test("opencode in a pod: missing live token keeps existing folder token file intact", async () => {
+  const cfg = {
+    provider: {
+      gateway: {
+        options: {
+          baseURL: "http://gateway.example.test:47130/agents-opencode",
+          apiKey: "{file:token}",
+        },
+      },
+    },
+  };
+  const { s, d } = await withOpencode(cfg, "", async (dirs) => {
+    await writeFile(join(dirs.configDir, "token"), "aisg_SYNTHETIC_FIXTURE_existing_file\n");
+  });
+  const r = await syncT3UsageCredentials({
+    home: s.home,
+    env: {},
+    secretsPath: join(s.home, "none"),
+    agentPod: true,
+    tokenFor: async () => undefined,
+  });
+  expect(r.some((x) => x.status === "failed")).toBe(true);
+  expect(await readFile(join(d.configDir, "token"), "utf8")).toBe("aisg_SYNTHETIC_FIXTURE_existing_file\n");
+});
+
 const grokInstance = (home: string, extra: Env = [], withAuthPath = true) => {
   const dir = join(home, "grok");
   const environment: Env = [

@@ -173,9 +173,10 @@ describe("T3 instance audit, pod OpenCode", () => {
     await writeFile(join(tokens, "t3-opencode-pool"), `${KEY}\n`, { mode: 0o600 });
     await syncT3Instances({ apps: [OPENCODE], home, env: {}, gatewayRoot: ROOT, flavour: "pod", binaryDir: "/opt/agents", tokenDir: tokens });
     const run = () => auditT3Instances({ apps: [OPENCODE], gatewayRoot: ROOT, home, env: {}, tokenDir: tokens });
-    expect((await run())[0]!.reason).toContain("no base URL found");
+    expect((await run())[0]).toMatchObject({ verdict: "pass", host: "gw.example", tokenSource: "gateway app t3-opencode-pool" });
     const usage = join(home, ".t3", "gateway", "t3-opencode-pool-usage");
-    await mkdir(usage, { recursive: true });
+    await rm(join(usage, "opencode.json"));
+    expect((await run())[0]!.reason).toContain("no base URL found");
     await writeFile(join(usage, "opencode.json"), JSON.stringify({ provider: { gateway: { options: { baseURL: `${ROOT}/t3-opencode-pool/v1`, apiKey: "{file:token}" } } } }), { mode: 0o600 });
     expect((await run())[0]).toMatchObject({ verdict: "pass", host: "gw.example", tokenSource: "gateway app t3-opencode-pool" });
   });

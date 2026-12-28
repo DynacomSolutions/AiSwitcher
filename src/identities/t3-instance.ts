@@ -1,9 +1,9 @@
 import { createHash } from "node:crypto";
 import { chmod, mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { appTokenKey, readSecretsKey } from "../cli/gateway/secrets-file.ts";
-import { GATEWAY_ENTRY_SCOPES, GATEWAY_TOKEN_PREFIX, gatewayEntryText } from "./claude-gateway-entry.ts";
+import { GATEWAY_ENTRY_EXPIRES_AT_MS, GATEWAY_ENTRY_SCOPES, GATEWAY_TOKEN_PREFIX, gatewayEntryText, isGatewayAccessToken } from "./claude-gateway-entry.ts";
 import { withDirectGateway } from "./claude-usage-proxy.ts";
 import { writeFileAtomic } from "./pool/fs.ts";
 import { planT3ClaudeHome } from "./t3-claude-home.ts";
@@ -361,6 +361,8 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
   const enabled = opts.keepExisting && existing && typeof existing.enabled === "boolean" ? existing.enabled : true;
   const models = opts.models ?? [];
   const plans: Plan[] = [{ path: join(folder, "token"), content: `${token}\n`, mode: 0o600, label: "token" }];
+  const warnings: string[] = [];
+  let claudeHomes: string[] = [];
   let entry: Json;
 
   if (opts.driver === "claude") {
@@ -373,6 +375,9 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     const binaryPath = opts.binary ?? (typeof likeConfig?.binaryPath === "string" && likeConfig.binaryPath !== "" ? likeConfig.binaryPath : join(home, ".local", "bin", "claude"));
     // keepExisting: a home path that is already set stays (the pool instance of a pod keeps its identity folder).
     const keptHome = opts.keepExisting && typeof obj(existing?.config)?.homePath === "string" && obj(existing?.config)!.homePath !== "" ? (obj(existing?.config)!.homePath as string) : folder;
+    const resolvedKeptHome = keptHome === "~" ? home : keptHome.startsWith("~/") ? join(home, keptHome.slice(2)) : keptHome;
+    const sameHome = resolve(resolvedKeptHome) === resolve(folder);
+    claudeHomes = [folder];
     const config: Json = { ...obj(existing?.config), binaryPath, homePath: keptHome };
     if (models.length > 0) config.customModels = models;
     else delete config.customModels;
@@ -404,6 +409,65 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     }
     plans.push({ path: join(folder, ".credentials.json"), content: gatewayEntryText(token, GATEWAY_ENTRY_SCOPES), mode: 0o600, label: ".credentials.json" });
     plans.push({ path: join(folder, ".claude.json"), content: `${JSON.stringify({ hasCompletedOnboarding: true })}\n`, mode: 0o600, label: ".claude.json", onlyIfMissing: true });
+    if (!sameHome) {
+      // T3 reads Claude plan usage from `<config.homePath>/.credentials.json`, so a kept identity folder (e.g. a pod's claude-pool)
+      // must also receive the rotated gateway token and onboarding marker while preserving mcpOAuth and never overwriting a real login.
+      const keptCredsPath = join(resolvedKeptHome, ".credentials.json");
+      const keptCredsText = await readText(keptCredsPath);
+      if (keptCredsText === undefined) {
+        plans.push({ path: keptCredsPath, content: gatewayEntryText(token, GATEWAY_ENTRY_SCOPES), mode: 0o600, label: ".credentials.json (homePath)" });
+        plans.push({ path: join(resolvedKeptHome, ".claude.json"), content: `${JSON.stringify({ hasCompletedOnboarding: true })}\n`, mode: 0o600, label: ".claude.json (homePath)", onlyIfMissing: true });
+        claudeHomes.push(resolvedKeptHome);
+      } else {
+        let existingCreds: Json | undefined;
+        try {
+          existingCreds = obj(JSON.parse(keptCredsText));
+        } catch {
+          existingCreds = undefined;
+        }
+        if (!existingCreds) {
+          warnings.push(`${keptCredsPath} is not valid JSON; left unchanged`);
+        } else {
+          const existingOauth = obj(existingCreds.claudeAiOauth);
+          const hasRealLogin =
+            existingOauth !== undefined &&
+            ((typeof existingOauth.accessToken === "string" && existingOauth.accessToken !== "" && !isGatewayAccessToken(existingOauth.accessToken)) ||
+              (typeof existingOauth.refreshToken === "string" && existingOauth.refreshToken !== ""));
+          if (hasRealLogin) {
+            warnings.push(`${keptCredsPath} holds a non-gateway login; left unchanged`);
+          } else {
+            const wantOauth = {
+              accessToken: token,
+              refreshToken: null,
+              expiresAt: GATEWAY_ENTRY_EXPIRES_AT_MS,
+              scopes: [...GATEWAY_ENTRY_SCOPES],
+              subscriptionType: "max",
+            };
+            const existingScopes = Array.isArray(existingOauth?.scopes) ? existingOauth.scopes : undefined;
+            const scopesMatch =
+              existingScopes !== undefined &&
+              existingScopes.length === GATEWAY_ENTRY_SCOPES.length &&
+              GATEWAY_ENTRY_SCOPES.every((s, idx) => existingScopes[idx] === s);
+            const oauthMatches =
+              existingOauth?.accessToken === wantOauth.accessToken &&
+              existingOauth?.refreshToken === null &&
+              existingOauth?.expiresAt === wantOauth.expiresAt &&
+              existingOauth?.subscriptionType === wantOauth.subscriptionType &&
+              scopesMatch;
+            let content: string;
+            if (oauthMatches) {
+              content = keptCredsText;
+            } else {
+              const indent = /^\{\r?\n([ \t]+)"/.exec(keptCredsText)?.[1] ?? (keptCredsText.includes("\n") ? 2 : 0);
+              content = `${JSON.stringify({ ...existingCreds, claudeAiOauth: wantOauth }, null, indent)}${keptCredsText.endsWith("\n") ? "\n" : ""}`;
+            }
+            plans.push({ path: keptCredsPath, content, mode: 0o600, label: ".credentials.json (homePath)" });
+            plans.push({ path: join(resolvedKeptHome, ".claude.json"), content: `${JSON.stringify({ hasCompletedOnboarding: true })}\n`, mode: 0o600, label: ".claude.json (homePath)", onlyIfMissing: true });
+            claudeHomes.push(resolvedKeptHome);
+          }
+        }
+      }
+    }
   } else if (opts.driver === "pi") {
     if (models.length === 0) throw new Error("--models=a,b is required for the pi driver");
     const binaryPath = opts.binary ?? join(home, ".local", "bin", "pi");
@@ -497,24 +561,26 @@ export async function applyT3Instance(opts: T3InstanceOptions): Promise<T3Instan
     else plans.push({ path: launcher, content: grokLauncherSource({ ...(opts.binary ? { binary: opts.binary } : {}), t3Home, fallback: join(home, ".local", "bin", "grok"), ais: join(home, ".local", "bin", "ais") }), mode: 0o755, label: "launcher" });
   }
 
-  const warnings: string[] = [];
   if (opts.driver === "claude") {
     // A folder that held an old login keeps a cached oauthAccount of that account; drop it when it is not the gateway account.
-    const cjPath = join(folder, ".claude.json");
-    const cjText = await readText(cjPath);
-    let cj: Json | undefined;
-    try {
-      cj = cjText === undefined ? undefined : obj(JSON.parse(cjText));
-    } catch {
-      cj = undefined;
-    }
-    if (cjText !== undefined && cj && "oauthAccount" in cj) {
-      const profile = await fetchProfileUuid(opts, token);
-      if ("error" in profile) warnings.push(`could not read the gateway profile (${profile.error}); ${cjPath} left unchanged`);
-      else if (obj(cj.oauthAccount)?.accountUuid !== profile.uuid) {
-        delete cj.oauthAccount;
-        const indent = /^\{\r?\n([ \t]+)"/.exec(cjText)?.[1] ?? (cjText.includes("\n") ? 2 : 0);
-        plans.push({ path: cjPath, content: `${JSON.stringify(cj, null, indent)}${cjText.endsWith("\n") ? "\n" : ""}`, mode: 0o600, label: "account" });
+    let profile: Awaited<ReturnType<typeof fetchProfileUuid>> | undefined;
+    for (const dir of claudeHomes) {
+      const cjPath = join(dir, ".claude.json");
+      const cjText = await readText(cjPath);
+      let cj: Json | undefined;
+      try {
+        cj = cjText === undefined ? undefined : obj(JSON.parse(cjText));
+      } catch {
+        cj = undefined;
+      }
+      if (cjText !== undefined && cj && "oauthAccount" in cj) {
+        profile ??= await fetchProfileUuid(opts, token);
+        if ("error" in profile) warnings.push(`could not read the gateway profile (${profile.error}); ${cjPath} left unchanged`);
+        else if (obj(cj.oauthAccount)?.accountUuid !== profile.uuid) {
+          delete cj.oauthAccount;
+          const indent = /^\{\r?\n([ \t]+)"/.exec(cjText)?.[1] ?? (cjText.includes("\n") ? 2 : 0);
+          plans.push({ path: cjPath, content: `${JSON.stringify(cj, null, indent)}${cjText.endsWith("\n") ? "\n" : ""}`, mode: 0o600, label: "account" });
+        }
       }
     }
   }
