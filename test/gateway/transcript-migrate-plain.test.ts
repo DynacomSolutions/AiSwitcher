@@ -16,7 +16,7 @@ import {
   type TranscriptPartMigrationRow,
 } from "../../src/gateway/transcripts/migrate-plain.ts";
 import { S3ObjectStore } from "../../src/gateway/transcripts/object-store.ts";
-import { openPart, sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
+import { MAX_PART_PLAIN_BYTES, openPart, sealPart, sha256Hex } from "../../src/gateway/transcripts/seal.ts";
 import { TranscriptShipper } from "../../src/gateway/transcripts/shipper.ts";
 import { AGE, MemoryIndex, MemoryStore } from "./transcript-kit.ts";
 
@@ -448,6 +448,83 @@ describe("migrateTranscriptsPlain (pass 1)", () => {
     expect(res.skipped).toBe(1);
     expect(res.failed).toBe(0);
   });
+
+  test("migrates legacy encrypted parts larger than MAX_PART_PLAIN_BYTES via streaming gunzip verification", async () => {
+    const store = new MemMigrateStore();
+    const index = new MemMigrateIndex();
+    const plainBytes = MAX_PART_PLAIN_BYTES + 1024 * 1024; // 33 MiB uncompressed, highly compressible
+    const plain = new Uint8Array(plainBytes).fill(0x61); // 'a'
+    const sealed = await sealPart(plain, AGE.recipient);
+    const oldKey = "claude/a/_/s-large/0-34603008.n1.jsonl.gz.age";
+    const plainKey = "claude/a/_/s-large/0-34603008.n1.jsonl.gz";
+    store.objects.set(oldKey, sealed.stored.slice());
+    index.rows.push({
+      fileId: 107265,
+      startOffset: 571823439,
+      objectKey: oldKey,
+      plainBytes,
+      objectBytes: sealed.stored.byteLength,
+      sha256: sha256Hex(plain),
+      storedSha256: sealed.storedSha256,
+      encrypted: true,
+    });
+
+    const res = await migrateTranscriptsPlain({
+      index,
+      store,
+      ageIdentity: AGE.identity,
+    });
+
+    expect(res.total).toBe(1);
+    expect(res.migrated).toBe(1);
+    expect(res.failed).toBe(0);
+    expect(store.objects.has(plainKey)).toBe(true);
+    expect(store.objects.has(oldKey)).toBe(true);
+    expect(index.rows[0]!.encrypted).toBe(false);
+    expect(index.rows[0]!.objectKey).toBe(plainKey);
+    const gz = store.objects.get(plainKey)!;
+    expect(index.rows[0]!.objectBytes).toBe(gz.byteLength);
+    expect(index.rows[0]!.storedSha256).toBe(sha256Hex(gz));
+  });
+
+  test("rejects gzip payload that expands past plain_bytes and rejects negative plain_bytes", async () => {
+    const store = new MemMigrateStore();
+    const index = new MemMigrateIndex();
+    const actualPlain = new Uint8Array(2 * 1024 * 1024).fill(0x62);
+    const sealed = await sealPart(actualPlain, AGE.recipient);
+    const bombKey = "claude/a/_/s-bomb/0-100.n1.jsonl.gz.age";
+    store.objects.set(bombKey, sealed.stored.slice());
+    index.rows.push({
+      fileId: 10,
+      startOffset: 0,
+      objectKey: bombKey,
+      plainBytes: 1024, // smaller than actual decompressed length
+      objectBytes: sealed.stored.byteLength,
+      sha256: sha256Hex(actualPlain),
+      storedSha256: sealed.storedSha256,
+      encrypted: true,
+    });
+
+    const negKey = "claude/a/_/s-neg/0-100.n1.jsonl.gz.age";
+    await seedEncryptedPart(store, index, 11, 0, negKey, '{"neg":true}\n');
+    index.rows[1]!.plainBytes = -1;
+
+    const logs: string[] = [];
+    const res = await migrateTranscriptsPlain({
+      index,
+      store,
+      ageIdentity: AGE.identity,
+      log: (m) => logs.push(m),
+    });
+
+    expect(res.total).toBe(2);
+    expect(res.migrated).toBe(0);
+    expect(res.failed).toBe(2);
+    expect(store.puts).toEqual([]);
+    expect(index.updates).toEqual([]);
+    expect(logs.some((l) => l.includes("10:0") && l.includes("longer than plain_bytes"))).toBe(true);
+    expect(logs.some((l) => l.includes("11:0") && l.includes("invalid plain_bytes"))).toBe(true);
+  });
 });
 
 describe("cleanupOldAgeObjects (pass 2: --delete-old)", () => {
@@ -517,6 +594,35 @@ describe("cleanupOldAgeObjects (pass 2: --delete-old)", () => {
     expect(res.deleteFailed).toBe(1);
     expect(store.deletes).toEqual([]);
     expect(store.objects.has(oldKey)).toBe(true);
+  });
+
+  test("verifies oversized plain part via streaming gunzip fallback when storedSha256 is null", async () => {
+    const store = new MemMigrateStore();
+    const index = new MemMigrateIndex();
+    const plainBytes = MAX_PART_PLAIN_BYTES + 1024 * 1024;
+    const plain = new Uint8Array(plainBytes).fill(0x63);
+    const gz = gzipSync(plain, { level: 6 });
+    const plainKey = "claude/a/_/s-large/0-34603008.n1.jsonl.gz";
+    const oldKey = `${plainKey}.age`;
+    store.objects.set(plainKey, gz.slice());
+    store.objects.set(oldKey, new Uint8Array([1, 2, 3, 4]));
+    index.rows.push({
+      fileId: 107265,
+      startOffset: 571823439,
+      objectKey: plainKey,
+      plainBytes,
+      objectBytes: gz.byteLength,
+      sha256: sha256Hex(plain),
+      storedSha256: null,
+      encrypted: false,
+    });
+
+    const res = await cleanupOldAgeObjects({ index, store });
+    expect(res.total).toBe(1);
+    expect(res.deletedOld).toBe(1);
+    expect(res.deleteFailed).toBe(0);
+    expect(store.objects.has(oldKey)).toBe(false);
+    expect(store.objects.has(plainKey)).toBe(true);
   });
 
   test("skips deleting .age when any DB row still references oldKey", async () => {
