@@ -1,7 +1,8 @@
 import { S3Client, type SQL } from "bun";
-import { gunzipSync } from "node:zlib";
+import { createHash } from "node:crypto";
+import { createGunzip } from "node:zlib";
 import type { ObjectStoreConfig } from "./config.ts";
-import { MAX_PART_PLAIN_BYTES, MAX_PART_STORED_BYTES, sha256Hex } from "./seal.ts";
+import { sha256Hex } from "./seal.ts";
 
 /**
  * One-time, idempotent migration helper that converts legacy `.age`-encrypted `ais_transcript_part` objects
@@ -119,6 +120,67 @@ export class MigrateError extends Error {
 
 const partLabel = (row: Pick<TranscriptPartMigrationRow, "fileId" | "startOffset">): string =>
   `${row.fileId}:${row.startOffset}`;
+
+const GZIP_MIN_BYTES = 18;
+
+/**
+ * Streams a gzipped part through `createGunzip` and SHA-256 without buffering the uncompressed payload in memory.
+ * Stops immediately if decompressed output exceeds `expectedPlainBytes`.
+ */
+async function verifyGzipPlainStream(
+  gz: Uint8Array,
+  expectedPlainBytes: number,
+  expectedSha256: string,
+  invalidGzipMessage: string,
+  checksumMismatchMessage: string,
+): Promise<void> {
+  if (!Number.isSafeInteger(expectedPlainBytes) || expectedPlainBytes < 0) {
+    throw new MigrateError("invalid_gzip", invalidGzipMessage);
+  }
+  if (gz.byteLength < GZIP_MIN_BYTES || gz[0] !== 0x1f || gz[1] !== 0x8b) {
+    throw new MigrateError("invalid_gzip", invalidGzipMessage);
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    const gunzip = createGunzip();
+    const hash = createHash("sha256");
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err: MigrateError): void => {
+      if (settled) return;
+      settled = true;
+      gunzip.destroy();
+      reject(err);
+    };
+
+    gunzip.on("data", (chunk: Uint8Array) => {
+      if (settled) return;
+      totalBytes += chunk.byteLength;
+      if (totalBytes > expectedPlainBytes) {
+        fail(new MigrateError("invalid_gzip", invalidGzipMessage));
+        return;
+      }
+      hash.update(chunk);
+    });
+
+    gunzip.on("error", () => {
+      fail(new MigrateError("invalid_gzip", invalidGzipMessage));
+    });
+
+    gunzip.on("end", () => {
+      if (settled) return;
+      settled = true;
+      if (totalBytes !== expectedPlainBytes || hash.digest("hex") !== expectedSha256) {
+        reject(new MigrateError("plain_sha_mismatch", checksumMismatchMessage));
+        return;
+      }
+      resolve();
+    });
+
+    gunzip.end(gz);
+  });
+}
 
 const isMissing = (err: unknown): boolean => {
   const code = String((err as { code?: unknown })?.code ?? "");
@@ -326,39 +388,37 @@ export async function migrateTranscriptsPlain(
           throw new MigrateError("invalid_key", `part ${label}: object key does not end with .jsonl.gz.age or .sqlite.gz.age`);
         }
         const plainKey = row.objectKey.slice(0, -4);
-        if (row.plainBytes > MAX_PART_PLAIN_BYTES || row.objectBytes > MAX_PART_STORED_BYTES) {
-          throw new MigrateError("too_large", `part ${label}: part is over the read limit`);
+        if (!Number.isSafeInteger(row.plainBytes) || row.plainBytes < 0) {
+          throw new MigrateError("invalid_gzip", `part ${label}: invalid plain_bytes metadata`);
         }
 
-        const stored = await opts.store.get(row.objectKey);
-        if (!stored) {
-          throw new MigrateError("missing_object", `part ${label}: encrypted object missing`);
-        }
-        if (stored.byteLength > MAX_PART_STORED_BYTES) {
-          throw new MigrateError("too_large", `part ${label}: encrypted object is over the read limit`);
-        }
-        if (row.storedSha256 && sha256Hex(stored) !== row.storedSha256) {
-          throw new MigrateError("stored_sha_mismatch", `part ${label}: stored SHA-256 mismatch`);
-        }
-
+        let storedBytes: number;
         let gz: Uint8Array;
-        try {
-          const decrypter = new Decrypter();
-          decrypter.addIdentity(opts.ageIdentity);
-          gz = await decrypter.decrypt(stored);
-        } catch {
-          throw new MigrateError("decrypt_failed", `part ${label}: age decrypt failed`);
+        {
+          const stored = await opts.store.get(row.objectKey);
+          if (!stored) {
+            throw new MigrateError("missing_object", `part ${label}: encrypted object missing`);
+          }
+          if (row.storedSha256 && sha256Hex(stored) !== row.storedSha256) {
+            throw new MigrateError("stored_sha_mismatch", `part ${label}: stored SHA-256 mismatch`);
+          }
+          storedBytes = stored.byteLength;
+          try {
+            const decrypter = new Decrypter();
+            decrypter.addIdentity(opts.ageIdentity);
+            gz = await decrypter.decrypt(stored);
+          } catch {
+            throw new MigrateError("decrypt_failed", `part ${label}: age decrypt failed`);
+          }
         }
 
-        let plain: Uint8Array;
-        try {
-          plain = gunzipSync(gz, { maxOutputLength: row.plainBytes });
-        } catch {
-          throw new MigrateError("invalid_gzip", `part ${label}: invalid gzip payload or longer than plain_bytes`);
-        }
-        if (plain.byteLength !== row.plainBytes || sha256Hex(plain) !== row.sha256) {
-          throw new MigrateError("plain_sha_mismatch", `part ${label}: plain checksum mismatch`);
-        }
+        await verifyGzipPlainStream(
+          gz,
+          row.plainBytes,
+          row.sha256,
+          `part ${label}: invalid gzip payload or longer than plain_bytes`,
+          `part ${label}: plain checksum mismatch`,
+        );
 
         const newStoredSha256 = sha256Hex(gz);
         const newObjectBytes = gz.byteLength;
@@ -381,7 +441,7 @@ export async function migrateTranscriptsPlain(
         }
 
         result.migrated += 1;
-        result.bytesBefore += stored.byteLength;
+        result.bytesBefore += storedBytes;
         result.bytesAfter += newObjectBytes;
       } catch (err) {
         result.failed += 1;
@@ -470,15 +530,13 @@ export async function cleanupOldAgeObjects(
             throw new MigrateError("plain_stored_sha_mismatch", `part ${label}: plain object stored SHA-256 mismatch; refusing to delete old .age`);
           }
         } else {
-          let plain: Uint8Array;
-          try {
-            plain = gunzipSync(plainObj, { maxOutputLength: row.plainBytes });
-          } catch {
-            throw new MigrateError("invalid_gzip", `part ${label}: plain object is invalid gzip; refusing to delete old .age`);
-          }
-          if (plain.byteLength !== row.plainBytes || sha256Hex(plain) !== row.sha256) {
-            throw new MigrateError("plain_sha_mismatch", `part ${label}: plain checksum mismatch; refusing to delete old .age`);
-          }
+          await verifyGzipPlainStream(
+            plainObj,
+            row.plainBytes,
+            row.sha256,
+            `part ${label}: plain object is invalid gzip; refusing to delete old .age`,
+            `part ${label}: plain checksum mismatch; refusing to delete old .age`,
+          );
         }
 
         if (await opts.index.isObjectKeyReferenced(oldKey)) {
