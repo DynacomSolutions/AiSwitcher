@@ -151,6 +151,22 @@ async function ensureFile(r: Omit<UsageResult, "status">, content: string, check
 
 const asJson = (v: unknown): string => `${JSON.stringify(v, null, 2)}\n`;
 
+const GENERIC_API_SEGMENTS = new Set(["v1", "v1beta", "v2", "api"]);
+
+/** Extracts an app name from an explicit `gateway` provider's baseURL, including in-cluster `http://host:port/<app>` roots without `/gateway/`. */
+function appFromGatewayProviderBaseUrl(raw: unknown): string | undefined {
+  const direct = appFromBaseUrl(raw);
+  if (direct) return direct;
+  if (typeof raw !== "string") return undefined;
+  try {
+    const segments = new URL(raw).pathname.split("/").filter(Boolean);
+    if (segments.length === 1 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(segments[0]!) && !GENERIC_API_SEGMENTS.has(segments[0]!.toLowerCase())) {
+      return segments[0];
+    }
+  } catch {}
+  return undefined;
+}
+
 async function opencodeInstance(id: string, env: InstanceEnv, opts: UsageOptions, home: string): Promise<UsageResult[]> {
   const configDir = env.values.get("OPENCODE_CONFIG_DIR");
   const dataHome = env.values.get("XDG_DATA_HOME");
@@ -183,18 +199,40 @@ async function opencodeInstance(id: string, env: InstanceEnv, opts: UsageOptions
         break;
       }
     }
+    if (!app) {
+      const gwOptions = isObject(config.provider.gateway) && isObject(config.provider.gateway.options) ? config.provider.gateway.options : undefined;
+      const found = appFromGatewayProviderBaseUrl(gwOptions?.baseURL);
+      if (found) {
+        app = found;
+        apiKey = gwOptions?.apiKey;
+      }
+    }
   }
   if (!app) return fail(configFile, "no provider with a /gateway/<app> baseURL");
-  let token = await tokenFromFile(join(dir, "token"));
-  if (!token && isToken(apiKey)) token = apiKey;
-  if (!token && typeof apiKey === "string") {
-    const m = /^\{file:(.+)\}$/.exec(apiKey.trim());
-    if (m) token = await tokenFromFile(expand(m[1]!.trim(), home, dir));
-  }
-  if (!token) token = await tokenFromSecrets(app, opts);
-  if (!token) return fail(authFile, `no gateway token (${GATEWAY_TOKEN_PREFIX}...) for app ${app}`);
-
   const out: UsageResult[] = [];
+  const oldToken = join(dir, "token");
+  let token: string | undefined;
+  if (opts.agentPod === true) {
+    // In a pod the folder `token` of an earlier sync is stale after the token window (a persistent mount): the live token source
+    // comes first, and the old file is removed (a dry run reports it as out of date), matching grokInstance.
+    token = await tokenFromSecrets(app, opts);
+    if ((await readText(oldToken).catch(() => undefined)) !== undefined) {
+      if (opts.check !== true) await rm(oldToken, { force: true });
+      out.push({ id, driver: "opencode", file: oldToken, status: "updated", detail: "stale folder token removed (a pod uses its live token source)" });
+    }
+  } else {
+    token = await tokenFromFile(oldToken);
+    if (!token && isToken(apiKey)) token = apiKey;
+    if (!token && typeof apiKey === "string") {
+      const m = /^\{file:(.+)\}$/.exec(apiKey.trim());
+      if (m) token = await tokenFromFile(expand(m[1]!.trim(), home, dir));
+    }
+    if (!token) token = await tokenFromSecrets(app, opts);
+  }
+  if (!token) {
+    out.push({ id, driver: "opencode", file: authFile, status: "failed", detail: `no gateway token (${GATEWAY_TOKEN_PREFIX}...) for app ${app}` });
+    return out;
+  }
   // auth.json: only the opencode-go entry is ours.
   try {
     const text = await readText(authFile);

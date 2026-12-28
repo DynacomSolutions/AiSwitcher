@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { syncT3Instances } from "../../src/t3/instances/sync.ts";
@@ -269,14 +269,46 @@ describe("hardening", () => {
     expect(await readFile(auth, "utf8")).toBe("{}\n");
   });
 
-  test("an existing Claude home path (a pool kept on an identity folder) is not moved back to the gateway folder", async () => {
+  test("an existing Claude home path (a pool kept on an identity folder) is not moved back to the gateway folder and receives rotated credentials", async () => {
     await run(APPS);
+    const keptHome = join(home, "identities", "pool");
     const s = await settings();
-    s.providerInstances[POOL_CLAUDE].config.homePath = "/identities/pool";
+    s.providerInstances[POOL_CLAUDE].config.homePath = keptHome;
     await writeFile(settingsPath, JSON.stringify(s, null, 2) + "\n");
     const items = await run(APPS);
-    expect(items.find((i) => i.id === POOL_CLAUDE)?.status).toBe("current");
-    expect((await settings()).providerInstances[POOL_CLAUDE].config.homePath).toBe("/identities/pool");
+    expect(items.find((i) => i.id === POOL_CLAUDE)?.status).toBe("updated");
+    expect((await settings()).providerInstances[POOL_CLAUDE].config.homePath).toBe(keptHome);
+    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(TOKEN);
+    expect((await run(APPS)).find((i) => i.id === POOL_CLAUDE)?.status).toBe("current");
+    const rotated = await run(APPS, { tokenFor: async () => ROTATED });
+    expect(rotated.find((i) => i.id === POOL_CLAUDE)?.status).toBe("updated");
+    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(ROTATED);
+  });
+
+  test("pod flavour refreshes claude-pool kept homePath credentials and opencode usage auth.json across token rotations", async () => {
+    const keptHome = join(home, "identities", "swap");
+    await mkdir(keptHome, { recursive: true });
+    await writeFile(settingsPath, JSON.stringify({
+      providerInstances: {
+        [POOL_CLAUDE]: { driver: "claudeAgent", displayName: "★ Pool (Claude)", enabled: true, config: { binaryPath: "/opt/agents/claude", homePath: keptHome } },
+      },
+    }, null, 2) + "\n");
+    const usageDir = join(home, ".t3", "gateway", "t3-opencode-pool-usage");
+    await mkdir(usageDir, { recursive: true });
+    await writeFile(join(usageDir, "token"), "aisg_SYNTHETIC_FIXTURE_expired\n");
+
+    let current = LIVE;
+    const first = await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => current });
+    expect(first.filter((i) => i.status === "failed")).toEqual([]);
+    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(LIVE);
+    expect(JSON.parse(await readFile(join(usageDir, "opencode", "auth.json"), "utf8"))["opencode-go"].key).toBe(LIVE);
+    await expect(stat(join(usageDir, "token"))).rejects.toThrow();
+
+    current = ROTATED;
+    const second = await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => current });
+    expect(second.filter((i) => i.status === "failed")).toEqual([]);
+    expect(JSON.parse(await readFile(join(keptHome, ".credentials.json"), "utf8")).claudeAiOauth.accessToken).toBe(ROTATED);
+    expect(JSON.parse(await readFile(join(usageDir, "opencode", "auth.json"), "utf8"))["opencode-go"].key).toBe(ROTATED);
   });
 });
 

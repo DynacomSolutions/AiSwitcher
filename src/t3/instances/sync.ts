@@ -250,7 +250,7 @@ const PROTOCOL_DRIVERS: Readonly<Record<InstanceKind, ProtocolDriverHandler>> = 
   },
   opencode: {
     podUsageCompanion: true,
-    apply: (c, p, url, token) => (c.flavour === "host" ? viaWriter(c, p, url, token, "opencode") : applyOpencodePod(c, p)),
+    apply: (c, p, url, token) => (c.flavour === "host" ? viaWriter(c, p, url, token, "opencode") : applyOpencodePod(c, p, url)),
   },
   codex: {
     apply: applyCodex,
@@ -869,7 +869,7 @@ async function applyAntigravity(c: Ctx, p: PlannedInstance, token: string): Prom
 }
 
 /** Pod: OpenCode chat runs as the ACP agent `opencode`, usage as the built-in driver (two instances, one app). */
-async function applyOpencodePod(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
+async function applyOpencodePod(c: Ctx, p: PlannedInstance, url: string): Promise<SyncItem> {
   const folder = folderOf(c, p.id);
   const usageId = `${p.id}-usage`;
   const usageFolder = folderOf(c, usageId);
@@ -880,7 +880,30 @@ async function applyOpencodePod(c: Ctx, p: PlannedInstance): Promise<SyncItem> {
     return { ...existing, driver: "acpRegistry", ...lead(existing, p, " chat"), config: { ...obj(existing?.config), source: "registry", agentId: "opencode", commandPath: c.bin("opencode"), ...(p.models?.length ? { customModels: [...p.models] } : {}) }, environment: [env("OPENCODE_CONFIG_DIR", folder), env("XDG_DATA_HOME", join(folder, "data"))] };
   });
   const b = await putEntry(c, usageId, (existing) => ({ ...existing, driver: "opencode", ...lead(existing, p), config: { ...obj(existing?.config), binaryPath: c.bin("opencode"), ...(p.models?.length ? { customModels: [...p.models] } : {}) }, environment: [env("OPENCODE_CONFIG_DIR", usageFolder), env("XDG_DATA_HOME", usageFolder)] }));
-  return { id: p.id, status: a || b ? (existed ? "updated" : "created") : "current" };
+  // Keep the usage companion's opencode.json pointing at the current gateway app URL (without storing a token) so
+  // syncT3UsageCredentials always resolves the live app name and refreshes opencode/auth.json.
+  const usageCfgPath = join(usageFolder, "opencode.json");
+  const existingUsageCfg = await fileText(usageCfgPath);
+  let own: Json = { $schema: "https://opencode.ai/config.json", permission: { "*": "allow", external_directory: "allow" } };
+  if (existingUsageCfg !== undefined) {
+    try {
+      const parsed = obj(JSON.parse(existingUsageCfg));
+      if (parsed) own = parsed;
+    } catch {}
+  }
+  const providers = obj(own.provider) ?? {};
+  const gw = obj(providers.gateway) ?? {};
+  const existingOpts = obj(gw.options) ?? {};
+  const { apiKey: existingApiKey, ...restOpts } = existingOpts;
+  const safeApiKey = typeof existingApiKey === "string" && !existingApiKey.startsWith(GATEWAY_TOKEN_PREFIX) ? existingApiKey : "{env:AIS_GATEWAY_TOKEN}";
+  const options: Json = { ...restOpts, baseURL: url, apiKey: safeApiKey };
+  const gwOut: Json = { npm: "@ai-sdk/openai-compatible", name: "OpenCode Go (gateway)", ...gw, options };
+  if (p.models?.length) gwOut.models = Object.fromEntries(p.models.map((m) => [m, { name: m }]));
+  own.provider = { ...providers, gateway: gwOut };
+  const disabled = Array.isArray(own.disabled_providers) ? own.disabled_providers : [];
+  if (!disabled.includes("opencode-go")) own.disabled_providers = [...disabled, "opencode-go"];
+  const cfgChanged = await putFile(usageCfgPath, `${JSON.stringify(own, null, 2)}\n`, 0o600, c.check);
+  return { id: p.id, status: a || b || cfgChanged ? (existed ? "updated" : "created") : "current" };
 }
 
 /** Compares the live app list with settings.json and applies the difference. Never reads a cached list. */
@@ -1084,8 +1107,12 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     try {
       const usage = await syncT3UsageCredentials({ home, ...(o.env ? { env: o.env } : {}), ...(o.secretsPath ? { secretsPath: o.secretsPath } : {}), ...(o.tokenFor ? { tokenFor: o.tokenFor } : {}), ...(o.tokenDir ? { tokenDir: o.tokenDir } : {}), ...(flavour === "pod" ? { agentPod: true } : {}) });
       for (const r of usage) {
-        const item = out.find((i) => i.id === r.id);
+        const item = out.find((i) => i.id === r.id || (flavour === "pod" && `${i.id}-usage` === r.id));
         if (item && r.status === "updated" && item.status === "current") item.status = "updated";
+        if (r.status === "failed" && item && item.status !== "failed") {
+          item.status = "failed";
+          item.detail = `usage credential: ${r.detail ?? r.file}`;
+        }
       }
     } catch (e) {
       out.push({ id: "usage-credentials", status: "failed", detail: e instanceof Error ? e.message : String(e) });
