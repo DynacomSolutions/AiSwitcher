@@ -348,6 +348,25 @@ describe("hardening", () => {
     });
     expect(noOpencodeToken.find((i) => i.id === "t3-opencode-pool")?.status).toBe("skipped");
     expect(noOpencodeToken.filter((i) => i.status === "failed")).toEqual([]);
+
+    // --check with a missing usage opencode.json reports updated (not failed).
+    await rm(join(usageDir, "opencode.json"));
+    const checkMissingCfg = await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", check: true, tokenFor: async () => current });
+    expect(checkMissingCfg.find((i) => i.id === "t3-opencode-pool")?.status).toBe("updated");
+    expect(checkMissingCfg.filter((i) => i.status === "failed")).toEqual([]);
+
+    // Restore opencode.json, then verify --check for a removed pod OpenCode app with no token reports removed (not failed).
+    await run(APPS, { flavour: "pod", binaryDir: "/opt/agents", tokenFor: async () => current });
+    const withoutOpencode = APPS.filter((a) => a.name !== "t3-opencode-pool");
+    const checkRemovedNoToken = await run(withoutOpencode, {
+      flavour: "pod",
+      binaryDir: "/opt/agents",
+      check: true,
+      secretsPath: join(home, "no-secrets"),
+      tokenFor: async (appName) => (appName === "t3-opencode-pool" ? undefined : current),
+    });
+    expect(checkRemovedNoToken.find((i) => i.id === "t3-opencode-pool")?.status).toBe("removed");
+    expect(checkRemovedNoToken.filter((i) => i.status === "failed")).toEqual([]);
   });
 });
 

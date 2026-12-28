@@ -1115,7 +1115,7 @@ export async function syncLockedT3Instances(o: SyncT3InstancesOptions): Promise<
     for (const r of usage) {
       const item = out.find((i) => i.id === r.id || (flavour === "pod" && `${i.id}-usage` === r.id));
       if (item && r.status === "updated" && item.status === "current") item.status = "updated";
-      if (r.status === "failed" && item && item.status !== "failed" && item.status !== "skipped") {
+      if (r.status === "failed" && item && (c.check ? item.status === "current" : item.status !== "failed" && item.status !== "skipped")) {
         item.status = "failed";
         item.detail = `usage credential: ${r.detail ?? r.file}`;
       }
