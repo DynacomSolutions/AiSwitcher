@@ -227,18 +227,21 @@ describe("momento outage stamp and upstream recovery", () => {
       new McpError(ErrorCode.InternalError, "internal"),
       new McpError(ErrorCode.UrlElicitationRequired, "elicit"),
       new McpError(-32050, "custom server error"),
+      new McpError(ErrorCode.ConnectionClosed, "server-sent -32000"),
       new McpError(ErrorCode.RequestTimeout, "Request timed out"),
     ];
     for (const err of nonOutageErrors) {
-      expect(isOutageError(err)).toBe(false);
+      expect(isOutageError(err, false)).toBe(false);
     }
-    expect(shouldResetClient(new McpError(ErrorCode.InternalError, "internal"))).toBe(false);
-    expect(shouldResetClient(new McpError(ErrorCode.RequestTimeout, "timeout"))).toBe(false);
+    expect(shouldResetClient(new McpError(ErrorCode.InternalError, "internal"), false)).toBe(false);
+    expect(shouldResetClient(new McpError(ErrorCode.ConnectionClosed, "server -32000"), false)).toBe(false);
+    expect(shouldResetClient(new McpError(ErrorCode.RequestTimeout, "timeout"), false)).toBe(false);
     expect(shouldResetClient(new StreamableHTTPError(413, "Payload Too Large"))).toBe(false);
     expect(shouldResetClient(new StreamableHTTPError(429, "Too Many Requests"))).toBe(false);
     expect(shouldResetClient(new StreamableHTTPError(503, "Unavailable"))).toBe(true);
     expect(isOutageError(new StreamableHTTPError(503, "Unavailable"))).toBe(true);
-    expect(isOutageError(new McpError(ErrorCode.ConnectionClosed, "closed"))).toBe(true);
+    expect(shouldResetClient(new McpError(ErrorCode.ConnectionClosed, "closed"), true)).toBe(true);
+    expect(isOutageError(new McpError(ErrorCode.ConnectionClosed, "closed"), true)).toBe(true);
 
     let nextErr: unknown;
     let connects = 0;
@@ -450,6 +453,12 @@ describe("momento outage stamp and upstream recovery", () => {
               { status: 200, headers: sessionHeaders },
             );
           }
+          if (tool === "err_32000") {
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32000, message: "server-defined error" } }),
+              { status: 200, headers: sessionHeaders },
+            );
+          }
           if (tool === "err_503") {
             return new Response("Service Unavailable", { status: 503 });
           }
@@ -475,10 +484,12 @@ describe("momento outage stamp and upstream recovery", () => {
     try {
       await pool.catalogue();
 
-      // 1. Sibling survives JSON-RPC -32603 without DELETE or stamp.
+      // 1. Sibling survives JSON-RPC -32603 and live server-sent -32000 without DELETE or stamp.
       const sib1 = handleGatewayCall(pool, "tool_call", { name: "momento__sibling", arguments: {} });
       const f1 = await handleGatewayCall(pool, "tool_call", { name: "momento__err_32603", arguments: {} });
       expect(f1.isError).toBe(true);
+      const f1b = await handleGatewayCall(pool, "tool_call", { name: "momento__err_32000", arguments: {} });
+      expect(f1b.isError).toBe(true);
       expect(deleteCount).toBe(0);
       expect(existsSync(stampPath)).toBe(false);
       releaseSibling();
@@ -525,6 +536,75 @@ describe("momento outage stamp and upstream recovery", () => {
     } finally {
       await pool.close();
       server.stop(true);
+    }
+  }, 15_000);
+
+  test("real SDK stdio transport: unexpected process exit during tools/list and tools/call writes momento-outage.stamp", async () => {
+    const dir = makeTmp();
+    const stampPath = join(dir, "momento-outage.stamp");
+    const crashScript = join(dir, "crash-upstream.ts");
+    writeFileSync(
+      crashScript,
+      `import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+const mode = process.env.CRASH_MODE ?? "call";
+const server = new Server({ name: "crash", version: "1" }, { capabilities: { tools: {} } });
+server.setRequestHandler(ListToolsRequestSchema, async () => {
+  if (mode === "list") process.exit(1);
+  return { tools: [{ name: "boom", inputSchema: { type: "object" } }] };
+});
+server.setRequestHandler(CallToolRequestSchema, async () => {
+  if (mode === "call") process.exit(1);
+  return { content: [{ type: "text", text: "ok" }] };
+});
+await server.connect(new StdioServerTransport());
+`,
+    );
+
+    // 1. Exit during tools/list writes outage stamp.
+    const prevMode = process.env.CRASH_MODE;
+    process.env.CRASH_MODE = "list";
+    const poolList = new UpstreamPool(
+      [{ name: "momento", kind: "stdio", command: process.execPath, args: [crashScript], env: ["CRASH_MODE"] }],
+      createSdkConnector(),
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath }) },
+    );
+    try {
+      const cat = await poolList.catalogue();
+      expect(cat.states[0]).toMatchObject({ name: "momento", state: "failed" });
+      expect(existsSync(stampPath)).toBe(true);
+    } finally {
+      await poolList.close();
+      rmSync(stampPath, { force: true });
+    }
+
+    // 2. Exit during tools/call writes outage stamp, and next call reconnects cleanly.
+    process.env.CRASH_MODE = "call";
+    const poolCall = new UpstreamPool(
+      [{ name: "momento", kind: "stdio", command: process.execPath, args: [crashScript], env: ["CRASH_MODE"] }],
+      createSdkConnector(),
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath }) },
+    );
+    try {
+      await poolCall.catalogue();
+      expect(existsSync(stampPath)).toBe(false);
+      const res = await handleGatewayCall(poolCall, "tool_call", { name: "momento__boom", arguments: {} });
+      expect(res.isError).toBe(true);
+      expect(existsSync(stampPath)).toBe(true);
+
+      // Recover on next call when upstream stops crashing.
+      process.env.CRASH_MODE = "ok";
+      const ok = await handleGatewayCall(poolCall, "tool_call", { name: "momento__boom", arguments: {} });
+      expect(ok.isError).toBeUndefined();
+      expect(textOf(ok)).toBe("ok");
+      expect(existsSync(stampPath)).toBe(false);
+    } finally {
+      await poolCall.close();
+      if (prevMode === undefined) delete process.env.CRASH_MODE;
+      else process.env.CRASH_MODE = prevMode;
     }
   }, 15_000);
 
