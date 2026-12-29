@@ -255,7 +255,7 @@ export async function previewNestedClaude(tx: SQL) {
     ORDER BY d.day, d.identity, d.session_key LIMIT ${limit + 1}`) as Array<{ day: string; identity: string; session_key: string }>;
   const result = { scannedSessionDays: 0, truncated: candidates.length > limit, newlyResolvedSessionDays: 0, conflicts: 0, rows: 0, tokens: 0, estCostUsd: 0 };
   if (!candidates.length) return result;
-  const { known } = await loadProjectKnowledge(tx);
+  const { known } = await loadProjectKnowledge(tx, { inTransaction: true });
   for (const { day, identity, session_key: sid } of candidates.slice(0, limit)) {
     result.scannedSessionDays++;
     const evidence = (await loadEvidence(tx, "claude", identity, [sid], day, true)).get(sid)!;
@@ -644,7 +644,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     if (idle) { cursor = addDays(today, -TRAIL_DAYS); resume = null; }
 
     const ctx: Ctx = { tx, worked: false, hook: opts.testHook, known: [], deadline, budget, compressed: new Set(), progress };
-    const loaded = await loadProjectKnowledge(tx, { cacheKey: sql });
+    const loaded = await loadProjectKnowledge(tx, { cacheKey: sql, inTransaction: true });
     ctx.known = loaded.known;
 
     const through = addDays(cursor, days);
@@ -703,6 +703,7 @@ export async function rollbackRecoveredProjects(sql: SQL, opts: RollbackOptions 
   const hi = `${addDays(opts.throughDay ?? "2999-12-31", 1)}T00:00:00Z`;
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs ?? 120_000)}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { reverted: 0, skippedChanged: 0, more: true, minTs: null };
     await tx`SET LOCAL ais.project_recovery_protocol = '2'`;

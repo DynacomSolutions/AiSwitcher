@@ -364,6 +364,10 @@ describe("session-based project attribution helpers", () => {
       return Promise.resolve([]);
     };
     const pkTx = Object.assign(pkTxTag, {
+      begin: () => {
+        throw new Error("ERR_POSTGRES_INVALID_TRANSACTION_STATE: cannot call begin inside a transaction use savepoint() instead");
+      },
+      savepoint: () => Promise.resolve([]),
       unsafe: (text: string): Promise<unknown[]> => {
         if (text === HYPERTABLE_SCAN_GUARDS_SQL) pkLog.push("guards");
         return Promise.resolve([]);
@@ -373,6 +377,14 @@ describe("session-based project attribution helpers", () => {
     resetProjectKnowledgeCache(pkSql);
     await loadProjectKnowledge(pkSql);
     expect(pkLog).toEqual(["guards", "scan"]);
+
+    // Cold-cache TransactionSQL caller (like Bun's tx, which has a throwing .begin and a .savepoint):
+    // must NOT call .begin() and must still apply HYPERTABLE_SCAN_GUARDS_SQL before the scan.
+    pkLog.length = 0;
+    resetProjectKnowledgeCache(pkTx);
+    const loadedFromTx = await loadProjectKnowledge(pkTx as unknown as SQL);
+    expect(pkLog).toEqual(["guards", "scan"]);
+    expect(loadedFromTx.known).toEqual(["acme/widget"]);
   });
 
   test("runToolsRollupPasses allows omitting rollupProjectsDaily for emergency pause", async () => {

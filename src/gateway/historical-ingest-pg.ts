@@ -1184,6 +1184,7 @@ async function reconcileHistoryPass(
     await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const [lock] = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (!lock?.got) return { ...EMPTY_RECONCILE, skipped: true };
     return reconcileHistoryInTx(tx, { getCutoffs: () => getCutoffs(tx), loadBedrockIdentities });
@@ -1633,6 +1634,7 @@ export async function backfillTranscriptDetectedProjects(
   const commit = await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { skipped: true as const, backfilled: 0, minTs: null as string | null };
 
@@ -2133,6 +2135,7 @@ export async function ingestSessionArchiveBatch(
     await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { skipped: true as const, deferredOverlap: false };
     const archiveRepair = await prepareArchivePublication(tx, prepared, "session");
@@ -2476,6 +2479,7 @@ async function ingestHistoricalUsageBatchInner(
     await tx`SET LOCAL TIME ZONE 'UTC'`;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return { skipped: true as const, deferredOverlap: false };
 

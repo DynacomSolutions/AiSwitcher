@@ -189,7 +189,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   const toolsJson = JSON.stringify(tools);
   // Labels from EXPLICIT evidence only (`project-knowledge-pg.ts`): live header labels, app default projects, canonical repository folders, and
   // session or transcript labels under an owner those name. The rolled-up table is never read back: that fed every wrong label into the next pass.
-  const { known } = await loadProjectKnowledge(tx, { cacheKey: cacheKey ?? tx });
+  const { known } = await loadProjectKnowledge(tx, { cacheKey: cacheKey ?? tx, inTransaction: true });
   const missingSessions = `SELECT DISTINCT provider, identity, session_key FROM gateway_usage
     WHERE historical_active AND ts >= $1::date::timestamp AT TIME ZONE $3::text AND ts < $2::date::timestamp AT TIME ZONE $3::text
       AND ${billable} AND (${storedProject("project")}) IS NULL AND NULLIF(session_key, '') IS NOT NULL AND identity NOT IN ('', '-')
