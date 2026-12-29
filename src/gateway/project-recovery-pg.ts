@@ -615,6 +615,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     const deadline = Date.now() + maxTxMs;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs ?? 120_000)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(opts.lockTimeoutMs ?? 5_000)}`);
+    await tx.unsafe("SET LOCAL jit = off");
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return skipped;
 
