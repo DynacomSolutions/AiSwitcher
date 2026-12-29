@@ -14,6 +14,12 @@ import type { SQL } from "bun";
  *
  * Disables:
  *  - `jit`: LLVM JIT compilation on wide CTE/hypertable plans,
+ *  - `max_parallel_workers_per_gather` (`0`): parallel worker scans across hypertable chunks
+ *    (TimescaleDB 2.29.2 PG17 SIGSEGV on multi-chunk parallel scans),
+ *  - `timescaledb.enable_chunk_append`: TimescaleDB custom `ChunkAppend` node (falls back to
+ *    standard PostgreSQL `Append`, avoiding PG17 `ChunkAppend` runtime-exclusion SIGSEGV),
+ *  - `timescaledb.enable_parallel_chunk_append` / `timescaledb.enable_constraint_aware_append`:
+ *    related TimescaleDB append optimisations when present,
  *  - `timescaledb.enable_vectorized_aggregation`: TimescaleDB 2.29.2 PG17 SIGSEGV in compressed-chunk
  *    vectorized aggregate scans,
  *  - `timescaledb.enable_columnar_scan_filter_pushdown`: TimescaleDB 2.29.2 PG17 SIGSEGV in
@@ -21,10 +27,18 @@ import type { SQL } from "bun";
  *  - `timescaledb.enable_bulk_decompression`: TimescaleDB 2.29.2 PG17 SIGSEGV in compressed-chunk
  *    1000-row batch decompression (forces row-at-a-time decompression, identical results).
  */
-export const HYPERTABLE_SCAN_GUARDS_SQL = `SELECT set_config(name, 'off', true)
+export const HYPERTABLE_SCAN_GUARDS_SQL = `SELECT set_config(
+    name,
+    CASE WHEN name = 'max_parallel_workers_per_gather' THEN '0' ELSE 'off' END,
+    true
+  )
   FROM pg_settings
   WHERE name IN (
     'jit',
+    'max_parallel_workers_per_gather',
+    'timescaledb.enable_chunk_append',
+    'timescaledb.enable_parallel_chunk_append',
+    'timescaledb.enable_constraint_aware_append',
     'timescaledb.enable_vectorized_aggregation',
     'timescaledb.enable_columnar_scan_filter_pushdown',
     'timescaledb.enable_bulk_decompression'

@@ -306,6 +306,10 @@ describe("session-based project attribution helpers", () => {
   test("hypertable scan guards are tx-pooler safe and run before hypertable CTE and project-knowledge scans", async () => {
     expect(classifyStatement(HYPERTABLE_SCAN_GUARDS_SQL)).toBe("other");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'jit'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'max_parallel_workers_per_gather'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_chunk_append'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_parallel_chunk_append'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_constraint_aware_append'");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_vectorized_aggregation'");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_columnar_scan_filter_pushdown'");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_bulk_decompression'");
@@ -355,13 +359,20 @@ describe("session-based project attribution helpers", () => {
     expect(readGuardIdx).toBeGreaterThanOrEqual(0);
     expect(sessionsIdx).toBeGreaterThan(readGuardIdx);
 
-    // Standalone pool caller of loadProjectKnowledge (e.g. historical-ingest-pg.ts) wraps the 90d scan in a guarded transaction.
+    // Standalone pool caller of loadProjectKnowledge (e.g. historical-ingest-pg.ts) wraps the 90d scan in a guarded transaction,
+    // uses a concrete timestamptz parameter (no `now() -` runtime exclusion), splits the `UNION` into separate queries, and deduplicates.
     const pkLog: string[] = [];
+    const pkSqlSeen: string[] = [];
     const pkTxTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
       const text = strings.join("?");
+      pkSqlSeen.push(text);
       if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
         pkLog.push("scan");
         return Promise.resolve([{ project: "acme/widget" }]);
+      }
+      if (text.includes("FROM gateway_apps")) {
+        pkLog.push("apps");
+        return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app-only" }]);
       }
       return Promise.resolve([]);
     };
@@ -377,16 +388,21 @@ describe("session-based project attribution helpers", () => {
     });
     const pkSql = Object.assign(pkTxTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(pkTx) }) as unknown as SQL;
     resetProjectKnowledgeCache(pkSql);
-    await loadProjectKnowledge(pkSql);
-    expect(pkLog).toEqual(["guards", "scan"]);
+    const loadedFromPool = await loadProjectKnowledge(pkSql);
+    expect(pkLog).toEqual(["guards", "scan", "apps"]);
+    expect(loadedFromPool.known).toEqual(["acme/widget", "acme/app-only"]);
+    const usageScanSql = pkSqlSeen.find((s) => s.includes("COALESCE(app, '') <> 'historical-ingest'"))!;
+    expect(usageScanSql).toContain("ts >= ?::timestamptz");
+    expect(usageScanSql).not.toContain("now() -");
+    expect(usageScanSql).not.toContain("UNION");
 
     // Cold-cache TransactionSQL caller (like Bun's tx, which has a throwing .begin and a .savepoint):
     // must NOT call .begin() and must still apply HYPERTABLE_SCAN_GUARDS_SQL before the scan.
     pkLog.length = 0;
     resetProjectKnowledgeCache(pkTx);
     const loadedFromTx = await loadProjectKnowledge(pkTx as unknown as SQL);
-    expect(pkLog).toEqual(["guards", "scan"]);
-    expect(loadedFromTx.known).toEqual(["acme/widget"]);
+    expect(pkLog).toEqual(["guards", "scan", "apps"]);
+    expect(loadedFromTx.known).toEqual(["acme/widget", "acme/app-only"]);
   });
 
   test("runToolsRollupPasses allows omitting rollupProjectsDaily for emergency pause", async () => {
