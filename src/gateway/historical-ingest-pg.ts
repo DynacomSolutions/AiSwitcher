@@ -31,7 +31,7 @@ import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
-import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
+import { disableUnsafeHypertableOptimisations, withHypertableScanGuards } from "./hypertable-guards-pg.ts";
 import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
@@ -265,7 +265,7 @@ function lookupLiveSessionCutoff(
 
 async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<Map<string, number>> {
   if (sessionIds.length === 0) return new Map();
-  const rows = (await sql`
+  const rows = await withHypertableScanGuards(sql, async (handle) => (await handle`
     SELECT provider, identity, session_key, min(ts) AS first_ts
     FROM gateway_usage
     WHERE app <> ${HISTORICAL_INGEST_APP}
@@ -273,7 +273,7 @@ async function loadLiveSessionCutoffs(sql: SQL, sessionIds: string[]): Promise<M
       AND app NOT LIKE 'smoke-%'
       AND (input_tokens > 0 OR output_tokens > 0 OR cache_read_tokens > 0 OR cache_write_tokens > 0 OR est_cost_usd > 0)
       AND session_key = ANY(${sessionIds}::text[])
-    GROUP BY provider, identity, session_key`) as SessionCutoffRow[];
+    GROUP BY provider, identity, session_key`) as SessionCutoffRow[]);
   const out = new Map<string, number>();
   for (const r of rows) {
     const ms = toMs(r.first_ts);

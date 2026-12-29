@@ -6,6 +6,7 @@ import { HYPERTABLE_SCAN_GUARDS_SQL } from "../../src/gateway/hypertable-guards-
 import { loadProjectKnowledge, resetProjectKnowledgeCache } from "../../src/gateway/project-knowledge-pg.ts";
 import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, readProjectSessions, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
+import { rollupIncompleteProjectZone } from "../../src/server/historical-ingest.ts";
 
 /**
  * A fake SQL client for a first backfill of a busy ledger: a chunk longer than `limitDays` ends with a statement timeout (SQLSTATE 57014).
@@ -307,6 +308,7 @@ describe("session-based project attribution helpers", () => {
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'jit'");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_vectorized_aggregation'");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_columnar_scan_filter_pushdown'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_bulk_decompression'");
     expect(HYPERTABLE_SCAN_GUARDS_SQL).not.toContain("enable_columnarscan");
 
     const seenWrite: string[] = [];
@@ -393,5 +395,14 @@ describe("session-based project attribution helpers", () => {
       rollupToolsDaily: async () => ({ behind: false }),
     });
     expect(behind).toBe(false);
+
+    let queried = false;
+    const fakeConsoleSql = (() => {
+      queried = true;
+      return Promise.resolve([]);
+    }) as unknown as SQL;
+    const skipped = await rollupIncompleteProjectZone(fakeConsoleSql, { AIS_GATEWAY_DISABLE_PROJECTS_ROLLUP: "1" });
+    expect(skipped).toBeUndefined();
+    expect(queried).toBe(false);
   });
 });
