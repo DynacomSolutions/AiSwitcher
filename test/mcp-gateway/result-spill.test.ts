@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, lstatSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { isAbsolute, join, relative } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import type { Upstream } from "../../src/mcp-gateway/config.ts";
 import {
@@ -141,22 +141,113 @@ describe("boundAndSpillResult", () => {
     expect(files.some((f) => f.endsWith(".md"))).toBe(true);
   });
 
-  test("refuses symlinked spill directory and falls back cleanly to cut notice", async () => {
+  test("refuses symlinked spill directory (including trailing slash and symlinked parent) and falls back cleanly", async () => {
     const root = makeTmp();
     const realTarget = join(root, "real");
+    mkdirSync(realTarget, { mode: 0o700 });
     const symlinkSpill = join(root, "spill-link");
-    mkdtempSync(join(root, "real-"));
     symlinkSync(realTarget, symlinkSpill);
 
     const rawPng = Buffer.alloc(4000, 0x11);
+    for (const badDir of [symlinkSpill, `${symlinkSpill}/`, join(symlinkSpill, "sub")]) {
+      const out = await boundAndSpillResult(
+        { content: [{ type: "image", data: rawPng.toString("base64"), mimeType: "image/png" }] },
+        { maxBytes: 1024, spillDir: badDir, label: "momento-img" },
+      );
+      const fullText = textOf(out);
+      expect(fullText).toContain("1 part(s) were cut");
+      expect(fullText).toContain("spill failed");
+    }
+    expect(readdirSync(realTarget)).toHaveLength(0);
+  });
+
+  test("tightens overly permissive existing spill directory to 0700 and normalizes relative spill paths to absolute", async () => {
+    const root = makeTmp();
+    const wideDir = join(root, "wide");
+    mkdirSync(wideDir, { mode: 0o777 });
+    chmodSync(wideDir, 0o777);
+
+    const relDir = relative(process.cwd(), wideDir);
+    const rawPng = Buffer.alloc(4000, 0x22);
     const out = await boundAndSpillResult(
       { content: [{ type: "image", data: rawPng.toString("base64"), mimeType: "image/png" }] },
-      { maxBytes: 1024, spillDir: symlinkSpill, label: "momento-img" },
+      { maxBytes: 1024, spillDir: relDir, label: "momento-rel" },
+    );
+    const fullText = textOf(out);
+    expect(fullText).toContain("saved oversized image");
+    const match = fullText.match(/to ([^\s—]+\.png)/);
+    expect(match).not.toBeNull();
+    expect(isAbsolute(match![1]!)).toBe(true);
+    if (process.platform !== "win32") {
+      expect(statSync(wideDir).mode & 0o777).toBe(0o700);
+    }
+  });
+
+  test("oversized text with JSON-escaped newlines, quotes, and control chars stays <= maxBytes and still spills following image and structuredContent", async () => {
+    const spillDir = join(makeTmp(), "spill");
+    const rawPng = Buffer.alloc(300 * 1024, 0x44);
+    rawPng.set([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 0);
+    const prettyJsonText = JSON.stringify(
+      { items: Array.from({ length: 4000 }, (_, i) => ({ id: i, note: `line "quoted" \\ path\nnext\t\u0000` })) },
+      null,
+      2,
+    );
+    expect(Buffer.byteLength(prettyJsonText)).toBeGreaterThan(MAX_RESULT_BYTES);
+
+    const out = await boundAndSpillResult(
+      {
+        content: [
+          { type: "text", text: prettyJsonText },
+          { type: "image", data: rawPng.toString("base64"), mimeType: "image/png" },
+        ],
+        structuredContent: { big: "z".repeat(4000) },
+      },
+      { maxBytes: MAX_RESULT_BYTES, spillDir, label: "momento-escaped" },
+    );
+
+    expect(Buffer.byteLength(JSON.stringify(out))).toBeLessThanOrEqual(MAX_RESULT_BYTES);
+    const fullText = textOf(out);
+    expect(fullText).toContain("saved oversized image (image/png, 307200 bytes)");
+    expect(fullText).toContain("saved oversized resource (application/json,");
+    const files = readdirSync(spillDir);
+    expect(files.some((f) => f.endsWith(".png"))).toBe(true);
+    expect(files.some((f) => f.endsWith(".json"))).toBe(true);
+  });
+
+  test("invalid base64 payload fails spill cleanly instead of writing an empty file", async () => {
+    const spillDir = join(makeTmp(), "spill");
+    const out = await boundAndSpillResult(
+      { content: [{ type: "image", data: "!!!not-base64!!!".repeat(200), mimeType: "image/png" }] },
+      { maxBytes: 1024, spillDir, label: "momento-bad-b64" },
     );
     const fullText = textOf(out);
     expect(fullText).toContain("1 part(s) were cut");
-    expect(fullText).toContain("spill failed");
-    expect(existsSync(realTarget)).toBe(false);
+    expect(fullText).toContain("invalid base64 payload");
+    expect(existsSync(spillDir)).toBe(false);
+  });
+
+  test("redacts sensitive query parameters in spilled resource URIs", async () => {
+    const spillDir = join(makeTmp(), "spill");
+    const blobBytes = Buffer.alloc(4000, 0x2b);
+    const out = await boundAndSpillResult(
+      {
+        content: [
+          {
+            type: "resource",
+            resource: {
+              uri: "https://example.test/file.pdf?access_token=SYNTHETIC_FIXTURE_tok&page=2",
+              mimeType: "application/pdf",
+              blob: blobBytes.toString("base64"),
+            },
+          },
+        ],
+      },
+      { maxBytes: 1024, spillDir, label: "momento-query" },
+    );
+    const fullText = textOf(out);
+    expect(fullText).toContain("saved oversized resource");
+    expect(fullText).not.toContain("SYNTHETIC_FIXTURE_tok");
+    expect(fullText).toContain("page=2");
   });
 
   test("many oversized parts still respect maxBytes budget without unbounded spill notices", async () => {

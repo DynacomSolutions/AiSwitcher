@@ -1,13 +1,30 @@
 import { randomBytes } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, rm } from "node:fs/promises";
+import { chmod, lstat, mkdir, open, rm } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, parse, resolve } from "node:path";
 import type { CallToolResult } from "@modelcontextprotocol/sdk/types.js";
 import { aisMcpGatewaySpillDir } from "../shared/ais-home.ts";
 import { safeReason } from "./upstreams.ts";
 
 export const MCP_GATEWAY_SPILL_DIR_ENV = "AIS_MCP_GATEWAY_SPILL_DIR";
+
+const DARWIN_OS_ROOT_SYMLINKS = new Set(["/var", "/tmp", "/etc"]);
+const SENSITIVE_QUERY_KEYS = new Set([
+  "token",
+  "access_token",
+  "refresh_token",
+  "id_token",
+  "api_key",
+  "apikey",
+  "key",
+  "secret",
+  "password",
+  "sig",
+  "signature",
+  "auth",
+]);
+const CUT_NOTICE_RESERVE_BYTES = 160;
 
 const MIME_EXTENSIONS: Record<string, string> = {
   "image/png": "png",
@@ -49,11 +66,11 @@ function expandHome(raw: string, home: string): string {
   return raw;
 }
 
-/** Resolves the spill directory for oversized MCP content parts. */
+/** Resolves the spill directory for oversized MCP content parts as a normalized absolute path. */
 export function resolveSpillDir(env: NodeJS.ProcessEnv = process.env, home: string = homedir()): string {
   const explicit = env[MCP_GATEWAY_SPILL_DIR_ENV]?.trim();
-  if (explicit) return expandHome(explicit, home);
-  return aisMcpGatewaySpillDir(home);
+  if (explicit) return resolve(expandHome(explicit, home));
+  return resolve(aisMcpGatewaySpillDir(home));
 }
 
 /** Maps a MIME type (ignoring parameters) to a safe file extension from a fixed allowlist. */
@@ -77,23 +94,106 @@ function safeResourceUri(uri: string): string {
   let cleaned = uri;
   try {
     const parsed = new URL(uri);
+    let mutated = false;
     if (parsed.username || parsed.password) {
       parsed.username = "";
       parsed.password = "";
-      cleaned = parsed.toString();
+      mutated = true;
     }
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+        parsed.searchParams.set(key, "REDACTED");
+        mutated = true;
+      }
+    }
+    if (mutated) cleaned = parsed.toString();
   } catch {
     // Not a standard URL; fall through to token redaction.
   }
   return safeReason(cleaned).slice(0, 160);
 }
 
-async function ensureSafeSpillDir(dir: string): Promise<void> {
+function safeMimeLabel(mimeType: string | undefined): string {
+  const base = mimeType ? mimeType.split(";", 1)[0]?.trim() : "";
+  const cleaned = (base || "application/octet-stream").replace(/[\r\n\t\x00-\x1f\x7f]+/g, " ").slice(0, 64);
+  return cleaned || "application/octet-stream";
+}
+
+function decodeBase64Strict(data: string): Buffer | null {
+  const stripped = data.replace(/\s+/g, "");
+  if (stripped.length === 0) return null;
+  if (!/^[A-Za-z0-9+/_-]+={0,2}$/.test(stripped)) return null;
+  const buf = Buffer.from(stripped, "base64");
+  if (buf.length === 0) return null;
+  return buf;
+}
+
+/**
+ * Truncates `text` so that `JSON.stringify({ type: "text", text })` fits inside `maxJsonBytes` UTF-8 bytes,
+ * accounting for JSON escaping (newlines, quotes, backslashes, control characters) without splitting UTF-16 surrogates.
+ */
+function truncateTextToJsonBudget(text: string, maxJsonBytes: number): { type: "text"; text: string } | null {
+  const emptyBytes = Buffer.byteLength(JSON.stringify({ type: "text", text: "" }));
+  if (maxJsonBytes < emptyBytes) return null;
+  if (Buffer.byteLength(JSON.stringify({ type: "text", text })) <= maxJsonBytes) {
+    return { type: "text", text };
+  }
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const size = Buffer.byteLength(JSON.stringify({ type: "text", text: text.slice(0, mid) }));
+    if (size <= maxJsonBytes) {
+      lo = mid;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (lo > 0) {
+    const code = text.charCodeAt(lo - 1);
+    if (code >= 0xd800 && code <= 0xdbff) lo--;
+  }
+  return { type: "text", text: text.slice(0, lo) };
+}
+
+async function ensureSafeSpillDir(rawDir: string): Promise<string> {
+  const dir = resolve(rawDir);
+  // Check every existing ancestor component before mkdir so trailing slashes and symlinked parents cannot bypass the guard.
+  const { root } = parse(dir);
+  const rel = dir.slice(root.length);
+  const segments = rel.split(/[\\/]+/).filter(Boolean);
+  let cur = root;
+  for (const seg of segments) {
+    cur = join(cur, seg);
+    let st;
+    try {
+      st = await lstat(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOENT") break;
+      throw err;
+    }
+    if (st.isSymbolicLink()) {
+      if (process.platform === "darwin" && DARWIN_OS_ROOT_SYMLINKS.has(cur)) continue;
+      throw new Error("spill directory must be a real directory, not a symlink");
+    }
+    if (!st.isDirectory()) {
+      throw new Error("spill directory path component is not a directory");
+    }
+  }
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const stat = await lstat(dir);
   if (stat.isSymbolicLink() || !stat.isDirectory()) {
     throw new Error("spill directory must be a real directory, not a symlink");
   }
+  if (process.platform !== "win32") {
+    if (typeof process.getuid === "function" && stat.uid !== process.getuid()) {
+      throw new Error("spill directory must be owned by the current user");
+    }
+    if ((stat.mode & 0o077) !== 0) {
+      await chmod(dir, 0o700);
+    }
+  }
+  return dir;
 }
 
 /**
@@ -106,11 +206,11 @@ export async function spillContentToFile(opts: {
   mimeType?: string;
   fallbackExt: "bin" | "txt";
 }): Promise<string> {
-  await ensureSafeSpillDir(opts.spillDir);
+  const safeDir = await ensureSafeSpillDir(opts.spillDir);
   const prefix = sanitizeSpillPrefix(opts.label);
   const ext = extensionForMimeType(opts.mimeType, opts.fallbackExt);
   const fileName = `${prefix}-${Date.now()}-${randomBytes(8).toString("hex")}.${ext}`;
-  const filePath = join(opts.spillDir, fileName);
+  const filePath = join(safeDir, fileName);
   const flags = constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | (constants.O_NOFOLLOW ?? 0);
   const handle = await open(filePath, flags, 0o600);
   try {
@@ -140,11 +240,13 @@ export interface BoundAndSpillOptions {
 export async function boundAndSpillResult(result: CallToolResult, opts: BoundAndSpillOptions): Promise<CallToolResult> {
   const { maxBytes } = opts;
   if (Buffer.byteLength(JSON.stringify(result)) <= maxBytes) return result;
-  const spillDir = opts.spillDir ?? resolveSpillDir(opts.env, opts.home);
+  const spillDir = opts.spillDir ? resolve(opts.spillDir) : resolveSpillDir(opts.env, opts.home);
   const kept: CallToolResult["content"] = [];
-  let used = 0;
+  let used = Buffer.byteLength(JSON.stringify({ content: [], ...(result.isError ? { isError: true } : {}) }));
   let dropped = 0;
   let spillFailure: string | undefined;
+
+  const itemAdditionBytes = (itemBytes: number): number => itemBytes + (kept.length > 0 ? 1 : 0);
 
   const trySpill = async (params: {
     kind: "image" | "audio" | "resource";
@@ -167,19 +269,19 @@ export async function boundAndSpillResult(result: CallToolResult, opts: BoundAnd
       spillFailure ??= safeReason(err);
       return false;
     }
-    const mimeLabel = params.mimeType ? params.mimeType.split(";", 1)[0]?.trim() || "application/octet-stream" : "application/octet-stream";
+    const mimeLabel = safeMimeLabel(params.mimeType);
     const uriSuffix = params.uri ? `, uri: ${safeResourceUri(params.uri)}` : "";
     const noteItem = {
       type: "text" as const,
       text: `[ais mcp gateway: saved oversized ${params.kind} (${mimeLabel}, ${params.bytes.length} bytes${uriSuffix}) to ${filePath} — inspect it with read_file]`,
     };
-    const noteSize = Buffer.byteLength(JSON.stringify(noteItem));
-    if (used + noteSize > maxBytes) {
+    const addBytes = itemAdditionBytes(Buffer.byteLength(JSON.stringify(noteItem)));
+    if (used + addBytes > maxBytes) {
       await rm(filePath, { force: true }).catch(() => undefined);
       return false;
     }
     kept.push(noteItem);
-    used += noteSize;
+    used += addBytes;
     return true;
   };
 
@@ -195,16 +297,22 @@ export async function boundAndSpillResult(result: CallToolResult, opts: BoundAnd
 
   for (let i = 0; i < items.length; i++) {
     const item = items[i]!;
-    const size = Buffer.byteLength(JSON.stringify(item));
-    if (used + size <= maxBytes) {
+    const addBytes = itemAdditionBytes(Buffer.byteLength(JSON.stringify(item)));
+    if (used + addBytes <= maxBytes) {
       kept.push(item);
-      used += size;
+      used += addBytes;
       continue;
     }
     if (item.type === "image" && typeof item.data === "string") {
+      const decoded = decodeBase64Strict(item.data);
+      if (!decoded) {
+        spillFailure ??= "invalid base64 payload";
+        dropped++;
+        continue;
+      }
       const ok = await trySpill({
         kind: "image",
-        bytes: Buffer.from(item.data, "base64"),
+        bytes: decoded,
         mimeType: item.mimeType,
         fallbackExt: "bin",
       });
@@ -212,9 +320,15 @@ export async function boundAndSpillResult(result: CallToolResult, opts: BoundAnd
       continue;
     }
     if (item.type === "audio" && typeof item.data === "string") {
+      const decoded = decodeBase64Strict(item.data);
+      if (!decoded) {
+        spillFailure ??= "invalid base64 payload";
+        dropped++;
+        continue;
+      }
       const ok = await trySpill({
         kind: "audio",
-        bytes: Buffer.from(item.data, "base64"),
+        bytes: decoded,
         mimeType: item.mimeType,
         fallbackExt: "bin",
       });
@@ -224,9 +338,15 @@ export async function boundAndSpillResult(result: CallToolResult, opts: BoundAnd
     if (item.type === "resource" && item.resource && typeof item.resource === "object") {
       const res = item.resource as { uri?: string; mimeType?: string; blob?: string; text?: string };
       if (typeof res.blob === "string") {
+        const decoded = decodeBase64Strict(res.blob);
+        if (!decoded) {
+          spillFailure ??= "invalid base64 payload";
+          dropped++;
+          continue;
+        }
         const ok = await trySpill({
           kind: "resource",
-          bytes: Buffer.from(res.blob, "base64"),
+          bytes: decoded,
           mimeType: res.mimeType,
           fallbackExt: "bin",
           uri: typeof res.uri === "string" ? res.uri : undefined,
@@ -247,12 +367,17 @@ export async function boundAndSpillResult(result: CallToolResult, opts: BoundAnd
       }
     }
     const laterSpillable = countLaterSpillable(i);
-    const reserve = laterSpillable > 0 ? Math.min(Math.floor(maxBytes / 2), laterSpillable * 384) : 64;
-    if (item.type === "text" && used + reserve < maxBytes) {
-      const room = Math.max(0, maxBytes - used - reserve);
-      const cutItem = { type: "text" as const, text: Buffer.from(item.text).subarray(0, room).toString("utf8") };
-      kept.push(cutItem);
-      used += Buffer.byteLength(JSON.stringify(cutItem));
+    const spillReserve = laterSpillable > 0 ? Math.min(Math.floor(maxBytes / 2), laterSpillable * 384) : 0;
+    const reserve = spillReserve + CUT_NOTICE_RESERVE_BYTES;
+    const comma = kept.length > 0 ? 1 : 0;
+    if (item.type === "text" && used + comma + reserve < maxBytes) {
+      const room = maxBytes - used - comma - reserve;
+      const cutItem = truncateTextToJsonBudget(item.text, room);
+      if (cutItem && cutItem.text.length > 0) {
+        const cutAdd = itemAdditionBytes(Buffer.byteLength(JSON.stringify(cutItem)));
+        kept.push(cutItem);
+        used += cutAdd;
+      }
       dropped++;
     } else {
       dropped++;
@@ -262,10 +387,10 @@ export async function boundAndSpillResult(result: CallToolResult, opts: BoundAnd
   let keptStructured: Record<string, unknown> | undefined;
   if (result.structuredContent !== undefined) {
     const structuredJson = JSON.stringify(result.structuredContent);
-    const structuredSize = Buffer.byteLength(structuredJson);
-    if (used + structuredSize <= maxBytes) {
+    const structuredOverhead = Buffer.byteLength(',"structuredContent":') + Buffer.byteLength(structuredJson);
+    if (used + structuredOverhead <= maxBytes) {
       keptStructured = result.structuredContent;
-      used += structuredSize;
+      used += structuredOverhead;
     } else {
       const ok = await trySpill({
         kind: "resource",
