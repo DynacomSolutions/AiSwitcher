@@ -1,8 +1,9 @@
 import pkg from "../../package.json" with { type: "json" };
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { DEFAULT_CONFIG_PATH, loadGatewayConfig } from "../mcp-gateway/config.ts";
+import { createMomentoOutageStamp } from "../mcp-gateway/outage-stamp.ts";
 import { createGatewayServer } from "../mcp-gateway/server.ts";
-import { UpstreamPool } from "../mcp-gateway/upstreams.ts";
+import { DEFAULT_CONNECT_TIMEOUT_MS, sdkConnector, UpstreamPool } from "../mcp-gateway/upstreams.ts";
 import { CliUsageError } from "./errors.ts";
 
 /**
@@ -15,7 +16,9 @@ export async function runMcpCommand(rest: string[], flags: Record<string, string
   const path = typeof flags.config === "string" && flags.config !== "" ? flags.config : DEFAULT_CONFIG_PATH();
   const config = await loadGatewayConfig(path);
   for (const error of config.errors) process.stderr.write(`ais mcp gateway: ${error}\n`);
-  const pool = new UpstreamPool(config.upstreams);
+  const pool = new UpstreamPool(config.upstreams, sdkConnector, DEFAULT_CONNECT_TIMEOUT_MS, {
+    outageStamp: createMomentoOutageStamp(process.env),
+  });
   const server = createGatewayServer(pool, pkg.version, config.errors);
   let resolveClosed!: () => void;
   const closed = new Promise<void>((resolve) => {

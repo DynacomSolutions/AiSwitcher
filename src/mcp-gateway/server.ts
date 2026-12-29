@@ -49,7 +49,7 @@ export const GATEWAY_TOOLS: Tool[] = [
 ];
 
 const text = (value: string, isError = false): CallToolResult => ({ content: [{ type: "text", text: value }], ...(isError ? { isError: true } : {}) });
-const json = (value: unknown): CallToolResult => text(JSON.stringify(value, null, 2));
+const json = (value: unknown, isError = false): CallToolResult => text(JSON.stringify(value, null, 2), isError);
 
 /** Keeps a result inside the bound. Items are kept in order while they fit; the rest are replaced by one note. */
 export function boundResult(result: CallToolResult, maxBytes: number = MAX_RESULT_BYTES): CallToolResult {
@@ -77,7 +77,13 @@ export function boundResult(result: CallToolResult, maxBytes: number = MAX_RESUL
 export async function handleGatewayCall(pool: UpstreamPool, name: string, args: Record<string, unknown>, signal?: AbortSignal, configErrors: readonly string[] = [], env: NodeJS.ProcessEnv = process.env): Promise<CallToolResult> {
   if (name === "tool_servers") {
     const { states } = await pool.catalogue();
-    return json({ servers: states, ...(configErrors.length ? { configErrors } : {}) });
+    const failed = states.filter((s) => s.state === "failed");
+    const degraded = failed.length > 0 || configErrors.length > 0;
+    return json({
+      servers: states,
+      ...(degraded ? { degraded: true } : {}),
+      ...(configErrors.length ? { configErrors } : {}),
+    });
   }
   if (name === "tool_search") {
     const query = typeof args.query === "string" ? args.query : "";
@@ -86,10 +92,30 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
     const { tools, states } = await pool.catalogue();
     const matches = searchTools(tools, query, { limit, ...(server ? { server } : {}) });
     const failed = states.filter((s) => s.state === "failed");
-    return json({
-      tools: matches.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
-      ...(failed.length ? { unavailableServers: failed } : {}),
-    });
+    const requestedFailed = server ? failed.find((s) => s.name === server) : undefined;
+    const requestedUnknown = server !== undefined && !states.some((s) => s.name === server);
+    const degraded = failed.length > 0 || configErrors.length > 0 || requestedUnknown;
+    const warningParts: string[] = [];
+    if (requestedFailed) {
+      warningParts.push(`Requested server "${requestedFailed.name}" is unavailable: ${requestedFailed.reason}. Retry tool_search or tool_servers once it recovers.`);
+    } else if (requestedUnknown) {
+      warningParts.push(`Requested server "${server}" is not configured (available: ${states.map((s) => s.name).join(", ") || "none"}).`);
+    } else if (failed.length > 0) {
+      warningParts.push(`Unavailable upstream server(s): ${failed.map((s) => `${s.name} (${s.reason})`).join("; ")}. Retry tool_search or tool_servers once recovered.`);
+    }
+    if (configErrors.length > 0) {
+      warningParts.push(`Config error(s): ${configErrors.join("; ")}.`);
+    }
+    return json(
+      {
+        tools: matches.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })),
+        ...(degraded ? { degraded: true } : {}),
+        ...(failed.length ? { unavailableServers: failed } : {}),
+        ...(configErrors.length ? { configErrors } : {}),
+        ...(warningParts.length ? { warning: warningParts.join(" ") } : {}),
+      },
+      Boolean(requestedFailed || requestedUnknown),
+    );
   }
   if (name === "tool_call") {
     const target = typeof args.name === "string" ? splitName(args.name) : undefined;
