@@ -80,7 +80,9 @@ export interface ConsoleProjectsRollupResult {
  */
 export async function rollupIncompleteProjectZone(
   sql: SQL,
+  env: Record<string, string | undefined> = process.env,
 ): Promise<ConsoleProjectsRollupResult | undefined> {
+  if (env.AIS_GATEWAY_DISABLE_PROJECTS_ROLLUP === "1") return undefined;
   const rows = (await sql`
     SELECT zone
     FROM gateway_usage_projects_state

@@ -1,5 +1,5 @@
 import type { SQL } from "bun";
-import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
+import { withHypertableScanGuards } from "./hypertable-guards-pg.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { attachProjectContext, buildProjectContext, type ProjectContext } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -40,20 +40,7 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number,
        GROUP BY 1
       UNION
       SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY 1`) as Array<Record<string, unknown>>;
-    // Bun's TransactionSQL exposes a `.begin` method that throws ERR_POSTGRES_INVALID_TRANSACTION_STATE;
-    // detect an active transaction via `.savepoint` (present on TransactionSQL, absent on a pool) or explicit option.
-    const inTx = inTransaction ?? typeof (sql as { savepoint?: unknown }).savepoint === "function";
-    const rows = !inTx && typeof (sql as { begin?: unknown }).begin === "function"
-      ? await sql.begin(async (tx) => {
-          await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
-          return await query(tx as unknown as SQL);
-        })
-      : await (async () => {
-          if (typeof (sql as { unsafe?: unknown }).unsafe === "function") {
-            await disableUnsafeHypertableOptimisations(sql);
-          }
-          return await query(sql);
-        })();
+    const rows = await withHypertableScanGuards(sql, query, { inTransaction });
     return rows.map((r) => validProjectLabel(labelOf(r))).filter((s): s is string => s !== undefined);
   })();
   liveLabelCache.set(cacheKey, { at: now, labels });
