@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import type { GatewayProvider, ToolsDailyFilter, ToolsDailyRow, ToolsDailyView, ToolsRevision } from "./types.ts";
 import { addDays, attributeShapes, capNewestDays, dayInZone, parseToolNames, TOOLS_DAILY_MAX_ROWS, type ToolShape } from "./tools-rollup.ts";
@@ -116,8 +117,8 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    // Disable PostgreSQL LLVM JIT for hypertable rollup scans: avoids PG17/TimescaleDB JIT SIGSEGV on compressed chunks.
-    await tx.unsafe("SET LOCAL jit = off");
+    // Disable PostgreSQL LLVM JIT and TimescaleDB vectorized/pushdown compressed-chunk scans (PG17 SIGSEGV guard).
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${TOOLS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return false;
     // The row of THIS zone only: another zone's rows and state are never touched, so two runners of different zones cannot overwrite each other.

@@ -3,6 +3,7 @@ import type { SQL } from "bun";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { deriveSessionPathIdentity, verifiedSessionFolder, sessionFileMatchesIdentity } from "./historical-ingest.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import { contextOfKnown } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 import { ARCHIVE_PROJECT_TOOLS, decodeProjectKey, isRepoScopedProjectKey, labelFromCwd, resolveWindowProjects, type WindowActivity, type WindowBucket } from "./transcript-project.ts";
@@ -188,7 +189,7 @@ async function archiveProjects(tx: SQL, zone: string, fromDay: string, toDay: st
   const toolsJson = JSON.stringify(tools);
   // Labels from EXPLICIT evidence only (`project-knowledge-pg.ts`): live header labels, app default projects, canonical repository folders, and
   // session or transcript labels under an owner those name. The rolled-up table is never read back: that fed every wrong label into the next pass.
-  const { known } = await loadProjectKnowledge(tx, { cacheKey: cacheKey ?? tx });
+  const { known } = await loadProjectKnowledge(tx, { cacheKey: cacheKey ?? tx, inTransaction: true });
   const missingSessions = `SELECT DISTINCT provider, identity, session_key FROM gateway_usage
     WHERE historical_active AND ts >= $1::date::timestamp AT TIME ZONE $3::text AND ts < $2::date::timestamp AT TIME ZONE $3::text
       AND ${billable} AND (${storedProject("project")}) IS NULL AND NULLIF(session_key, '') IS NOT NULL AND identity NOT IN ('', '-')
@@ -366,7 +367,7 @@ async function seedCursor(sql: SQL, zone: string, statementMs: number, lockMs: n
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    await tx.unsafe("SET LOCAL jit = off");
+    await disableUnsafeHypertableOptimisations(tx);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return "busy";
     // With no cursor row, use the table lock to order the initial ledger read against rewind UPDATEs.
@@ -388,8 +389,8 @@ async function writeChunk(sql: SQL, zone: string, fromDay: string, toDay: string
   return await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(lockMs)}`);
-    // Disable PostgreSQL LLVM JIT for hypertable rollup CTEs: avoids PG17/TimescaleDB JIT SIGSEGV on compressed chunks.
-    await tx.unsafe("SET LOCAL jit = off");
+    // Disable PostgreSQL LLVM JIT and TimescaleDB vectorized/pushdown compressed-chunk scans (PG17 SIGSEGV guard).
+    await disableUnsafeHypertableOptimisations(tx);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${PROJECTS_ROLLUP_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return undefined;
     if ((await readCursor(tx, zone))?.revision !== revision) throw staleCursor;
@@ -534,7 +535,7 @@ export async function readProjectsDaily(sql: SQL, filter: ProjectsDailyFilter, z
   // The read has its own time limit: a slow read ends with an error and never holds a connection for ever.
   const found = (await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${PROJECTS_READ_TIMEOUT_MS}`);
-    await tx.unsafe("SET LOCAL jit = off");
+    await disableUnsafeHypertableOptimisations(tx);
     return await tx.unsafe(
     `SELECT to_char(day, 'YYYY-MM-DD') AS day, provider, identity, ${clientCol} AS client, project${detail}, SUM(requests) AS requests, SUM(input_tokens) AS input_tokens,
        SUM(output_tokens) AS output_tokens, SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
@@ -647,7 +648,7 @@ export async function readProjectSessions(sql: SQL, filter: ProjectSessionsFilte
   return await sql.begin(async (tx) => {
     await tx.unsafe("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY");
     await tx.unsafe(`SET LOCAL statement_timeout = ${PROJECTS_READ_TIMEOUT_MS}`);
-    await tx.unsafe("SET LOCAL jit = off");
+    await disableUnsafeHypertableOptimisations(tx);
     await tx`SELECT CASE WHEN current_setting('transaction_timeout', true) IS NOT NULL
       THEN set_config('transaction_timeout', ${String(PROJECTS_READ_TIMEOUT_MS)}, true) END`;
     const state = await servedState(tx, zone);

@@ -2,6 +2,8 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { SQL } from "bun";
 import { classifyStatement } from "../../src/gateway/pg-statement-class.ts";
+import { HYPERTABLE_SCAN_GUARDS_SQL } from "../../src/gateway/hypertable-guards-pg.ts";
+import { loadProjectKnowledge, resetProjectKnowledgeCache } from "../../src/gateway/project-knowledge-pg.ts";
 import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, readProjectSessions, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 
@@ -300,8 +302,12 @@ describe("session-based project attribution helpers", () => {
     ]);
   });
 
-  test("rollupProjectsDaily and readProjectSessions set transaction-local jit = off before hypertable CTE queries", async () => {
-    expect(classifyStatement("SET LOCAL jit = off")).toBe("other");
+  test("hypertable scan guards are tx-pooler safe and run before hypertable CTE and project-knowledge scans", async () => {
+    expect(classifyStatement(HYPERTABLE_SCAN_GUARDS_SQL)).toBe("other");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'jit'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_vectorized_aggregation'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).toContain("'timescaledb.enable_columnar_scan_filter_pushdown'");
+    expect(HYPERTABLE_SCAN_GUARDS_SQL).not.toContain("enable_columnarscan");
 
     const seenWrite: string[] = [];
     const writeTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
@@ -320,10 +326,10 @@ describe("session-based project attribution helpers", () => {
     });
     const writeSql = Object.assign(writeTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(writeTx) }) as unknown as SQL;
     await rollupProjectsDaily(writeSql, { zone: "UTC", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
-    const jitIdx = seenWrite.indexOf("SET LOCAL jit = off");
+    const guardIdx = seenWrite.indexOf(HYPERTABLE_SCAN_GUARDS_SQL);
     const insertIdx = seenWrite.findIndex((s) => s.includes("INSERT INTO gateway_usage_projects_daily"));
-    expect(jitIdx).toBeGreaterThanOrEqual(0);
-    expect(insertIdx).toBeGreaterThan(jitIdx);
+    expect(guardIdx).toBeGreaterThanOrEqual(0);
+    expect(insertIdx).toBeGreaterThan(guardIdx);
 
     const seenRead: string[] = [];
     const readTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
@@ -342,10 +348,43 @@ describe("session-based project attribution helpers", () => {
     });
     const readSql = Object.assign(readTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(readTx) }) as unknown as SQL;
     await readProjectSessions(readSql, { zone: "UTC", project: "acme/widget", from: "2026-12-03", to: "2026-12-04", offset: 0 }, "UTC");
-    const readJitIdx = seenRead.indexOf("SET LOCAL jit = off");
+    const readGuardIdx = seenRead.indexOf(HYPERTABLE_SCAN_GUARDS_SQL);
     const sessionsIdx = seenRead.findIndex((s) => s.includes("jsonb_object_agg"));
-    expect(readJitIdx).toBeGreaterThanOrEqual(0);
-    expect(sessionsIdx).toBeGreaterThan(readJitIdx);
+    expect(readGuardIdx).toBeGreaterThanOrEqual(0);
+    expect(sessionsIdx).toBeGreaterThan(readGuardIdx);
+
+    // Standalone pool caller of loadProjectKnowledge (e.g. historical-ingest-pg.ts) wraps the 90d scan in a guarded transaction.
+    const pkLog: string[] = [];
+    const pkTxTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
+        pkLog.push("scan");
+        return Promise.resolve([{ project: "acme/widget" }]);
+      }
+      return Promise.resolve([]);
+    };
+    const pkTx = Object.assign(pkTxTag, {
+      begin: () => {
+        throw new Error("ERR_POSTGRES_INVALID_TRANSACTION_STATE: cannot call begin inside a transaction use savepoint() instead");
+      },
+      savepoint: () => Promise.resolve([]),
+      unsafe: (text: string): Promise<unknown[]> => {
+        if (text === HYPERTABLE_SCAN_GUARDS_SQL) pkLog.push("guards");
+        return Promise.resolve([]);
+      },
+    });
+    const pkSql = Object.assign(pkTxTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(pkTx) }) as unknown as SQL;
+    resetProjectKnowledgeCache(pkSql);
+    await loadProjectKnowledge(pkSql);
+    expect(pkLog).toEqual(["guards", "scan"]);
+
+    // Cold-cache TransactionSQL caller (like Bun's tx, which has a throwing .begin and a .savepoint):
+    // must NOT call .begin() and must still apply HYPERTABLE_SCAN_GUARDS_SQL before the scan.
+    pkLog.length = 0;
+    resetProjectKnowledgeCache(pkTx);
+    const loadedFromTx = await loadProjectKnowledge(pkTx as unknown as SQL);
+    expect(pkLog).toEqual(["guards", "scan"]);
+    expect(loadedFromTx.known).toEqual(["acme/widget"]);
   });
 
   test("runToolsRollupPasses allows omitting rollupProjectsDaily for emergency pause", async () => {

@@ -1,5 +1,6 @@
 import type { SQL } from "bun";
 import { ARCHIVED_PROJECT_METADATA_VERSION, loadLiveCutoffs, readHistoryPublication } from "./historical-ingest-pg.ts";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import { previewNestedClaude, readProjectRecoveryDiagnostics } from "./project-recovery-pg.ts";
 import { storedProject } from "./projects-rollup-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION } from "./transcripts/shipper.ts";
@@ -106,6 +107,7 @@ export async function compareRetainedProjects(tx: SQL, zone: string) {
 export async function readRetainedSessionPreview(sql: SQL) {
   return sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async tx => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const [state] = await tx`SELECT zone FROM gateway_usage_projects_state
       ORDER BY complete DESC, rolled_through DESC NULLS LAST, zone LIMIT 1`;
     if (!state?.zone) return undefined;
@@ -351,6 +353,7 @@ export async function previewRetainedSessions(tx: SQL, zone: string) {
 export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()): Promise<ProjectsDiagnostics> {
   const parts = await sql.begin("READ ONLY", async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     // One scan of the ledger feeds both the bucket list and the monthly totals. The filter matches the rollup:
     // billable rows only, and a row counts as unattributed only when its app has no default project either.
     const grouped = (await tx.unsafe(
@@ -425,6 +428,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   try {
     unpriced = await sql.begin("READ ONLY", async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${CUTOFF_MS}`);
+      await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
       // Rows with tokens and no price: the (provider, model) pairs Loop 7 must price. A NULL cost is "unpriced", never a priced zero.
       return (await tx`
         SELECT provider, COALESCE(NULLIF(trim(model), ''), '') AS model, count(*) AS requests,
@@ -451,6 +455,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
   try {
     historyPublication = await sql.begin("ISOLATION LEVEL REPEATABLE READ READ ONLY", async (tx) => {
       await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+      await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
       return readHistoryPublication(tx);
     });
   } catch {
@@ -462,6 +467,7 @@ export async function readProjectsDiagnostics(sql: SQL, now: Date = new Date()):
     try {
       retainedComparison = await sql.begin("READ ONLY", async tx => {
         await tx.unsafe(`SET LOCAL statement_timeout = ${STATEMENT_MS}`);
+        await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
         return { zone, rows: await compareRetainedProjects(tx, zone) };
       });
     } catch {

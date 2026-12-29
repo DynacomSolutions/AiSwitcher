@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { attachProjectContext, buildProjectContext, type ProjectContext } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -28,17 +29,31 @@ const labelOf = (row: Record<string, unknown>): unknown => Object.values(row)[0]
 const liveLabelCache = new WeakMap<object, { at: number; labels: Promise<string[]> }>();
 
 /** Header labels of live requests and app default projects. Cached per database handle. */
-async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number): Promise<string[]> {
+async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number, inTransaction?: boolean): Promise<string[]> {
   const hit = liveLabelCache.get(cacheKey);
   if (hit !== undefined && now - hit.at < LIVE_LABEL_TTL_MS) return await hit.labels;
   const labels = (async (): Promise<string[]> => {
-    const rows = (await sql`
+    const query = async (handle: SQL): Promise<Array<Record<string, unknown>>> => (await handle`
       SELECT lower(trim(project)) AS project FROM gateway_usage
        WHERE ts >= now() - ${LIVE_LABEL_WINDOW_DAYS}::int * interval '1 day'
          AND COALESCE(app, '') <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND COALESCE(project, '') <> ''
        GROUP BY 1
       UNION
       SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY 1`) as Array<Record<string, unknown>>;
+    // Bun's TransactionSQL exposes a `.begin` method that throws ERR_POSTGRES_INVALID_TRANSACTION_STATE;
+    // detect an active transaction via `.savepoint` (present on TransactionSQL, absent on a pool) or explicit option.
+    const inTx = inTransaction ?? typeof (sql as { savepoint?: unknown }).savepoint === "function";
+    const rows = !inTx && typeof (sql as { begin?: unknown }).begin === "function"
+      ? await sql.begin(async (tx) => {
+          await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
+          return await query(tx as unknown as SQL);
+        })
+      : await (async () => {
+          if (typeof (sql as { unsafe?: unknown }).unsafe === "function") {
+            await disableUnsafeHypertableOptimisations(sql);
+          }
+          return await query(sql);
+        })();
     return rows.map((r) => validProjectLabel(labelOf(r))).filter((s): s is string => s !== undefined);
   })();
   liveLabelCache.set(cacheKey, { at: now, labels });
@@ -61,8 +76,8 @@ export interface LoadedProjectKnowledge {
  * Reads the evidence and builds the known-label list with its context attached (`contextOfKnown`). `sql` may be a transaction;
  * `opts.cacheKey` (default `sql`) names the handle the live-header scan is cached on.
  */
-export async function loadProjectKnowledge(sql: SQL, opts: { cacheKey?: object; now?: number } = {}): Promise<LoadedProjectKnowledge> {
-  const header = await loadExplicitHeaderLabels(sql, opts.cacheKey ?? sql, opts.now ?? Date.now());
+export async function loadProjectKnowledge(sql: SQL, opts: { cacheKey?: object; now?: number; inTransaction?: boolean } = {}): Promise<LoadedProjectKnowledge> {
+  const header = await loadExplicitHeaderLabels(sql, opts.cacheKey ?? sql, opts.now ?? Date.now(), opts.inTransaction);
   const canonical = (await sql`
     SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) AS project
       FROM ais_session_file WHERE cwd ~ ${CANONICAL_CWD} GROUP BY 1

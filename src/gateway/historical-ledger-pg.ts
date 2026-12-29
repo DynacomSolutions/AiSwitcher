@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import {
   HISTORICAL_INGEST_APP,
   canonicalHistoricalProvider,
@@ -221,6 +222,7 @@ export function snapshotModelDayCheck(source: readonly UsageHistoryStored[]) {
 
 /** Read only the active projection. A matching key proves source coverage, not balance or registry continuity. */
 export async function inspectSnapshotCoverage(tx: SQL, source: readonly UsageHistoryStored[]) {
+  if (typeof (tx as { unsafe?: unknown }).unsafe === "function") await disableUnsafeHypertableOptimisations(tx);
   const accounts = snapshotCoverage(source);
   const rows = (await tx`
     SELECT historical_key, provider, identity, model, project
@@ -257,6 +259,7 @@ export async function publishHistoricalRepair(
 ): Promise<{ inserted: number; minTs: string | null; blockedAccounts: number }> {
   const accounts = snapshotCoverage(source);
   if (accounts.size === 0 && !archive) return { inserted: 0, minTs: null, blockedAccounts: 0 };
+  if (typeof (tx as { unsafe?: unknown }).unsafe === "function") await disableUnsafeHypertableOptimisations(tx);
   const ranges = await compressedRanges(tx);
   const inCompressedRange = (ts: Date | string) => {
     const ms = new Date(ts).getTime();
