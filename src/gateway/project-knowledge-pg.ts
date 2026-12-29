@@ -1,4 +1,5 @@
 import type { SQL } from "bun";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { attachProjectContext, buildProjectContext, type ProjectContext } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
@@ -32,13 +33,24 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number)
   const hit = liveLabelCache.get(cacheKey);
   if (hit !== undefined && now - hit.at < LIVE_LABEL_TTL_MS) return await hit.labels;
   const labels = (async (): Promise<string[]> => {
-    const rows = (await sql`
+    const query = async (handle: SQL): Promise<Array<Record<string, unknown>>> => (await handle`
       SELECT lower(trim(project)) AS project FROM gateway_usage
        WHERE ts >= now() - ${LIVE_LABEL_WINDOW_DAYS}::int * interval '1 day'
          AND COALESCE(app, '') <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND COALESCE(project, '') <> ''
        GROUP BY 1
       UNION
       SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY 1`) as Array<Record<string, unknown>>;
+    const rows = typeof (sql as { begin?: unknown }).begin === "function"
+      ? await sql.begin(async (tx) => {
+          await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
+          return await query(tx as unknown as SQL);
+        })
+      : await (async () => {
+          if (typeof (sql as { unsafe?: unknown }).unsafe === "function") {
+            await disableUnsafeHypertableOptimisations(sql);
+          }
+          return await query(sql);
+        })();
     return rows.map((r) => validProjectLabel(labelOf(r))).filter((s): s is string => s !== undefined);
   })();
   liveLabelCache.set(cacheKey, { at: now, labels });

@@ -2,6 +2,7 @@ import type { SQL } from "bun";
 import { sessionFileMatchesIdentity, verifiedSessionFolder } from "./historical-ingest.ts";
 import { fenceHistoricalPublication, HISTORICAL_INGEST_LOCK_KEY, rewindProjectsState } from "./historical-ledger-pg.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import {
   CLAUDE_SESSION_SQL, isRecovered, KEY_PROOF_TOOLS, resolveSessionProject, SAFE_SESSION_SQL, type RecoveryCategory, type SessionEvidence, type SessionRecordEvidence,
 } from "./project-recovery.ts";
@@ -236,6 +237,7 @@ export async function loadEvidence(tx: SQL, provider: string, identity: string, 
 
 /** Compare only unresolved Claude subagents. The recovery worker never enables this candidate rule. */
 export async function previewNestedClaude(tx: SQL) {
+  await disableUnsafeHypertableOptimisations(tx);
   const limit = 12;
   const candidates = await tx.unsafe(`
     SELECT to_char(d.day, 'YYYY-MM-DD') AS day, d.identity, d.session_key
@@ -615,7 +617,7 @@ async function runPass(sql: SQL, opts: ProjectRecoveryOptions, progress: Ctx["pr
     const deadline = Date.now() + maxTxMs;
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs ?? 120_000)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(opts.lockTimeoutMs ?? 5_000)}`);
-    await tx.unsafe("SET LOCAL jit = off");
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     const got = await tx`SELECT pg_try_advisory_xact_lock(${HISTORICAL_INGEST_LOCK_KEY}) AS got`;
     if (got[0]?.got !== true) return skipped;
 

@@ -31,6 +31,7 @@ import { decodeProjectKey, labelFromCwd } from "./transcript-project.ts";
 import type { ObjectStore } from "./transcripts/object-store.ts";
 import { MAX_PART_STORED_BYTES, openPart, SealError } from "./transcripts/seal.ts";
 import { loadProjectKnowledge } from "./project-knowledge-pg.ts";
+import { disableUnsafeHypertableOptimisations } from "./hypertable-guards-pg.ts";
 import { recoverHistoricalProjects } from "./project-recovery-pg.ts";
 import { TRANSCRIPT_METADATA_VERSION, TranscriptProjectTracker } from "./transcripts/shipper.ts";
 import type { GatewayProvider, UsageHistoryStored } from "./types.ts";
@@ -194,6 +195,7 @@ export async function loadLiveCutoffs(
 ): Promise<LiveCutoffs> {
   return sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(statementMs)}`);
+    await disableUnsafeHypertableOptimisations(tx as unknown as SQL);
     return readLiveCutoffs(tx, explicitPoolMembers);
   });
 }
