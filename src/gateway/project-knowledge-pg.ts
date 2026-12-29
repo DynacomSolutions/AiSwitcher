@@ -32,16 +32,29 @@ const liveLabelCache = new WeakMap<object, { at: number; labels: Promise<string[
 async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number, inTransaction?: boolean): Promise<string[]> {
   const hit = liveLabelCache.get(cacheKey);
   if (hit !== undefined && now - hit.at < LIVE_LABEL_TTL_MS) return await hit.labels;
+  const sinceIso = new Date(now - LIVE_LABEL_WINDOW_DAYS * 86_400_000).toISOString();
   const labels = (async (): Promise<string[]> => {
-    const query = async (handle: SQL): Promise<Array<Record<string, unknown>>> => (await handle`
-      SELECT lower(trim(project)) AS project FROM gateway_usage
-       WHERE ts >= now() - ${LIVE_LABEL_WINDOW_DAYS}::int * interval '1 day'
-         AND COALESCE(app, '') <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND COALESCE(project, '') <> ''
-       GROUP BY 1
-      UNION
-      SELECT lower(trim(default_project)) FROM gateway_apps WHERE COALESCE(trim(default_project), '') <> '' GROUP BY 1`) as Array<Record<string, unknown>>;
-    const rows = await withHypertableScanGuards(sql, query, { inTransaction });
-    return rows.map((r) => validProjectLabel(labelOf(r))).filter((s): s is string => s !== undefined);
+    // Use a concrete timestamptz parameter (instead of `now() - $1::int * interval '1 day'`) and split
+    // the `UNION` into two separate queries so PostgreSQL performs static chunk pruning without
+    // TimescaleDB `ChunkAppend` runtime exclusion or parallel `Append` across hypertable chunks.
+    const rows = await withHypertableScanGuards(sql, async (handle) => {
+      const usageRows = (await handle`
+        SELECT lower(trim(project)) AS project FROM gateway_usage
+         WHERE ts >= ${sinceIso}::timestamptz
+           AND COALESCE(app, '') <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND COALESCE(project, '') <> ''
+         GROUP BY 1`) as Array<Record<string, unknown>>;
+      const appRows = (await handle`
+        SELECT lower(trim(default_project)) AS project FROM gateway_apps
+         WHERE COALESCE(trim(default_project), '') <> ''
+         GROUP BY 1`) as Array<Record<string, unknown>>;
+      return [...usageRows, ...appRows];
+    }, { inTransaction });
+    const deduped = new Set<string>();
+    for (const r of rows) {
+      const valid = validProjectLabel(labelOf(r));
+      if (valid !== undefined) deduped.add(valid);
+    }
+    return [...deduped];
   })();
   liveLabelCache.set(cacheKey, { at: now, labels });
   labels.catch(() => liveLabelCache.delete(cacheKey));

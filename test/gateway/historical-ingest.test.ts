@@ -3131,7 +3131,7 @@ describe("streaming part ingestion, org-root attribution, pool-member cutoffs, a
             .filter((f) => !f.detected_project && f.metadata_version < ARCHIVED_PROJECT_METADATA_VERSION)
             .map((f) => ({ ...f, generation: 0, session_id: `fixture-${f.id}` }));
         }
-        if (text.includes("FROM gateway_usage") && text.includes("default_project")) {
+        if (text.includes("FROM gateway_usage") && text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
           return [{ project: "acme/app-one" }, { project: "acme/service-bff" }];
         }
         if (text.includes("FROM ais_transcript_part")) {
