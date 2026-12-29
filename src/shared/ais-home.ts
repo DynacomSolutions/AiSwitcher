@@ -124,6 +124,12 @@ export function aisVoicePreviewsCacheDir(home: string = homedir()): string {
   return join(aisCacheDir(home), "voice-previews");
 }
 
+/** Spilled oversized binary/image/resource parts from `ais mcp gateway` tool calls.
+ * Machine-local derived cache, always safe to delete. */
+export function aisMcpGatewaySpillDir(home: string = homedir()): string {
+  return join(aisCacheDir(home), "mcp-gateway-spill");
+}
+
 /** Persistent local voice data directory (`~/.ais/voice`), used when Postgres is not configured. */
 export function aisVoiceDir(home: string = homedir()): string {
   return join(aisHome(home), "voice");

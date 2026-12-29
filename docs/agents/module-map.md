@@ -197,7 +197,8 @@ src/
                           and tool_servers over every configured upstream MCP server. config.ts (the
                           `mcp-gateway.json` upstream list, no secret values), search.ts (local ranking,
                           `<server>__<tool>` names), upstreams.ts (lazy SDK clients, stdio and Streamable
-                          HTTP, failure isolation), server.ts (the three tools, the 256 KiB result bound).
+                          HTTP, failure isolation), server.ts (the three tools, the 256 KiB result bound),
+                          result-spill.ts (atomic `0600` spill for oversized image/audio/resource/structured parts).
                           See mcp-gateway.md
   sync/                SSH/rsync profile and usage-data synchronisation — machine-local
                           remote config, portable ~/ registries, staged additive exchange,

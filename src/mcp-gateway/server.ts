@@ -1,6 +1,7 @@
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { enrichMomentoAskUserQuestionArgs } from "./momento-thread.ts";
+import { boundAndSpillResult } from "./result-spill.ts";
 import { searchTools, splitName } from "./search.ts";
 import { safeReason, type UpstreamPool } from "./upstreams.ts";
 
@@ -124,7 +125,12 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
     if (typeof callArgs !== "object" || callArgs === null || Array.isArray(callArgs)) return text("tool_call \"arguments\" must be an object.", true);
     const enrichedArgs = enrichMomentoAskUserQuestionArgs(target.server, target.tool, callArgs as Record<string, unknown>, env);
     try {
-      return boundResult(await pool.call(target.server, target.tool, enrichedArgs, signal));
+      const raw = await pool.call(target.server, target.tool, enrichedArgs, signal);
+      return await boundAndSpillResult(raw, {
+        maxBytes: MAX_RESULT_BYTES,
+        label: `${target.server}-${target.tool}`,
+        env,
+      });
     } catch (err) {
       return text(`${target.server}__${target.tool} failed: ${safeReason(err)}`, true);
     }
