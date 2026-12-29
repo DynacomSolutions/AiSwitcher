@@ -2,7 +2,7 @@ import { readFile } from "node:fs/promises";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
-import { ToolListChangedNotificationSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
+import { ErrorCode, McpError, ToolListChangedNotificationSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { stableChatId } from "../browser/chat-id.ts";
 import { launchHeaders } from "../browser/mcp-launch.ts";
 import { launchSessionLabel } from "../browser/session-label.ts";
@@ -10,6 +10,7 @@ import { resolveRootThread, type T3Root } from "../browser/t3-root-thread.ts";
 import { t3ThreadTitle } from "../browser/t3-thread-title.ts";
 import { expandPath } from "../identities/match.ts";
 import type { Upstream } from "./config.ts";
+import { MOMENTO_SERVER_NAME, type MomentoOutageStamp } from "./outage-stamp.ts";
 import { fullName, type CatalogueTool } from "./search.ts";
 
 export const DEFAULT_CONNECT_TIMEOUT_MS = 30_000;
@@ -60,7 +61,15 @@ export interface UpstreamClient {
   listTools(): Promise<Tool[]>;
   callTool(tool: string, args: Record<string, unknown>, opts: { signal?: AbortSignal; timeoutMs: number }): Promise<CallToolResult>;
   onToolsChanged(listener: () => void): void;
+  onClose?(listener: () => void): void;
   close(): Promise<void>;
+}
+
+export type UpstreamHealthListener = (name: string, state: "ready" | "failed", reason?: string) => void | Promise<void>;
+
+export interface UpstreamPoolOptions {
+  outageStamp?: MomentoOutageStamp;
+  onUpstreamHealth?: UpstreamHealthListener;
 }
 
 export type Connector = (upstream: Upstream) => Promise<UpstreamClient>;
@@ -126,6 +135,13 @@ export function createSdkConnector(deps: BrowserUpstreamHeaderDeps = {}): Connec
       callTool: async (tool, args, opts) =>
         (await client.callTool({ name: tool, arguments: args }, undefined, { timeout: opts.timeoutMs, ...(opts.signal ? { signal: opts.signal } : {}) })) as CallToolResult,
       onToolsChanged: (listener) => client.setNotificationHandler(ToolListChangedNotificationSchema, async () => listener()),
+      onClose: (listener) => {
+        const previous = client.onclose;
+        client.onclose = () => {
+          previous?.();
+          listener();
+        };
+      },
       close: async () => {
         if (httpTransport) {
           await withTimeout(httpTransport.terminateSession(), TERMINATE_SESSION_TIMEOUT_MS, "terminating session").catch(() => undefined);
@@ -147,19 +163,59 @@ interface Slot {
   failure?: string;
 }
 
+/** True when a thrown error from `callTool` is a protocol-level request error (the transport is still healthy). */
+function isHealthyProtocolError(err: unknown): boolean {
+  return (
+    err instanceof McpError &&
+    (err.code === ErrorCode.InvalidParams || err.code === ErrorCode.MethodNotFound || err.code === ErrorCode.InvalidRequest)
+  );
+}
+
 /**
  * The upstream servers of one gateway session. Each connects on first use, alone: a slow or failed server never holds up
- * another. A failed connect is tried again on the next use. Tool lists are cached until the server says they changed.
+ * another. A failed connect, listTools, or transport error invalidates the dead client so the next use reconnects cleanly.
+ * Non-empty tool lists are cached until the server says they changed or the transport drops.
  */
 export class UpstreamPool {
   private readonly slots = new Map<string, Slot>();
+  private readonly outageStamp?: MomentoOutageStamp;
+  private readonly onUpstreamHealth?: UpstreamHealthListener;
 
-  constructor(upstreams: readonly Upstream[], private readonly connector: Connector = sdkConnector, private readonly connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS) {
+  constructor(
+    upstreams: readonly Upstream[],
+    private readonly connector: Connector = sdkConnector,
+    private readonly connectTimeoutMs = DEFAULT_CONNECT_TIMEOUT_MS,
+    opts: UpstreamPoolOptions = {},
+  ) {
     for (const upstream of upstreams) this.slots.set(upstream.name, { upstream });
+    this.outageStamp = opts.outageStamp;
+    this.onUpstreamHealth = opts.onUpstreamHealth;
   }
 
   names(): string[] {
     return [...this.slots.keys()];
+  }
+
+  private async reportHealth(name: string, state: "ready" | "failed", reason?: string): Promise<void> {
+    if (name === MOMENTO_SERVER_NAME && this.outageStamp) {
+      if (state === "failed") await this.outageStamp.markFailed(reason ?? "unknown error");
+      else await this.outageStamp.markReady();
+    }
+    if (this.onUpstreamHealth) {
+      try {
+        await this.onUpstreamHealth(name, state, reason);
+      } catch {
+        // Best-effort health hook.
+      }
+    }
+  }
+
+  private dropClient(slot: Slot, expected?: UpstreamClient): void {
+    const stale = slot.client;
+    if (!stale || (expected !== undefined && stale !== expected)) return;
+    slot.client = undefined;
+    slot.tools = undefined;
+    void stale.close().catch(() => undefined);
   }
 
   private async client(slot: Slot): Promise<UpstreamClient> {
@@ -170,12 +226,19 @@ export class UpstreamPool {
           slot.client = client;
           slot.failure = undefined;
           client.onToolsChanged(() => {
-            slot.tools = undefined;
+            if (slot.client === client) slot.tools = undefined;
+          });
+          client.onClose?.(() => {
+            if (slot.client === client) {
+              slot.client = undefined;
+              slot.tools = undefined;
+            }
           });
           return client;
         })
-        .catch((err: unknown) => {
+        .catch(async (err: unknown) => {
           slot.failure = safeReason(err);
+          await this.reportHealth(slot.upstream.name, "failed", slot.failure);
           throw err;
         })
         .finally(() => {
@@ -190,19 +253,27 @@ export class UpstreamPool {
     if (!slot.listing) {
       slot.listing = (async () => {
         const client = await this.client(slot);
-        const listed = await withTimeout(client.listTools(), this.connectTimeoutMs, "listing tools");
+        let listed: Tool[];
+        try {
+          listed = await withTimeout(client.listTools(), this.connectTimeoutMs, "listing tools");
+        } catch (err) {
+          this.dropClient(slot, client);
+          slot.failure = safeReason(err);
+          await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+          throw err;
+        }
         const server = slot.upstream.name;
         const tools = listed.map((t) => ({ server, tool: t.name, name: fullName(server, t.name), description: t.description ?? "", inputSchema: t.inputSchema }));
-        slot.tools = tools;
+        slot.failure = undefined;
+        // Do not cache an empty tool list or clear the outage stamp: a transient startup blip should re-discover on the next call.
+        if (tools.length > 0) {
+          slot.tools = tools;
+          await this.reportHealth(server, "ready");
+        }
         return tools;
-      })()
-        .catch((err: unknown) => {
-          slot.failure = safeReason(err);
-          throw err;
-        })
-        .finally(() => {
-          slot.listing = undefined;
-        });
+      })().finally(() => {
+        slot.listing = undefined;
+      });
     }
     return slot.listing;
   }
@@ -228,7 +299,19 @@ export class UpstreamPool {
     const slot = this.slots.get(server);
     if (!slot) throw new Error(`no server named "${server}" (see tool_servers)`);
     const client = await this.client(slot);
-    return client.callTool(tool, args, { timeoutMs: slot.upstream.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+    try {
+      const result = await client.callTool(tool, args, { timeoutMs: slot.upstream.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
+      slot.failure = undefined;
+      await this.reportHealth(server, "ready");
+      return result;
+    } catch (err) {
+      if (!signal?.aborted && !isHealthyProtocolError(err)) {
+        this.dropClient(slot, client);
+        slot.failure = safeReason(err);
+        await this.reportHealth(server, "failed", slot.failure);
+      }
+      throw err;
+    }
   }
 
   async close(): Promise<void> {

@@ -42,9 +42,16 @@ provider CLI --stdio--> ais mcp gateway --stdio--> donsetch, cloudwarden-secrets
 - An entry is `stdio` (`command`, `args`, `env` names to pass through) or `http` (`url`, `tokenFile`). A token is read from
   its file at connect time. A token never appears in the config, argv, logs or results.
 - Connections start lazily on first search or call, in parallel, each with its own timeout. A failed upstream never blocks
-  the others. `tool_servers` and the search result say which one failed and why.
-- The tool list of each upstream is cached for the session. A `notifications/tools/list_changed` from an upstream clears its
-  cache.
+  the others. `tool_servers` and `tool_search` surface `degraded: true`, `unavailableServers`, `configErrors`, and a `warning`
+  naming which upstream failed and why (and `tool_search` returns `isError: true` when `server` explicitly targets a failed or
+  unconfigured upstream).
+- A failed connect, failed `listTools`, empty tool-list discovery blip, transport close, or non-protocol `callTool` error drops
+  the cached client/tool list so the next search or call reconnects and recovers automatically within the same session.
+- When the `momento` upstream fails discovery, connect, or transport calls, the gateway atomically writes/touches
+  `AGENT_GUARD_MOMENTO_OUTAGE_STAMP` (default `<AGENT_GUARD_CACHE_DIR || <XDG_CACHE_HOME || ~/.cache>/agent-guard>/momento-outage.stamp`,
+  mode `0600`) and removes it once `momento` recovers, so `agent-guard` can distinguish genuine Momento outages from model prose.
+- The tool list of each upstream is cached for the session once non-empty. A `notifications/tools/list_changed` from an upstream
+  clears its cache.
 - The gateway uses the official `@modelcontextprotocol/sdk` client (exact pinned version) for both transports.
 
 ### Limits and safety
