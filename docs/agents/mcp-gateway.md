@@ -61,7 +61,11 @@ provider CLI --stdio--> ais mcp gateway --stdio--> donsetch, cloudwarden-secrets
 
 ### Limits and safety
 
-- A result larger than 256 KiB is cut with a clear note. Images and embedded resources pass through inside that bound.
+- A text result larger than 256 KiB is cut with a clear note. Images, audio, and embedded resources pass through inline inside that
+  bound; when an `image`, `audio`, or embedded `resource` part exceeds 256 KiB, the gateway decodes and spills it atomically to a
+  `0600` file under `AIS_MCP_GATEWAY_SPILL_DIR` (default `~/.ais/cache/mcp-gateway-spill`, `0700` real directory, never following
+  symlinks) and returns a concise text notice with the absolute file path, MIME type, and byte size so agents can inspect
+  full-resolution attachments via `read_file`.
 - Each call has a timeout (default 120 s, per entry override) and ends with the client's cancel.
 - Upstream errors return as MCP tool errors (`isError: true`) with the upstream text. The gateway never retries a call.
 - The gateway adds no permission layer of its own in this first version. Each provider CLI still asks its own approval for
