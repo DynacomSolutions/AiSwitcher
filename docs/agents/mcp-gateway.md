@@ -45,11 +45,16 @@ provider CLI --stdio--> ais mcp gateway --stdio--> donsetch, cloudwarden-secrets
   the others. `tool_servers` and `tool_search` surface `degraded: true`, `unavailableServers`, `configErrors`, and a `warning`
   naming which upstream failed and why (and `tool_search` returns `isError: true` when `server` explicitly targets a failed or
   unconfigured upstream).
-- A failed connect, failed `listTools`, empty tool-list discovery blip, transport close, or non-protocol `callTool` error drops
-  the cached client/tool list so the next search or call reconnects and recovers automatically within the same session.
-- When the `momento` upstream fails discovery, connect, or transport calls, the gateway atomically writes/touches
+- A failed connect, failed `listTools`, empty tool-list discovery blip, transport close, HTTP 5xx, expired HTTP session (404), or
+  auth 401 detaches the cached client/tool list so the next search or call reconnects and recovers automatically within the same
+  session. Detached clients drain in-flight sibling calls before closing locally without sending an HTTP session `DELETE` (which is
+  reserved for gateway shutdown so `ais-browser` tabs stay open). Request timeouts and JSON-RPC errors from a live server keep the
+  client open.
+- When the `momento` upstream genuinely fails discovery, connect, or transport/HTTP 5xx calls, the gateway atomically writes/touches
   `AGENT_GUARD_MOMENTO_OUTAGE_STAMP` (default `<AGENT_GUARD_CACHE_DIR || <XDG_CACHE_HOME || ~/.cache>/agent-guard>/momento-outage.stamp`,
-  mode `0600`) and removes it once `momento` recovers, so `agent-guard` can distinguish genuine Momento outages from model prose.
+  mode `0600`) and removes it once `momento` recovers with a non-error response, so `agent-guard` can distinguish genuine Momento
+  outages from model prose. Client/model-triggerable errors (HTTP 400/401/403/404/413/429, JSON-RPC errors from a live server,
+  single-call timeouts), late failures from replaced clients, pool shutdown, and missing/invalid config entries do not write the stamp.
 - The tool list of each upstream is cached for the session once non-empty. A `notifications/tools/list_changed` from an upstream
   clears its cache.
 - The gateway uses the official `@modelcontextprotocol/sdk` client (exact pinned version) for both transports.

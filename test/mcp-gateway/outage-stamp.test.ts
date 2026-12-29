@@ -2,13 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import type { Upstream } from "../../src/mcp-gateway/config.ts";
 import { createMomentoOutageStamp, resolveMomentoOutageStampPath } from "../../src/mcp-gateway/outage-stamp.ts";
 import { handleGatewayCall } from "../../src/mcp-gateway/server.ts";
-import { DEFAULT_CONNECT_TIMEOUT_MS, UpstreamPool, type UpstreamClient } from "../../src/mcp-gateway/upstreams.ts";
+import { createSdkConnector, DEFAULT_CONNECT_TIMEOUT_MS, isOutageError, shouldResetClient, UpstreamPool, type UpstreamClient } from "../../src/mcp-gateway/upstreams.ts";
 
 const up = (name: string): Upstream => ({ name, kind: "stdio", command: "x", args: [], env: [] });
 const textOf = (r: CallToolResult): string => r.content.map((c) => (c.type === "text" ? c.text : "")).join("");
@@ -210,6 +212,321 @@ describe("momento outage stamp and upstream recovery", () => {
     await pool.catalogue();
     expect(existsSync(stampPath)).toBe(false);
   });
+
+  test("HTTP 400/401/403/413/429 and JSON-RPC -32603/-32042/-32050/-32001 never write momento-outage.stamp", async () => {
+    const dir = makeTmp();
+    const stampPath = join(dir, "momento-outage.stamp");
+    const nonOutageErrors: unknown[] = [
+      new StreamableHTTPError(400, "Bad Request"),
+      new StreamableHTTPError(401, "Unauthorized"),
+      new UnauthorizedError(),
+      new StreamableHTTPError(403, "Forbidden"),
+      new StreamableHTTPError(404, "Session not found"),
+      new StreamableHTTPError(413, "Payload Too Large"),
+      new StreamableHTTPError(429, "Too Many Requests"),
+      new McpError(ErrorCode.InternalError, "internal"),
+      new McpError(ErrorCode.UrlElicitationRequired, "elicit"),
+      new McpError(-32050, "custom server error"),
+      new McpError(ErrorCode.RequestTimeout, "Request timed out"),
+    ];
+    for (const err of nonOutageErrors) {
+      expect(isOutageError(err)).toBe(false);
+    }
+    expect(shouldResetClient(new McpError(ErrorCode.InternalError, "internal"))).toBe(false);
+    expect(shouldResetClient(new McpError(ErrorCode.RequestTimeout, "timeout"))).toBe(false);
+    expect(shouldResetClient(new StreamableHTTPError(413, "Payload Too Large"))).toBe(false);
+    expect(shouldResetClient(new StreamableHTTPError(429, "Too Many Requests"))).toBe(false);
+    expect(shouldResetClient(new StreamableHTTPError(503, "Unavailable"))).toBe(true);
+    expect(isOutageError(new StreamableHTTPError(503, "Unavailable"))).toBe(true);
+    expect(isOutageError(new McpError(ErrorCode.ConnectionClosed, "closed"))).toBe(true);
+
+    let nextErr: unknown;
+    let connects = 0;
+    const pool = new UpstreamPool(
+      [up("momento")],
+      async (): Promise<UpstreamClient> => {
+        connects++;
+        return {
+          listTools: async () => [{ name: "get_issue", description: "Get issue", inputSchema: { type: "object" } }],
+          callTool: async () => {
+            throw nextErr;
+          },
+          onToolsChanged: () => {},
+          close: async () => {},
+        };
+      },
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath }) },
+    );
+
+    await pool.catalogue();
+    expect(connects).toBe(1);
+
+    for (const err of nonOutageErrors) {
+      nextErr = err;
+      const res = await handleGatewayCall(pool, "tool_call", { name: "momento__get_issue", arguments: {} });
+      expect(res.isError).toBe(true);
+      expect(existsSync(stampPath)).toBe(false);
+    }
+  });
+
+  test("isError tool result does not clear an existing momento-outage.stamp", async () => {
+    const dir = makeTmp();
+    const stampPath = join(dir, "momento-outage.stamp");
+    const stamp = createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath });
+    await stamp.markFailed("prior 503");
+    expect(existsSync(stampPath)).toBe(true);
+
+    const pool = new UpstreamPool(
+      [up("momento")],
+      async (): Promise<UpstreamClient> => ({
+        listTools: async () => [{ name: "get_issue", description: "Get issue", inputSchema: { type: "object" } }],
+        callTool: async () => ({ content: [{ type: "text", text: "db fault" }], isError: true }),
+        onToolsChanged: () => {},
+        close: async () => {},
+      }),
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: stamp },
+    );
+
+    const res = await handleGatewayCall(pool, "tool_call", { name: "momento__get_issue", arguments: {} });
+    expect(res.isError).toBe(true);
+    expect(existsSync(stampPath)).toBe(true);
+  });
+
+  test("late failure from an already-replaced client never re-writes the outage stamp", async () => {
+    const dir = makeTmp();
+    const stampPath = join(dir, "momento-outage.stamp");
+    let connects = 0;
+    let rejectLateCall!: (err: Error) => void;
+    let closeCalls = 0;
+
+    const pool = new UpstreamPool(
+      [up("momento")],
+      async (): Promise<UpstreamClient> => {
+        connects++;
+        const id = connects;
+        return {
+          listTools: async () => [{ name: "op", description: "Op", inputSchema: { type: "object" } }],
+          callTool: async (tool) => {
+            if (id === 1 && tool === "slow") {
+              return await new Promise<CallToolResult>((_, reject) => {
+                rejectLateCall = reject;
+              });
+            }
+            if (id === 1 && tool === "boom") {
+              throw new StreamableHTTPError(503, "Service Unavailable");
+            }
+            return { content: [{ type: "text", text: `ok-from-${id}` }] };
+          },
+          onToolsChanged: () => {},
+          close: async () => {
+            if (id === 1) closeCalls++;
+          },
+        };
+      },
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath }) },
+    );
+
+    await pool.catalogue();
+    // Start a slow call on client 1.
+    const slowPromise = handleGatewayCall(pool, "tool_call", { name: "momento__slow", arguments: {} });
+    await Bun.sleep(10);
+
+    // Another call on client 1 fails with 503 -> detaches client 1 (deferred close while slow call is in flight) and writes stamp.
+    const boomRes = await handleGatewayCall(pool, "tool_call", { name: "momento__boom", arguments: {} });
+    expect(boomRes.isError).toBe(true);
+    expect(existsSync(stampPath)).toBe(true);
+    expect(closeCalls).toBe(0);
+
+    // Client 2 connects, succeeds, and clears the stamp.
+    const recovered = await handleGatewayCall(pool, "tool_call", { name: "momento__op", arguments: {} });
+    expect(recovered.isError).toBeUndefined();
+    expect(textOf(recovered)).toBe("ok-from-2");
+    expect(connects).toBe(2);
+    expect(existsSync(stampPath)).toBe(false);
+
+    // Now the old in-flight call on client 1 fails late -> must NOT re-write stamp or touch client 2, and now closes client 1.
+    rejectLateCall(new Error("ECONNRESET"));
+    const slowRes = await slowPromise;
+    expect(slowRes.isError).toBe(true);
+    expect(existsSync(stampPath)).toBe(false);
+    expect(closeCalls).toBe(1);
+
+    // Subsequent call still uses client 2 without reconnecting.
+    const next = await handleGatewayCall(pool, "tool_call", { name: "momento__op", arguments: {} });
+    expect(textOf(next)).toBe("ok-from-2");
+    expect(connects).toBe(2);
+  });
+
+  test("pool.close() during an in-flight listTools does not write momento-outage.stamp", async () => {
+    const dir = makeTmp();
+    const stampPath = join(dir, "momento-outage.stamp");
+    let rejectList!: (err: Error) => void;
+    let terminateOnShutdown: boolean | undefined;
+
+    const pool = new UpstreamPool(
+      [up("momento")],
+      async (): Promise<UpstreamClient> => ({
+        listTools: () =>
+          new Promise<Tool[]>((_, reject) => {
+            rejectList = reject;
+          }),
+        callTool: async () => ({ content: [{ type: "text", text: "ok" }] }),
+        onToolsChanged: () => {},
+        close: async (opts) => {
+          terminateOnShutdown = opts?.terminateSession;
+          rejectList(new Error("Connection closed"));
+        },
+      }),
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath }) },
+    );
+
+    const catPromise = pool.catalogue();
+    await Bun.sleep(10);
+    await pool.close();
+    await catPromise;
+    expect(terminateOnShutdown).toBe(true);
+    expect(existsSync(stampPath)).toBe(false);
+  });
+
+  test("real SDK HTTP transport: sibling calls survive -32603, timeout, and 503 with zero session DELETEs until shutdown", async () => {
+    const dir = makeTmp();
+    const stampPath = join(dir, "momento-outage.stamp");
+    let deleteCount = 0;
+    let releaseSibling!: () => void;
+    let siblingGate = new Promise<void>((resolve) => {
+      releaseSibling = resolve;
+    });
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        if (req.method === "DELETE") {
+          deleteCount++;
+          return new Response(null, { status: 204 });
+        }
+        if (req.method !== "POST") return new Response(null, { status: 405 });
+        const body = (await req.json()) as { id?: number | string; method?: string; params?: { name?: string } };
+        const sessionHeaders = { "content-type": "application/json", "mcp-session-id": "test-session-1" };
+        if (body.method === "initialize") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { protocolVersion: "2025-03-26", capabilities: { tools: {} }, serverInfo: { name: "fake-http", version: "1" } },
+            }),
+            { status: 200, headers: sessionHeaders },
+          );
+        }
+        if (body.method === "notifications/initialized") {
+          return new Response(null, { status: 202, headers: { "mcp-session-id": "test-session-1" } });
+        }
+        if (body.method === "tools/list") {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              id: body.id,
+              result: { tools: [{ name: "sibling", inputSchema: { type: "object" } }, { name: "fail", inputSchema: { type: "object" } }] },
+            }),
+            { status: 200, headers: sessionHeaders },
+          );
+        }
+        if (body.method === "tools/call") {
+          const tool = body.params?.name;
+          if (tool === "sibling") {
+            await siblingGate;
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "sibling-ok" }] } }),
+              { status: 200, headers: sessionHeaders },
+            );
+          }
+          if (tool === "err_32603") {
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: body.id, error: { code: -32603, message: "internal failure" } }),
+              { status: 200, headers: sessionHeaders },
+            );
+          }
+          if (tool === "err_503") {
+            return new Response("Service Unavailable", { status: 503 });
+          }
+          if (tool === "err_timeout") {
+            await Bun.sleep(500);
+            return new Response(
+              JSON.stringify({ jsonrpc: "2.0", id: body.id, result: { content: [{ type: "text", text: "late" }] } }),
+              { status: 200, headers: sessionHeaders },
+            );
+          }
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+
+    const pool = new UpstreamPool(
+      [{ name: "momento", kind: "http", url: `http://127.0.0.1:${server.port}/mcp`, timeoutMs: 120 }],
+      createSdkConnector(),
+      DEFAULT_CONNECT_TIMEOUT_MS,
+      { outageStamp: createMomentoOutageStamp({ AGENT_GUARD_MOMENTO_OUTAGE_STAMP: stampPath }) },
+    );
+
+    try {
+      await pool.catalogue();
+
+      // 1. Sibling survives JSON-RPC -32603 without DELETE or stamp.
+      const sib1 = handleGatewayCall(pool, "tool_call", { name: "momento__sibling", arguments: {} });
+      const f1 = await handleGatewayCall(pool, "tool_call", { name: "momento__err_32603", arguments: {} });
+      expect(f1.isError).toBe(true);
+      expect(deleteCount).toBe(0);
+      expect(existsSync(stampPath)).toBe(false);
+      releaseSibling();
+      const sib1Res = await sib1;
+      expect(sib1Res.isError).toBeUndefined();
+      expect(textOf(sib1Res)).toBe("sibling-ok");
+
+      // 2. Sibling survives request timeout without DELETE or stamp.
+      // Start the timing-out call slightly earlier so it hits the 120ms timeout while the sibling still has budget left.
+      siblingGate = new Promise<void>((resolve) => {
+        releaseSibling = resolve;
+      });
+      const f2Promise = handleGatewayCall(pool, "tool_call", { name: "momento__err_timeout", arguments: {} });
+      await Bun.sleep(50);
+      const sib2 = handleGatewayCall(pool, "tool_call", { name: "momento__sibling", arguments: {} });
+      const f2 = await f2Promise;
+      expect(f2.isError).toBe(true);
+      expect(deleteCount).toBe(0);
+      expect(existsSync(stampPath)).toBe(false);
+      releaseSibling();
+      const sib2Res = await sib2;
+      expect(sib2Res.isError).toBeUndefined();
+      expect(textOf(sib2Res)).toBe("sibling-ok");
+
+      // 3. Sibling survives HTTP 503 with zero DELETEs; stamp IS written for 503.
+      siblingGate = new Promise<void>((resolve) => {
+        releaseSibling = resolve;
+      });
+      const sib3 = handleGatewayCall(pool, "tool_call", { name: "momento__sibling", arguments: {} });
+      const f3 = await handleGatewayCall(pool, "tool_call", { name: "momento__err_503", arguments: {} });
+      expect(f3.isError).toBe(true);
+      expect(deleteCount).toBe(0);
+      expect(existsSync(stampPath)).toBe(true);
+      releaseSibling();
+      const sib3Res = await sib3;
+      expect(sib3Res.isError).toBeUndefined();
+      expect(textOf(sib3Res)).toBe("sibling-ok");
+      expect(deleteCount).toBe(0);
+
+      // 4. Shutdown DOES send session DELETE for active client.
+      await pool.catalogue();
+      await pool.close();
+      expect(deleteCount).toBe(1);
+    } finally {
+      await pool.close();
+      server.stop(true);
+    }
+  }, 15_000);
 
   test("ais mcp gateway e2e writes momento-outage.stamp when momento fails discovery", async () => {
     const dir = makeTmp();

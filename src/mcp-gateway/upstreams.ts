@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
+import { UnauthorizedError } from "@modelcontextprotocol/sdk/client/auth.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { getDefaultEnvironment, StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
-import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { StreamableHTTPClientTransport, StreamableHTTPError } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ErrorCode, McpError, ToolListChangedNotificationSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { stableChatId } from "../browser/chat-id.ts";
 import { launchHeaders } from "../browser/mcp-launch.ts";
@@ -62,7 +63,7 @@ export interface UpstreamClient {
   callTool(tool: string, args: Record<string, unknown>, opts: { signal?: AbortSignal; timeoutMs: number }): Promise<CallToolResult>;
   onToolsChanged(listener: () => void): void;
   onClose?(listener: () => void): void;
-  close(): Promise<void>;
+  close(opts?: { terminateSession?: boolean }): Promise<void>;
 }
 
 export type UpstreamHealthListener = (name: string, state: "ready" | "failed", reason?: string) => void | Promise<void>;
@@ -142,8 +143,8 @@ export function createSdkConnector(deps: BrowserUpstreamHeaderDeps = {}): Connec
           listener();
         };
       },
-      close: async () => {
-        if (httpTransport) {
+      close: async (opts?: { terminateSession?: boolean }) => {
+        if (httpTransport && opts?.terminateSession !== false) {
           await withTimeout(httpTransport.terminateSession(), TERMINATE_SESSION_TIMEOUT_MS, "terminating session").catch(() => undefined);
         }
         await client.close();
@@ -163,23 +164,61 @@ interface Slot {
   failure?: string;
 }
 
-/** True when a thrown error from `callTool` is a protocol-level request error (the transport is still healthy). */
-function isHealthyProtocolError(err: unknown): boolean {
-  return (
-    err instanceof McpError &&
-    (err.code === ErrorCode.InvalidParams || err.code === ErrorCode.MethodNotFound || err.code === ErrorCode.InvalidRequest)
-  );
+interface ClientLifecycle {
+  inFlight: number;
+  pendingClose: boolean;
+  closed: boolean;
+}
+
+/**
+ * True when a `callTool` error indicates the upstream transport or session should be detached so the next call reconnects.
+ * Keeps the shared client alive on request timeouts, JSON-RPC errors returned by a live server, and HTTP 4xx responses
+ * (except HTTP 404 for an expired Streamable HTTP session and HTTP 401/UnauthorizedError so a rotated token file is re-read).
+ */
+export function shouldResetClient(err: unknown): boolean {
+  if (err instanceof McpError) {
+    return err.code === ErrorCode.ConnectionClosed;
+  }
+  if (err instanceof UnauthorizedError) {
+    return true;
+  }
+  if (err instanceof StreamableHTTPError) {
+    return err.code === 401 || err.code === 404 || err.code === undefined || err.code < 0 || err.code >= 500;
+  }
+  return true;
+}
+
+/**
+ * True when a `callTool` error represents a genuine upstream outage (transport/network failure, closed connection, or HTTP 5xx)
+ * rather than a model-triggerable or per-request error (HTTP 4xx, auth 401/403, JSON-RPC error from a live server, or a single
+ * slow call timeout).
+ */
+export function isOutageError(err: unknown): boolean {
+  if (err instanceof McpError) {
+    return err.code === ErrorCode.ConnectionClosed;
+  }
+  if (err instanceof UnauthorizedError) {
+    return false;
+  }
+  if (err instanceof StreamableHTTPError) {
+    return err.code === undefined || err.code < 0 || err.code >= 500;
+  }
+  return true;
 }
 
 /**
  * The upstream servers of one gateway session. Each connects on first use, alone: a slow or failed server never holds up
- * another. A failed connect, listTools, or transport error invalidates the dead client so the next use reconnects cleanly.
+ * another. A failed connect, listTools, or transport error detaches the dead client (closing it without terminating the
+ * remote session once its in-flight calls drain) so the next use reconnects cleanly.
  * Non-empty tool lists are cached until the server says they changed or the transport drops.
  */
 export class UpstreamPool {
   private readonly slots = new Map<string, Slot>();
+  private readonly lifecycles = new WeakMap<UpstreamClient, ClientLifecycle>();
+  private readonly liveClients = new Set<UpstreamClient>();
   private readonly outageStamp?: MomentoOutageStamp;
   private readonly onUpstreamHealth?: UpstreamHealthListener;
+  private closing = false;
 
   constructor(
     upstreams: readonly Upstream[],
@@ -197,6 +236,7 @@ export class UpstreamPool {
   }
 
   private async reportHealth(name: string, state: "ready" | "failed", reason?: string): Promise<void> {
+    if (this.closing) return;
     if (name === MOMENTO_SERVER_NAME && this.outageStamp) {
       if (state === "failed") await this.outageStamp.markFailed(reason ?? "unknown error");
       else await this.outageStamp.markReady();
@@ -210,25 +250,69 @@ export class UpstreamPool {
     }
   }
 
-  private dropClient(slot: Slot, expected?: UpstreamClient): void {
+  private trackClient(client: UpstreamClient): ClientLifecycle {
+    let lc = this.lifecycles.get(client);
+    if (!lc) {
+      lc = { inFlight: 0, pendingClose: false, closed: false };
+      this.lifecycles.set(client, lc);
+      this.liveClients.add(client);
+    }
+    return lc;
+  }
+
+  private closeClient(client: UpstreamClient, terminateSession: boolean): Promise<void> {
+    const lc = this.lifecycles.get(client);
+    if (lc) {
+      if (lc.closed) return Promise.resolve();
+      lc.closed = true;
+    }
+    this.liveClients.delete(client);
+    return client.close({ terminateSession }).catch(() => undefined);
+  }
+
+  private detachClient(slot: Slot, expected?: UpstreamClient): boolean {
     const stale = slot.client;
-    if (!stale || (expected !== undefined && stale !== expected)) return;
+    if (!stale || (expected !== undefined && stale !== expected)) return false;
     slot.client = undefined;
     slot.tools = undefined;
-    void stale.close().catch(() => undefined);
+    const lc = this.lifecycles.get(stale);
+    if (lc && lc.inFlight > 0) {
+      lc.pendingClose = true;
+    } else {
+      void this.closeClient(stale, false);
+    }
+    return true;
+  }
+
+  private finishInFlight(client: UpstreamClient): void {
+    const lc = this.lifecycles.get(client);
+    if (!lc) return;
+    lc.inFlight = Math.max(0, lc.inFlight - 1);
+    if (lc.inFlight === 0 && lc.pendingClose && !lc.closed) {
+      void this.closeClient(client, false);
+    }
   }
 
   private async client(slot: Slot): Promise<UpstreamClient> {
+    if (this.closing) throw new Error("gateway pool is closing");
     if (slot.client) return slot.client;
     if (!slot.connecting) {
       slot.connecting = withTimeout(this.connector(slot.upstream), this.connectTimeoutMs, "connecting")
         .then((client) => {
+          if (this.closing) {
+            void client.close({ terminateSession: true }).catch(() => undefined);
+            throw new Error("gateway pool is closing");
+          }
+          this.trackClient(client);
           slot.client = client;
           slot.failure = undefined;
           client.onToolsChanged(() => {
             if (slot.client === client) slot.tools = undefined;
           });
           client.onClose?.(() => {
+            this.liveClients.delete(client);
+            const lc = this.lifecycles.get(client);
+            if (lc) lc.closed = true;
             if (slot.client === client) {
               slot.client = undefined;
               slot.tools = undefined;
@@ -237,8 +321,10 @@ export class UpstreamPool {
           return client;
         })
         .catch(async (err: unknown) => {
-          slot.failure = safeReason(err);
-          await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+          if (!this.closing) {
+            slot.failure = safeReason(err);
+            await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+          }
           throw err;
         })
         .finally(() => {
@@ -253,22 +339,30 @@ export class UpstreamPool {
     if (!slot.listing) {
       slot.listing = (async () => {
         const client = await this.client(slot);
+        const lc = this.trackClient(client);
+        lc.inFlight++;
         let listed: Tool[];
         try {
           listed = await withTimeout(client.listTools(), this.connectTimeoutMs, "listing tools");
         } catch (err) {
-          this.dropClient(slot, client);
-          slot.failure = safeReason(err);
-          await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+          if (!this.closing && slot.client === client) {
+            this.detachClient(slot, client);
+            slot.failure = safeReason(err);
+            await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+          }
           throw err;
+        } finally {
+          this.finishInFlight(client);
         }
         const server = slot.upstream.name;
         const tools = listed.map((t) => ({ server, tool: t.name, name: fullName(server, t.name), description: t.description ?? "", inputSchema: t.inputSchema }));
-        slot.failure = undefined;
-        // Do not cache an empty tool list or clear the outage stamp: a transient startup blip should re-discover on the next call.
-        if (tools.length > 0) {
-          slot.tools = tools;
-          await this.reportHealth(server, "ready");
+        if (!this.closing && slot.client === client) {
+          slot.failure = undefined;
+          // Do not cache an empty tool list or clear the outage stamp: a transient startup blip should re-discover on the next call.
+          if (tools.length > 0) {
+            slot.tools = tools;
+            await this.reportHealth(server, "ready");
+          }
         }
         return tools;
       })().finally(() => {
@@ -299,22 +393,39 @@ export class UpstreamPool {
     const slot = this.slots.get(server);
     if (!slot) throw new Error(`no server named "${server}" (see tool_servers)`);
     const client = await this.client(slot);
+    const lc = this.trackClient(client);
+    lc.inFlight++;
     try {
       const result = await client.callTool(tool, args, { timeoutMs: slot.upstream.timeoutMs ?? DEFAULT_CALL_TIMEOUT_MS, ...(signal ? { signal } : {}) });
-      slot.failure = undefined;
-      await this.reportHealth(server, "ready");
+      if (!this.closing && slot.client === client && !result.isError) {
+        slot.failure = undefined;
+        await this.reportHealth(server, "ready");
+      }
       return result;
     } catch (err) {
-      if (!signal?.aborted && !isHealthyProtocolError(err)) {
-        this.dropClient(slot, client);
-        slot.failure = safeReason(err);
-        await this.reportHealth(server, "failed", slot.failure);
+      if (!this.closing && !signal?.aborted && slot.client === client) {
+        if (shouldResetClient(err)) {
+          this.detachClient(slot, client);
+        }
+        if (isOutageError(err)) {
+          slot.failure = safeReason(err);
+          await this.reportHealth(server, "failed", slot.failure);
+        }
       }
       throw err;
+    } finally {
+      this.finishInFlight(client);
     }
   }
 
   async close(): Promise<void> {
-    await Promise.allSettled([...this.slots.values()].map((s) => s.client?.close()));
+    this.closing = true;
+    const clients = new Set<UpstreamClient>(this.liveClients);
+    for (const slot of this.slots.values()) {
+      if (slot.client) clients.add(slot.client);
+      slot.client = undefined;
+      slot.tools = undefined;
+    }
+    await Promise.allSettled([...clients].map((c) => this.closeClient(c, true)));
   }
 }
