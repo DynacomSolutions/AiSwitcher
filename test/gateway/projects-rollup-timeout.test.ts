@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import type { SQL } from "bun";
-import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
+import { classifyStatement } from "../../src/gateway/pg-statement-class.ts";
+import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, readProjectSessions, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
+import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
 
 /**
  * A fake SQL client for a first backfill of a busy ledger: a chunk longer than `limitDays` ends with a statement timeout (SQLSTATE 57014).
@@ -296,5 +298,61 @@ describe("session-based project attribution helpers", () => {
       { provider: "claude", identity: "fixture-account", session_key: "sess-unknown-repo", project: null },
       { provider: "claude", identity: "fixture-account", session_key: "sess-prefix", project: null },
     ]);
+  });
+
+  test("rollupProjectsDaily and readProjectSessions set transaction-local jit = off before hypertable CTE queries", async () => {
+    expect(classifyStatement("SET LOCAL jit = off")).toBe("other");
+
+    const seenWrite: string[] = [];
+    const writeTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("pg_try_advisory_xact_lock")) return Promise.resolve([{ got: true }]);
+      if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03", revision: "1" }]);
+      if (text.includes("RETURNING xmin::text AS revision")) return Promise.resolve([{ revision: "1" }]);
+      if (text.includes("SET complete = true")) return Promise.resolve([{ zone: "UTC" }]);
+      return Promise.resolve([]);
+    };
+    const writeTx = Object.assign(writeTag, {
+      unsafe: (text: string): Promise<unknown[]> => {
+        seenWrite.push(text);
+        return Promise.resolve([]);
+      },
+    });
+    const writeSql = Object.assign(writeTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(writeTx) }) as unknown as SQL;
+    await rollupProjectsDaily(writeSql, { zone: "UTC", now: new Date("2026-12-04T06:00:00.000Z"), chunkDays: 7, maxChunks: 2, trailDays: 1 });
+    const jitIdx = seenWrite.indexOf("SET LOCAL jit = off");
+    const insertIdx = seenWrite.findIndex((s) => s.includes("INSERT INTO gateway_usage_projects_daily"));
+    expect(jitIdx).toBeGreaterThanOrEqual(0);
+    expect(insertIdx).toBeGreaterThan(jitIdx);
+
+    const seenRead: string[] = [];
+    const readTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("FROM gateway_usage_projects_state")) {
+        return Promise.resolve([{ zone: "UTC", rolled_through: "2026-12-04", project_data_from: "2026-12-01", complete: true, updated_at: "2026-12-04T00:00:00Z" }]);
+      }
+      return Promise.resolve([]);
+    };
+    const readTx = Object.assign(readTag, {
+      unsafe: (text: string): Promise<unknown[]> => {
+        seenRead.push(text);
+        if (text.includes("jsonb_object_agg")) return Promise.resolve([{ slices: [], totals: {} }]);
+        return Promise.resolve([]);
+      },
+    });
+    const readSql = Object.assign(readTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(readTx) }) as unknown as SQL;
+    await readProjectSessions(readSql, { zone: "UTC", project: "acme/widget", from: "2026-12-03", to: "2026-12-04", offset: 0 }, "UTC");
+    const readJitIdx = seenRead.indexOf("SET LOCAL jit = off");
+    const sessionsIdx = seenRead.findIndex((s) => s.includes("jsonb_object_agg"));
+    expect(readJitIdx).toBeGreaterThanOrEqual(0);
+    expect(sessionsIdx).toBeGreaterThan(readJitIdx);
+  });
+
+  test("runToolsRollupPasses allows omitting rollupProjectsDaily for emergency pause", async () => {
+    const behind = await runToolsRollupPasses({
+      backfillCosts: async () => ({ behind: false, updated: 0, repriced: 0, stillUnpriced: [] }),
+      rollupToolsDaily: async () => ({ behind: false }),
+    });
+    expect(behind).toBe(false);
   });
 });

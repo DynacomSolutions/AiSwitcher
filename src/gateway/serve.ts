@@ -2467,7 +2467,9 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
           : {}),
         backfillCosts: () => store.backfillCosts(wide ? { wide: true } : {}),
         rollupToolsDaily: () => store.rollupToolsDaily(toolsZone, wide ? { trailDays: TOOLS_ROLLUP_WIDE_TRAIL_DAYS } : {}),
-        rollupProjectsDaily: () => store.rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {}),
+        ...(process.env.AIS_GATEWAY_DISABLE_PROJECTS_ROLLUP === "1"
+          ? {}
+          : { rollupProjectsDaily: () => store.rollupProjectsDaily(toolsZone, wide ? { trailDays: PROJECTS_ROLLUP_WIDE_TRAIL_DAYS } : {}) }),
       });
     } finally {
       toolsRollupRunning = false;
@@ -2736,7 +2738,7 @@ export interface ToolsRollupPassDeps {
   runHistorical?: () => Promise<HistoricalIngestResult>;
   backfillCosts: () => Promise<{ behind: boolean; updated: number; repriced: number; stillUnpriced: readonly unknown[] }>;
   rollupToolsDaily: () => Promise<{ behind: boolean }>;
-  rollupProjectsDaily: () => Promise<{ behind: boolean; skipped: boolean }>;
+  rollupProjectsDaily?: () => Promise<{ behind: boolean; skipped: boolean }>;
   info?: (msg: string) => void;
   warn?: (msg: string) => void;
 }
@@ -2786,12 +2788,14 @@ export async function runToolsRollupPasses(deps: ToolsRollupPassDeps): Promise<b
     warn(`gateway: tool rollup failed, the next tick retries (${describe(err)})`);
   }
   // The project rollup (migration 0036) shares the tick and the zone. A failure of one pass never stops the other.
-  try {
-    const projects = await deps.rollupProjectsDaily();
-    // A pass that lost the lock reports "skipped", not "done": run again soon.
-    behind = behind || projects.behind || projects.skipped;
-  } catch (err) {
-    warn(`gateway: project rollup failed, the next tick retries (${describe(err)})`);
+  if (deps.rollupProjectsDaily) {
+    try {
+      const projects = await deps.rollupProjectsDaily();
+      // A pass that lost the lock reports "skipped", not "done": run again soon.
+      behind = behind || projects.behind || projects.skipped;
+    } catch (err) {
+      warn(`gateway: project rollup failed, the next tick retries (${describe(err)})`);
+    }
   }
   return behind;
 }

@@ -100,6 +100,7 @@ async function runChunk(sql: SQL, from: Date, to: Date, opts: Required<Pick<Cost
   await sql.begin(async (tx) => {
     await tx.unsafe(`SET LOCAL statement_timeout = ${Math.trunc(opts.statementTimeoutMs)}`);
     await tx.unsafe(`SET LOCAL lock_timeout = ${Math.trunc(opts.lockTimeoutMs)}`);
+    await tx.unsafe("SET LOCAL jit = off");
     const groups = (await tx.unsafe(
       `SELECT provider, model, COUNT(*) AS requests FROM gateway_usage
        WHERE historical_active AND ts >= $1::timestamptz AND ts < $2::timestamptz AND est_cost_usd IS NULL AND status = 'ok' AND model IS NOT NULL AND model <> '' AND ${TOKENS} > 0
