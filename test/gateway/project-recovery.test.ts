@@ -1,6 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { attachProjectContext, buildProjectContext } from "../../src/shared/project-context.ts";
 import { resolveSessionProject, sessionFromHistoricalKey, type SessionEvidence } from "../../src/gateway/project-recovery.ts";
+import { listRecoveryDays } from "../../src/gateway/project-recovery-pg.ts";
+import type { SQL } from "bun";
 import { verifiedSessionFolder } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 
@@ -137,5 +139,69 @@ describe("sessionFromHistoricalKey", () => {
     expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:a/b:1")).toBeNull();
     expect(sessionFromHistoricalKey("claude", "acct-a", "tr:claude:acct-a:short:1")).toBeNull();
     expect(sessionFromHistoricalKey("claude", "acct-a", null)).toBeNull();
+  });
+});
+
+describe("listRecoveryDays", () => {
+  function fakeTx(ledgerDays: ReadonlySet<string>, provenanceDays: readonly string[]) {
+    const calls: Array<{ sql: string; params: unknown[] }> = [];
+    const tx = {
+      async unsafe(sql: string, params: unknown[] = []) {
+        calls.push({ sql, params });
+        if (sql.includes("FROM gateway_usage g")) {
+          const day = String(params[0]).slice(0, 10);
+          return ledgerDays.has(day) ? [{ found: 1 }] : [];
+        }
+        if (sql.includes("FROM gateway_usage_project_recovery_rows p")) {
+          return provenanceDays.map((day) => ({ day }));
+        }
+        throw new Error(`unexpected query: ${sql}`);
+      },
+    } as unknown as SQL;
+    return { tx, calls };
+  }
+
+  test("splits the UNION into per-day ledger probes and one provenance query, deduplicating and sorting ascending", async () => {
+    const { tx, calls } = fakeTx(
+      new Set(["2026-06-02", "2026-06-04"]),
+      ["2026-06-04", "2026-06-01", "2026-06-03", "2026-06-01"],
+    );
+    const days = await listRecoveryDays(tx, "2026-06-01", "2026-06-05");
+    expect(days).toEqual(["2026-06-01", "2026-06-02", "2026-06-03", "2026-06-04"]);
+
+    const ledgerCalls = calls.filter((c) => c.sql.includes("FROM gateway_usage g"));
+    const provCalls = calls.filter((c) => c.sql.includes("FROM gateway_usage_project_recovery_rows p"));
+    expect(ledgerCalls).toHaveLength(4);
+    expect(provCalls).toHaveLength(1);
+    expect(ledgerCalls.map((c) => c.params)).toEqual([
+      ["2026-06-01T00:00:00Z", "2026-06-02T00:00:00Z"],
+      ["2026-06-02T00:00:00Z", "2026-06-03T00:00:00Z"],
+      ["2026-06-03T00:00:00Z", "2026-06-04T00:00:00Z"],
+      ["2026-06-04T00:00:00Z", "2026-06-05T00:00:00Z"],
+    ]);
+    for (const c of ledgerCalls) {
+      expect(c.sql).not.toMatch(/\bUNION\b/i);
+      expect(c.sql).not.toMatch(/\bGROUP BY\b/i);
+      expect(c.sql).not.toMatch(/\bDISTINCT\b/i);
+      expect(c.sql).not.toMatch(/\bto_char\b/i);
+      expect(c.sql).toMatch(/\bLIMIT 1\b/i);
+    }
+    expect(provCalls[0]!.sql).not.toMatch(/\bUNION\b/i);
+    expect(provCalls[0]!.params).toEqual(["2026-06-01T00:00:00Z", "2026-06-05T00:00:00Z"]);
+  });
+
+  test("handles empty and single-source branches", async () => {
+    const empty = fakeTx(new Set(), []);
+    expect(await listRecoveryDays(empty.tx, "2026-06-01", "2026-06-03")).toEqual([]);
+
+    const ledgerOnly = fakeTx(new Set(["2026-06-02"]), []);
+    expect(await listRecoveryDays(ledgerOnly.tx, "2026-06-01", "2026-06-03")).toEqual(["2026-06-02"]);
+
+    const provOnly = fakeTx(new Set(), ["2026-06-02", "2026-06-01"]);
+    expect(await listRecoveryDays(provOnly.tx, "2026-06-01", "2026-06-03")).toEqual(["2026-06-01", "2026-06-02"]);
+
+    const reversed = fakeTx(new Set(["2026-06-01"]), ["2026-06-01"]);
+    expect(await listRecoveryDays(reversed.tx, "2026-06-03", "2026-06-03")).toEqual([]);
+    expect(reversed.calls).toHaveLength(0);
   });
 });
