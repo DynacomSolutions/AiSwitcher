@@ -367,6 +367,34 @@ describe("hardening", () => {
     expect(big.status).toBe(413);
   });
 
+  test("a chunked body over the limit is refused with 413 and cancels the stream early", async () => {
+    const chunk = new Uint8Array(1024 * 1024);
+    let pulled = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 32) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const res = await app.request("http://gw.test/browser/mcp", {
+      method: "POST",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThanOrEqual(18);
+  });
+
   test("the upload error carries the session label", async () => {
     const out = (await (await call("upload_file", { tabId: 1, ref: "r", paths: ["/a"] }, { "X-AIS-Session-Id": "s9", "X-AIS-Session-Label": encodeURIComponent("My chat") })).json()) as { result: { content: Array<{ text: string }> } };
     expect(out.result.content[0]!.text).toContain("--session s9 --label 'My chat' --tab 1");

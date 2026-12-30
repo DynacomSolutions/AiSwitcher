@@ -1994,7 +1994,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
     port: opts.port,
     // Do not impose Bun's 128 MiB body cap; bodies over REPLAY_LIMIT_BYTES stream straight through.
     maxRequestBodySize: UNLIMITED_REQUEST_BODY_BYTES,
-    // Disabled at the HTTP server layer so app.ts upstreamHeadersTimeoutMs (300 s default) and streamIdleTimeoutMs govern timeouts instead of Bun cutting off slow upstreams at 255 s.
+    // Disable Bun's per-connection idle timeout so long-running inference/SSE calls are governed by app.ts upstream timeouts and ingress timeouts rather than Bun closing silent sockets at 255 s.
     idleTimeout: 0,
     websocket: {
       // Screenshots arrive base64 inside one frame.

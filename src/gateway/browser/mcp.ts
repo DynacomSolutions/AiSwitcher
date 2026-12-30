@@ -5,6 +5,7 @@ import { BROWSER_INSTRUCTIONS, LATEST_VERSION, SUPPORTED_VERSIONS, errorResult, 
 import { mcpTools } from "../../browser/tool-schemas.ts";
 import { sessionIdForChat } from "../../browser/chat-protocol.ts";
 import { CHAT_TOKEN_HEAD } from "../chat/token.ts";
+import { BodyTooLarge, readBoundedText } from "../pair-common.ts";
 import type { ChatPrincipal } from "./chat-auth.ts";
 import { agentFromRequest, createBrowserCaller, usesReservedSessionId, type CallDeps, type CallerRef, type CallScope } from "./routing.ts";
 
@@ -15,7 +16,7 @@ import { agentFromRequest, createBrowserCaller, usesReservedSessionId, type Call
  */
 
 /** Largest request body in bytes: ten files of 10 MiB in base64 plus the envelope. */
-const MAX_BODY_BYTES = 16 * 1024 * 1024;
+export const MAX_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_LABEL = 80;
 const MAX_LABEL_HEADER = 1024;
 const ID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
@@ -221,12 +222,16 @@ export function createMcpRoutes(deps: CallDeps): Hono {
       return json(400, { error: RESERVED });
     }
     const scope: CallScope | undefined = a.chat ? { binding: a.chat.binding, color: a.chat.color, linked: a.chat.linked } : undefined;
-    // Refuse on the declared length before reading, then count bytes (not characters) of what was read.
-    const declared = Number(req.headers.get("content-length"));
-    const text = declared > MAX_BODY_BYTES ? undefined : await req.text();
-    if (text === undefined || Buffer.byteLength(text) > MAX_BODY_BYTES) {
-      count("other", "bad_request");
-      return json(413, { error: "request too large" });
+    // Refuse on the declared length before reading, and stop streaming as soon as bytes read exceed MAX_BODY_BYTES.
+    let text: string;
+    try {
+      text = await readBoundedText(req, MAX_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLarge) {
+        count("other", "bad_request");
+        return json(413, { error: "request too large" });
+      }
+      throw err;
     }
     let body: unknown;
     try {

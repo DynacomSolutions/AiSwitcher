@@ -1,7 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
-import { UNLIMITED_REQUEST_BODY_BYTES } from "../../src/gateway/app.ts";
+import { createGatewayApp, REPLAY_LIMIT_BYTES, UNLIMITED_REQUEST_BODY_BYTES } from "../../src/gateway/app.ts";
+import { MemoryGatewayStore } from "../../src/gateway/store.ts";
+import { generateToken } from "../../src/gateway/tokens.ts";
 
 describe("gateway HTTP request body and idle timeout limits (mo-n8am29)", () => {
   test("UNLIMITED_REQUEST_BODY_BYTES allows streaming bodies larger than Bun's 128 MiB default", async () => {
@@ -43,6 +45,88 @@ describe("gateway HTTP request body and idle timeout limits (mo-n8am29)", () => 
     } finally {
       server.stop(true);
     }
+  });
+
+  test("gateway app streams a >REPLAY_LIMIT_BYTES Bedrock request straight through prepareStream without 413", async () => {
+    const store = new MemoryGatewayStore();
+    const { token, prefix, hash } = generateToken();
+    await store.createApp({
+      name: "bedrock-stream",
+      owner: "test",
+      namespace: "test",
+      state: "active",
+      provider: "bedrock",
+      style: "openai",
+      target: { kind: "pin", identity: "id1" },
+      createdAt: new Date("2026-12-30T00:00:00Z").toISOString(),
+    });
+    await store.addToken({
+      app: "bedrock-stream",
+      prefix,
+      hash,
+      createdAt: new Date("2026-12-30T00:00:00Z").toISOString(),
+    });
+    let upstreamUrl = "";
+    let upstreamBytes = 0;
+    const app = createGatewayApp({
+      store,
+      now: () => new Date("2026-12-30T00:00:00Z"),
+      creds: {
+        get: async () => ({ identity: "id1", accessToken: "SYNTHETIC_FIXTURE-bedrock-key", region: "us-west-2" }),
+        refreshAfter401: async () => {
+          throw new Error("not refreshable");
+        },
+      },
+      fetch: (async (url: string | Request | URL, init?: RequestInit) => {
+        upstreamUrl = String(url);
+        const b = init?.body;
+        if (b instanceof ReadableStream) {
+          for await (const chunk of b) upstreamBytes += (chunk as Uint8Array).byteLength;
+        } else if (b instanceof Uint8Array) {
+          upstreamBytes = b.byteLength;
+        }
+        return Response.json({ id: "resp_1", model: "openai.gpt-oss-120b", usage: { input_tokens: 1, output_tokens: 1 } });
+      }) as typeof fetch,
+      ledger: { push: () => {} } as never,
+      usageFor: async () => undefined,
+      poolMembers: async () => [],
+      metrics: { request: () => {}, rejection: () => {}, failOpen: () => {}, bodyBudgetWait: () => {} } as never,
+    });
+
+    const target = REPLAY_LIMIT_BYTES + 1024 * 1024;
+    const prefixChunk = new TextEncoder().encode('{"model":"openai.gpt-oss-120b","input":"');
+    const padChunk = new Uint8Array(1024 * 1024).fill(97);
+    let sent = 0;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent === 0) {
+          sent += prefixChunk.byteLength;
+          controller.enqueue(prefixChunk);
+          return;
+        }
+        const remaining = target - sent;
+        if (remaining <= 0) {
+          controller.close();
+          return;
+        }
+        const next = remaining >= padChunk.byteLength ? padChunk : padChunk.subarray(0, remaining);
+        sent += next.byteLength;
+        controller.enqueue(next);
+      },
+    });
+    const res = await app.request("http://gw.test/bedrock-stream/v1/responses", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "content-length": String(target),
+      },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(200);
+    expect(upstreamUrl).toBe("https://bedrock-mantle.us-west-2.api.aws/v1/responses");
+    expect(upstreamBytes).toBe(target);
   });
 
   test("all gateway inference listeners disable Bun's 128 MiB body cap and 255 s idle timeout", async () => {

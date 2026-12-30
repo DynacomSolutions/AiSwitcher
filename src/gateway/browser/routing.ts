@@ -3,6 +3,7 @@ import { BROWSER_TOOLS, SESSION_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP
 import { validateToolArgs } from "../../browser/tool-args.ts";
 import type { BrowserAgent, BrowserBinding } from "../../browser/types.ts";
 import type { GatewayMetrics } from "../metrics.ts";
+import { BodyTooLarge, readBoundedText } from "../pair-common.ts";
 import type { ChatAuth } from "./chat-auth.ts";
 import { authAgentToken, authBrowserToken } from "./auth.ts";
 import type { BrowserHub } from "./hub.ts";
@@ -221,6 +222,11 @@ export async function browserFromRequest(deps: Pick<BrowserDeps, "store">, req: 
 
 const toPeerBrowser = (b: BrowserBinding): PeerBrowser => ({ id: b.name, label: b.profileLabel || b.name, online: true });
 
+/** Largest request body for `/browser/call`: matches `/browser/mcp` (base64 file uploads plus envelope). */
+export const CALL_MAX_BODY_BYTES = 16 * 1024 * 1024;
+/** Largest request body for `/browser/open-url`: carries only `{ targetBrowserId, url }`. */
+export const OPEN_URL_MAX_BODY_BYTES = 64 * 1024;
+
 /** Agent and paired-browser routes, mounted at /browser. Tool-level failures are 200 with `ok:false`; HTTP errors are for auth and malformed requests. */
 export function createCallRoutes(deps: CallDeps): Hono {
   const hono = new Hono();
@@ -228,9 +234,16 @@ export function createCallRoutes(deps: CallDeps): Hono {
   hono.post("/call", async (c) => {
     const a = await agentFromRequest(deps, c.req.raw);
     if (!a) return c.json({ error: "unauthorised" }, 401);
+    let text: string;
+    try {
+      text = await readBoundedText(c.req.raw, CALL_MAX_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLarge) return c.json({ error: "request body too large" }, 413);
+      throw err;
+    }
     let body: unknown;
     try {
-      body = JSON.parse(await c.req.text());
+      body = JSON.parse(text);
     } catch {
       return c.json({ error: "invalid JSON" }, 400);
     }
@@ -250,9 +263,16 @@ export function createCallRoutes(deps: CallDeps): Hono {
   hono.post("/open-url", async (c) => {
     const self = await browserFromRequest(deps, c.req.raw);
     if (!self) return c.json({ error: "unauthorised" }, 401);
+    let text: string;
+    try {
+      text = await readBoundedText(c.req.raw, OPEN_URL_MAX_BODY_BYTES);
+    } catch (err) {
+      if (err instanceof BodyTooLarge) return c.json({ error: "request body too large" }, 413);
+      throw err;
+    }
     let body: unknown;
     try {
-      body = JSON.parse(await c.req.text());
+      body = JSON.parse(text);
     } catch {
       return c.json({ error: "invalid JSON" }, 400);
     }
