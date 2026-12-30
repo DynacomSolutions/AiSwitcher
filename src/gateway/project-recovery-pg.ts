@@ -531,20 +531,49 @@ async function evaluateDay(ctx: Ctx, day: string, resume: [string, string, strin
 
 interface RangeOutcome { next: string; resume: [string, string, string] | null; reachedThrough: boolean }
 
+/**
+ * Lists distinct UTC days in `[from, through)` that have blank historical `tr:`/`hh:` rows
+ * or recovery provenance rows, sorted ascending.
+ *
+ * Queries `gateway_usage` per day with `LIMIT 1` (no `UNION`, `GROUP BY`, `DISTINCT`, or `to_char`
+ * over compressed TimescaleDB chunks) and merges with the plain provenance table in TypeScript.
+ * This avoids the PG17 + TimescaleDB SIGSEGV triggered by wrapping a compressed hypertable
+ * scan inside a `UNION` / `GROUP BY` subquery.
+ */
+export async function listRecoveryDays(tx: SQL, from: string, through: string): Promise<string[]> {
+  const unique = new Set<string>();
+  for (let day = from; day < through; day = addDays(day, 1)) {
+    const [lo, hi] = dayBounds(day);
+    const hit = (await tx.unsafe(
+      `SELECT 1 AS found FROM gateway_usage g
+       WHERE g.app = 'historical-ingest' AND ${WINDOW}
+         AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%')
+         AND (g.project IS NULL OR btrim(g.project) = '')
+       LIMIT 1`,
+      [lo, hi],
+    )) as Array<{ found?: unknown }>;
+    if (hit.length > 0) unique.add(day);
+  }
+  if (from < through) {
+    const lo = `${from}T00:00:00Z`;
+    const hi = `${through}T00:00:00Z`;
+    const provenanceDays = (await tx.unsafe(
+      `SELECT DISTINCT ${dayExpr("p")} AS day
+       FROM ${PROV} p
+       WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz`,
+      [lo, hi],
+    )) as Array<{ day: string }>;
+    for (const r of provenanceDays) {
+      if (typeof r.day === "string") unique.add(r.day);
+    }
+  }
+  return [...unique].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /** Days `[from, through)` in order, from `resume` inside `from`. Stops when the session budget or the time budget is spent. */
 async function evaluateRange(ctx: Ctx, from: string, through: string, resume: [string, string, string] | null, totals: Totals): Promise<RangeOutcome> {
   const { tx } = ctx;
-  const lo = `${from}T00:00:00Z`;
-  const hi = `${through}T00:00:00Z`;
-  const daysFound = (await tx.unsafe(
-    `SELECT day FROM (
-       SELECT ${dayExpr("g")} AS day FROM gateway_usage g
-       WHERE g.app = 'historical-ingest' AND ${WINDOW} AND (g.historical_key LIKE 'tr:%' OR g.historical_key LIKE 'hh:%') AND ${blank("g")}
-       GROUP BY 1
-       UNION
-       SELECT ${dayExpr("p")} FROM ${PROV} p WHERE p.ts >= $1::timestamptz AND p.ts < $2::timestamptz GROUP BY 1) d
-     ORDER BY 1`, [lo, hi])) as Array<{ day: string }>;
-  const days = daysFound.map((r) => r.day);
+  const days = await listRecoveryDays(tx, from, through);
   // A day with nothing blank and nothing recovered has no rows in the statistics any more.
   await tx.unsafe(
     `DELETE FROM gateway_usage_project_recovery_stats WHERE day >= $1::date AND day < $2::date AND NOT (to_char(day, 'YYYY-MM-DD') = ANY($3::text[]))`,
