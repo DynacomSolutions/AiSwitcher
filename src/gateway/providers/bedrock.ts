@@ -1,4 +1,4 @@
-import { bearer, BASE_STRIP_HEADERS, type PreparedRequest, type ProviderAdapter, type ProviderCredential, type RequestRefusal } from "./shared.ts";
+import { bearer, BASE_STRIP_HEADERS, type PreparedRequest, type PreparedStreamRequest, type ProviderAdapter, type ProviderCredential, type RequestRefusal } from "./shared.ts";
 import { isBedrockRegion } from "../../identities/bedrock-key.ts";
 import type { ApiStyle } from "../types.ts";
 
@@ -61,12 +61,7 @@ export function bedrockModelFromPath(rest: string): string | undefined {
 /** Mantle paths: the chat, responses, completions, embeddings and model calls of its OpenAI-compatible surface. */
 const MANTLE_PATH = /^\/(?:chat\/completions|responses(?:\/[^/]+)?|completions|embeddings|models(?:\/[^/]+)?)$/;
 
-/**
- * Builds the call for the credential's own region, so the host never comes from the client. The style of the app picks the endpoint,
- * and the path must be one that the endpoint serves: a native app serves `/model/...` only, an OpenAI-style app serves the Mantle
- * paths only. Both keep the client's path and query as they are.
- */
-function prepare(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; style?: ApiStyle }): PreparedRequest | RequestRefusal | undefined {
+function bedrockTargetUrl(input: { cred: ProviderCredential; rest: string; search: string; style?: ApiStyle }): { url: string } | RequestRefusal | undefined {
   const style = input.style ?? "openai";
   const region = input.cred.region;
   if (!isBedrockRegion(region)) return NO_REGION;
@@ -74,12 +69,30 @@ function prepare(input: { cred: ProviderCredential; method: string; rest: string
   if (style === "anthropic") {
     // The native runtime: the model calls, and the read-only catalogue paths of the runtime client.
     if (!RUNTIME_PATH.test(path)) return undefined;
-    return { url: `${bedrockRuntimeBase(region)}${input.rest}${input.search}`, body: input.body ?? new Uint8Array(0) };
+    return { url: `${bedrockRuntimeBase(region)}${input.rest}${input.search}` };
   }
   // Mantle: its base already ends in `/v1`, so a client that put `/v1` in its own base path is not sent `/v1/v1`.
   const tail = path === "/v1" ? "" : input.rest.startsWith("/v1/") ? input.rest.slice(3) : input.rest;
   if (!MANTLE_PATH.test(tail.split("?")[0] ?? tail)) return undefined;
-  return { url: `${bedrockMantleBase(region)}${tail}${input.search}`, body: input.body ?? new Uint8Array(0) };
+  return { url: `${bedrockMantleBase(region)}${tail}${input.search}` };
+}
+
+/**
+ * Builds the call for the credential's own region, so the host never comes from the client. The style of the app picks the endpoint,
+ * and the path must be one that the endpoint serves: a native app serves `/model/...` only, an OpenAI-style app serves the Mantle
+ * paths only. Both keep the client's path and query as they are.
+ */
+function prepare(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: Uint8Array | undefined; style?: ApiStyle }): PreparedRequest | RequestRefusal | undefined {
+  const target = bedrockTargetUrl(input);
+  if (!target || "refuse" in target) return target;
+  return { url: target.url, body: input.body ?? new Uint8Array(0) };
+}
+
+/** Streamed form of `prepare`: resolves the regional endpoint and passes the request body stream through untouched. */
+function prepareStream(input: { cred: ProviderCredential; method: string; rest: string; search: string; body: ReadableStream<Uint8Array>; style?: ApiStyle }): PreparedStreamRequest | RequestRefusal | undefined {
+  const target = bedrockTargetUrl(input);
+  if (!target || "refuse" in target) return target;
+  return { url: target.url, body: input.body, fault: () => undefined };
 }
 
 export const bedrockAdapter: ProviderAdapter = {
@@ -99,6 +112,7 @@ export const bedrockAdapter: ProviderAdapter = {
   usageStyle: (style, rest) => (style === "anthropic" ? "bedrock" : rest !== undefined && /\/responses(\/|$)/.test(rest) ? "openai-responses" : "openai-chat"),
   modelFromPath: bedrockModelFromPath,
   prepare,
+  prepareStream,
   // The model list is always the Mantle list (like Z.ai, both styles read one list), asked at the credential's own region.
   listRequest: (cred, url) => {
     if (!isBedrockRegion(cred.region)) return undefined;

@@ -312,6 +312,35 @@ describe("POST /browser/call", () => {
     expect((await call({ session, tool: "screenshot", browser: "p" }, tokB)).status).toBe(403);
     expect(await (await call({ session, tool: "screenshot" }, tokB)).json()).toMatchObject({ ok: false, error: "no_browser" });
   });
+
+  test("POST /browser/call refuses chunked bodies over CALL_MAX_BODY_BYTES with 413 and cancels early", async () => {
+    const tok = await tokenFor("id1");
+    const chunk = new Uint8Array(1024 * 1024);
+    let pulled = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 32) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const res = await app.request("http://gw.test/browser/call", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThanOrEqual(18);
+  });
 });
 
 describe("chat scope", () => {

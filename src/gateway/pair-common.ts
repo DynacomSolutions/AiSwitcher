@@ -54,8 +54,8 @@ export const MAX_BODY_BYTES = 4096;
 
 export class BodyTooLarge extends Error {}
 
-/** Reads a small JSON object body. Throws BodyTooLarge past `maxBytes`; returns undefined for a body that is not a JSON object. */
-export async function readJson(req: Request, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown> | undefined> {
+/** Reads a UTF-8 request body up to `maxBytes`, cancelling the stream and throwing `BodyTooLarge` as soon as the limit is exceeded. */
+export async function readBoundedText(req: Request, maxBytes: number): Promise<string> {
   const declared = Number(req.headers.get("content-length") ?? "0");
   if (Number.isFinite(declared) && declared > maxBytes) throw new BodyTooLarge();
   const reader = req.body?.getReader();
@@ -71,8 +71,14 @@ export async function readJson(req: Request, maxBytes = MAX_BODY_BYTES): Promise
     }
     chunks.push(r.value);
   }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
+/** Reads a small JSON object body. Throws BodyTooLarge past `maxBytes`; returns undefined for a body that is not a JSON object. */
+export async function readJson(req: Request, maxBytes = MAX_BODY_BYTES): Promise<Record<string, unknown> | undefined> {
+  const text = await readBoundedText(req, maxBytes);
   try {
-    const v: unknown = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const v: unknown = JSON.parse(text);
     return isObj(v) ? v : undefined;
   } catch {
     return undefined;

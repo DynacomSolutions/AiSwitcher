@@ -237,4 +237,33 @@ describe("HTTP /browser/peers and /browser/open-url", () => {
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({ id: forwarded.id, ok: true, tabId: 15 });
   });
+
+  test("POST /browser/open-url refuses chunked bodies over OPEN_URL_MAX_BODY_BYTES with 413 and cancels early", async () => {
+    const { app, tokWork } = await setupHttp();
+    const chunk = new Uint8Array(16 * 1024);
+    let pulled = 0;
+    let cancelled = false;
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        pulled += 1;
+        if (pulled > 16) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+      },
+    });
+    const res = await app.request("/browser/open-url", {
+      method: "POST",
+      headers: { authorization: `Bearer ${tokWork}`, "content-type": "application/json" },
+      body,
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(413);
+    expect(cancelled).toBe(true);
+    expect(pulled).toBeLessThanOrEqual(6);
+  });
 });

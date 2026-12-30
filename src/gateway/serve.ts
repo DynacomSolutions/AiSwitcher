@@ -58,7 +58,7 @@ import { createAlerter, stderrNotifier, watchLedger, type Alerter, type Notifier
 import { weeklyUtilisation } from "./native-limit.ts";
 import { abortPendingRealtime, resetRealtimeDrain, closeAllRealtime, logRealtimeUpgrade, isWebSocketUpgrade, prepareRealtime, relayClose, relayMessage, relayOpen, type ConnectUpstream } from "./realtime-proxy.ts";
 import { geminiLiveClose, geminiLiveMessage, geminiLiveOpen, type GeminiLiveOptions } from "./gemini-live-bridge.ts";
-import { createGatewayApp, markGatewayResponse, styleForPath, type GatewayDeps } from "./app.ts";
+import { createGatewayApp, markGatewayResponse, styleForPath, UNLIMITED_REQUEST_BODY_BYTES, type GatewayDeps } from "./app.ts";
 import { authBrowserToken } from "./browser/auth.ts";
 import { BrowserHub, type HubOptions } from "./browser/hub.ts";
 import { SESSION_END_TOOL } from "../browser/protocol.ts";
@@ -1992,8 +1992,10 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
   const server = Bun.serve({
     hostname: hooks.host ?? "0.0.0.0",
     port: opts.port,
-    // The longest allowed idle gap; SSE streams carry their own keepalives.
-    idleTimeout: 255,
+    // Do not impose Bun's 128 MiB body cap; bodies over REPLAY_LIMIT_BYTES stream straight through.
+    maxRequestBodySize: UNLIMITED_REQUEST_BODY_BYTES,
+    // Disable Bun's per-connection idle timeout so long-running inference/SSE calls are governed by app.ts upstream timeouts and ingress timeouts rather than Bun closing silent sockets at 255 s.
+    idleTimeout: 0,
     websocket: {
       // Screenshots arrive base64 inside one frame.
       maxPayloadLength: 32 * 1024 * 1024,
