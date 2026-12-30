@@ -2,7 +2,7 @@ import { readFile, stat, writeFile, rename } from "node:fs/promises";
 import net from "node:net";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
-import { queryCarriesToken } from "./app.ts";
+import { queryCarriesToken, UNLIMITED_REQUEST_BODY_BYTES } from "./app.ts";
 import { connectRefusalLabel, type ConnectRefusalLabel, isLoopbackAddress, logHost, normaliseConnectHost } from "./connect-guard.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX } from "./errors.ts";
 import { collapseSlashes } from "./routes.ts";
@@ -233,7 +233,7 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
 
   // The TLS end of intercepted tunnels: loopback only. A renewed certificate starts a new one; the old one drains.
   const startTls = (t: { cert: string; key: string }): ReturnType<typeof Bun.serve> =>
-    Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 0, tls: { cert: t.cert, key: t.key }, fetch: handle });
+    Bun.serve({ hostname: "127.0.0.1", port: 0, maxRequestBodySize: UNLIMITED_REQUEST_BODY_BYTES, idleTimeout: 0, tls: { cert: t.cert, key: t.key }, fetch: handle });
   let tls = await readTls(opts.tlsDir);
   await publish(tls.ca, opts.publishCaTo).catch((err: Error) => log(`gateway: connect-proxy could not publish ca.crt (${err.message})`));
   let tlsServer = startTls(tls);

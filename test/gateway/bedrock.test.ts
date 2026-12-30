@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { CredentialCache, GatewayCredentialError, loadRegistryFor } from "../../src/gateway/credentials.ts";
 import { bedrockAdapter, bedrockBaseFor, bedrockMantleBase, bedrockModelFromPath, bedrockRuntimeBase } from "../../src/gateway/providers/bedrock.ts";
 import { adapterFor, type PreparedRequest, type ProviderCredential, type RequestRefusal } from "../../src/gateway/providers/index.ts";
+import type { PreparedStreamRequest } from "../../src/gateway/providers/shared.ts";
 import { routeFor } from "../../src/gateway/routes.ts";
 import { estimateCost, UsageTap } from "../../src/gateway/usage.ts";
 import { BEDROCK_REGION, bedrockFingerprint, isBedrockRegion, parseBedrockKey } from "../../src/identities/bedrock-key.ts";
@@ -64,6 +65,28 @@ describe("bedrock adapter: endpoints", () => {
     expect(bedrockModelFromPath("/model/us.amazon.ergo-1.0/invoke?x=1")).toBe("us.amazon.ergo-1.0");
     expect(bedrockModelFromPath("/chat/completions")).toBeUndefined();
     expect(bedrockModelFromPath("/model/%E0%A4%A/converse")).toBeUndefined();
+  });
+
+  test("prepareStream resolves regional endpoints for large streamed bodies on both styles and refuses bad regions", () => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(c) {
+        c.enqueue(enc("{}"));
+        c.close();
+      },
+    });
+    const mantle = bedrockAdapter.prepareStream!({ cred: cred("us-west-2"), style: "openai", method: "POST", rest: "/v1/responses", search: "", body: stream }) as PreparedStreamRequest;
+    expect(mantle.url).toBe("https://bedrock-mantle.us-west-2.api.aws/v1/responses");
+    expect(mantle.body).toBe(stream);
+    expect(mantle.fault()).toBeUndefined();
+
+    const runtime = bedrockAdapter.prepareStream!({ cred: cred("eu-central-1"), style: "anthropic", method: "POST", rest: "/model/us.amazon.ergo-1.0/converse", search: "?a=1", body: stream }) as PreparedStreamRequest;
+    expect(runtime.url).toBe("https://bedrock-runtime.eu-central-1.amazonaws.com/model/us.amazon.ergo-1.0/converse?a=1");
+    expect(runtime.body).toBe(stream);
+    expect(runtime.fault()).toBeUndefined();
+
+    expect(bedrockAdapter.prepareStream!({ cred: cred("us-east-1"), style: "openai", method: "POST", rest: "/model/x/converse", search: "", body: stream })).toBeUndefined();
+    const bad = bedrockAdapter.prepareStream!({ cred: cred("evil.example"), style: "openai", method: "POST", rest: "/chat/completions", search: "", body: stream }) as RequestRefusal;
+    expect(bad.refuse.slug).toBe("invalid_region");
   });
 });
 

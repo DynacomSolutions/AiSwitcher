@@ -5,7 +5,7 @@ import { allowedAccounts, requirePool, findPool } from "../identities/pool/swap-
 import { findIdentityByNameOrAlias } from "../identities/store.ts";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { hostname, networkInterfaces } from "node:os";
-import { ERROR_PEEK_BYTES, GATEWAY_MARK_HEADER, isQuotaBody, peek, readBody, stripHopByHop, upstreamHeaders, type Body } from "./app.ts";
+import { ERROR_PEEK_BYTES, GATEWAY_MARK_HEADER, isQuotaBody, peek, readBody, stripHopByHop, UNLIMITED_REQUEST_BODY_BYTES, upstreamHeaders, type Body } from "./app.ts";
 import { GatewayCredentialError, loginCommand, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
 import { enableMemberStore } from "../identities/gateway-members.ts";
@@ -496,6 +496,7 @@ export async function startLocalGateway(opts: StartLocalOptions = {}): Promise<{
       port,
       // Two instances (old draining, new serving) share the port during a restart, so it is never refused.
       reusePort: true,
+      maxRequestBodySize: UNLIMITED_REQUEST_BODY_BYTES,
       idleTimeout: 0,
       ...(tls ? { tls } : {}),
       fetch: (req) => {

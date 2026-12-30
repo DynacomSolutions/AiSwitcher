@@ -201,6 +201,13 @@ class StreamIdleTimeoutError extends Error {
 }
 
 /**
+ * Disables Bun's default 128 MiB HTTP request body cap on gateway inference listeners so AIS Gateway never imposes its own
+ * payload limit; bodies larger than `REPLAY_LIMIT_BYTES` stream straight through without being buffered in memory,
+ * letting upstream providers enforce their own limits.
+ */
+export const UNLIMITED_REQUEST_BODY_BYTES = Number.MAX_SAFE_INTEGER;
+
+/**
  * Request bodies up to this size are buffered so they can be replayed (401 retry, failover). It matches Anthropic's own request size
  * limit (32 MB), so every request the provider accepts can fail over to another member; long agent threads with screenshots run past 8 MiB.
  */
