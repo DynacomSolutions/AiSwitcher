@@ -3,7 +3,8 @@ import { SQL } from "bun";
 import { extractHistoricalTranscriptEvents } from "../../src/gateway/historical-ingest.ts";
 import { classifyTranscript } from "../../src/gateway/transcripts/classify.ts";
 import { loadProjectKnowledge } from "../../src/gateway/project-knowledge-pg.ts";
-import { migrate } from "../../src/gateway/pg-store.ts";
+import { collectExplicitProjectLabels, migrate } from "../../src/gateway/pg-store.ts";
+import type { UsageRow } from "../../src/gateway/types.ts";
 import {
   PROJECT_RECOVERY_VERSION, previewNestedClaude, readProjectRecoveryDiagnostics, recoverHistoricalProjects, rollbackRecoveredProjects,
 } from "../../src/gateway/project-recovery-pg.ts";
@@ -84,7 +85,7 @@ if (!url && process.env.CI && !optOut) {
   const projectOf = async (d: SQL, session: string, identity: string = ACCT, provider = "claude") =>
     ((await d`SELECT DISTINCT project FROM gateway_usage WHERE historical_key LIKE ${`tr:${provider}:${identity}:${session}:%`}`) as Array<{ project: string | null }>).map((r) => r.project);
   const reset = async (d: SQL) => {
-    for (const table of ["gateway_usage", "ais_session_file", "ais_session_path", "ais_transcript_file", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats", "gateway_usage_projects_state", "gateway_usage_historical_history_state", "gateway_usage_project_recovery_row_history"]) {
+    for (const table of ["gateway_usage", "ais_session_file", "ais_session_path", "ais_transcript_file", "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats", "gateway_usage_projects_state", "gateway_usage_historical_history_state", "gateway_usage_project_recovery_row_history", "gateway_explicit_project_labels"]) {
       await d.unsafe(`DELETE FROM ${table}`);
     }
     await d`INSERT INTO gateway_usage_projects_state (zone, rolled_through, complete) VALUES ('UTC', '2026-06-30', true)`;
@@ -542,18 +543,25 @@ if (!url && process.env.CI && !optOut) {
       expect((await d`SELECT count(*)::int AS n FROM gateway_usage_project_recovery_rows`)[0].n).toBe(2);
     });
 
-    test("only active live headers can establish a known project from usage", async () => {
+    test("only live headers that appendUsage records can establish a known project, never a scan of gateway_usage", async () => {
       const d = await open();
       await reset(d);
       const ts = new Date().toISOString();
-      await addRow(d, { ts, session: "header-active", app: "live-fixture", project: LABEL });
-      await addRow(d, { ts, session: "header-inactive", app: "live-fixture", project: "fixture-org/inactive" });
-      await addRow(d, { ts, session: "header-import", app: "live-fixture", project: "fixture-org/imported", key: "tr:claude:acct-alpha:header-import:1" });
-      await d`UPDATE gateway_usage SET historical_active = false WHERE session_key = 'header-inactive'`;
+      const live = { ts, app: "live-fixture", provider: "claude", identity: ACCT } as const;
+      // appendUsage records the labels of live rows only: an imported row (historical key) and the ingest app never count.
+      const labels = collectExplicitProjectLabels([
+        { ...live, project: LABEL },
+        { ...live, project: "fixture-org/imported", historicalKey: "tr:claude:acct-alpha:header-import:1" },
+        { ...live, app: "historical-ingest", project: "fixture-org/ingested" },
+      ] as UsageRow[]);
+      await d`INSERT INTO gateway_explicit_project_labels ${d(labels)}`;
+      // A label that is only in gateway_usage is not read (mo-hkls6h: that scan ended the shared server with SIGSEGV).
+      await addRow(d, { ts, session: "header-usage-only", app: "live-fixture", project: "fixture-org/usage-only" });
       const { known } = await loadProjectKnowledge(d, { cacheKey: {} });
       expect(known).toContain(LABEL);
-      expect(known).not.toContain("fixture-org/inactive");
       expect(known).not.toContain("fixture-org/imported");
+      expect(known).not.toContain("fixture-org/ingested");
+      expect(known).not.toContain("fixture-org/usage-only");
     });
 
     test("late evidence: moves or gives back only the pass's own rows and never touches a label that changed independently", async () => {
