@@ -8,6 +8,7 @@ import type { AgyTelemetryIngestResult, AgyTelemetryStoreEntry, GatewayApp, Gate
 import { priceNullCostGroup } from "./usage.ts";
 import { BACKFILL_WIDE_DAYS, backfillNullCosts, oldestLedgerTs, type CostBackfillSummary } from "./cost-backfill-pg.ts";
 import { modelPriceSource } from "../identities/model-price-source.ts";
+import { validProjectLabel } from "../shared/project-label.ts";
 import { readProjectsDiagnostics, readRetainedSessionPreview } from "./projects-diagnostics-pg.ts";
 import { readProjectSessions, readProjectsDaily, rollupProjectsDaily, type RollupProjectsArgs, type RollupProjectsResult } from "./projects-rollup-pg.ts";
 import type { ProjectSessionsFilter, ProjectSessionsView, ProjectsDailyFilter, ProjectsDailyView, ProjectsDiagnostics, RetainedSessionPreview } from "./types.ts";
@@ -93,6 +94,7 @@ import agyTelemetryIngest0087 from "./migrations/0087_agy_telemetry_ingest.sql" 
 import usageThoughtLevel0088 from "./migrations/0088_usage_thought_level.sql" with { type: "text" };
 import inflightProject0089 from "./migrations/0089_inflight_project.sql" with { type: "text" };
 import agentConcurrencySamples0090 from "./migrations/0090_agent_concurrency_samples.sql" with { type: "text" };
+import explicitProjectLabels0091 from "./migrations/0091_explicit_project_labels.sql" with { type: "text" };
 import archivedProjectRetries0081 from "./migrations/0081_archived_project_retries.sql" with { type: "text" };
 import { HISTORICAL_INGEST_APP } from "./historical-ingest.ts";
 import {
@@ -214,6 +216,7 @@ const MIGRATIONS: { version: string; sql: string }[] = [
   { version: "0088_usage_thought_level", sql: usageThoughtLevel0088 },
   { version: "0089_inflight_project", sql: inflightProject0089 },
   { version: "0090_agent_concurrency_samples", sql: agentConcurrencySamples0090 },
+  { version: "0091_explicit_project_labels", sql: explicitProjectLabels0091 },
 ];
 
 /** Arbitrary constant key serialising concurrent migrators (including the first-run table create). */
@@ -432,6 +435,39 @@ function usageRowToDb(r: UsageRow) {
     attempt_number: r.attempt ?? null,
     attempt_key: r.attemptKey ?? null,
   };
+}
+
+/** Collects distinct valid live explicit project labels from a usage batch, keeping the latest `ts` per label. */
+export function collectExplicitProjectLabels(rows: readonly UsageRow[]): Array<{ project: string; last_seen_at: string }> {
+  const byProject = new Map<string, { lastSeenMs: number; iso: string }>();
+  for (const row of rows) {
+    if (row.app === HISTORICAL_INGEST_APP) continue;
+    if ("historicalKey" in row && row.historicalKey) continue;
+    const trimmed = row.project?.trim();
+    if (!trimmed) continue;
+    const project = validProjectLabel(trimmed);
+    if (project === undefined) continue;
+    const ms = Date.parse(row.ts);
+    const prev = byProject.get(project);
+    if (prev === undefined || (Number.isFinite(ms) ? ms > prev.lastSeenMs : row.ts > prev.iso)) {
+      byProject.set(project, { lastSeenMs: Number.isFinite(ms) ? ms : -Infinity, iso: row.ts });
+    }
+  }
+  return [...byProject.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([project, v]) => ({ project, last_seen_at: v.iso }));
+}
+
+async function upsertExplicitProjectLabels(handle: SQL | TransactionSQL, rows: readonly UsageRow[]): Promise<void> {
+  const labelRows = collectExplicitProjectLabels(rows);
+  if (labelRows.length === 0) return;
+  for (let i = 0; i < labelRows.length; i += 2000) {
+    const slice = labelRows.slice(i, i + 2000);
+    await handle`
+      INSERT INTO gateway_explicit_project_labels ${handle(slice)}
+      ON CONFLICT (project) DO UPDATE
+        SET last_seen_at = GREATEST(gateway_explicit_project_labels.last_seen_at, EXCLUDED.last_seen_at)`;
+  }
 }
 
 export class PgGatewayStore implements GatewayStore {
@@ -670,10 +706,15 @@ export class PgGatewayStore implements GatewayStore {
   async appendUsage(rows: UsageRow[]): Promise<void> {
     if (rows.length === 0) return;
     const values = rows.map(usageRowToDb);
-    // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
-    for (let i = 0; i < values.length; i += 2000) {
-      await this.sql`INSERT INTO gateway_usage ${this.sql(values.slice(i, i + 2000))}`;
-    }
+    // Keep the ledger insert and explicit project label upsert atomic so a transient label upsert
+    // error rolls back the batch instead of causing LedgerBuffer retries to duplicate usage rows.
+    await this.sql.begin(async (tx) => {
+      // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
+      for (let i = 0; i < values.length; i += 2000) {
+        await tx`INSERT INTO gateway_usage ${tx(values.slice(i, i + 2000))}`;
+      }
+      await upsertExplicitProjectLabels(tx, rows);
+    });
   }
 
   async ingestAgyTelemetry(entries: readonly AgyTelemetryStoreEntry[]): Promise<AgyTelemetryIngestResult> {
@@ -704,11 +745,13 @@ export class PgGatewayStore implements GatewayStore {
         RETURNING event_key`;
       const claimed = new Set<string>(inserted.map((r: Row) => String(r.event_key)));
       if (claimed.size === 0) return [] as string[];
-      const usageValues = unique.filter((e) => claimed.has(e.eventKey)).map((e) => usageRowToDb(e.row));
+      const claimedEntries = unique.filter((e) => claimed.has(e.eventKey));
+      const usageValues = claimedEntries.map((e) => usageRowToDb(e.row));
       for (let i = 0; i < usageValues.length; i += 2000) {
         await tx`INSERT INTO gateway_usage ${tx(usageValues.slice(i, i + 2000))}`;
       }
-      return unique.filter((e) => claimed.has(e.eventKey)).map((e) => e.eventKey);
+      await upsertExplicitProjectLabels(tx, claimedEntries.map((e) => e.row));
+      return claimedEntries.map((e) => e.eventKey);
     });
 
     duplicates += unique.length - acceptedKeys.length;
