@@ -2930,7 +2930,7 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(logs.some((l) => l.includes("real output arrived during backoff"))).toBe(true);
   });
 
-  test("JSON-RPC loopback ECONNREFUSED + late agent_thought_chunk during backoff skips resend and returns original error", async () => {
+  test("JSON-RPC loopback ECONNREFUSED + late agent_thought_chunk during backoff skips resend and returns described error reason", async () => {
     const toAgent: string[] = [];
     const toClient: string[] = [];
     const logs: string[] = [];
@@ -2953,8 +2953,78 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     await new Promise((res) => setTimeout(res, 65));
     expect(toAgent).toEqual([]);
     expect(r.hasPrompt(70)).toBe(false);
-    expect(toClient).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 70, error: originalError })]);
-    expect(logs.some((l) => l.includes("returning original error"))).toBe(true);
+    expect(toClient).toHaveLength(1);
+    const parsed = JSON.parse(toClient[0]!);
+    expect(parsed.id).toBe(70);
+    expect(parsed.error.code).toBe(-32603);
+    expect(parsed.error.message).toBe(ECONN_REASON);
+    expect(parsed.error.data).toEqual({ details: ECONN_REASON });
+    expect(logs.some((l) => l.includes("real output arrived during backoff"))).toBe(true);
+  });
+
+  test("[Turn failed: ...] notice + generic JSON-RPC error + late output during backoff promotes notice reason", async () => {
+    const toAgent: string[] = [];
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      toClient: (l) => toClient.push(l),
+      loopbackRetryDelaysMs: [40],
+    });
+
+    r.fromClient(prompt(76, "s1"));
+    expect(await r.fromAgent(textChunk(ECONN_NOTICE, "s1"))).toEqual([]);
+    const rpcErr = JSON.stringify({ jsonrpc: "2.0", id: 76, error: { code: -32603, message: "Internal error" } });
+    expect(await r.fromAgent(rpcErr)).toEqual([]);
+    expect(r.hasPrompt(76)).toBe(true);
+
+    const late = textChunk("Late output", "s1");
+    expect(await r.fromAgent(late)).toEqual([late]);
+
+    await new Promise((res) => setTimeout(res, 65));
+    expect(toAgent).toEqual([]);
+    expect(r.hasPrompt(76)).toBe(false);
+    expect(toClient).toHaveLength(1);
+    expect(JSON.parse(toClient[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 76,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: ECONN_REASON,
+        data: { source: ERROR_SOURCE, code: "ECONNREFUSED", retryable: true },
+      },
+    });
+  });
+
+  test("held text arriving during backoff abort does not leak into the next healthy prompt", async () => {
+    const toAgent: string[] = [];
+    const toClient: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      toClient: (l) => toClient.push(l),
+      loopbackRetryDelaysMs: [40],
+    });
+
+    r.fromClient(prompt(77, "s1"));
+    expect(await r.fromAgent(textChunk(ECONN_NOTICE, "s1"))).toEqual([]);
+    expect(await r.fromAgent(endTurn(77))).toEqual([]);
+    expect(r.hasPrompt(77)).toBe(true);
+
+    const thought = update("agent_thought_chunk", "s1");
+    expect(await r.fromAgent(thought)).toEqual([thought]);
+    // A second held notice arrives during the backoff window before the abort timer fires.
+    expect(await r.fromAgent(textChunk("[Turn failed: stale backoff notice]", "s1"))).toEqual([]);
+
+    await new Promise((res) => setTimeout(res, 65));
+    expect(toAgent).toEqual([]);
+    expect(r.hasPrompt(77)).toBe(false);
+    expect(toClient).toHaveLength(1);
+    expect(JSON.parse(toClient[0]!).error.message).toBe(ECONN_REASON);
+
+    // Next healthy prompt must succeed cleanly with zero leaked held text.
+    r.fromClient(prompt(78, "s1"));
+    const ok = textChunk("Healthy reply", "s1");
+    expect(await r.fromAgent(ok)).toEqual([ok]);
+    expect(await r.fromAgent(endTurn(78))).toEqual([endTurn(78)]);
   });
 
   test("tool_call + [Turn failed: ...] + tool_call_update(failed) + end_turn does not lose the error", async () => {
@@ -3049,6 +3119,92 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
         data: { source: ERROR_SOURCE, code: "turn_failed", retryable: false },
       },
     });
+  });
+
+  test("steered prompt 1 answering end_turn late does not steal or delete prompt 2's held notice", async () => {
+    const r = new AcpRelay({ loopbackRetryDelaysMs: [] });
+    r.fromClient(prompt(80, "s1"));
+    r.fromClient(prompt(81, "s1"));
+    // Prompt 81's notice is held (no non-message update yet).
+    expect(await r.fromAgent(textChunk("[Turn failed: prompt 2 failure]", "s1"))).toEqual([]);
+    // Prompt 80 answers end_turn late: must NOT steal or delete prompt 81's held notice.
+    expect(await r.fromAgent(endTurn(80))).toEqual([endTurn(80)]);
+    // Prompt 81 answers end_turn: MUST still fail with its own notice reason.
+    const out = await r.fromAgent(endTurn(81));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 81,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "prompt 2 failure",
+        data: { source: ERROR_SOURCE, code: "turn_failed", retryable: false },
+      },
+    });
+  });
+
+  test("steered prompt 1 answering generic error late does not steal prompt 2's held notice", async () => {
+    const r = new AcpRelay({ loopbackRetryDelaysMs: [] });
+    r.fromClient(prompt(82, "s1"));
+    r.fromClient(prompt(83, "s1"));
+    // Prompt 83's notice is held.
+    expect(await r.fromAgent(textChunk("[Turn failed: prompt 2 failure]", "s1"))).toEqual([]);
+    // Prompt 82 answers generic error late: must NOT promote/steal prompt 83's held notice.
+    const rpcErr = JSON.stringify({ jsonrpc: "2.0", id: 82, error: { code: -32603, message: "Internal error" } });
+    expect(await r.fromAgent(rpcErr)).toEqual([rpcErr]);
+    // Prompt 83 answers end_turn: MUST still fail with its own notice reason.
+    const out = await r.fromAgent(endTurn(83));
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!)).toEqual({
+      jsonrpc: "2.0",
+      id: 83,
+      error: {
+        code: TURN_FAILED_CODE,
+        message: "prompt 2 failure",
+        data: { source: ERROR_SOURCE, code: "turn_failed", retryable: false },
+      },
+    });
+  });
+
+  test("prompt 1's held notice before steer is NOT attributed to prompt 2 when prompt 2 sends only a thought", async () => {
+    const r = new AcpRelay({ loopbackRetryDelaysMs: [] });
+    r.fromClient(prompt(84, "s1"));
+    // Prompt 84's notice is held BEFORE the steer.
+    expect(await r.fromAgent(textChunk("[Turn failed: stale prompt 1 failure]", "s1"))).toEqual([]);
+    // Steer with prompt 85.
+    r.fromClient(prompt(85, "s1"));
+    // Prompt 85 emits only a thought + end_turn.
+    const thought = update("agent_thought_chunk", "s1");
+    expect(await r.fromAgent(thought)).toEqual([thought]);
+    expect(await r.fromAgent(endTurn(84))).toEqual([endTurn(84)]);
+    expect(await r.fromAgent(endTurn(85))).toEqual([endTurn(85)]);
+  });
+
+  test("extractTurnFailedNotice and fromAgent handle 5,000+ whitespace chars without ReDoS (<50ms)", async () => {
+    const spaces = " ".repeat(5000);
+    const evil = `[Turn failed: boom${spaces}x]`;
+    const t0 = performance.now();
+    expect(extractTurnFailedNotice(evil)).toBe(`boom${spaces}x`);
+    const r = new AcpRelay({ loopbackRetryDelaysMs: [] });
+    r.fromClient(prompt(86, "s1"));
+    expect(await r.fromAgent(textChunk(evil, "s1"))).toEqual([]);
+    const out = await r.fromAgent(endTurn(86));
+    const elapsed = performance.now() - t0;
+    expect(elapsed).toBeLessThan(50);
+    expect(out).toHaveLength(1);
+    expect(JSON.parse(out[0]!).error.message).toContain("boom");
+
+    // Also verify suffix stripping with long whitespace before the suffix stays linear.
+    const withSuffix = `[Turn failed: boom${spaces}This reply was not completed — resolve the cause above, then resend.]`;
+    const t1 = performance.now();
+    expect(extractTurnFailedNotice(withSuffix)).toBe("boom");
+    expect(performance.now() - t1).toBeLessThan(50);
+
+    // Over TURN_FAILED_HOLD_MAX returns undefined immediately.
+    const oversized = `[Turn failed: ${" ".repeat(TURN_FAILED_HOLD_MAX + 100)}boom]`;
+    const t2 = performance.now();
+    expect(extractTurnFailedNotice(oversized)).toBeUndefined();
+    expect(performance.now() - t2).toBeLessThan(50);
   });
 
   test("[Turn failed: ...] notice over 1,000 characters is still held, suppressed, and promoted", async () => {

@@ -250,10 +250,70 @@ export const DEFAULT_LOOPBACK_RETRY_DELAYS_MS: readonly number[] = [500, 1500];
 const TURN_AGENT_BUSY_CODE = "turn.agent_busy";
 const TURN_AGENT_BUSY_MSG = "another turn is already in progress";
 const TURN_FAILED_PREFIX = "[Turn failed:";
-const TURN_FAILED_SUFFIX_RE = /\s*\.?\s*This reply was not completed\s*[—–-]\s*resolve the cause above,\s*then resend\.?\s*$/i;
-const TURN_FAILED_SUFFIX_CLOSE_RE = /\s*\.?\s*This reply was not completed\s*[—–-]\s*resolve the cause above,\s*then resend\.?\]/i;
+const TURN_FAILED_SUFFIX_LEAD = "this reply was not completed";
+const TURN_FAILED_SUFFIX_MID = "resolve the cause above,";
+const TURN_FAILED_SUFFIX_TAIL = "then resend";
+const WS_CHAR_RE = /\s/;
 /** Longest `[Turn failed: ...]` notice held back (large enough for JSON provider error bodies). */
 export const TURN_FAILED_HOLD_MAX = 8192;
+
+function isWsChar(ch: string): boolean {
+  const code = ch.charCodeAt(0);
+  if (code === 0x20 || code === 0x09 || code === 0x0a || code === 0x0d) return true;
+  return code >= 0x0b && (code <= 0x0c || code >= 0x80) && WS_CHAR_RE.test(ch);
+}
+
+/**
+ * Linear-time matcher for the trailing `[Turn failed: ...]` boilerplate suffix:
+ * `\s*\.?\s*This reply was not completed\s*[—–-]\s*resolve the cause above,\s*then resend\.?`
+ * (optionally followed by `]` when `requireCloseBracket` is true, or trailing whitespace + end of string otherwise).
+ * Returns the `[start, end)` range to strip (or where `end - 1` is the closing `]`), or undefined if absent.
+ */
+function findTurnFailedSuffix(s: string, requireCloseBracket: boolean): { start: number; end: number } | undefined {
+  if (s.length === 0) return undefined;
+  const lower = s.toLowerCase();
+  let searchFrom = lower.length;
+  while (searchFrom >= 0) {
+    const idx = lower.lastIndexOf(TURN_FAILED_SUFFIX_LEAD, searchFrom);
+    if (idx === -1) return undefined;
+    let pos = idx + TURN_FAILED_SUFFIX_LEAD.length;
+    while (pos < s.length && isWsChar(s[pos]!)) pos++;
+    const dash = pos < s.length ? s[pos] : undefined;
+    if (dash === "—" || dash === "–" || dash === "-") {
+      pos++;
+      while (pos < s.length && isWsChar(s[pos]!)) pos++;
+      if (lower.startsWith(TURN_FAILED_SUFFIX_MID, pos)) {
+        pos += TURN_FAILED_SUFFIX_MID.length;
+        while (pos < s.length && isWsChar(s[pos]!)) pos++;
+        if (lower.startsWith(TURN_FAILED_SUFFIX_TAIL, pos)) {
+          pos += TURN_FAILED_SUFFIX_TAIL.length;
+          if (pos < s.length && s[pos] === ".") pos++;
+          let matched = false;
+          if (requireCloseBracket) {
+            if (pos < s.length && s[pos] === "]") {
+              pos++;
+              matched = true;
+            }
+          } else {
+            while (pos < s.length && isWsChar(s[pos]!)) pos++;
+            matched = pos === s.length;
+          }
+          if (matched) {
+            let start = idx;
+            while (start > 0 && isWsChar(s[start - 1]!)) start--;
+            if (start > 0 && s[start - 1] === ".") {
+              start--;
+              while (start > 0 && isWsChar(s[start - 1]!)) start--;
+            }
+            return { start, end: pos };
+          }
+        }
+      }
+    }
+    searchFrom = idx - 1;
+  }
+  return undefined;
+}
 const LOOPBACK_HOST_PORT = String.raw`(?:(?<![\w.])127\.0\.0\.1|(?<![\w.-])localhost|(?<![:\w])\[::1\]|(?<![:\w\[])::1):\d+(?!\d)`;
 const LOOPBACK_ECONNREFUSED_RE = new RegExp(String.raw`\bECONNREFUSED\b[\s\S]*?${LOOPBACK_HOST_PORT}`, "i");
 const LOOPBACK_ECONNREFUSED_REV_RE = new RegExp(String.raw`${LOOPBACK_HOST_PORT}[\s\S]*?\bECONNREFUSED\b`, "i");
@@ -291,8 +351,9 @@ const KNOWN_ERROR_CODES = new Set([
  * message wrapped in `[Turn failed: ...]`. Returns -1 if unclosed.
  */
 function findTurnFailedCloseBracket(s: string): number {
-  const suffixMatch = TURN_FAILED_SUFFIX_CLOSE_RE.exec(s);
-  if (suffixMatch) return suffixMatch.index + suffixMatch[0].length - 1;
+  if (s.length > TURN_FAILED_HOLD_MAX) return -1;
+  const suffix = findTurnFailedSuffix(s, true);
+  if (suffix) return suffix.end - 1;
   let depth = 0;
   for (let i = 0; i < s.length; i++) {
     const ch = s[i];
@@ -322,11 +383,14 @@ function findTurnFailedCloseBracket(s: string): number {
  * Returns undefined for normal prose or text containing extra content outside the bracketed notice.
  */
 export function extractTurnFailedNotice(text: string): string | undefined {
+  if (text.length > TURN_FAILED_HOLD_MAX) return undefined;
   const trimmed = text.trim();
   if (!trimmed.startsWith(TURN_FAILED_PREFIX)) return undefined;
   const closeIdx = findTurnFailedCloseBracket(trimmed);
   if (closeIdx !== trimmed.length - 1) return undefined;
-  const inner = trimmed.slice(TURN_FAILED_PREFIX.length, closeIdx).replace(TURN_FAILED_SUFFIX_RE, "").trim();
+  const rawInner = trimmed.slice(TURN_FAILED_PREFIX.length, closeIdx);
+  const suffix = findTurnFailedSuffix(rawInner, false);
+  const inner = (suffix ? rawInner.slice(0, suffix.start) : rawInner).trim();
   return inner === "" ? undefined : inner;
 }
 
@@ -702,7 +766,7 @@ export class AcpRelay {
   /** The tail of the message text of each session's open prompt (`limitInMessage` only). */
   private readonly messageTail = new Map<string, string>();
   /** The chunks of a message that may be a limit or invalid-arg warning sentence, held back until it is clear. */
-  private readonly held = new Map<string, { lines: string[]; text: string }>();
+  private readonly held = new Map<string, { lines: string[]; text: string; promptKey?: string }>();
   /** Sessions in the middle of an agent message that was already let through. */
   private readonly inMessage = new Set<string>();
   /** Set by `answerPrompt` when it answered with a structured error that replaces the held warning chunks. */
@@ -1640,7 +1704,9 @@ export class AcpRelay {
         }
       }
       const notice = sessionId !== undefined ? await this.inTurnLimitFromUpdate(sessionId, kind, update) : undefined;
-      const prevHeldText = sessionId !== undefined && kind === "agent_message_chunk" ? this.held.get(sessionId)?.text : undefined;
+      const currentHeld = sessionId !== undefined && kind === "agent_message_chunk" ? this.held.get(sessionId) : undefined;
+      const activeKey = sessionId !== undefined ? this.activePromptKey(sessionId) : undefined;
+      const prevHeldText = currentHeld !== undefined && currentHeld.promptKey === activeKey ? currentHeld.text : undefined;
       const lines = this.holdLimitChunks(sessionId, kind, params, line);
       if (sessionId !== undefined && kind === "agent_message_chunk" && lines.length > 0 && this.promptOpen(sessionId)) {
         const chunkText = obj(update?.content)?.text;
@@ -1712,8 +1778,7 @@ export class AcpRelay {
         this.dropPendingAsks(prompt.sessionId);
         this.dropActiveTools(prompt.sessionId);
       }
-      this.held.delete(prompt.sessionId);
-      this.inMessage.delete(prompt.sessionId);
+      this.clearHeldForPrompt(prompt.sessionId, promptKey);
       this.opts.log?.("acp-relay: suppressed turn.agent_busy error after prompt cancel; returning cancelled");
       return [JSON.stringify({ jsonrpc: "2.0", id: prompt.id, result: { stopReason: "cancelled" } })];
     }
@@ -1721,11 +1786,17 @@ export class AcpRelay {
       return [];
     }
 
-    const held = this.held.get(prompt.sessionId);
-    this.held.delete(prompt.sessionId);
-    this.inMessage.delete(prompt.sessionId);
+    const rawHeld = this.held.get(prompt.sessionId);
+    const ownsHeld = rawHeld !== undefined && rawHeld.promptKey === promptKey;
+    const held = ownsHeld ? rawHeld : undefined;
+    if (ownsHeld) {
+      this.held.delete(prompt.sessionId);
+      this.inMessage.delete(prompt.sessionId);
+    }
 
-    const turnFailedReason = extractTurnFailedNotice(held?.text ?? "") ?? prompt.turnFailedReason;
+    const turnFailedReason = prompt.cancelled
+      ? undefined
+      : extractTurnFailedNotice(held?.text ?? "") ?? prompt.turnFailedReason;
     if (this.maybeRetryLoopbackEconnrefused(clientMsg, prompt, promptKey, turnFailedReason)) {
       return [];
     }
@@ -1740,6 +1811,8 @@ export class AcpRelay {
     if (!this.promptOpen(prompt.sessionId)) {
       this.dropPendingAsks(prompt.sessionId);
       this.dropActiveTools(prompt.sessionId);
+      this.held.delete(prompt.sessionId);
+      this.inMessage.delete(prompt.sessionId);
     }
     this.suppressHeld = false;
     const answer = await this.answerPrompt(clientMsg, prompt, clientLine, held?.text, turnFailedReason);
@@ -1756,16 +1829,35 @@ export class AcpRelay {
     }
   }
 
-  /**
-   * Attributes a `[Turn failed: <reason>]` notice captured during a non-message update to the active (non-cancelled)
-   * prompt on the session, skipping cancelled/steered prompts so a steered-in prompt's own notice is not dropped.
-   */
-  private recordTurnFailedReason(sessionId: string, reason: string): void {
-    for (const p of this.prompts.values()) {
-      if (p.sessionId !== sessionId || p.cancelled) continue;
-      p.turnFailedReason = reason;
-      return;
+  /** Returns the promptKey of the active (non-cancelled) prompt on `sessionId`, if any. */
+  private activePromptKey(sessionId: string): string | undefined {
+    for (const [pk, p] of this.prompts) {
+      if (p.sessionId === sessionId && !p.cancelled) return pk;
     }
+    return undefined;
+  }
+
+  /** Clears held chunks and `inMessage` when they belong to `promptKey` or no prompt remains open on `sessionId`. */
+  private clearHeldForPrompt(sessionId: string, promptKey: string): void {
+    const held = this.held.get(sessionId);
+    if (!this.promptOpen(sessionId)) {
+      this.held.delete(sessionId);
+      this.inMessage.delete(sessionId);
+    } else if (held && held.promptKey === promptKey) {
+      this.held.delete(sessionId);
+      this.inMessage.delete(sessionId);
+    }
+  }
+
+  /**
+   * Attributes a `[Turn failed: <reason>]` notice captured during a non-message update to the prompt that owned the
+   * held notice, refusing to attribute it to a different or cancelled prompt after a steer.
+   */
+  private recordTurnFailedReason(sessionId: string, reason: string, ownerPromptKey?: string): void {
+    if (ownerPromptKey === undefined) return;
+    const p = this.prompts.get(ownerPromptKey);
+    if (!p || p.sessionId !== sessionId || p.cancelled) return;
+    p.turnFailedReason = reason;
   }
 
   /**
@@ -1884,14 +1976,27 @@ export class AcpRelay {
           this.dropPendingAsks(current.sessionId);
           this.dropActiveTools(current.sessionId);
         }
-        const errPayload =
-          pending?.msgError !== undefined
-            ? pending.msgError
-            : {
-                code: TURN_FAILED_CODE,
-                message: redactText(pending?.reason ?? "Loopback ECONNREFUSED", MESSAGE_MAX),
-                data: { source: ERROR_SOURCE, code: "ECONNREFUSED", retryable: true },
-              };
+        this.clearHeldForPrompt(current.sessionId, promptKey);
+        const turnFailedReason = pending?.reason;
+        let errPayload: unknown;
+        if (pending?.msgError !== undefined) {
+          const resolved = this.resolvePromptError(pending.msgError, current.sessionId, turnFailedReason);
+          if (resolved.limitText !== undefined) {
+            this.limitFailure(current.sessionId, resolved.limitText, undefined, resolved.limitCode);
+            void this.opts.limit?.flushSession(current.sessionId);
+          }
+          errPayload = resolved.error;
+        } else {
+          const reason = turnFailedReason ?? "Loopback ECONNREFUSED";
+          const code = extractErrorCode(reason) ?? "ECONNREFUSED";
+          errPayload = {
+            code: TURN_FAILED_CODE,
+            message: redactText(reason, MESSAGE_MAX),
+            data: { source: ERROR_SOURCE, code, retryable: true },
+          };
+          this.limitFailure(current.sessionId, reason, undefined, code);
+          void this.opts.limit?.flushSession(current.sessionId);
+        }
         this.emitToClient(JSON.stringify({ jsonrpc: "2.0", id: current.id, error: errPayload }));
         this.opts.log?.("acp-relay: cancelled pending loopback ECONNREFUSED retry because real output arrived during backoff; returning original error");
         return;
@@ -1973,7 +2078,7 @@ export class AcpRelay {
     const held = this.held.get(sessionId);
     if (kind !== "agent_message_chunk") {
       // Any other update ends the message: if what was held is a standalone [Turn failed: ...] notice, record it on the
-      // oldest open prompt (skipping cancelled/steered prompts) unless real output is continuing the turn.
+      // prompt that owned the held chunks (skipping cancelled/steered prompts).
       this.held.delete(sessionId);
       this.inMessage.delete(sessionId);
       if (held) {
@@ -1982,7 +2087,7 @@ export class AcpRelay {
           // Only a new tool_call represents genuine recovery that clears a held notice;
           // tool_call_update (e.g. status: "failed"), agent_thought_chunk, usage_update, etc. must preserve it.
           if (kind !== "tool_call") {
-            this.recordTurnFailedReason(sessionId, reason);
+            this.recordTurnFailedReason(sessionId, reason, held.promptKey);
           }
           return [line];
         }
@@ -1992,27 +2097,42 @@ export class AcpRelay {
     }
     const chunk = obj(obj(params?.update)?.content)?.text;
     if (typeof chunk !== "string") return held ? [...held.lines, line] : [line];
+    const currentKey = this.activePromptKey(sessionId);
+    let prefixLines: string[] = [];
+    let activeHeld = held;
+    if (activeHeld && activeHeld.promptKey !== currentKey) {
+      // A steer switched the active prompt while chunks were held: do not merge or attribute old prompt's held text.
+      this.held.delete(sessionId);
+      this.inMessage.delete(sessionId);
+      const oldReason = extractTurnFailedNotice(activeHeld.text);
+      if (oldReason !== undefined) {
+        this.recordTurnFailedReason(sessionId, oldReason, activeHeld.promptKey);
+      } else {
+        prefixLines = activeHeld.lines;
+      }
+      activeHeld = undefined;
+    }
     const shouldHold = (text: string, midMessage: boolean): boolean =>
       mayBeTurnFailedMessage(text, midMessage) ||
       (!midMessage && checkLimit && mayBeLimitMessage(text)) ||
       (checkInvalidArg && mayBeMidstreamWarningMessage(text, midMessage));
-    if (held) {
-      held.lines.push(line);
-      held.text += chunk;
+    if (activeHeld) {
+      activeHeld.lines.push(line);
+      activeHeld.text += chunk;
       const midMessage = this.inMessage.has(sessionId);
-      const maxHold = mayBeTurnFailedMessage(held.text, midMessage) ? TURN_FAILED_HOLD_MAX : HOLD_MAX;
-      if (held.lines.length <= maxHold && shouldHold(held.text, midMessage)) return [];
+      const maxHold = mayBeTurnFailedMessage(activeHeld.text, midMessage) ? TURN_FAILED_HOLD_MAX : HOLD_MAX;
+      if (activeHeld.lines.length <= maxHold && shouldHold(activeHeld.text, midMessage)) return prefixLines;
       this.held.delete(sessionId);
       this.inMessage.add(sessionId);
-      return held.lines;
+      return [...prefixLines, ...activeHeld.lines];
     }
     const midMessage = this.inMessage.has(sessionId);
     if (shouldHold(chunk, midMessage)) {
-      this.held.set(sessionId, { lines: [line], text: chunk });
-      return [];
+      this.held.set(sessionId, { lines: [line], text: chunk, promptKey: currentKey });
+      return prefixLines;
     }
     this.inMessage.add(sessionId);
-    return [line];
+    return [...prefixLines, line];
   }
 
   /** The lines held back for every session: the process writes them when the agent ends, before it answers the open prompts. */
@@ -2044,6 +2164,77 @@ export class AcpRelay {
     } })];
   }
 
+  /**
+   * Resolves a JSON-RPC prompt error together with any captured `[Turn failed: ...]` notice reason using the same
+   * promotion / append / `describeError` rules for both `answerPrompt` and loopback backoff aborts.
+   */
+  private resolvePromptError(
+    msgError: unknown,
+    _sessionId: string,
+    turnFailedReason: string | undefined,
+  ): {
+    error: unknown;
+    described: boolean;
+    suppressHeld: boolean;
+    logMessage?: string;
+    limitText?: string;
+    limitCode?: string;
+  } {
+    const described = describeError(msgError);
+    const err = obj(msgError);
+    const errMessage = str(err?.message) ?? "";
+    const baseMessage = str(described?.message) ?? errMessage;
+    const errText = `${baseMessage} ${errorDetail(err?.data) ?? ""}`.trim();
+    const data = obj(err?.data);
+    if (turnFailedReason !== undefined) {
+      if (baseMessage === "" || GENERIC_MESSAGE.test(baseMessage)) {
+        const retryable = isLoopbackEconnrefused(turnFailedReason);
+        const code = extractErrorCode(turnFailedReason) ?? "turn_failed";
+        const promotedData = { ...data, source: ERROR_SOURCE, code, retryable };
+        return {
+          error: { code: TURN_FAILED_CODE, message: redactText(turnFailedReason, MESSAGE_MAX), data: promotedData },
+          described: true,
+          suppressHeld: true,
+          logMessage: `acp-relay: promoted Turn failed notice into prompt error (${redactText(code, 64)})`,
+          limitText: turnFailedReason,
+          limitCode: code,
+        };
+      }
+      if (errText.includes(turnFailedReason)) {
+        return {
+          error: described ?? msgError,
+          described: described !== undefined,
+          suppressHeld: true,
+          limitText: errText,
+          limitCode: err?.code !== undefined ? String(err.code) : undefined,
+        };
+      }
+      const retryable = isLoopbackEconnrefused(turnFailedReason);
+      const code = extractErrorCode(turnFailedReason);
+      const combinedMsg = redactText(`${baseMessage}: ${turnFailedReason}`, MESSAGE_MAX);
+      const mergedData = {
+        ...data,
+        ...(code !== undefined && data?.code === undefined ? { code } : {}),
+        ...(data?.retryable === undefined ? { retryable } : {}),
+      };
+      return {
+        error: { ...err, code: described?.code ?? err?.code ?? TURN_FAILED_CODE, message: combinedMsg, data: mergedData },
+        described: true,
+        suppressHeld: true,
+        logMessage: `acp-relay: appended Turn failed notice reason to prompt error${code !== undefined ? ` (${redactText(code, 64)})` : ""}`,
+        limitText: combinedMsg,
+        limitCode: err?.code !== undefined ? String(err.code) : undefined,
+      };
+    }
+    return {
+      error: described ?? msgError,
+      described: described !== undefined,
+      suppressHeld: false,
+      limitText: errText,
+      limitCode: err?.code !== undefined ? String(err.code) : undefined,
+    };
+  }
+
   private async answerPrompt(msg: Json, prompt: Prompt, line: string, heldText?: string, turnFailedReason?: string): Promise<string[]> {
     const hadOutput = (this.output.get(prompt.sessionId) ?? 0) > prompt.outputAtStart;
     if (!this.promptOpen(prompt.sessionId)) this.output.delete(prompt.sessionId);
@@ -2051,49 +2242,31 @@ export class AcpRelay {
 
     const nativeQuota = this.opts.adapter?.nativeQuotaRefusal && !prompt.cancelled;
     if (msg.error !== undefined) {
-      const described = describeError(msg.error);
       const err = obj(msg.error);
-      const errMessage = str(err?.message) ?? "";
-      const baseMessage = str(described?.message) ?? errMessage;
-      const errText = `${baseMessage} ${errorDetail(err?.data) ?? ""}`.trim();
       const data = obj(err?.data);
-      if (turnFailedReason !== undefined) {
-        if (baseMessage === "" || GENERIC_MESSAGE.test(baseMessage)) {
-          this.suppressHeld = true;
-          const retryable = isLoopbackEconnrefused(turnFailedReason);
-          const code = extractErrorCode(turnFailedReason) ?? "turn_failed";
-          const promotedData = { ...data, source: ERROR_SOURCE, code, retryable };
-          this.limitFailure(prompt.sessionId, turnFailedReason, undefined, code);
-          await this.opts.limit?.flushSession(prompt.sessionId);
-          this.opts.log?.(`acp-relay: promoted Turn failed notice into prompt error (${redactText(code, 64)})`);
-          return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { code: TURN_FAILED_CODE, message: redactText(turnFailedReason, MESSAGE_MAX), data: promotedData } })];
-        }
-        if (errText.includes(turnFailedReason)) {
-          this.suppressHeld = true;
-        } else {
-          this.suppressHeld = true;
-          const retryable = isLoopbackEconnrefused(turnFailedReason);
-          const code = extractErrorCode(turnFailedReason);
-          const combinedMsg = redactText(`${baseMessage}: ${turnFailedReason}`, MESSAGE_MAX);
-          const mergedData = {
-            ...data,
-            ...(code !== undefined && data?.code === undefined ? { code } : {}),
-            ...(data?.retryable === undefined ? { retryable } : {}),
-          };
-          this.limitFailure(prompt.sessionId, combinedMsg, undefined, err?.code !== undefined ? String(err.code) : undefined);
-          await this.opts.limit?.flushSession(prompt.sessionId);
-          this.opts.log?.(`acp-relay: appended Turn failed notice reason to prompt error${code !== undefined ? ` (${redactText(code, 64)})` : ""}`);
-          return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: { ...err, code: described?.code ?? err?.code ?? TURN_FAILED_CODE, message: combinedMsg, data: mergedData } })];
-        }
+      const described = describeError(msg.error);
+      const baseMessage = str(described?.message) ?? str(err?.message) ?? "";
+      const errText = `${baseMessage} ${errorDetail(err?.data) ?? ""}`.trim();
+      if (nativeQuota && turnFailedReason === undefined && (data?.code === "usage_limit" || isLimitFailure({ text: errText, code: String(err?.code) }))) {
+        return this.quotaRefusal(msg, prompt, errText, str(data?.resetAt));
+      }
+      const effectiveReason = prompt.cancelled ? undefined : turnFailedReason;
+      const resolved = this.resolvePromptError(msg.error, prompt.sessionId, effectiveReason);
+      if (resolved.suppressHeld) this.suppressHeld = true;
+      if (effectiveReason !== undefined && resolved.logMessage !== undefined) {
+        this.limitFailure(prompt.sessionId, resolved.limitText ?? errText, undefined, resolved.limitCode);
+        await this.opts.limit?.flushSession(prompt.sessionId);
+        this.opts.log?.(resolved.logMessage);
+        return [JSON.stringify({ jsonrpc: "2.0", id: msg.id, error: resolved.error })];
       }
       if (nativeQuota && (data?.code === "usage_limit" || isLimitFailure({ text: errText, code: String(err?.code) }))) {
         return this.quotaRefusal(msg, prompt, errText, str(data?.resetAt));
       }
       this.limitFailure(prompt.sessionId, errText, undefined, err?.code !== undefined ? String(err.code) : undefined);
       await this.opts.limit?.flushSession(prompt.sessionId);
-      if (!described) return [line];
-      this.opts.log?.(`acp-relay: prompt error given its reason (code ${String(described.code)})`);
-      return [JSON.stringify({ ...msg, error: described })];
+      if (!resolved.described) return [line];
+      this.opts.log?.(`acp-relay: prompt error given its reason (code ${String(obj(resolved.error)?.code)})`);
+      return [JSON.stringify({ ...msg, error: resolved.error })];
     }
     const tail = this.messageTail.get(prompt.sessionId);
     if (!this.promptOpen(prompt.sessionId)) this.messageTail.delete(prompt.sessionId);
