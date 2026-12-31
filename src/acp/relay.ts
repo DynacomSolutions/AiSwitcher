@@ -1845,8 +1845,8 @@ export class AcpRelay {
     if (!this.promptOpen(sessionId)) {
       this.held.delete(sessionId);
       this.inMessage.delete(sessionId);
-    } else if (held && held.promptKey === promptKey) {
-      this.held.delete(sessionId);
+    } else if (held === undefined || held.promptKey === promptKey) {
+      if (held !== undefined) this.held.delete(sessionId);
       this.inMessage.delete(sessionId);
     }
   }

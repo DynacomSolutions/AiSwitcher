@@ -3385,4 +3385,62 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(parsed.error).toBeDefined();
     expect(parsed.result).toBeUndefined();
   });
+
+  test("agy quota failure after cancelled prompt answers turn.agent_busy is still reported as usage_limit error", async () => {
+    const agyQuota = "⚠ You have exhausted your quota on this model.";
+    const r = new AcpRelay({ limitInMessage: true });
+
+    r.fromClient(prompt(33, "s1"));
+    const firstChunk = textChunk("Working on it", "s1");
+    expect(await r.fromAgent(firstChunk)).toEqual([firstChunk]);
+    // Cancel prompt 33 and steer with prompt 34 while inMessage is set and rawHeld is undefined.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } }));
+    r.fromClient(prompt(34, "s1"));
+    const busyErr = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 33,
+      error: { code: -32603, message: "another turn is already in progress", data: { code: "turn.agent_busy" } },
+    });
+    expect(await r.fromAgent(busyErr)).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 33, result: { stopReason: "cancelled" } })]);
+
+    // Prompt 34 hits an agy quota failure line.
+    expect(await r.fromAgent(textChunk(agyQuota, "s1"))).toEqual([]);
+    const out = await r.fromAgent(endTurn(34));
+    expect(out).toHaveLength(1);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.id).toBe(34);
+    expect(parsed.error?.data?.code).toBe("usage_limit");
+    expect(parsed.result).toBeUndefined();
+  });
+
+  test("agy quota failure after cancelled prompt answers turn.agent_busy with toAgent wired is still reported as usage_limit error", async () => {
+    const agyQuota = "⚠ You have exhausted your quota on this model.";
+    const toAgent: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      limitInMessage: true,
+      turnBusyRetryDelaysMs: [5],
+    });
+
+    r.fromClient(prompt(35, "s1"));
+    const firstChunk = textChunk("Working on it", "s1");
+    expect(await r.fromAgent(firstChunk)).toEqual([firstChunk]);
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } }));
+    r.fromClient(prompt(36, "s1"));
+    const busyErr = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 35,
+      error: { code: -32603, message: "another turn is already in progress", data: { code: "turn.agent_busy" } },
+    });
+    expect(await r.fromAgent(busyErr)).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 35, result: { stopReason: "cancelled" } })]);
+
+    expect(await r.fromAgent(textChunk(agyQuota, "s1"))).toEqual([]);
+    const out = await r.fromAgent(endTurn(36));
+    expect(out).toHaveLength(1);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.id).toBe(36);
+    expect(parsed.error?.data?.code).toBe("usage_limit");
+    expect(parsed.result).toBeUndefined();
+    expect(toAgent).toEqual([]);
+  });
 });
