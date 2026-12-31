@@ -3333,4 +3333,56 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(await r.fromAgent(ok)).toEqual([ok]);
     expect(await r.fromAgent(endTurn(retry1.id))).toEqual([JSON.stringify({ jsonrpc: "2.0", id: 22, result: { stopReason: "end_turn" } })]);
   });
+
+  test("agy quota failure after a steer is still held and reported as an error", async () => {
+    const quotaText = "You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE no pool member has headroom). Resets at 2026-12-01T16:03:50.000Z.";
+    const r = new AcpRelay({ limitInMessage: true });
+
+    r.fromClient(prompt(30, "s1"));
+    const firstChunk = textChunk("Working on it", "s1");
+    expect(await r.fromAgent(firstChunk)).toEqual([firstChunk]);
+    // Steer with a second prompt while the first has streamed non-held text (inMessage is set, rawHeld is undefined).
+    r.fromClient(prompt(31, "s1"));
+    expect(await r.fromAgent(endTurn(30))).toEqual([endTurn(30)]);
+
+    // Second prompt immediately hits an agy quota limit message.
+    expect(await r.fromAgent(textChunk(quotaText, "s1"))).toEqual([]);
+    const out = await r.fromAgent(endTurn(31));
+    expect(out).toHaveLength(1);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.id).toBe(31);
+    expect(parsed.error).toBeDefined();
+    expect(parsed.result).toBeUndefined();
+  });
+
+  test("agy quota failure after a mid-stream 400 recovery is still held and reported as an error", async () => {
+    const quotaText = "You've hit your usage limit (AIS gateway: SYNTHETIC_FIXTURE no pool member has headroom). Resets at 2026-12-01T16:03:50.000Z.";
+    const toAgent: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      limitInMessage: true,
+      recoverMidstreamInvalidArgument: true,
+    });
+
+    r.fromClient(prompt(32, "s1"));
+    const partial = textChunk("Partial output", "s1");
+    expect(await r.fromAgent(partial)).toEqual([partial]);
+    const generic400 = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 32,
+      error: { code: TURN_FAILED_CODE, message: "INVALID_ARGUMENT (code 400): Request contains an invalid argument." },
+    });
+    expect(await r.fromAgent(generic400)).toEqual([]);
+    expect(toAgent).toHaveLength(1);
+    const retryReq = JSON.parse(toAgent[0]!);
+
+    // Continued prompt hits an agy quota limit message.
+    expect(await r.fromAgent(textChunk(quotaText, "s1"))).toEqual([]);
+    const out = await r.fromAgent(endTurn(retryReq.id));
+    expect(out).toHaveLength(1);
+    const parsed = JSON.parse(out[0]!);
+    expect(parsed.id).toBe(32);
+    expect(parsed.error).toBeDefined();
+    expect(parsed.result).toBeUndefined();
+  });
 });

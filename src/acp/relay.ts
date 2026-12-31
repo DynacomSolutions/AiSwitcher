@@ -1791,6 +1791,8 @@ export class AcpRelay {
     const held = ownsHeld ? rawHeld : undefined;
     if (ownsHeld) {
       this.held.delete(prompt.sessionId);
+    }
+    if (ownsHeld || rawHeld === undefined) {
       this.inMessage.delete(prompt.sessionId);
     }
 
