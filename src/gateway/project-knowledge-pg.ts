@@ -50,7 +50,7 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number)
     // ended the shared PostgreSQL 17 + TimescaleDB 2.32.3 server with SIGSEGV again and again (mo-cztaqe, mo-hkls6h), also after
     // every chunk was decompressed. A crash of one backend stops the whole server (`restart_after_crash` is off) and moves the
     // primary of every tenant, so this read must not touch the hypertable at all.
-    const explicitRows = await guardedRead<Array<Record<string, unknown>>>(sql, [], async (q) => {
+    const explicitRows = await guardedRead<Array<Record<string, unknown>> | null>(sql, null, async (q) => {
       return (await q`
         SELECT lower(trim(project)) AS project FROM gateway_explicit_project_labels
          WHERE last_seen_at >= ${sinceIso}::timestamptz AND COALESCE(trim(project), '') <> ''
@@ -60,7 +60,9 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number)
       SELECT lower(trim(default_project)) AS project FROM gateway_apps
        WHERE COALESCE(trim(default_project), '') <> ''
        GROUP BY 1`) as Array<Record<string, unknown>>;
-    const rows = [...explicitRows, ...appRows];
+    // A failed read of the label table is not cached: it is the only live source, so it is read again on the next call.
+    if (explicitRows === null) liveLabelCache.delete(cacheKey);
+    const rows = [...(explicitRows ?? []), ...appRows];
     const deduped = new Set<string>();
     for (const r of rows) {
       const valid = validProjectLabel(labelOf(r));
@@ -73,7 +75,7 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number)
   return await labels;
 }
 
-/** Forgets the cached live-header scan (tests). */
+/** Forgets the cached live header labels (tests). */
 export function resetProjectKnowledgeCache(cacheKey: object): void {
   liveLabelCache.delete(cacheKey);
 }
@@ -86,9 +88,9 @@ export interface LoadedProjectKnowledge {
 
 /**
  * Reads the evidence and builds the known-label list with its context attached (`contextOfKnown`). `sql` may be a transaction;
- * `opts.cacheKey` (default `sql`) names the handle the live-header scan is cached on.
+ * `opts.cacheKey` (default `sql`) names the handle the live header labels are cached on.
  */
-export async function loadProjectKnowledge(sql: SQL, opts: { cacheKey?: object; now?: number; inTransaction?: boolean } = {}): Promise<LoadedProjectKnowledge> {
+export async function loadProjectKnowledge(sql: SQL, opts: { cacheKey?: object; now?: number; /** Unused since mo-hkls6h (no hypertable scan). */ inTransaction?: boolean } = {}): Promise<LoadedProjectKnowledge> {
   const header = await loadExplicitHeaderLabels(sql, opts.cacheKey ?? sql, opts.now ?? Date.now());
   const canonical = (await sql`
     SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) AS project

@@ -447,6 +447,24 @@ describe("session-based project attribution helpers", () => {
     const missing = await runScenario({ explicitThrow: true });
     expect(missing.res.known).toEqual(["acme/app-default"]);
     expect(missing.seen.some((s) => /FROM gateway_usage\b/.test(s.text))).toBe(false);
+
+    // A failed read of the label table is not cached: the next call reads the table again.
+    let fail = true;
+    const reads: string[] = [];
+    const tag2 = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("FROM gateway_explicit_project_labels")) {
+        reads.push(text);
+        return fail ? Promise.reject(new Error("canceling statement due to lock timeout")) : Promise.resolve([{ project: "acme/back" }]);
+      }
+      return Promise.resolve([]);
+    };
+    const sql2 = tag2 as unknown as SQL;
+    resetProjectKnowledgeCache(sql2);
+    expect((await loadProjectKnowledge(sql2, { now })).known).toEqual([]);
+    fail = false;
+    expect((await loadProjectKnowledge(sql2, { now: now + 1000 })).known).toEqual(["acme/back"]);
+    expect(reads).toHaveLength(2);
   });
 
   test("collectExplicitProjectLabels keeps max ts per live explicit label and ignores historical/blank rows", () => {
