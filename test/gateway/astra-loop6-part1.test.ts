@@ -99,7 +99,7 @@ describe("loop 6 fix D: a worktree folder names a repository only in the reposit
 
   test("the known labels never come from the rolled-up table and an inferred label needs an explicit owner", async () => {
     const { sql, texts } = mockSql((text) => {
-      if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) return [{ project: "acme-org/acme-app" }];
+      if (text.includes("FROM gateway_explicit_project_labels")) return [{ project: "acme-org/acme-app" }];
       if (text.includes("regexp_replace(cwd")) return [];
       if (text.includes("detected_project")) return [{ project: "acme-org/acme-web" }, { project: "dockurr-demo/macos" }, { project: "mdx-demo/apps" }];
       return [];
@@ -112,11 +112,10 @@ describe("loop 6 fix D: a worktree folder names a repository only in the reposit
     expect(texts.every((text) => !text.includes("gateway_usage_projects_daily"))).toBe(true);
   });
 
-  test("the live header scan reads only active rows without a historical key, and the evidence query does the same", async () => {
+  test("the live header labels never scan the ledger, and the evidence query reads only active rows without a historical key", async () => {
     const { sql, texts } = mockSql(() => []);
     await loadProjectKnowledge(sql, { cacheKey: {} });
-    const scan = texts.find((text) => text.includes("COALESCE(app, '') <> 'historical-ingest'"))!;
-    expect(scan).toContain("historical_active AND historical_key IS NULL");
+    expect(texts.some((text) => /FROM gateway_usage\b/.test(text))).toBe(false);
     const evidence = mockSql(() => []);
     await loadEvidence(evidence.sql, "claude", "acct-alpha", ["s-1"], "2026-06-03");
     const labels = evidence.texts.find((text) => text.includes("app <> 'historical-ingest'"))!;
