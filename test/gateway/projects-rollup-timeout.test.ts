@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import type { SQL } from "bun";
 import { classifyStatement } from "../../src/gateway/pg-statement-class.ts";
 import { HYPERTABLE_SCAN_GUARDS_SQL } from "../../src/gateway/hypertable-guards-pg.ts";
+import { collectExplicitProjectLabels } from "../../src/gateway/pg-store.ts";
 import { loadProjectKnowledge, resetProjectKnowledgeCache } from "../../src/gateway/project-knowledge-pg.ts";
 import { isStatementTimeout, projectLabelFromSession, PROJECTS_ROLLUP_INSERT_SQL, PROJECTS_ROLLUP_WIDE_TRAIL_DAYS, readProjectSessions, rollupProjectsDaily } from "../../src/gateway/projects-rollup-pg.ts";
 import { runToolsRollupPasses } from "../../src/gateway/serve.ts";
@@ -362,10 +363,18 @@ describe("session-based project attribution helpers", () => {
     // Standalone pool caller of loadProjectKnowledge (e.g. historical-ingest-pg.ts) wraps the 90d scan in a guarded transaction,
     // uses a concrete timestamptz parameter (no `now() -` runtime exclusion), splits the `UNION` into separate queries, and deduplicates.
     const pkLog: string[] = [];
-    const pkSqlSeen: string[] = [];
-    const pkTxTag = (strings: TemplateStringsArray): Promise<unknown[]> => {
+    const pkSqlSeen: Array<{ text: string; vals: unknown[] }> = [];
+    const pkTxTag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
       const text = strings.join("?");
-      pkSqlSeen.push(text);
+      pkSqlSeen.push({ text, vals });
+      if (text.includes("FROM gateway_explicit_project_labels")) {
+        pkLog.push("explicit");
+        return Promise.resolve([{ project: "acme/explicit-only" }]);
+      }
+      if (text.includes("to_regclass('timescaledb_information.chunks')")) {
+        pkLog.push("chunks-check");
+        return Promise.resolve([{ ok: false }]);
+      }
       if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
         pkLog.push("scan");
         return Promise.resolve([{ project: "acme/widget" }]);
@@ -380,7 +389,7 @@ describe("session-based project attribution helpers", () => {
       begin: () => {
         throw new Error("ERR_POSTGRES_INVALID_TRANSACTION_STATE: cannot call begin inside a transaction use savepoint() instead");
       },
-      savepoint: () => Promise.resolve([]),
+      savepoint: (cb: (q: unknown) => Promise<unknown>) => cb(pkTx),
       unsafe: (text: string): Promise<unknown[]> => {
         if (text === HYPERTABLE_SCAN_GUARDS_SQL) pkLog.push("guards");
         return Promise.resolve([]);
@@ -389,9 +398,9 @@ describe("session-based project attribution helpers", () => {
     const pkSql = Object.assign(pkTxTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(pkTx) }) as unknown as SQL;
     resetProjectKnowledgeCache(pkSql);
     const loadedFromPool = await loadProjectKnowledge(pkSql);
-    expect(pkLog).toEqual(["guards", "scan", "apps"]);
-    expect(loadedFromPool.known).toEqual(["acme/widget", "acme/app-only"]);
-    const usageScanSql = pkSqlSeen.find((s) => s.includes("COALESCE(app, '') <> 'historical-ingest'"))!;
+    expect(pkLog).toEqual(["guards", "explicit", "chunks-check", "scan", "apps"]);
+    expect(loadedFromPool.known).toEqual(["acme/explicit-only", "acme/widget", "acme/app-only"]);
+    const usageScanSql = pkSqlSeen.find((s) => s.text.includes("COALESCE(app, '') <> 'historical-ingest'"))!.text;
     expect(usageScanSql).toContain("ts >= ?::timestamptz");
     expect(usageScanSql).not.toContain("now() -");
     expect(usageScanSql).not.toContain("UNION");
@@ -401,8 +410,124 @@ describe("session-based project attribution helpers", () => {
     pkLog.length = 0;
     resetProjectKnowledgeCache(pkTx);
     const loadedFromTx = await loadProjectKnowledge(pkTx as unknown as SQL);
-    expect(pkLog).toEqual(["guards", "scan", "apps"]);
-    expect(loadedFromTx.known).toEqual(["acme/widget", "acme/app-only"]);
+    expect(pkLog).toEqual(["guards", "explicit", "chunks-check", "scan", "apps"]);
+    expect(loadedFromTx.known).toEqual(["acme/explicit-only", "acme/widget", "acme/app-only"]);
+  });
+
+  test("loadProjectKnowledge clamps gateway_usage scan past max compressed chunk end and degrades cleanly without TimescaleDB", async () => {
+    const now = Date.parse("2026-12-31T10:00:00.000Z");
+    const ninetyDaysAgo = new Date(now - 90 * 86_400_000).toISOString();
+    const midWindow = "2026-12-15T00:00:00.000Z";
+    const futureChunk = "2027-01-01T00:00:00.000Z";
+
+    const runScenario = async (opts: {
+      chunkPresent: boolean;
+      chunkThrow?: boolean;
+      explicitThrow?: boolean;
+      maxCompressedEnd: string | Date | null;
+      explicitRows?: Array<{ project: string }>;
+      usageRows?: Array<{ project: string }>;
+    }) => {
+      const seen: Array<{ text: string; vals: unknown[] }> = [];
+      const tag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
+        const text = strings.join("?");
+        seen.push({ text, vals });
+        if (text.includes("FROM gateway_explicit_project_labels")) {
+          if (opts.explicitThrow) return Promise.reject(new Error("relation \"gateway_explicit_project_labels\" does not exist"));
+          return Promise.resolve(opts.explicitRows ?? []);
+        }
+        if (text.includes("to_regclass('timescaledb_information.chunks')")) {
+          if (opts.chunkThrow) return Promise.reject(new Error("schema \"timescaledb_information\" does not exist"));
+          return Promise.resolve([{ ok: opts.chunkPresent }]);
+        }
+        if (text.includes("max(c.range_end)")) {
+          return Promise.resolve([{ max_compressed_end: opts.maxCompressedEnd }]);
+        }
+        if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
+          return Promise.resolve(opts.usageRows ?? []);
+        }
+        return Promise.resolve([]);
+      };
+      const tx = Object.assign(tag, {
+        savepoint: (cb: (q: unknown) => Promise<unknown>) => cb(tx),
+        unsafe: () => Promise.resolve([]),
+      });
+      const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
+      resetProjectKnowledgeCache(sql);
+      const res = await loadProjectKnowledge(sql, { now });
+      const usageCall = seen.find((s) => s.text.includes("COALESCE(app, '') <> 'historical-ingest'"));
+      return { res, usageCall };
+    };
+
+    // 1. Compressed chunk inside 90d window clamps lower bound to max_compressed_end.
+    const clamped = await runScenario({
+      chunkPresent: true,
+      maxCompressedEnd: midWindow,
+      explicitRows: [{ project: "acme/live-table" }],
+      usageRows: [{ project: "acme/uncompressed" }],
+    });
+    expect(clamped.res.known).toEqual(["acme/live-table", "acme/uncompressed"]);
+    expect(clamped.usageCall?.vals[0]).toBe(midWindow);
+
+    // 2. Compressed chunk covering through now skips gateway_usage scan completely.
+    const skipped = await runScenario({
+      chunkPresent: true,
+      maxCompressedEnd: futureChunk,
+      explicitRows: [{ project: "acme/live-table" }],
+      usageRows: [{ project: "acme/should-not-scan" }],
+    });
+    expect(skipped.res.known).toEqual(["acme/live-table"]);
+    expect(skipped.usageCall).toBeUndefined();
+
+    // 3. No compressed chunks (null) scans full 90d window.
+    const fullNull = await runScenario({
+      chunkPresent: true,
+      maxCompressedEnd: null,
+      usageRows: [{ project: "acme/full" }],
+    });
+    expect(fullNull.res.known).toEqual(["acme/full"]);
+    expect(fullNull.usageCall?.vals[0]).toBe(ninetyDaysAgo);
+
+    // 4. Plain PostgreSQL (timescaledb_information.chunks absent or throwing in savepoint) scans full 90d window.
+    const plainPg = await runScenario({
+      chunkPresent: false,
+      chunkThrow: true,
+      explicitThrow: true,
+      maxCompressedEnd: null,
+      usageRows: [{ project: "acme/plain" }],
+    });
+    expect(plainPg.res.known).toEqual(["acme/plain"]);
+    expect(plainPg.usageCall?.vals[0]).toBe(ninetyDaysAgo);
+  });
+
+  test("collectExplicitProjectLabels keeps max ts per live explicit label and ignores historical/blank rows", () => {
+    const base = {
+      app: "claude-app",
+      provider: "claude" as const,
+      identity: "acct-1",
+      inputTokens: 1,
+      outputTokens: 1,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+      status: "ok",
+      httpStatus: 200,
+      latencyMs: 10,
+      streamed: false,
+    };
+    const rows = [
+      { ...base, ts: "2026-12-30T10:00:00.000Z", project: "Acme/Widget" },
+      { ...base, ts: "2026-12-31T12:00:00.000Z", project: " acme/widget " },
+      { ...base, ts: "2026-12-31T08:00:00.000Z", project: "acme/widget" },
+      { ...base, ts: "2026-12-31T12:00:00.000Z", app: "historical-ingest", project: "acme/hist" },
+      { ...base, ts: "2026-12-31T12:00:00.000Z", project: "acme/hist-key", historicalKey: "tr:claude:acct-1:s1:1" },
+      { ...base, ts: "2026-12-31T12:00:00.000Z", project: "   " },
+      { ...base, ts: "2026-12-31T12:00:00.000Z", project: undefined },
+      { ...base, ts: "2026-12-31T09:00:00.000Z", project: "acme/second" },
+    ];
+    expect(collectExplicitProjectLabels(rows)).toEqual([
+      { project: "acme/widget", last_seen_at: "2026-12-31T12:00:00.000Z" },
+      { project: "acme/second", last_seen_at: "2026-12-31T09:00:00.000Z" },
+    ]);
   });
 
   test("runToolsRollupPasses allows omitting rollupProjectsDaily for emergency pause", async () => {

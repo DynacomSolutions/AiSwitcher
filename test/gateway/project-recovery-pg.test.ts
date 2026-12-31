@@ -34,7 +34,7 @@ if (!url && process.env.CI && !optOut) {
 
   let db: SQL | undefined;
   const TABLES = [
-    "gateway_apps", "gateway_usage", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file", "ais_session_path",
+    "gateway_apps", "gateway_usage", "gateway_explicit_project_labels", "gateway_usage_projects_state", "gateway_usage_projects_daily", "ais_transcript_file", "ais_session_file", "ais_session_path",
     "gateway_usage_project_recovery_state", "gateway_usage_project_recovery_rows", "gateway_usage_project_recovery_days", "gateway_usage_project_recovery_stats",
     "gateway_usage_historical_history_state", "gateway_usage_project_recovery_row_history", "gateway_usage_history_repair_control",
   ];
