@@ -59,22 +59,37 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number,
            WHERE last_seen_at >= ${sinceIso}::timestamptz AND COALESCE(trim(project), '') <> ''
            GROUP BY 1`) as Array<Record<string, unknown>>;
       });
-      const maxCompressedEnd = await guardedRead<string | null>(handle, null, async (q) => {
-        const present = (await q`SELECT to_regclass('timescaledb_information.chunks') IS NOT NULL AS ok`) as Array<{ ok?: unknown }>;
-        if (present[0]?.ok !== true) return null;
-        const chunkRows = (await q`
-          SELECT max(c.range_end) AS max_compressed_end
-            FROM timescaledb_information.chunks c
-           WHERE c.is_compressed
-             AND format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = to_regclass('gateway_usage')`) as Array<{ max_compressed_end?: unknown }>;
-        const raw = chunkRows[0]?.max_compressed_end;
-        if (raw === null || raw === undefined) return null;
-        const ts = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
-        return Number.isFinite(ts) ? new Date(ts).toISOString() : null;
-      });
-      const maxCompressedMs = maxCompressedEnd !== null ? Date.parse(maxCompressedEnd) : -Infinity;
+      // Check whether TimescaleDB has compressed chunks on gateway_usage. Fail closed on unexpected
+      // lookup errors so a broken catalog/permission check can never fall back to scanning compressed
+      // chunks (which triggers a PostgreSQL 17 + TimescaleDB 2.32.3 SIGSEGV). Plain PostgreSQL returns
+      // `to_regclass('timescaledb_information.chunks') IS NULL` cleanly (`status: "ok", maxEnd: null`).
+      const compressedCheck = await guardedRead<{ status: "ok"; maxEnd: string | null } | { status: "error" }>(
+        handle,
+        { status: "error" },
+        async (q) => {
+          const present = (await q`SELECT to_regclass('timescaledb_information.chunks') IS NOT NULL AS ok`) as Array<{ ok?: unknown }>;
+          if (present[0]?.ok !== true) return { status: "ok", maxEnd: null };
+          const chunkRows = (await q`
+            SELECT max(c.range_end) AS max_compressed_end
+              FROM timescaledb_information.chunks c
+             WHERE c.is_compressed
+               AND format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = to_regclass('gateway_usage')`) as Array<{ max_compressed_end?: unknown }>;
+          const raw = chunkRows[0]?.max_compressed_end;
+          if (raw === null || raw === undefined) return { status: "ok", maxEnd: null };
+          const ts = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
+          if (!Number.isFinite(ts)) return { status: "error" };
+          return { status: "ok", maxEnd: new Date(ts).toISOString() };
+        },
+      );
+      const maxCompressedMs = compressedCheck.status === "ok" && compressedCheck.maxEnd !== null
+        ? Date.parse(compressedCheck.maxEnd)
+        : -Infinity;
       const effectiveSinceMs = maxCompressedMs > sinceMs ? maxCompressedMs : sinceMs;
-      const usageRows = effectiveSinceMs < now
+      // Note: labels seen only in compressed chunks prior to deploy are temporarily excluded while
+      // compressed chunks remain; once legacy chunks are decompressed (`maxEnd === null`), the full
+      // 90-day window is scanned again automatically, and all new live labels are persisted in
+      // `gateway_explicit_project_labels`.
+      const usageRows = compressedCheck.status === "ok" && effectiveSinceMs < now
         ? ((await handle`
             SELECT lower(trim(project)) AS project FROM gateway_usage
              WHERE ts >= ${new Date(effectiveSinceMs).toISOString()}::timestamptz

@@ -453,7 +453,9 @@ export function collectExplicitProjectLabels(rows: readonly UsageRow[]): Array<{
       byProject.set(project, { lastSeenMs: Number.isFinite(ms) ? ms : -Infinity, iso: row.ts });
     }
   }
-  return [...byProject.entries()].map(([project, v]) => ({ project, last_seen_at: v.iso }));
+  return [...byProject.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([project, v]) => ({ project, last_seen_at: v.iso }));
 }
 
 async function upsertExplicitProjectLabels(handle: SQL | TransactionSQL, rows: readonly UsageRow[]): Promise<void> {
@@ -704,11 +706,15 @@ export class PgGatewayStore implements GatewayStore {
   async appendUsage(rows: UsageRow[]): Promise<void> {
     if (rows.length === 0) return;
     const values = rows.map(usageRowToDb);
-    // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
-    for (let i = 0; i < values.length; i += 2000) {
-      await this.sql`INSERT INTO gateway_usage ${this.sql(values.slice(i, i + 2000))}`;
-    }
-    await upsertExplicitProjectLabels(this.sql, rows);
+    // Keep the ledger insert and explicit project label upsert atomic so a transient label upsert
+    // error rolls back the batch instead of causing LedgerBuffer retries to duplicate usage rows.
+    await this.sql.begin(async (tx) => {
+      // The wire protocol allows 65535 parameters per query: a row has about 24 columns, so insert in slices of 2000 rows.
+      for (let i = 0; i < values.length; i += 2000) {
+        await tx`INSERT INTO gateway_usage ${tx(values.slice(i, i + 2000))}`;
+      }
+      await upsertExplicitProjectLabels(tx, rows);
+    });
   }
 
   async ingestAgyTelemetry(entries: readonly AgyTelemetryStoreEntry[]): Promise<AgyTelemetryIngestResult> {

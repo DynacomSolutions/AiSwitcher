@@ -488,16 +488,26 @@ describe("session-based project attribution helpers", () => {
     expect(fullNull.res.known).toEqual(["acme/full"]);
     expect(fullNull.usageCall?.vals[0]).toBe(ninetyDaysAgo);
 
-    // 4. Plain PostgreSQL (timescaledb_information.chunks absent or throwing in savepoint) scans full 90d window.
+    // 4. Plain PostgreSQL (to_regclass('timescaledb_information.chunks') returns false) scans full 90d window.
     const plainPg = await runScenario({
       chunkPresent: false,
-      chunkThrow: true,
       explicitThrow: true,
       maxCompressedEnd: null,
       usageRows: [{ project: "acme/plain" }],
     });
     expect(plainPg.res.known).toEqual(["acme/plain"]);
     expect(plainPg.usageCall?.vals[0]).toBe(ninetyDaysAgo);
+
+    // 5. Unexpected error in compressed-chunk lookup fails closed (skips gateway_usage scan to avoid SIGSEGV).
+    const lookupFailed = await runScenario({
+      chunkPresent: true,
+      chunkThrow: true,
+      maxCompressedEnd: null,
+      explicitRows: [{ project: "acme/live-table" }],
+      usageRows: [{ project: "acme/must-not-scan" }],
+    });
+    expect(lookupFailed.res.known).toEqual(["acme/live-table"]);
+    expect(lookupFailed.usageCall).toBeUndefined();
   });
 
   test("collectExplicitProjectLabels keeps max ts per live explicit label and ignores historical/blank rows", () => {
@@ -525,8 +535,8 @@ describe("session-based project attribution helpers", () => {
       { ...base, ts: "2026-12-31T09:00:00.000Z", project: "acme/second" },
     ];
     expect(collectExplicitProjectLabels(rows)).toEqual([
-      { project: "acme/widget", last_seen_at: "2026-12-31T12:00:00.000Z" },
       { project: "acme/second", last_seen_at: "2026-12-31T09:00:00.000Z" },
+      { project: "acme/widget", last_seen_at: "2026-12-31T12:00:00.000Z" },
     ]);
   });
 
