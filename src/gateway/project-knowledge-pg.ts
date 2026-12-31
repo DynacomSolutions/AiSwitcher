@@ -1,12 +1,11 @@
 import type { SQL } from "bun";
-import { withHypertableScanGuards } from "./hypertable-guards-pg.ts";
 import { projectFromCwd } from "../cli/sessions/indexer-shared.ts";
 import { attachProjectContext, buildProjectContext, type ProjectContext } from "../shared/project-context.ts";
 import { validProjectLabel } from "../shared/project-label.ts";
 
 /**
  * The project evidence of the ingest and the rollup, read from EXPLICIT sources only:
- *  - the `X-AIS-Project` header of live requests (the ledger rows that are not historical),
+ *  - the `X-AIS-Project` header of live requests (`gateway_explicit_project_labels`, written with each live ledger batch),
  *  - app default projects,
  *  - canonical `repositories/<org>/<repo>` and `repositories/.worktrees/<org>/<task>/<repo>` folders of session records,
  *  - the `project` of session records and the detected project of transcripts, but ONLY under an owner that an explicit source names.
@@ -15,9 +14,9 @@ import { validProjectLabel } from "../shared/project-label.ts";
  * a known label that the next pass would accept again (the feedback loop that produced `org/apps`, `org/packages` and registry names).
  */
 
-/** The live-header scan covers this many days of the ledger. A repository without a request in this window is still known from its canonical folder. */
+/** A live header label counts when a request carried it in this many days. A repository without a request in this window is still known from its canonical folder. */
 export const LIVE_LABEL_WINDOW_DAYS = 90;
-/** How long the result of the live-header scan is reused. The scan reads the busiest table, so it never runs once per chunk. */
+/** How long the live header labels are reused, so the read never runs once per chunk. */
 const LIVE_LABEL_TTL_MS = 30 * 60_000;
 
 // POSIX patterns, passed as bound parameters.
@@ -40,68 +39,30 @@ async function guardedRead<T>(handle: SQL, fallback: T, fn: (q: SQL) => Promise<
 }
 
 /** Header labels of live requests and app default projects. Cached per database handle. */
-async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number, inTransaction?: boolean): Promise<string[]> {
+async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number): Promise<string[]> {
   const hit = liveLabelCache.get(cacheKey);
   if (hit !== undefined && now - hit.at < LIVE_LABEL_TTL_MS) return await hit.labels;
   const sinceMs = now - LIVE_LABEL_WINDOW_DAYS * 86_400_000;
   const sinceIso = new Date(sinceMs).toISOString();
   const labels = (async (): Promise<string[]> => {
-    // Use a concrete timestamptz parameter (instead of `now() - $1::int * interval '1 day'`) and split
-    // the `UNION` into separate queries so PostgreSQL performs static chunk pruning without
-    // TimescaleDB `ChunkAppend` runtime exclusion or parallel `Append` across hypertable chunks.
-    // Read live labels from `gateway_explicit_project_labels` first, then clamp any `gateway_usage`
-    // scan past the newest compressed chunk to avoid PostgreSQL 17 + TimescaleDB 2.32.3 SIGSEGV on
-    // legacy compressed chunks.
-    const rows = await withHypertableScanGuards(sql, async (handle) => {
-      const explicitRows = await guardedRead<Array<Record<string, unknown>>>(handle, [], async (q) => {
-        return (await q`
-          SELECT lower(trim(project)) AS project FROM gateway_explicit_project_labels
-           WHERE last_seen_at >= ${sinceIso}::timestamptz AND COALESCE(trim(project), '') <> ''
-           GROUP BY 1`) as Array<Record<string, unknown>>;
-      });
-      // Check whether TimescaleDB has compressed chunks on gateway_usage. Fail closed on unexpected
-      // lookup errors so a broken catalog/permission check can never fall back to scanning compressed
-      // chunks (which triggers a PostgreSQL 17 + TimescaleDB 2.32.3 SIGSEGV). Plain PostgreSQL returns
-      // `to_regclass('timescaledb_information.chunks') IS NULL` cleanly (`status: "ok", maxEnd: null`).
-      const compressedCheck = await guardedRead<{ status: "ok"; maxEnd: string | null } | { status: "error" }>(
-        handle,
-        { status: "error" },
-        async (q) => {
-          const present = (await q`SELECT to_regclass('timescaledb_information.chunks') IS NOT NULL AS ok`) as Array<{ ok?: unknown }>;
-          if (present[0]?.ok !== true) return { status: "ok", maxEnd: null };
-          const chunkRows = (await q`
-            SELECT max(c.range_end) AS max_compressed_end
-              FROM timescaledb_information.chunks c
-             WHERE c.is_compressed
-               AND format('%I.%I', c.hypertable_schema, c.hypertable_name)::regclass = to_regclass('gateway_usage')`) as Array<{ max_compressed_end?: unknown }>;
-          const raw = chunkRows[0]?.max_compressed_end;
-          if (raw === null || raw === undefined) return { status: "ok", maxEnd: null };
-          const ts = raw instanceof Date ? raw.getTime() : Date.parse(String(raw));
-          if (!Number.isFinite(ts)) return { status: "error" };
-          return { status: "ok", maxEnd: new Date(ts).toISOString() };
-        },
-      );
-      const maxCompressedMs = compressedCheck.status === "ok" && compressedCheck.maxEnd !== null
-        ? Date.parse(compressedCheck.maxEnd)
-        : -Infinity;
-      const effectiveSinceMs = maxCompressedMs > sinceMs ? maxCompressedMs : sinceMs;
-      // Note: labels seen only in compressed chunks prior to deploy are temporarily excluded while
-      // compressed chunks remain; once legacy chunks are decompressed (`maxEnd === null`), the full
-      // 90-day window is scanned again automatically, and all new live labels are persisted in
-      // `gateway_explicit_project_labels`.
-      const usageRows = compressedCheck.status === "ok" && effectiveSinceMs < now
-        ? ((await handle`
-            SELECT lower(trim(project)) AS project FROM gateway_usage
-             WHERE ts >= ${new Date(effectiveSinceMs).toISOString()}::timestamptz
-               AND COALESCE(app, '') <> 'historical-ingest' AND historical_active AND historical_key IS NULL AND COALESCE(project, '') <> ''
-             GROUP BY 1`) as Array<Record<string, unknown>>)
-        : [];
-      const appRows = (await handle`
-        SELECT lower(trim(default_project)) AS project FROM gateway_apps
-         WHERE COALESCE(trim(default_project), '') <> ''
+    // The live header labels come from `gateway_explicit_project_labels` (a plain table that `appendUsage` keeps current)
+    // and never from a scan of `gateway_usage`. The 90-day scan `SELECT lower(trim(project)) ... FROM gateway_usage ... GROUP BY 1`
+    // ended the shared PostgreSQL 17 + TimescaleDB 2.32.3 server with SIGSEGV again and again (mo-cztaqe, mo-hkls6h), also after
+    // every chunk was decompressed. A crash of one backend stops the whole server (`restart_after_crash` is off) and moves the
+    // primary of every tenant, so this read must not touch the hypertable at all.
+    const explicitRows = await guardedRead<Array<Record<string, unknown>> | null>(sql, null, async (q) => {
+      return (await q`
+        SELECT lower(trim(project)) AS project FROM gateway_explicit_project_labels
+         WHERE last_seen_at >= ${sinceIso}::timestamptz AND COALESCE(trim(project), '') <> ''
          GROUP BY 1`) as Array<Record<string, unknown>>;
-      return [...explicitRows, ...usageRows, ...appRows];
-    }, { inTransaction });
+    });
+    const appRows = (await sql`
+      SELECT lower(trim(default_project)) AS project FROM gateway_apps
+       WHERE COALESCE(trim(default_project), '') <> ''
+       GROUP BY 1`) as Array<Record<string, unknown>>;
+    // A failed read of the label table is not cached: it is the only live source, so it is read again on the next call.
+    if (explicitRows === null) liveLabelCache.delete(cacheKey);
+    const rows = [...(explicitRows ?? []), ...appRows];
     const deduped = new Set<string>();
     for (const r of rows) {
       const valid = validProjectLabel(labelOf(r));
@@ -114,7 +75,7 @@ async function loadExplicitHeaderLabels(sql: SQL, cacheKey: object, now: number,
   return await labels;
 }
 
-/** Forgets the cached live-header scan (tests). */
+/** Forgets the cached live header labels (tests). */
 export function resetProjectKnowledgeCache(cacheKey: object): void {
   liveLabelCache.delete(cacheKey);
 }
@@ -127,10 +88,10 @@ export interface LoadedProjectKnowledge {
 
 /**
  * Reads the evidence and builds the known-label list with its context attached (`contextOfKnown`). `sql` may be a transaction;
- * `opts.cacheKey` (default `sql`) names the handle the live-header scan is cached on.
+ * `opts.cacheKey` (default `sql`) names the handle the live header labels are cached on.
  */
-export async function loadProjectKnowledge(sql: SQL, opts: { cacheKey?: object; now?: number; inTransaction?: boolean } = {}): Promise<LoadedProjectKnowledge> {
-  const header = await loadExplicitHeaderLabels(sql, opts.cacheKey ?? sql, opts.now ?? Date.now(), opts.inTransaction);
+export async function loadProjectKnowledge(sql: SQL, opts: { cacheKey?: object; now?: number; /** Unused since mo-hkls6h (no hypertable scan). */ inTransaction?: boolean } = {}): Promise<LoadedProjectKnowledge> {
+  const header = await loadExplicitHeaderLabels(sql, opts.cacheKey ?? sql, opts.now ?? Date.now());
   const canonical = (await sql`
     SELECT lower(regexp_replace(cwd, '^.*/repositories/([^./][^/]*)/(\\.?[a-zA-Z0-9_-][^/]*)(/.*)?$', '\\1/\\2')) AS project
       FROM ais_session_file WHERE cwd ~ ${CANONICAL_CWD} GROUP BY 1

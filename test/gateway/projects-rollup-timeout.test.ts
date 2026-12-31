@@ -249,7 +249,7 @@ describe("session-based project attribution helpers", () => {
       if (text.includes("SELECT to_char(rolled_through")) return Promise.resolve([{ rolled_through: "2026-12-03", revision: "1" }]);
       if (text.includes("RETURNING xmin::text AS revision")) return Promise.resolve([{ revision: "1" }]);
       // Explicit evidence only: the labels of live request headers. The rolled-up table is never read back.
-      if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
+      if (text.includes("FROM gateway_explicit_project_labels")) {
         return Promise.resolve([{ project: "acme/widget" }, { project: "acme/app" }]);
       }
       return Promise.resolve([]);
@@ -360,8 +360,8 @@ describe("session-based project attribution helpers", () => {
     expect(readGuardIdx).toBeGreaterThanOrEqual(0);
     expect(sessionsIdx).toBeGreaterThan(readGuardIdx);
 
-    // Standalone pool caller of loadProjectKnowledge (e.g. historical-ingest-pg.ts) wraps the 90d scan in a guarded transaction,
-    // uses a concrete timestamptz parameter (no `now() -` runtime exclusion), splits the `UNION` into separate queries, and deduplicates.
+    // Standalone pool caller of loadProjectKnowledge (e.g. historical-ingest-pg.ts) reads the live labels from the plain
+    // `gateway_explicit_project_labels` table and app defaults only, never from `gateway_usage` (mo-hkls6h), and deduplicates.
     const pkLog: string[] = [];
     const pkSqlSeen: Array<{ text: string; vals: unknown[] }> = [];
     const pkTxTag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
@@ -398,36 +398,23 @@ describe("session-based project attribution helpers", () => {
     const pkSql = Object.assign(pkTxTag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(pkTx) }) as unknown as SQL;
     resetProjectKnowledgeCache(pkSql);
     const loadedFromPool = await loadProjectKnowledge(pkSql);
-    expect(pkLog).toEqual(["guards", "explicit", "chunks-check", "scan", "apps"]);
+    expect(pkLog).toEqual(["explicit", "apps"]);
     expect(loadedFromPool.known).toEqual(["acme/explicit-only", "acme/widget", "acme/app-only"]);
-    const usageScanSql = pkSqlSeen.find((s) => s.text.includes("COALESCE(app, '') <> 'historical-ingest'"))!.text;
-    expect(usageScanSql).toContain("ts >= ?::timestamptz");
-    expect(usageScanSql).not.toContain("now() -");
-    expect(usageScanSql).not.toContain("UNION");
+    expect(pkSqlSeen.some((s) => /FROM gateway_usage\b/.test(s.text))).toBe(false);
 
-    // Cold-cache TransactionSQL caller (like Bun's tx, which has a throwing .begin and a .savepoint):
-    // must NOT call .begin() and must still apply HYPERTABLE_SCAN_GUARDS_SQL before the scan.
+    // Cold-cache TransactionSQL caller (like Bun's tx, which has a throwing .begin and a .savepoint): must NOT call .begin().
     pkLog.length = 0;
     resetProjectKnowledgeCache(pkTx);
     const loadedFromTx = await loadProjectKnowledge(pkTx as unknown as SQL);
-    expect(pkLog).toEqual(["guards", "explicit", "chunks-check", "scan", "apps"]);
+    expect(pkLog).toEqual(["explicit", "apps"]);
     expect(loadedFromTx.known).toEqual(["acme/explicit-only", "acme/widget", "acme/app-only"]);
   });
 
-  test("loadProjectKnowledge clamps gateway_usage scan past max compressed chunk end and degrades cleanly without TimescaleDB", async () => {
+  test("loadProjectKnowledge never scans gateway_usage and degrades cleanly without the explicit label table (mo-hkls6h)", async () => {
     const now = Date.parse("2026-12-31T10:00:00.000Z");
     const ninetyDaysAgo = new Date(now - 90 * 86_400_000).toISOString();
-    const midWindow = "2026-12-15T00:00:00.000Z";
-    const futureChunk = "2027-01-01T00:00:00.000Z";
 
-    const runScenario = async (opts: {
-      chunkPresent: boolean;
-      chunkThrow?: boolean;
-      explicitThrow?: boolean;
-      maxCompressedEnd: string | Date | null;
-      explicitRows?: Array<{ project: string }>;
-      usageRows?: Array<{ project: string }>;
-    }) => {
+    const runScenario = async (opts: { explicitThrow?: boolean; explicitRows?: Array<{ project: string }> }) => {
       const seen: Array<{ text: string; vals: unknown[] }> = [];
       const tag = (strings: TemplateStringsArray, ...vals: unknown[]): Promise<unknown[]> => {
         const text = strings.join("?");
@@ -436,16 +423,8 @@ describe("session-based project attribution helpers", () => {
           if (opts.explicitThrow) return Promise.reject(new Error("relation \"gateway_explicit_project_labels\" does not exist"));
           return Promise.resolve(opts.explicitRows ?? []);
         }
-        if (text.includes("to_regclass('timescaledb_information.chunks')")) {
-          if (opts.chunkThrow) return Promise.reject(new Error("schema \"timescaledb_information\" does not exist"));
-          return Promise.resolve([{ ok: opts.chunkPresent }]);
-        }
-        if (text.includes("max(c.range_end)")) {
-          return Promise.resolve([{ max_compressed_end: opts.maxCompressedEnd }]);
-        }
-        if (text.includes("COALESCE(app, '') <> 'historical-ingest'")) {
-          return Promise.resolve(opts.usageRows ?? []);
-        }
+        if (text.includes("FROM gateway_apps")) return Promise.resolve([{ project: "acme/app-default" }]);
+        if (/FROM gateway_usage\b/.test(text)) return Promise.resolve([{ project: "acme/must-not-scan" }]);
         return Promise.resolve([]);
       };
       const tx = Object.assign(tag, {
@@ -455,59 +434,37 @@ describe("session-based project attribution helpers", () => {
       const sql = Object.assign(tag, { begin: (cb: (t: unknown) => Promise<unknown>) => cb(tx) }) as unknown as SQL;
       resetProjectKnowledgeCache(sql);
       const res = await loadProjectKnowledge(sql, { now });
-      const usageCall = seen.find((s) => s.text.includes("COALESCE(app, '') <> 'historical-ingest'"));
-      return { res, usageCall };
+      return { res, seen };
     };
 
-    // 1. Compressed chunk inside 90d window clamps lower bound to max_compressed_end.
-    const clamped = await runScenario({
-      chunkPresent: true,
-      maxCompressedEnd: midWindow,
-      explicitRows: [{ project: "acme/live-table" }],
-      usageRows: [{ project: "acme/uncompressed" }],
-    });
-    expect(clamped.res.known).toEqual(["acme/live-table", "acme/uncompressed"]);
-    expect(clamped.usageCall?.vals[0]).toBe(midWindow);
+    const live = await runScenario({ explicitRows: [{ project: "acme/live-table" }] });
+    expect(live.res.known).toEqual(["acme/live-table", "acme/app-default"]);
+    expect(live.seen.some((s) => /FROM gateway_usage\b/.test(s.text))).toBe(false);
+    expect(live.seen.some((s) => s.text.includes("timescaledb_information"))).toBe(false);
+    expect(live.seen.find((s) => s.text.includes("FROM gateway_explicit_project_labels"))?.vals[0]).toBe(ninetyDaysAgo);
 
-    // 2. Compressed chunk covering through now skips gateway_usage scan completely.
-    const skipped = await runScenario({
-      chunkPresent: true,
-      maxCompressedEnd: futureChunk,
-      explicitRows: [{ project: "acme/live-table" }],
-      usageRows: [{ project: "acme/should-not-scan" }],
-    });
-    expect(skipped.res.known).toEqual(["acme/live-table"]);
-    expect(skipped.usageCall).toBeUndefined();
+    // A store before migration 0091 has no label table: the read falls back to app defaults and still never scans the ledger.
+    const missing = await runScenario({ explicitThrow: true });
+    expect(missing.res.known).toEqual(["acme/app-default"]);
+    expect(missing.seen.some((s) => /FROM gateway_usage\b/.test(s.text))).toBe(false);
 
-    // 3. No compressed chunks (null) scans full 90d window.
-    const fullNull = await runScenario({
-      chunkPresent: true,
-      maxCompressedEnd: null,
-      usageRows: [{ project: "acme/full" }],
-    });
-    expect(fullNull.res.known).toEqual(["acme/full"]);
-    expect(fullNull.usageCall?.vals[0]).toBe(ninetyDaysAgo);
-
-    // 4. Plain PostgreSQL (to_regclass('timescaledb_information.chunks') returns false) scans full 90d window.
-    const plainPg = await runScenario({
-      chunkPresent: false,
-      explicitThrow: true,
-      maxCompressedEnd: null,
-      usageRows: [{ project: "acme/plain" }],
-    });
-    expect(plainPg.res.known).toEqual(["acme/plain"]);
-    expect(plainPg.usageCall?.vals[0]).toBe(ninetyDaysAgo);
-
-    // 5. Unexpected error in compressed-chunk lookup fails closed (skips gateway_usage scan to avoid SIGSEGV).
-    const lookupFailed = await runScenario({
-      chunkPresent: true,
-      chunkThrow: true,
-      maxCompressedEnd: null,
-      explicitRows: [{ project: "acme/live-table" }],
-      usageRows: [{ project: "acme/must-not-scan" }],
-    });
-    expect(lookupFailed.res.known).toEqual(["acme/live-table"]);
-    expect(lookupFailed.usageCall).toBeUndefined();
+    // A failed read of the label table is not cached: the next call reads the table again.
+    let fail = true;
+    const reads: string[] = [];
+    const tag2 = (strings: TemplateStringsArray): Promise<unknown[]> => {
+      const text = strings.join("?");
+      if (text.includes("FROM gateway_explicit_project_labels")) {
+        reads.push(text);
+        return fail ? Promise.reject(new Error("canceling statement due to lock timeout")) : Promise.resolve([{ project: "acme/back" }]);
+      }
+      return Promise.resolve([]);
+    };
+    const sql2 = tag2 as unknown as SQL;
+    resetProjectKnowledgeCache(sql2);
+    expect((await loadProjectKnowledge(sql2, { now })).known).toEqual([]);
+    fail = false;
+    expect((await loadProjectKnowledge(sql2, { now: now + 1000 })).known).toEqual(["acme/back"]);
+    expect(reads).toHaveLength(2);
   });
 
   test("collectExplicitProjectLabels keeps max ts per live explicit label and ignores historical/blank rows", () => {
