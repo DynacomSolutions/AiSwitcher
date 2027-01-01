@@ -486,14 +486,15 @@ describe("args and tools", () => {
     expect(textOf(await executor.run(call("javascript", { tabId: tab.id, code: "x" })))).toBe('{"a":1}');
     const evalCall = api.cdpLog.find(l => l.method === "Runtime.evaluate");
     expect(evalCall?.params?.returnByValue).toBe(false);
-    expect(typeof evalCall?.params?.timeout).toBe("number");
+    // Do not pass CDP's own timeout: V8 does not pause it for modal dialogs.
+    expect(evalCall?.params?.timeout).toBeUndefined();
     api.cdpResults["Runtime.evaluate"] = { exceptionDetails: { exception: { description: "boom" } } };
     expect(await executor.run(call("javascript", { tabId: tab.id, code: "x" }))).toMatchObject({ ok: false, error: "internal" });
-    // Real V8 CDP rejections on timeout (-32603 Internal error) and termination (-32000 Execution was terminated) map to timeout.
-    api.cdpResults["Runtime.evaluate"] = () => Promise.reject(new Error("Internal error"));
-    expect(await executor.run(call("javascript", { tabId: tab.id, code: "while(1){}" }))).toMatchObject({ ok: false, error: "timeout" });
+    // Explicit V8 termination maps to timeout, while generic -32000 errors (e.g. target navigated/closed) stay internal.
     api.cdpResults["Runtime.evaluate"] = () => Promise.reject(new Error("Execution was terminated"));
     expect(await executor.run(call("javascript", { tabId: tab.id, code: "while(1){}" }))).toMatchObject({ ok: false, error: "timeout" });
+    api.cdpResults["Runtime.evaluate"] = () => Promise.reject(new Error('{"code":-32000,"message":"Inspected target navigated or closed"}'));
+    expect(await executor.run(call("javascript", { tabId: tab.id, code: "location.reload()" }))).toMatchObject({ ok: false, error: "internal" });
   });
 
   test("javascript serialises remote objectId via Runtime.callFunctionOn and releases the remote object", async () => {
@@ -1266,6 +1267,49 @@ describe("JavaScript dialogs", () => {
     const metricCalls = api.cdpLog.filter(l => l.method === "Emulation.setDeviceMetricsOverride");
     expect(metricCalls.length).toBeGreaterThanOrEqual(2);
     expect(metricCalls[metricCalls.length - 1]?.params).toMatchObject({ width: 1024, height: 768 });
+  });
+
+  test("idle debugger auto-detach suppresses console replay on re-attach and tracks console/network gap notes independently", async () => {
+    const { api, tabs, executor } = setup(undefined, { debuggerIdleDetachMs: 30 });
+    const tab = await tabs.create(session);
+    api.cdpResults["Runtime.evaluate"] = { result: { type: "number", value: 1 } };
+    expect((await executor.run(call("javascript", { tabId: tab.id, code: "1" }))).ok).toBe(true);
+    api.emit(tab.id, "Runtime.consoleAPICalled", { type: "error", args: [{ value: "old-error" }] });
+    api.emit(tab.id, "Runtime.consoleAPICalled", { type: "log", args: [{ value: "kept-line" }] });
+    // Clear only old-error by reading and clearing, then emit one kept line before idle detach.
+    expect(textOf(await executor.run(call("get_console", { tabId: tab.id, clear: true })))).toContain("old-error");
+    api.emit(tab.id, "Runtime.consoleAPICalled", { type: "log", args: [{ value: "after-clear" }] });
+    api.emit(tab.id, "Network.requestWillBeSent", { requestId: "r1", request: { url: "https://api.example.test/v1", method: "GET" } });
+    // Wait for idle detach.
+    await new Promise(r => setTimeout(r, 70));
+    expect(executor.attachedTabIds()).toEqual([]);
+    // Simulate Chrome/V8 replaying both cleared and kept console messages during Runtime.enable / Log.enable on re-attach.
+    api.cdpResults["Runtime.enable"] = () => {
+      api.emit(tab.id, "Runtime.consoleAPICalled", { type: "error", args: [{ value: "old-error" }] });
+      api.emit(tab.id, "Runtime.consoleAPICalled", { type: "log", args: [{ value: "after-clear" }] });
+      return {};
+    };
+    api.cdpResults["Log.enable"] = () => {
+      api.emit(tab.id, "Log.entryAdded", { entry: { level: "error", text: "replayed-log" } });
+      return {};
+    };
+    // Trigger re-attach.
+    expect((await executor.run(call("javascript", { tabId: tab.id, code: "1" }))).ok).toBe(true);
+    // New post-reattach console message must still be captured.
+    api.emit(tab.id, "Runtime.consoleAPICalled", { type: "log", args: [{ value: "post-reattach" }] });
+    const consoleOut = textOf(await executor.run(call("get_console", { tabId: tab.id, clear: true })));
+    expect(consoleOut).toContain("debugger detached while tab was idle");
+    expect(consoleOut).not.toContain("old-error");
+    expect(consoleOut).not.toContain("replayed-log");
+    expect(consoleOut.split("after-clear").length - 1).toBe(1);
+    expect(consoleOut).toContain("post-reattach");
+    // Clearing console must NOT hide the network gap note.
+    const netOut = textOf(await executor.run(call("get_network", { tabId: tab.id, clear: true })));
+    expect(netOut).toContain("debugger detached while tab was idle");
+    expect(netOut).toContain("GET https://api.example.test/v1");
+    // Both gap notes are now cleared.
+    expect(textOf(await executor.run(call("get_console", { tabId: tab.id })))).toBe("No console messages.");
+    expect(textOf(await executor.run(call("get_network", { tabId: tab.id })))).toBe("No network requests.");
   });
 
   test("wait protects the session's tabs from idle debugger auto-detach", async () => {

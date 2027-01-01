@@ -167,7 +167,10 @@ export class Executor {
   private readonly domReady = new Set<number>();
   private readonly scales = new Map<number, number>();
   private readonly viewportOverrides = new Map<number, { width: number; height: number }>();
-  private readonly captureGaps = new Set<number>();
+  private readonly consoleGaps = new Set<number>();
+  private readonly netGaps = new Set<number>();
+  private readonly idleDetachedTabs = new Set<number>();
+  private readonly suppressConsoleReplay = new Set<number>();
   private readonly refTables = new Map<number, RefTable>();
   private readonly consoleBuf = new Map<number, string[]>();
   private readonly netBuf = new Map<number, NetEntry[]>();
@@ -764,8 +767,8 @@ export class Executor {
         const s = a("get_console");
         const pattern = s.pattern?.toLowerCase();
         const lines = (this.consoleBuf.get(tabId) ?? []).filter(l => (!s.onlyErrors || /^\[(error|exception)\]/.test(l)) && (!pattern || l.toLowerCase().includes(pattern)));
-        const hadGap = this.captureGaps.has(tabId);
-        if (s.clear) { this.consoleBuf.set(tabId, []); this.captureGaps.delete(tabId); }
+        const hadGap = this.consoleGaps.has(tabId);
+        if (s.clear) { this.consoleBuf.set(tabId, []); this.consoleGaps.delete(tabId); }
         const note = hadGap ? "[note: debugger detached while tab was idle; events during the idle gap were not captured]\n" : "";
         return text(lines.length ? `${note}${lines.join("\n")}` : (hadGap ? `${note}No console messages.` : "No console messages."));
       }
@@ -773,8 +776,8 @@ export class Executor {
         const s = a("get_network");
         const pattern = s.urlPattern?.toLowerCase();
         const rows = (this.netBuf.get(tabId) ?? []).filter(n => !pattern || n.url.toLowerCase().includes(pattern)).map(n => `${n.method} ${n.url} ${n.error ? `FAILED ${n.error}` : (n.status ?? "pending")}`);
-        const hadGap = this.captureGaps.has(tabId);
-        if (s.clear) { this.netBuf.set(tabId, []); this.captureGaps.delete(tabId); }
+        const hadGap = this.netGaps.has(tabId);
+        if (s.clear) { this.netBuf.set(tabId, []); this.netGaps.delete(tabId); }
         const note = hadGap ? "[note: debugger detached while tab was idle; events during the idle gap were not captured]\n" : "";
         return text(rows.length ? `${note}${rows.join("\n")}` : (hadGap ? `${note}No network requests.` : "No network requests."));
       }
@@ -1040,8 +1043,19 @@ export class Executor {
     this.attached.add(tabId);
     this.bumpIdleDetach(tabId);
     const savedViewport = this.viewportOverrides.get(tabId);
+    const wasIdleDetached = this.idleDetachedTabs.delete(tabId);
     const enabling = (async () => {
-      for (const d of ["Page", "Runtime", "Log", "Network"]) await this.api.debugger.send(tabId, `${d}.enable`);
+      await this.api.debugger.send(tabId, "Page.enable");
+      // Suppress V8/Log buffer replay when re-attaching after an idle detach so preserved console lines
+      // are never duplicated and cleared messages never reappear.
+      if (wasIdleDetached) this.suppressConsoleReplay.add(tabId);
+      try {
+        await this.api.debugger.send(tabId, "Runtime.enable");
+        await this.api.debugger.send(tabId, "Log.enable");
+      } finally {
+        this.suppressConsoleReplay.delete(tabId);
+      }
+      await this.api.debugger.send(tabId, "Network.enable");
       // Agents work in the background and never activate a tab: focus emulation keeps a background tab rendering for CDP captures and input.
       try { await this.api.debugger.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch { /* best effort */ }
       // Restore a responsive viewport override if the debugger was detached while idle.
@@ -1150,13 +1164,18 @@ export class Executor {
     this.frameSessions.delete(tabId);
     if (this.dialogs.delete(tabId)) this.tabs.releaseUserHold(tabId, "dialog");
     this.enabling.delete(tabId);
+    this.suppressConsoleReplay.delete(tabId);
     if (preserveIdleState) {
-      this.captureGaps.add(tabId);
+      this.consoleGaps.add(tabId);
+      this.netGaps.add(tabId);
+      this.idleDetachedTabs.add(tabId);
     } else {
       this.consoleBuf.delete(tabId);
       this.netBuf.delete(tabId);
       this.viewportOverrides.delete(tabId);
-      this.captureGaps.delete(tabId);
+      this.consoleGaps.delete(tabId);
+      this.netGaps.delete(tabId);
+      this.idleDetachedTabs.delete(tabId);
     }
   }
 
@@ -1184,12 +1203,15 @@ export class Executor {
     if (sessionId !== undefined) return;
     if (method === "Page.frameNavigated" && !(p.frame as { parentId?: string } | undefined)?.parentId) this.domReady.delete(tabId);
     if (method === "Runtime.consoleAPICalled") {
+      if (this.suppressConsoleReplay.has(tabId)) return;
       const args = (p.args as Array<{ value?: unknown; description?: string }> | undefined) ?? [];
       this.push(this.consoleBuf, tabId, `[${String(p.type)}] ${args.map(x => (x.value !== undefined ? String(x.value) : (x.description ?? ""))).join(" ")}`);
     } else if (method === "Runtime.exceptionThrown") {
+      if (this.suppressConsoleReplay.has(tabId)) return;
       const d = (p.exceptionDetails ?? {}) as { text?: string; exception?: { description?: string } };
       this.push(this.consoleBuf, tabId, `[exception] ${d.exception?.description ?? d.text ?? ""}`);
     } else if (method === "Log.entryAdded") {
+      if (this.suppressConsoleReplay.has(tabId)) return;
       const e = (p.entry ?? {}) as { level?: string; text?: string };
       this.push(this.consoleBuf, tabId, `[${e.level ?? "info"}] ${e.text ?? ""}`);
     } else if (method === "Network.requestWillBeSent") {
@@ -1569,11 +1591,14 @@ export class Executor {
     const timeoutMessage = (): string => `JavaScript evaluation exceeded ${Math.round(this.jsEvalTimeout / 1000)} s and was terminated.`;
     const isV8TerminationError = (err: unknown): boolean => {
       const msg = err instanceof Error ? err.message : String(err ?? "");
-      return /execution was terminated|internal error|-32603|-32000/i.test(msg);
+      return /execution was terminated/i.test(msg);
     };
     try {
-      // Evaluate with returnByValue: false and an explicit CDP timeout so V8 never tries to deeply serialise
-      // live DOM NodeLists / HTMLAnchorElement / React fiber trees inside the inspector protocol.
+      // Evaluate with returnByValue: false so V8 never tries to deeply serialise live DOM NodeLists /
+      // HTMLAnchorElement / React fiber trees inside the inspector protocol. Do not pass CDP's own `timeout`
+      // parameter: V8 does not pause it while a JS dialog is open, so answering a dialog after 15 s would
+      // abort the rest of the script. Instead, `evalTimer` (cancelled on dialog open) enforces the bound
+      // and calls `Runtime.terminateExecution`.
       let r: { result?: { type?: string; subtype?: string; className?: string; value?: unknown; description?: string; objectId?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
       try {
         r = (await Promise.race([
@@ -1582,12 +1607,11 @@ export class Executor {
             awaitPromise: true,
             returnByValue: false,
             userGesture: true,
-            timeout: this.jsEvalTimeout,
           }),
           timedOut,
         ])) as typeof r;
       } catch (e) {
-        if (!(e instanceof ToolError) && isV8TerminationError(e)) throw new ToolError("timeout", timeoutMessage());
+        if (!(e instanceof ToolError) && (evalTimedOut || isV8TerminationError(e))) throw new ToolError("timeout", timeoutMessage());
         throw e;
       }
       if (r.exceptionDetails) {
@@ -1616,7 +1640,7 @@ export class Executor {
           timedOut,
         ])) as typeof ser;
       } catch (e) {
-        if (!(e instanceof ToolError) && isV8TerminationError(e)) throw new ToolError("timeout", timeoutMessage());
+        if (!(e instanceof ToolError) && (evalTimedOut || isV8TerminationError(e))) throw new ToolError("timeout", timeoutMessage());
         throw e;
       }
       if (ser.exceptionDetails) {
