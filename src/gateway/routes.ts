@@ -31,8 +31,9 @@ import type { PoolUsage } from "../identities/pool/adapter.ts";
  *   of kimi, zai, grok and opencode all expose `/models` under their base.
  * - grok: two upstream hosts (grokHostOf). A bare app path goes to the chat proxy, as before. An app path under `/xai/`
  *   goes to the xAI API, and one under `/cli-chat-proxy/` to the chat proxy. There, `GET /models` is the pool list of that
- *   host, `GET /api-key` and `POST /tokenize-text` are side calls, and a POST of `/responses` or `/chat/completions` is a
- *   model call. Source: the capture of grok 1.0.79 (docs/agents/tools-grok-kimi.md).
+ *   host, `POST /tokenize-text` is a side call, and a POST of `/responses` or `/chat/completions` is a
+ *   model call. `GET /xai/v1/api-key` is served synthetically (`grok-api-key`) because xAI's `/v1/api-key` rejects OIDC
+ *   tokens and `grok` probes it with a 400 ms timeout during ACP `initialize`. Source: the capture of grok 1.0.79 (docs/agents/tools-grok-kimi.md).
  * - kimi search and fetch: `<coding/v1>/search` and `<coding/v1>/fetch`, the services kimi-cli's SearchWeb and FetchURL
  *   tools call with the same OAuth bearer. Not proven live from this host (no kimi-cli installed): Task 9 style TODO.
  * - speech to text: ChatGPT's `backend-api/transcribe`, the endpoint behind ChatGPT dictation for a ChatGPT login (multipart
@@ -71,7 +72,7 @@ export type Route =
  */
 export type AccountOp = "forward" | "claude-usage" | "claude-profile" | "claude-org" | "codex-consume";
 
-export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile" | "app-style" | "grokbuild-exchange";
+export type ServedName = "codex-usage" | "codex-reset-credits" | "codex-accounts-check" | "claude-style-usage" | "claude-style-profile" | "app-style" | "grokbuild-exchange" | "grok-api-key";
 
 /** The reserved meta path every app answers itself: `GET /<app>/ais/app`. No vendor API uses an `ais/` prefix, so it never shadows a vendor path. */
 export const APP_STYLE_PATH = "/ais/app";
@@ -241,7 +242,10 @@ function grokHostRoute(m: string, path: string, orig: string, base: string): Rou
     const models = /^(?:\/v1)?\/models(\/[^/]+)?$/.exec(orig);
     if (models) return { kind: "upstream", url: `${base}/models${models[1] ?? ""}`, side: true, models: models[1] === undefined ? "list" : "one" };
     if (/^(?:\/v1)?\/billing$/.test(path)) return { kind: "account", op: "forward", url: `${base}/billing` };
-    if (/^(?:\/v1)?\/api-key$/.test(path)) return { kind: "upstream", url: `${base}/api-key`, side: true };
+    if (/^(?:\/v1)?\/api-key$/.test(path)) {
+      if (base === GROK_XAI_BASE) return { kind: "serve", name: "grok-api-key" };
+      return { kind: "upstream", url: `${base}/api-key`, side: true };
+    }
   }
   if (m === "POST") {
     if (/^(?:\/v1)?\/tokenize-text$/.test(path)) return { kind: "upstream", url: `${base}/tokenize-text`, side: true };
@@ -563,6 +567,8 @@ export async function serveRoute(name: ServedName, ctx: ServeContext): Promise<R
       return appStyle(ctx);
     case "grokbuild-exchange":
       return grokbuildExchange(ctx);
+    case "grok-api-key":
+      return grokApiKey(ctx);
     case "claude-style-usage":
       return claudeStyleUsage(ctx);
     case "claude-style-profile":
@@ -587,6 +593,40 @@ function grokbuildExchange(ctx: ServeContext): Response {
     status: 200,
     headers: { "content-type": "application/json", "cache-control": "no-store" },
   });
+}
+
+/**
+ * `GET /<app>/xai/v1/api-key`: synthetic key-metadata response for `grok`'s 400 ms ACP `initialize` probe.
+ * xAI's `/v1/api-key` rejects OIDC access tokens with 401 `API key is missing.`, which makes `grok` report the
+ * pool as not signed in. No upstream call is made and no secret is ever returned.
+ */
+async function grokApiKey(ctx: ServeContext): Promise<Response> {
+  let names: string[];
+  try {
+    names = await allowedMembers(ctx.app, ctx.deps);
+  } catch {
+    return providerError(ctx.style, 503, "unable to check grok pool members", "pool_unavailable");
+  }
+  if (names.length === 0) return providerError(ctx.style, 503, "no usable grok account available for this app", "no_members");
+  const id = stableUuid(`grok-api-key:${ctx.app.name}`);
+  return new Response(
+    JSON.stringify({
+      redacted_api_key: "ais-gateway***",
+      user_id: stableUuid(`grok-user:${ctx.app.name}`),
+      name: `AIS ${ctx.app.name}`,
+      create_time: "2025-01-01T00:00:00Z",
+      modify_time: "2025-01-01T00:00:00Z",
+      modified_by: id,
+      team_id: stableUuid(`grok-team:${ctx.app.name}`),
+      acls: [],
+      api_key_id: id,
+      api_key_blocked: false,
+      api_key_disabled: false,
+      team_blocked: false,
+      disabled: false,
+    }),
+    { status: 200, headers: { "content-type": "application/json", "cache-control": "no-store" } },
+  );
 }
 
 /** `GET /<app>/ais/app`: the app name, provider and API style only. Built from the app record, never from a login or the upstream. */
