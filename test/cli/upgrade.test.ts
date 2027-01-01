@@ -835,7 +835,7 @@ describe("agy pinned tarball install", () => {
     const { deps } = fakeDeps({
       shimExists: async () => false,
       managedBinaryExists: async () => installed,
-      capture: async () => version(installed ? "1.5.32" : "0.0.1"),
+      capture: async () => version(installed ? "1.6.7" : "0.0.1"),
       installAgy: async () => {
         installs++;
         installed = true;
@@ -852,7 +852,7 @@ describe("agy pinned tarball install", () => {
     let installs = 0;
     const { deps, logs } = fakeDeps({
       shimExists: async () => false,
-      capture: async () => version("1.5.32"),
+      capture: async () => version("1.6.7"),
       installAgy: async () => {
         installs++;
         return { exitCode: 0, stdout: "", stderr: "" };
@@ -873,7 +873,7 @@ describe("agy pinned tarball install", () => {
     });
     const summary = await runUpgradeWithDeps(deps, [agy()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });
     expect(summary.failed).toBe(1);
-    expect(reasons.join("\n")).toContain("reports 1.4.0 after installing 1.5.32");
+    expect(reasons.join("\n")).toContain("reports 1.4.0 after installing 1.6.7");
   });
 
   test("a checksum failure of the installer is a failed row with its reason", async () => {
@@ -882,7 +882,7 @@ describe("agy pinned tarball install", () => {
       shimExists: async () => false,
       managedBinaryExists: async () => false,
       installAgy: async () => {
-        throw new Error("agy 1.5.32 archive checksum mismatch");
+        throw new Error("agy 1.6.7 archive checksum mismatch");
       },
     });
     const summary = await runUpgradeWithDeps(deps, [agy()], { ...hooks, onFailure: (f) => reasons.push(f.reason) });

@@ -14,8 +14,8 @@ import { AGY_BINARY } from "../t3/instances/agy.ts";
  * The tarball holds one executable named `antigravity`. It is saved as `agy` in the managed bin folder (the same folder as the
  * other real CLIs). Only the platforms listed in AGY_RELEASE_BUILDS have a pin; any other platform fails with a clear reason.
  */
-export const AGY_VERSION = "1.5.32";
-const AGY_BUILD_ID = "6473668667244544";
+export const AGY_VERSION = "1.6.7";
+const AGY_BUILD_ID = "6098544143237120";
 const AGY_BASE_URL = `https://storage.googleapis.com/antigravity-public/antigravity-cli/${AGY_VERSION}-${AGY_BUILD_ID}`;
 /** The member of the tarball that holds the executable. */
 export const AGY_ARCHIVE_MEMBER = "antigravity";
@@ -30,8 +30,8 @@ export interface AgyBuild {
 export const AGY_RELEASE_BUILDS: Record<string, AgyBuild> = {
   "linux-x64": {
     url: `${AGY_BASE_URL}/linux-x64/cli_linux_x64.tar.gz`,
-    sha256: "e27ebe5049e0dd31d5d7340ac02375e15cacc892e879050343ad2446ffb35a5b",
-    sha512: "f6ad9a71eaedf44327e9923336b5997566d2c42a960871b7dc900b38fd6a8087b37f5d2a69d155ef885292c76de655cd70d0c4c29c9e0f5592bb7f6895125545",
+    sha256: "5b977614001ccb9463753b89073c78ad2a38cb1f28f411512f9f1764e8d7f597",
+    sha512: "2de21550d8eebf98b21e7c5bbb430dadece3dc66a1ae021cab3feeab2fe42b76fc5729f446f4d7158f645225034b78465dcbdbcda4b7cab20500744de58fba6b",
   },
 };
 
