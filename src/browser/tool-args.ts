@@ -102,7 +102,7 @@ export const TOOL_SCHEMAS: Record<ExtensionTool, { description: string; inputSch
       },
     }, ["tabId", "files"]),
   },
-  javascript: { description: "Evaluate JavaScript in the page and return the JSON result.", inputSchema: obj({ tabId, code: { type: "string" } }, ["tabId", "code"]) },
+  javascript: { description: "Evaluate JavaScript in the page and return the JSON result. Return plain JSON values (strings, numbers, arrays, plain objects) rather than DOM nodes or NodeLists. Execution times out and is terminated after 15 seconds.", inputSchema: obj({ tabId, code: { type: "string" } }, ["tabId", "code"]) },
   get_console: { description: "Return console messages and log entries collected since the extension attached to the tab.", inputSchema: obj({ tabId, onlyErrors: { type: "boolean" }, pattern: { type: "string", description: "Case-insensitive substring filter." }, clear: { type: "boolean" } }, ["tabId"]) },
   get_network: { description: "Return network requests collected since the extension attached to the tab.", inputSchema: obj({ tabId, urlPattern: { type: "string", description: "Case-insensitive substring filter." }, clear: { type: "boolean" } }, ["tabId"]) },
   wait: { description: "Wait for a number of seconds (at most 120).", inputSchema: obj({ seconds: { type: "number", minimum: 0, maximum: 120 } }, ["seconds"]) },
