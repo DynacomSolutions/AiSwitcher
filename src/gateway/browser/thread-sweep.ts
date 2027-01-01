@@ -29,7 +29,7 @@ export function sweepConfigFromEnv(env: Record<string, string | undefined>): Swe
   const urls = (env.BROWSER_SWEEP_T3_URLS ?? "").split(",").map((u) => u.trim()).filter(Boolean);
   if (urls.length === 0) return undefined;
   const num = (v: string | undefined, d: number): number => { const n = Number(v); return v !== undefined && v !== "" && Number.isFinite(n) && n > 0 ? n : d; };
-  return { t3Urls: urls, idleMs: num(env.BROWSER_SWEEP_IDLE_SECONDS, 1800) * 1000, intervalMs: num(env.BROWSER_SWEEP_INTERVAL_SECONDS, 600) * 1000, dryRun: env.BROWSER_SWEEP_DRY_RUN === "true" };
+  return { t3Urls: urls, idleMs: num(env.BROWSER_SWEEP_IDLE_SECONDS, 7200) * 1000, intervalMs: num(env.BROWSER_SWEEP_INTERVAL_SECONDS, 600) * 1000, dryRun: env.BROWSER_SWEEP_DRY_RUN === "true" };
 }
 
 export function decide(root: string, t3: T3View, now: number, idleMs: number): Verdict {

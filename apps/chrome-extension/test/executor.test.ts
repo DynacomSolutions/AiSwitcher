@@ -489,7 +489,10 @@ describe("args and tools", () => {
     expect(typeof evalCall?.params?.timeout).toBe("number");
     api.cdpResults["Runtime.evaluate"] = { exceptionDetails: { exception: { description: "boom" } } };
     expect(await executor.run(call("javascript", { tabId: tab.id, code: "x" }))).toMatchObject({ ok: false, error: "internal" });
-    api.cdpResults["Runtime.evaluate"] = { exceptionDetails: { text: "Execution was terminated" } };
+    // Real V8 CDP rejections on timeout (-32603 Internal error) and termination (-32000 Execution was terminated) map to timeout.
+    api.cdpResults["Runtime.evaluate"] = () => Promise.reject(new Error("Internal error"));
+    expect(await executor.run(call("javascript", { tabId: tab.id, code: "while(1){}" }))).toMatchObject({ ok: false, error: "timeout" });
+    api.cdpResults["Runtime.evaluate"] = () => Promise.reject(new Error("Execution was terminated"));
     expect(await executor.run(call("javascript", { tabId: tab.id, code: "while(1){}" }))).toMatchObject({ ok: false, error: "timeout" });
   });
 
@@ -527,8 +530,18 @@ describe("args and tools", () => {
     expect(api2.detachCalls).toContain(tab2.id);
   });
 
-  test("SERIALISE_JS_RESULT_FN safely handles cycles, React fibers, and caps large graphs", () => {
+  test("SERIALISE_JS_RESULT_FN handles shared references, cycles, invalid Dates, React fibers, and caps large graphs", () => {
     const fn = new Function(`return (${SERIALISE_JS_RESULT_FN});`)() as (maxChars: number) => string;
+    // Shared non-cyclic references must not be marked [Circular].
+    const shared = { x: 1 };
+    const withShared = { p: shared, q: shared, arr: [shared, shared], badDate: new Date("not-a-date"), okDate: new Date("2026-01-01T00:00:00.000Z") };
+    expect(JSON.parse(fn.call(withShared, 10_000))).toEqual({
+      p: { x: 1 },
+      q: { x: 1 },
+      arr: [{ x: 1 }, { x: 1 }],
+      badDate: null,
+      okDate: "2026-01-01T00:00:00.000Z",
+    });
     const cyclic: Record<string, unknown> = { ok: true, __reactFiber$abc: { huge: "ignored" } };
     cyclic.self = cyclic;
     const parsed = JSON.parse(fn.call(cyclic, 10_000));
@@ -1211,5 +1224,57 @@ describe("JavaScript dialogs", () => {
     api.emit(tab.id, "Page.javascriptDialogClosed", { result: true, userInput: "" });
     await new Promise(r => setTimeout(r, 70));
     expect(executor.attachedTabIds()).toEqual([]);
+  });
+
+  test("javascript opening a dialog cancels its eval timer and keeps the debugger and dialog record intact", async () => {
+    const { api, tabs, executor } = setup(undefined, { jsEvalTimeoutMs: 30, terminateWaitMs: 15, debuggerIdleDetachMs: 0 });
+    const tab = await tabs.create(session);
+    api.cdpResults["Runtime.evaluate"] = () => {
+      api.emit(tab.id, "Page.javascriptDialogOpening", { type: "confirm", message: "Proceed?", url: "https://example.test/" });
+      return new Promise(() => {});
+    };
+    api.cdpResults["Runtime.terminateExecution"] = () => new Promise(() => {});
+    expect(await executor.run(call("javascript", { tabId: tab.id, code: "confirm('Proceed?')" }))).toMatchObject({ ok: false, error: "dialog_open" });
+    await new Promise(r => setTimeout(r, 80));
+    expect(api.cdpLog.some(l => l.method === "Runtime.terminateExecution")).toBe(false);
+    expect(executor.attachedTabIds()).toEqual([tab.id]);
+    expect(executor.pendingDialog(tab.id)?.type).toBe("confirm");
+    expect((await executor.run(call("handle_dialog", { tabId: tab.id, accept: true }))).ok).toBe(true);
+  });
+
+  test("idle debugger auto-detach preserves console/network buffers, reapplies resize viewport, and waits for in-flight detach", async () => {
+    const { api, tabs, executor } = setup(undefined, { debuggerIdleDetachMs: 30 });
+    const tab = await tabs.create(session);
+    expect((await executor.run(call("resize", { tabId: tab.id, width: 1024, height: 768 }))).ok).toBe(true);
+    api.emit(tab.id, "Network.requestWillBeSent", { requestId: "r1", request: { url: "https://api.example.test/v1", method: "GET" } });
+    api.emit(tab.id, "Network.responseReceived", { requestId: "r1", response: { status: 200 } });
+    // Delay debugger.detach so a call arriving mid-detach must wait instead of failing.
+    let finishDetach!: () => void;
+    const origDetach = api.debugger.detach;
+    api.debugger.detach = async id => {
+      await new Promise<void>(r => { finishDetach = r; });
+      await origDetach(id);
+    };
+    await new Promise(r => setTimeout(r, 50)); // idle timer fires and enters detach
+    const netPromise = executor.run(call("get_network", { tabId: tab.id }));
+    await new Promise(r => setTimeout(r, 15));
+    finishDetach();
+    const netOut = textOf(await netPromise);
+    expect(netOut).toContain("GET https://api.example.test/v1 200");
+    expect(netOut).toContain("debugger detached while tab was idle");
+    // Re-attach must have reapplied the saved resize override.
+    const metricCalls = api.cdpLog.filter(l => l.method === "Emulation.setDeviceMetricsOverride");
+    expect(metricCalls.length).toBeGreaterThanOrEqual(2);
+    expect(metricCalls[metricCalls.length - 1]?.params).toMatchObject({ width: 1024, height: 768 });
+  });
+
+  test("wait protects the session's tabs from idle debugger auto-detach", async () => {
+    const { api, tabs, executor } = setup(undefined, { debuggerIdleDetachMs: 30 });
+    const tab = await tabs.create(session);
+    api.cdpResults["Runtime.evaluate"] = { result: { type: "number", value: 1 } };
+    expect((await executor.run(call("javascript", { tabId: tab.id, code: "1" }))).ok).toBe(true);
+    expect((await executor.run(call("wait", { seconds: 0.08 }))).ok).toBe(true);
+    expect(executor.attachedTabIds()).toEqual([tab.id]);
+    expect(api.attachedTabs.has(tab.id)).toBe(true);
   });
 });

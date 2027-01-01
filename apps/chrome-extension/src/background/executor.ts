@@ -166,6 +166,8 @@ export class Executor {
 
   private readonly domReady = new Set<number>();
   private readonly scales = new Map<number, number>();
+  private readonly viewportOverrides = new Map<number, { width: number; height: number }>();
+  private readonly captureGaps = new Set<number>();
   private readonly refTables = new Map<number, RefTable>();
   private readonly consoleBuf = new Map<number, string[]>();
   private readonly netBuf = new Map<number, NetEntry[]>();
@@ -177,6 +179,12 @@ export class Executor {
   /** Per tab: the JavaScript dialog open right now, and the calls running on the tab that a new dialog must end. */
   private readonly dialogs = new Map<number, PendingDialog>();
   private readonly dialogWatchers = new Map<number, Set<{ tool: ExtensionTool; reject: (e: ToolError) => void }>>();
+  /** Per tab: in-flight debugger detach, so a call arriving mid-detach waits before re-attaching. */
+  private readonly detaching = new Map<number, Promise<void>>();
+  /** Per tab: timers of active `evaluateJavaScript` calls, cancelled if a JS dialog opens on the tab. */
+  private readonly jsEvalTimers = new Map<number, Set<() => void>>();
+  /** Sessions currently running `wait` (which has no tabId), protecting their tabs from idle detach. */
+  private readonly waitingSessions = new Set<string>();
 
   /** The dialog open on a tab, if the extension saw one open. */
   pendingDialog(tabId: number): PendingDialog | undefined { return this.dialogs.get(tabId); }
@@ -607,7 +615,14 @@ export class Executor {
         return text(`Tab ${tabId} is marked as waiting for the user${reason ? ` (${reason})` : ""}. It stays open and grouped, and no session end, cleanup or close_group closes it. Ask the user now, naming the browser profile and the tab title. Call wait_for_user with release true when the user is done.`);
       }
       case "wait": {
-        await this.sleepFn(a("wait").seconds * 1000, signal);
+        this.waitingSessions.add(session.id);
+        try {
+          await this.sleepFn(a("wait").seconds * 1000, signal);
+        } finally {
+          this.waitingSessions.delete(session.id);
+          const sTabs = this.tabs.sessions.get(session.id)?.tabIds;
+          if (sTabs) for (const id of sTabs) if (this.attached.has(id)) this.bumpIdleDetach(id);
+        }
         return text(`Waited ${a("wait").seconds} seconds.`);
       }
       default:
@@ -749,21 +764,26 @@ export class Executor {
         const s = a("get_console");
         const pattern = s.pattern?.toLowerCase();
         const lines = (this.consoleBuf.get(tabId) ?? []).filter(l => (!s.onlyErrors || /^\[(error|exception)\]/.test(l)) && (!pattern || l.toLowerCase().includes(pattern)));
-        if (s.clear) this.consoleBuf.set(tabId, []);
-        return text(lines.length ? lines.join("\n") : "No console messages.");
+        const hadGap = this.captureGaps.has(tabId);
+        if (s.clear) { this.consoleBuf.set(tabId, []); this.captureGaps.delete(tabId); }
+        const note = hadGap ? "[note: debugger detached while tab was idle; events during the idle gap were not captured]\n" : "";
+        return text(lines.length ? `${note}${lines.join("\n")}` : (hadGap ? `${note}No console messages.` : "No console messages."));
       }
       case "get_network": {
         const s = a("get_network");
         const pattern = s.urlPattern?.toLowerCase();
         const rows = (this.netBuf.get(tabId) ?? []).filter(n => !pattern || n.url.toLowerCase().includes(pattern)).map(n => `${n.method} ${n.url} ${n.error ? `FAILED ${n.error}` : (n.status ?? "pending")}`);
-        if (s.clear) this.netBuf.set(tabId, []);
-        return text(rows.length ? rows.join("\n") : "No network requests.");
+        const hadGap = this.captureGaps.has(tabId);
+        if (s.clear) { this.netBuf.set(tabId, []); this.captureGaps.delete(tabId); }
+        const note = hadGap ? "[note: debugger detached while tab was idle; events during the idle gap were not captured]\n" : "";
+        return text(rows.length ? `${note}${rows.join("\n")}` : (hadGap ? `${note}No network requests.` : "No network requests."));
       }
       case "resize": {
         this.throwIfAborted(sig);
         const { width: w, height: h } = a("resize");
         // Responsive-mode emulation of this one tab only: the owner's browser window is never resized or moved.
         await this.cdp(sig, tabId, "Emulation.setDeviceMetricsOverride", { width: w, height: h, deviceScaleFactor: 0, mobile: false });
+        this.viewportOverrides.set(tabId, { width: w, height: h });
         this.scales.delete(tabId);
         return text(`Emulated a ${w}x${h} viewport on tab ${tabId} (responsive mode). The browser window was not changed.`);
       }
@@ -901,6 +921,9 @@ export class Executor {
       ...(sessionId === undefined ? {} : { sessionId }),
     };
     this.dialogs.set(tabId, d);
+    // Cancel any active JS eval timeout timers on this tab: the page is blocked on a dialog, not spinning CPU.
+    const evalCancels = this.jsEvalTimers.get(tabId);
+    if (evalCancels) for (const cancel of [...evalCancels]) cancel();
     // The tab waits for the user: a session end must not close it, and no timer releases it.
     const owner = this.tabs.ownerOf(tabId);
     if (owner !== undefined) this.tabs.holdForUser(owner, tabId, "dialog");
@@ -992,6 +1015,11 @@ export class Executor {
 
   private async ensureAttached(sig: AbortSignal, tabId: number): Promise<void> {
     this.throwIfAborted(sig);
+    // Wait for any in-flight detach (e.g. idle auto-detach) to finish before checking `attached` or re-attaching.
+    while (this.detaching.has(tabId)) {
+      await this.detaching.get(tabId);
+      this.throwIfAborted(sig);
+    }
     this.bumpIdleDetach(tabId);
     if (this.attached.has(tabId)) return this.awaitEnabled(tabId);
     const current = await this.api.tabs.get(tabId);
@@ -1011,10 +1039,15 @@ export class Executor {
     // A timeout or gateway abort keeps the attachment: a concurrent call may already rely on it.
     this.attached.add(tabId);
     this.bumpIdleDetach(tabId);
+    const savedViewport = this.viewportOverrides.get(tabId);
     const enabling = (async () => {
       for (const d of ["Page", "Runtime", "Log", "Network"]) await this.api.debugger.send(tabId, `${d}.enable`);
       // Agents work in the background and never activate a tab: focus emulation keeps a background tab rendering for CDP captures and input.
       try { await this.api.debugger.send(tabId, "Emulation.setFocusEmulationEnabled", { enabled: true }); } catch { /* best effort */ }
+      // Restore a responsive viewport override if the debugger was detached while idle.
+      if (savedViewport) {
+        try { await this.api.debugger.send(tabId, "Emulation.setDeviceMetricsOverride", { width: savedViewport.width, height: savedViewport.height, deviceScaleFactor: 0, mobile: false }); } catch { /* best effort */ }
+      }
     })();
     enabling.catch(() => {});
     this.enabling.set(tabId, enabling);
@@ -1052,11 +1085,19 @@ export class Executor {
       if (this.idleDetachTimers.get(tabId) !== timer) return;
       this.idleDetachTimers.delete(tabId);
       if (!this.attached.has(tabId)) return;
-      // Keep the debugger attached while a tool call or JS dialog is active on this tab; re-arm and check again later.
-      if (this.tabBusy(tabId)) { this.bumpIdleDetach(tabId); return; }
-      void this.detach(tabId);
+      // Keep the debugger attached while a tool call, JS dialog, or session `wait` is active on this tab; re-arm and check again later.
+      if (this.tabBusy(tabId) || this.tabSessionWaiting(tabId)) { this.bumpIdleDetach(tabId); return; }
+      void this.detach(tabId, true);
     }, this.debuggerIdleDetachMs);
     this.idleDetachTimers.set(tabId, timer);
+  }
+
+  private tabSessionWaiting(tabId: number): boolean {
+    if (this.waitingSessions.size === 0) return false;
+    for (const sid of this.waitingSessions) {
+      if (this.tabs.sessions.get(sid)?.tabIds.has(tabId)) return true;
+    }
+    return false;
   }
 
   private clearIdleDetach(tabId: number): void {
@@ -1073,30 +1114,50 @@ export class Executor {
     this.domReady.add(tabId);
   }
 
-  private async detach(tabId: number): Promise<void> {
-    if (this.attached.has(tabId)) {
-      try { await this.api.debugger.detach(tabId); } catch { /* already gone */ }
+  private async detach(tabId: number, preserveIdleState = false): Promise<void> {
+    const pending = this.detaching.get(tabId);
+    if (pending) {
+      await pending;
+      if (!preserveIdleState) this.dropTab(tabId, false);
+      return;
     }
-    this.dropTab(tabId);
+    const work = (async () => {
+      const wasAttached = this.attached.has(tabId);
+      // Clear `attached` before awaiting Chrome so concurrent callers never send CDP on a detaching tab.
+      this.dropTab(tabId, preserveIdleState);
+      if (wasAttached) {
+        try { await this.api.debugger.detach(tabId); } catch { /* already gone */ }
+      }
+    })();
+    this.detaching.set(tabId, work);
+    try { await work; } finally {
+      if (this.detaching.get(tabId) === work) this.detaching.delete(tabId);
+    }
   }
 
   private async detachAll(): Promise<void> {
     await Promise.all([...this.attached].map(id => this.detach(id)));
   }
 
-  private dropTab(tabId: number): void {
+  private dropTab(tabId: number, preserveIdleState = false): void {
     this.clearIdleDetach(tabId);
     this.attached.delete(tabId);
     this.domReady.delete(tabId);
     this.scales.delete(tabId);
     this.refTables.delete(tabId);
-    this.consoleBuf.delete(tabId);
-    this.netBuf.delete(tabId);
     this.lastPoint.delete(tabId);
     this.autoAttached.delete(tabId);
     this.frameSessions.delete(tabId);
-    this.dialogs.delete(tabId);
+    if (this.dialogs.delete(tabId)) this.tabs.releaseUserHold(tabId, "dialog");
     this.enabling.delete(tabId);
+    if (preserveIdleState) {
+      this.captureGaps.add(tabId);
+    } else {
+      this.consoleBuf.delete(tabId);
+      this.netBuf.delete(tabId);
+      this.viewportOverrides.delete(tabId);
+      this.captureGaps.delete(tabId);
+    }
   }
 
   private push<T>(map: Map<number, T[]>, tabId: number, item: T): void {
@@ -1479,8 +1540,16 @@ export class Executor {
     let evalTimedOut = false;
     let terminated = false;
     let evalTimer: ReturnType<typeof setTimeout> | undefined;
+    const cancelEvalTimer = (): void => {
+      if (evalTimer !== undefined) { clearTimeout(evalTimer); evalTimer = undefined; }
+    };
+    const timerSet = this.jsEvalTimers.get(tabId) ?? new Set();
+    timerSet.add(cancelEvalTimer);
+    this.jsEvalTimers.set(tabId, timerSet);
     const stopExecution = (): void => {
       if (evalSettled || terminated || !this.attached.has(tabId)) return;
+      // Never terminate or detach while a JavaScript dialog is open: the page is blocked on the dialog, not spinning CPU.
+      if (this.dialogs.has(tabId)) return;
       terminated = true;
       void this.terminateTabExecution(tabId);
     };
@@ -1488,6 +1557,8 @@ export class Executor {
     sig.addEventListener("abort", onAbort, { once: true });
     const timedOut = new Promise<never>((_, reject) => {
       evalTimer = setTimeout(() => {
+        evalTimer = undefined;
+        if (this.dialogs.has(tabId)) return;
         evalTimedOut = true;
         stopExecution();
         reject(new ToolError("timeout", `JavaScript evaluation timed out after ${Math.round(this.jsEvalTimeout / 1000)} s and execution was terminated. Return a small plain JSON value (strings, numbers, arrays of plain objects) rather than DOM nodes or large collections.`));
@@ -1495,23 +1566,34 @@ export class Executor {
     });
     timedOut.catch(() => {});
     let objectId: string | undefined;
+    const timeoutMessage = (): string => `JavaScript evaluation exceeded ${Math.round(this.jsEvalTimeout / 1000)} s and was terminated.`;
+    const isV8TerminationError = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err ?? "");
+      return /execution was terminated|internal error|-32603|-32000/i.test(msg);
+    };
     try {
       // Evaluate with returnByValue: false and an explicit CDP timeout so V8 never tries to deeply serialise
       // live DOM NodeLists / HTMLAnchorElement / React fiber trees inside the inspector protocol.
-      const r = (await Promise.race([
-        this.cdp(sig, tabId, "Runtime.evaluate", {
-          expression: code,
-          awaitPromise: true,
-          returnByValue: false,
-          userGesture: true,
-          timeout: this.jsEvalTimeout,
-        }),
-        timedOut,
-      ])) as { result?: { type?: string; subtype?: string; className?: string; value?: unknown; description?: string; objectId?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+      let r: { result?: { type?: string; subtype?: string; className?: string; value?: unknown; description?: string; objectId?: string }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+      try {
+        r = (await Promise.race([
+          this.cdp(sig, tabId, "Runtime.evaluate", {
+            expression: code,
+            awaitPromise: true,
+            returnByValue: false,
+            userGesture: true,
+            timeout: this.jsEvalTimeout,
+          }),
+          timedOut,
+        ])) as typeof r;
+      } catch (e) {
+        if (!(e instanceof ToolError) && isV8TerminationError(e)) throw new ToolError("timeout", timeoutMessage());
+        throw e;
+      }
       if (r.exceptionDetails) {
         const detail = r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "unknown";
         if (/execution was terminated/i.test(detail)) {
-          throw new ToolError("timeout", `JavaScript evaluation exceeded ${Math.round(this.jsEvalTimeout / 1000)} s and was terminated.`);
+          throw new ToolError("timeout", timeoutMessage());
         }
         throw new ToolError("internal", `JavaScript error: ${detail}`);
       }
@@ -1522,15 +1604,21 @@ export class Executor {
       objectId = remote.objectId;
       // Serialise object results safely inside the page with cycle/DOM guards and a hard character cap,
       // kept under the same timeout/abort guard in case a getter loops.
-      const ser = (await Promise.race([
-        this.cdp(sig, tabId, "Runtime.callFunctionOn", {
-          objectId,
-          returnByValue: true,
-          functionDeclaration: SERIALISE_JS_RESULT_FN,
-          arguments: [{ value: MAX_JS_RESULT_CHARS }],
-        }),
-        timedOut,
-      ])) as { result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+      let ser: { result?: { value?: unknown }; exceptionDetails?: { text?: string; exception?: { description?: string } } };
+      try {
+        ser = (await Promise.race([
+          this.cdp(sig, tabId, "Runtime.callFunctionOn", {
+            objectId,
+            returnByValue: true,
+            functionDeclaration: SERIALISE_JS_RESULT_FN,
+            arguments: [{ value: MAX_JS_RESULT_CHARS }],
+          }),
+          timedOut,
+        ])) as typeof ser;
+      } catch (e) {
+        if (!(e instanceof ToolError) && isV8TerminationError(e)) throw new ToolError("timeout", timeoutMessage());
+        throw e;
+      }
       if (ser.exceptionDetails) {
         throw new ToolError("internal", `JavaScript result could not be serialised: ${ser.exceptionDetails.exception?.description ?? ser.exceptionDetails.text ?? "unknown"}`);
       }
@@ -1545,7 +1633,9 @@ export class Executor {
       throw e;
     } finally {
       evalSettled = true;
-      clearTimeout(evalTimer);
+      cancelEvalTimer();
+      timerSet.delete(cancelEvalTimer);
+      if (timerSet.size === 0 && this.jsEvalTimers.get(tabId) === timerSet) this.jsEvalTimers.delete(tabId);
       sig.removeEventListener("abort", onAbort);
       if (objectId && this.attached.has(tabId)) {
         void this.api.debugger.send(tabId, "Runtime.releaseObject", { objectId }).catch(() => {});
@@ -1555,15 +1645,15 @@ export class Executor {
 
   /** Stops runaway JavaScript in a tab after a timeout or abort; detaches if the renderer does not acknowledge promptly. */
   private async terminateTabExecution(tabId: number): Promise<void> {
-    if (!this.attached.has(tabId)) return;
+    if (!this.attached.has(tabId) || this.dialogs.has(tabId)) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const done = this.api.debugger.send(tabId, "Runtime.terminateExecution").then(() => true, () => false);
       const slow = new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), this.terminateWait); });
       const ok = await Promise.race([done, slow]);
-      if (!ok && this.attached.has(tabId)) await this.detach(tabId);
+      if (!ok && this.attached.has(tabId) && !this.dialogs.has(tabId)) await this.detach(tabId);
     } catch {
-      if (this.attached.has(tabId)) await this.detach(tabId);
+      if (this.attached.has(tabId) && !this.dialogs.has(tabId)) await this.detach(tabId);
     } finally {
       clearTimeout(timer);
     }
@@ -1658,6 +1748,7 @@ export const SERIALISE_JS_RESULT_FN = `function (maxChars) {
   let nodesVisited = 0;
   const MAX_VISITED = 10000;
   const clean = (v, depth) => {
+    if (++nodesVisited > MAX_VISITED) return "[Truncated]";
     if (v === null || v === undefined) return v;
     const t = typeof v;
     if (t === "string" || t === "number" || t === "boolean") return v;
@@ -1666,27 +1757,34 @@ export const SERIALISE_JS_RESULT_FN = `function (maxChars) {
     if (isDomNode(v)) return describeNode(v);
     if (isDomCollection(v)) return "[" + (v instanceof NodeList ? "NodeList" : "HTMLCollection") + "(" + v.length + ")]";
     if (isWin(v)) return "[Window]";
-    if (depth > 16 || ++nodesVisited > MAX_VISITED) return "[Truncated]";
+    if (depth > 16) return "[Truncated]";
     if (seen.has(v)) return "[Circular]";
     seen.add(v);
-    if (Array.isArray(v)) {
-      const out = [];
-      for (let i = 0; i < v.length && nodesVisited <= MAX_VISITED; i++) out.push(clean(v[i], depth + 1));
+    try {
+      if (Array.isArray(v)) {
+        const out = [];
+        for (let i = 0; i < v.length; i++) {
+          if (nodesVisited >= MAX_VISITED) { out.push("[Truncated]"); break; }
+          out.push(clean(v[i], depth + 1));
+        }
+        return out;
+      }
+      if (v instanceof Date) return Number.isNaN(v.getTime()) ? null : v.toISOString();
+      if (v instanceof RegExp) return String(v);
+      if (v instanceof Error) return { name: v.name, message: v.message };
+      const out = {};
+      for (const k of Object.keys(v)) {
+        if (nodesVisited >= MAX_VISITED) { out["..."] = "[Truncated]"; break; }
+        if (k.startsWith("__react")) continue;
+        let prop;
+        try { prop = v[k]; } catch { continue; }
+        const c = clean(prop, depth + 1);
+        if (c !== undefined) out[k] = c;
+      }
       return out;
+    } finally {
+      seen.delete(v);
     }
-    if (v instanceof Date) return v.toISOString();
-    if (v instanceof RegExp) return String(v);
-    if (v instanceof Error) return { name: v.name, message: v.message };
-    const out = {};
-    for (const k of Object.keys(v)) {
-      if (nodesVisited > MAX_VISITED) break;
-      if (k.startsWith("__react")) continue;
-      let prop;
-      try { prop = v[k]; } catch { continue; }
-      const c = clean(prop, depth + 1);
-      if (c !== undefined) out[k] = c;
-    }
-    return out;
   };
   const s = JSON.stringify(clean(val, 0));
   if (s === undefined) return String(val);

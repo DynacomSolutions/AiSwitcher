@@ -369,6 +369,7 @@ export function initStatus(): void {
   chrome.tabGroups?.onUpdated.addListener(() => scheduleRefresh());
   chrome.tabGroups?.onRemoved.addListener(() => scheduleRefresh());
   chrome.windows.onFocusChanged.addListener(() => scheduleRefresh());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleRefresh(0); });
   // The worker pushes nothing, so session state (controlling now, pause) comes from the poll below.
   setInterval(() => { if (!document.hidden) scheduleRefresh(0); }, 2500); // sessions live in the worker, not in storage
 }
