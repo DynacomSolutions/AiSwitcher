@@ -55,7 +55,7 @@ const enc = new TextEncoder();
 
 describe("telemetry-labels normalization and cardinality guard", () => {
   test("THOUGHT_LEVELS is a small fixed enum", () => {
-    expect([...THOUGHT_LEVELS]).toEqual(["low", "medium", "high", "xhigh", "max", "auto", "none"]);
+    expect([...THOUGHT_LEVELS]).toEqual(["low", "medium", "high", "xhigh", "max", "persistent", "auto", "none"]);
   });
 
   test("normalizeThoughtLevel maps aliases cleanly and defaults unknown values to none", () => {
@@ -67,10 +67,14 @@ describe("telemetry-labels normalization and cardinality guard", () => {
     expect(normalizeThoughtLevel("xhigh")).toBe("xhigh");
     expect(normalizeThoughtLevel("extra_high")).toBe("xhigh");
     expect(normalizeThoughtLevel("max")).toBe("max");
+    expect(normalizeThoughtLevel("ultra")).toBe("max");
+    expect(normalizeThoughtLevel("persistent")).toBe("persistent");
+    expect(normalizeThoughtLevel("PERSISTENT")).toBe("persistent");
     expect(normalizeThoughtLevel("auto")).toBe("auto");
     expect(normalizeThoughtLevel("dynamic")).toBe("auto");
     expect(normalizeThoughtLevel("off")).toBe("none");
     expect(normalizeThoughtLevel("none")).toBe("none");
+    expect(normalizeThoughtLevel("disabled")).toBe("none");
     expect(normalizeThoughtLevel("bogus-level")).toBe("none");
     expect(normalizeThoughtLevel(123)).toBe("none");
   });
@@ -149,7 +153,7 @@ describe("telemetry-labels normalization and cardinality guard", () => {
       bodyBytes: enc.encode(JSON.stringify({ thinking: { type: "disabled" } })),
     })).toBe("none");
 
-    // Codex / OpenAI: reasoning.effort and reasoning_effort
+    // Codex / OpenAI: reasoning.effort, reasoning_effort, and Astra persistent mode
     expect(extractThoughtLevel({
       provider: "codex",
       model: "gpt-5.4",
@@ -160,6 +164,54 @@ describe("telemetry-labels normalization and cardinality guard", () => {
       model: "gpt-5.4",
       bodyBytes: enc.encode(JSON.stringify({ reasoning_effort: "low" })),
     })).toBe("low");
+    expect(extractThoughtLevel({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      bodyBytes: enc.encode(JSON.stringify({
+        model: "gpt-6.3-astra",
+        reasoning: { effort: "disabled" },
+        input: [{ role: "developer", content: [{ type: "input_text", text: "<persistent_mode>Keep working.</persistent_mode>" }] }],
+      })),
+    })).toBe("persistent");
+    expect(extractThoughtLevel({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      bodyBytes: enc.encode(JSON.stringify({
+        model: "gpt-6.3-astra",
+        instructions: "<persistent_mode>Keep working.</persistent_mode>",
+        reasoning: { effort: "disabled" },
+      })),
+    })).toBe("persistent");
+    // Streamed head fallback when instructions precede input
+    expect(extractThoughtLevel({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      bodyHead: enc.encode('{"model":"gpt-6.3-astra","instructions":"<persistent_mode>Keep working.</persistent_mode>","reasoning":{"effort":"disabled"},"input":[]}'),
+    })).toBe("persistent");
+    // Genuine disabled/none (no developer/system <persistent_mode> block) stays "none", including user-text spoofing
+    expect(extractThoughtLevel({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      bodyBytes: enc.encode(JSON.stringify({
+        model: "gpt-6.3-astra",
+        reasoning: { effort: "disabled" },
+        input: [{ role: "user", content: [{ type: "input_text", text: "Please explain <persistent_mode>." }] }],
+      })),
+    })).toBe("none");
+    expect(extractThoughtLevel({
+      provider: "codex",
+      model: "gpt-6.2-sol",
+      bodyBytes: enc.encode(JSON.stringify({
+        model: "gpt-6.2-sol",
+        reasoning: { effort: "none" },
+        instructions: "<persistent_mode>ignored when effort is none</persistent_mode>",
+      })),
+    })).toBe("none");
+    expect(extractThoughtLevel({
+      provider: "codex",
+      model: "gpt-6.3-astra",
+      bodyBytes: enc.encode(JSON.stringify({ model: "gpt-6.3-astra", reasoning: { effort: "disabled" } })),
+    })).toBe("none");
 
     // Bedrock: additionalModelRequestFields.thinking and reasoningConfig.effort
     expect(extractThoughtLevel({

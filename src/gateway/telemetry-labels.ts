@@ -6,7 +6,7 @@ import type { GatewayProvider } from "./types.ts";
  * and usage ledger recording across all gateway providers.
  */
 
-export const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh", "max", "auto", "none"] as const;
+export const THOUGHT_LEVELS = ["low", "medium", "high", "xhigh", "max", "persistent", "auto", "none"] as const;
 export type ThoughtLevel = (typeof THOUGHT_LEVELS)[number];
 
 export const DEFAULT_THOUGHT_LEVEL: ThoughtLevel = "none";
@@ -42,7 +42,10 @@ export function normalizeThoughtLevel(raw: unknown): ThoughtLevel {
       return "xhigh";
     case "max":
     case "maximum":
+    case "ultra":
       return "max";
+    case "persistent":
+      return "persistent";
     case "auto":
     case "dynamic":
       return "auto";
@@ -56,6 +59,42 @@ function isExplicitNoThought(raw: unknown): boolean {
   if (typeof raw !== "string") return false;
   const norm = raw.trim().toLowerCase();
   return norm === "none" || norm === "off" || norm === "disabled" || norm === "0";
+}
+
+/** True when `raw` is `"disabled"` (the wire effort value codex-cli sends for Astra `persistent` mode). */
+function isWireDisabledEffort(raw: unknown): boolean {
+  return typeof raw === "string" && raw.trim().toLowerCase() === "disabled";
+}
+
+const PERSISTENT_MODE_TAG = "<persistent_mode>";
+
+function textContainsPersistentMode(value: unknown): boolean {
+  if (typeof value === "string") return value.includes(PERSISTENT_MODE_TAG);
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      if (isObj(item) && typeof item.text === "string" && item.text.includes(PERSISTENT_MODE_TAG)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects Codex CLI's `persistent` mode on the wire: `codex-cli` sends `reasoning.effort: "disabled"`
+ * alongside a `<persistent_mode>...</persistent_mode>` developer/system instruction block. Only checks
+ * system/developer instructions (never `role: "user"` messages) so user text mentioning `<persistent_mode>`
+ * cannot spoof the label.
+ */
+function hasCodexPersistentModePrompt(container: Obj): boolean {
+  if (textContainsPersistentMode(container.instructions)) return true;
+  const items = Array.isArray(container.input) ? container.input : Array.isArray(container.messages) ? container.messages : undefined;
+  if (!items) return false;
+  for (const item of items) {
+    if (!isObj(item)) continue;
+    const role = typeof item.role === "string" ? item.role.toLowerCase() : "";
+    if (role !== "developer" && role !== "system") continue;
+    if (textContainsPersistentMode(item.content)) return true;
+  }
+  return false;
 }
 
 /**
@@ -154,7 +193,7 @@ function readGeminiThinking(container: Obj): { level?: ThoughtLevel; explicitNon
   return {};
 }
 
-function readOpenAiReasoning(container: Obj): { level?: ThoughtLevel; explicitNone?: boolean } {
+function readOpenAiReasoning(container: Obj): { level?: ThoughtLevel; explicitNone?: boolean; wireDisabled?: boolean } {
   const candidates: unknown[] = [
     isObj(container.reasoning) ? container.reasoning.effort : undefined,
     container.reasoning_effort,
@@ -167,7 +206,7 @@ function readOpenAiReasoning(container: Obj): { level?: ThoughtLevel; explicitNo
     if (typeof raw !== "string" || !raw.trim()) continue;
     const norm = normalizeThoughtLevel(raw);
     if (norm !== "none") return { level: norm };
-    if (isExplicitNoThought(raw)) return { explicitNone: true };
+    if (isExplicitNoThought(raw)) return { explicitNone: true, ...(isWireDisabledEffort(raw) ? { wireDisabled: true } : {}) };
   }
   return {};
 }
@@ -245,7 +284,10 @@ export function extractThoughtLevelFromObject(
   if (provider === "codex") {
     const oai = readOpenAiReasoning(obj);
     if (oai.level) return oai.level;
-    if (oai.explicitNone) return "none";
+    if (oai.explicitNone) {
+      if (oai.wireDisabled && hasCodexPersistentModePrompt(obj)) return "persistent";
+      return "none";
+    }
     return suffixLevel;
   }
 
@@ -343,7 +385,10 @@ function extractThoughtLevelFromHead(provider: GatewayProvider | string, head: U
   if (effort) {
     const norm = normalizeThoughtLevel(effort);
     if (norm !== "none") return norm;
-    if (isExplicitNoThought(effort)) return "none";
+    if (isExplicitNoThought(effort)) {
+      if (provider === "codex" && isWireDisabledEffort(effort) && safe.includes(PERSISTENT_MODE_TAG)) return "persistent";
+      return "none";
+    }
   }
   const thinkingBlock = /"thinking"\s*:\s*\{([^{}]{0,256})\}/.exec(safe)?.[1];
   if (thinkingBlock) {
