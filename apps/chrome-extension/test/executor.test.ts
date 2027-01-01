@@ -1227,20 +1227,25 @@ describe("JavaScript dialogs", () => {
     expect(executor.attachedTabIds()).toEqual([]);
   });
 
-  test("javascript opening a dialog cancels its eval timer and keeps the debugger and dialog record intact", async () => {
+  test("javascript opening a dialog pauses its eval timer while open and re-arms it once answered", async () => {
     const { api, tabs, executor } = setup(undefined, { jsEvalTimeoutMs: 30, terminateWaitMs: 15, debuggerIdleDetachMs: 0 });
     const tab = await tabs.create(session);
     api.cdpResults["Runtime.evaluate"] = () => {
       api.emit(tab.id, "Page.javascriptDialogOpening", { type: "confirm", message: "Proceed?", url: "https://example.test/" });
+      // Stays pending after the dialog is answered (simulates `confirm('Proceed?'); while (true) {}`).
       return new Promise(() => {});
     };
-    api.cdpResults["Runtime.terminateExecution"] = () => new Promise(() => {});
-    expect(await executor.run(call("javascript", { tabId: tab.id, code: "confirm('Proceed?')" }))).toMatchObject({ ok: false, error: "dialog_open" });
+    api.cdpResults["Runtime.terminateExecution"] = () => ({});
+    expect(await executor.run(call("javascript", { tabId: tab.id, code: "confirm('Proceed?'); while (true) {}" }))).toMatchObject({ ok: false, error: "dialog_open" });
+    // While the dialog stays open past jsEvalTimeoutMs, nothing terminates or detaches.
     await new Promise(r => setTimeout(r, 80));
     expect(api.cdpLog.some(l => l.method === "Runtime.terminateExecution")).toBe(false);
     expect(executor.attachedTabIds()).toEqual([tab.id]);
     expect(executor.pendingDialog(tab.id)?.type).toBe("confirm");
+    // Answering the dialog re-arms the eval timer; because evaluation stays pending, V8 is terminated after jsEvalTimeoutMs.
     expect((await executor.run(call("handle_dialog", { tabId: tab.id, accept: true }))).ok).toBe(true);
+    await new Promise(r => setTimeout(r, 70));
+    expect(api.cdpLog.some(l => l.method === "Runtime.terminateExecution")).toBe(true);
   });
 
   test("idle debugger auto-detach preserves console/network buffers, reapplies resize viewport, and waits for in-flight detach", async () => {

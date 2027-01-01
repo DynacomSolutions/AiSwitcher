@@ -22,7 +22,7 @@ const NAVIGATE_LOAD_WAIT_MS = 15_000;
 const BUFFER_LIMIT = 500;
 /** A capture that takes longer than this means Chrome is not rendering the tab. */
 export const CAPTURE_TIMEOUT_MS = 8000;
-/** Bound on a single `javascript` tool evaluation in V8 (`Runtime.evaluate` timeout). Kept below `DEFAULT_CALL_TIMEOUT_MS` so termination and cleanup finish before the gateway gives up. */
+/** Bound on a single `javascript` tool evaluation in V8 (enforced by an executor timer that pauses while a JS dialog is open and resumes when the dialog closes). Kept below `DEFAULT_CALL_TIMEOUT_MS` so termination and cleanup finish before the gateway gives up. */
 export const JAVASCRIPT_EVAL_TIMEOUT_MS = 15_000;
 /** How long `Runtime.terminateExecution` + debugger detach may take during an aborted/timed-out evaluation before we give up. */
 const TERMINATE_WAIT_MS = 2000;
@@ -184,8 +184,8 @@ export class Executor {
   private readonly dialogWatchers = new Map<number, Set<{ tool: ExtensionTool; reject: (e: ToolError) => void }>>();
   /** Per tab: in-flight debugger detach, so a call arriving mid-detach waits before re-attaching. */
   private readonly detaching = new Map<number, Promise<void>>();
-  /** Per tab: timers of active `evaluateJavaScript` calls, cancelled if a JS dialog opens on the tab. */
-  private readonly jsEvalTimers = new Map<number, Set<() => void>>();
+  /** Per tab: timers of active `evaluateJavaScript` calls, paused while a JS dialog is open and resumed once it closes. */
+  private readonly jsEvalTimers = new Map<number, Set<{ pause(): void; resume(): void }>>();
   /** Sessions currently running `wait` (which has no tabId), protecting their tabs from idle detach. */
   private readonly waitingSessions = new Set<string>();
 
@@ -924,9 +924,9 @@ export class Executor {
       ...(sessionId === undefined ? {} : { sessionId }),
     };
     this.dialogs.set(tabId, d);
-    // Cancel any active JS eval timeout timers on this tab: the page is blocked on a dialog, not spinning CPU.
-    const evalCancels = this.jsEvalTimers.get(tabId);
-    if (evalCancels) for (const cancel of [...evalCancels]) cancel();
+    // Pause any active JS eval timeout timers on this tab: the page is blocked on a dialog, not spinning CPU.
+    const evalGuards = this.jsEvalTimers.get(tabId);
+    if (evalGuards) for (const g of [...evalGuards]) g.pause();
     // The tab waits for the user: a session end must not close it, and no timer releases it.
     const owner = this.tabs.ownerOf(tabId);
     if (owner !== undefined) this.tabs.holdForUser(owner, tabId, "dialog");
@@ -944,9 +944,10 @@ export class Executor {
       if (e instanceof ToolError) throw e;
       this.dialogs.delete(tabId);
       this.tabs.releaseUserHold(tabId, "dialog");
+      this.resumeJsEvalTimers(tabId);
       throw new ToolError("bad_args", `No JavaScript dialog is open on tab ${tabId} any more (${(e as Error).message}).`);
     }
-    if (this.dialogs.get(tabId) === d) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId, "dialog"); }
+    if (this.dialogs.get(tabId) === d) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId, "dialog"); this.resumeJsEvalTimers(tabId); }
     const what = `${args.accept ? "Accepted" : "Dismissed"} the ${d.type} dialog "${clip(d.message)}".`;
     if (d.type !== "beforeunload") return text(what);
     return text(args.accept
@@ -1198,7 +1199,11 @@ export class Executor {
       this.autoAttached.get(tabId)?.delete(p.sessionId);
     }
     if (method === "Page.javascriptDialogOpening") this.onDialogOpening(tabId, p, sessionId);
-    else if (method === "Page.javascriptDialogClosed" && this.dialogs.get(tabId)?.sessionId === sessionId) { this.dialogs.delete(tabId); this.tabs.releaseUserHold(tabId, "dialog"); }
+    else if (method === "Page.javascriptDialogClosed" && this.dialogs.get(tabId)?.sessionId === sessionId) {
+      this.dialogs.delete(tabId);
+      this.tabs.releaseUserHold(tabId, "dialog");
+      this.resumeJsEvalTimers(tabId);
+    }
     // Console, network and navigation state describe the top page only.
     if (sessionId !== undefined) return;
     if (method === "Page.frameNavigated" && !(p.frame as { parentId?: string } | undefined)?.parentId) this.domReady.delete(tabId);
@@ -1553,6 +1558,12 @@ export class Executor {
     if (r.exceptionDetails) throw new ToolError("bad_args", (r.exceptionDetails.exception?.description ?? r.exceptionDetails.text ?? "Cannot set the files").split("\n")[0]!.replace(/^Error: /, ""));
   }
 
+  /** Resumes any paused JS evaluation timers on `tabId` once its modal dialog closes (idempotent). */
+  private resumeJsEvalTimers(tabId: number): void {
+    const guards = this.jsEvalTimers.get(tabId);
+    if (guards) for (const g of [...guards]) g.resume();
+  }
+
   private async evaluateJavaScript(sig: AbortSignal, tabId: number, code: string): Promise<Content> {
     await this.ensureAttached(sig, tabId);
     this.throwIfAborted(sig);
@@ -1562,12 +1573,7 @@ export class Executor {
     let evalTimedOut = false;
     let terminated = false;
     let evalTimer: ReturnType<typeof setTimeout> | undefined;
-    const cancelEvalTimer = (): void => {
-      if (evalTimer !== undefined) { clearTimeout(evalTimer); evalTimer = undefined; }
-    };
-    const timerSet = this.jsEvalTimers.get(tabId) ?? new Set();
-    timerSet.add(cancelEvalTimer);
-    this.jsEvalTimers.set(tabId, timerSet);
+    let rejectTimeout!: (e: ToolError) => void;
     const stopExecution = (): void => {
       if (evalSettled || terminated || !this.attached.has(tabId)) return;
       // Never terminate or detach while a JavaScript dialog is open: the page is blocked on the dialog, not spinning CPU.
@@ -1575,16 +1581,28 @@ export class Executor {
       terminated = true;
       void this.terminateTabExecution(tabId);
     };
+    const pauseEvalTimer = (): void => {
+      if (evalTimer !== undefined) { clearTimeout(evalTimer); evalTimer = undefined; }
+    };
+    const armEvalTimer = (): void => {
+      if (evalSettled || terminated || evalTimer !== undefined || this.dialogs.has(tabId)) return;
+      evalTimer = setTimeout(() => {
+        evalTimer = undefined;
+        if (evalSettled || this.dialogs.has(tabId)) return;
+        evalTimedOut = true;
+        stopExecution();
+        rejectTimeout(new ToolError("timeout", `JavaScript evaluation timed out after ${Math.round(this.jsEvalTimeout / 1000)} s and execution was terminated. Return a small plain JSON value (strings, numbers, arrays of plain objects) rather than DOM nodes or large collections.`));
+      }, this.jsEvalTimeout);
+    };
+    const timerGuard = { pause: pauseEvalTimer, resume: armEvalTimer };
+    const timerSet = this.jsEvalTimers.get(tabId) ?? new Set();
+    timerSet.add(timerGuard);
+    this.jsEvalTimers.set(tabId, timerSet);
     const onAbort = (): void => stopExecution();
     sig.addEventListener("abort", onAbort, { once: true });
     const timedOut = new Promise<never>((_, reject) => {
-      evalTimer = setTimeout(() => {
-        evalTimer = undefined;
-        if (this.dialogs.has(tabId)) return;
-        evalTimedOut = true;
-        stopExecution();
-        reject(new ToolError("timeout", `JavaScript evaluation timed out after ${Math.round(this.jsEvalTimeout / 1000)} s and execution was terminated. Return a small plain JSON value (strings, numbers, arrays of plain objects) rather than DOM nodes or large collections.`));
-      }, this.jsEvalTimeout);
+      rejectTimeout = reject;
+      armEvalTimer();
     });
     timedOut.catch(() => {});
     let objectId: string | undefined;
@@ -1657,8 +1675,8 @@ export class Executor {
       throw e;
     } finally {
       evalSettled = true;
-      cancelEvalTimer();
-      timerSet.delete(cancelEvalTimer);
+      pauseEvalTimer();
+      timerSet.delete(timerGuard);
       if (timerSet.size === 0 && this.jsEvalTimers.get(tabId) === timerSet) this.jsEvalTimers.delete(tabId);
       sig.removeEventListener("abort", onAbort);
       if (objectId && this.attached.has(tabId)) {
