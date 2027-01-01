@@ -312,9 +312,12 @@ export function createCallRoutes(deps: CallDeps): Hono {
       targets = allowed;
     }
     const results = await Promise.all(
-      targets.map((b) =>
-        deps.hub
-          .call(
+      targets.map(async (b): Promise<
+        | { ok: true; browser: string; result: CallResult }
+        | { ok: false; browser: string; error: "timeout"; message: string }
+      > => {
+        try {
+          const r = await deps.hub.call(
             b.name,
             {
               id: crypto.randomUUID(),
@@ -323,26 +326,52 @@ export function createCallRoutes(deps: CallDeps): Hono {
               args: { thread: normalized, scope },
             },
             5_000,
-          )
-          .catch(() => undefined),
-      ),
+          );
+          return { ok: true, browser: b.name, result: r };
+        } catch (err) {
+          return { ok: false, browser: b.name, error: "timeout", message: err instanceof Error ? err.message : String(err) };
+        }
+      }),
     );
     let sessionsEnded = 0;
-    for (const r of results) {
-      if (!r?.ok) continue;
+    const failed: Array<{ browser: string; error: string; message: string }> = [];
+    for (const entry of results) {
+      if (!entry.ok) {
+        failed.push({ browser: entry.browser, error: entry.error, message: entry.message });
+        deps.metrics?.browserCall(THREAD_END_TOOL, entry.error, 0);
+        continue;
+      }
+      const r = entry.result;
+      if (!r.ok) {
+        failed.push({ browser: entry.browser, error: r.error, message: r.message });
+        deps.metrics?.browserCall(THREAD_END_TOOL, r.error, 0);
+        continue;
+      }
       const text = r.content.find((item) => item.type === "text")?.text;
-      if (!text) continue;
+      if (!text) {
+        failed.push({ browser: entry.browser, error: "internal", message: "empty extension response" });
+        deps.metrics?.browserCall(THREAD_END_TOOL, "internal", 0);
+        continue;
+      }
       try {
         const parsed = JSON.parse(text) as { sessionsEnded?: unknown };
-        if (typeof parsed.sessionsEnded === "number" && Number.isFinite(parsed.sessionsEnded) && parsed.sessionsEnded > 0) {
-          sessionsEnded += parsed.sessionsEnded;
+        if (typeof parsed.sessionsEnded !== "number" || !Number.isFinite(parsed.sessionsEnded) || parsed.sessionsEnded < 0) {
+          failed.push({ browser: entry.browser, error: "internal", message: "invalid extension response" });
+          deps.metrics?.browserCall(THREAD_END_TOOL, "internal", 0);
+          continue;
         }
+        sessionsEnded += parsed.sessionsEnded;
+        deps.metrics?.browserCall(THREAD_END_TOOL, "ok", 0);
       } catch {
-        // Ignore malformed extension responses.
+        failed.push({ browser: entry.browser, error: "internal", message: "malformed extension response" });
+        deps.metrics?.browserCall(THREAD_END_TOOL, "internal", 0);
       }
     }
-    deps.metrics?.browserCall(THREAD_END_TOOL, "ok", 0);
-    return c.json({ thread: normalized, scope, browsers: targets.length, sessionsEnded }, 200);
+    if (targets.length === 0) deps.metrics?.browserCall(THREAD_END_TOOL, "ok", 0);
+    if (failed.length > 0) {
+      return c.json({ ok: false, thread: normalized, scope, browsers: targets.length, sessionsEnded, failed }, 502);
+    }
+    return c.json({ ok: true, thread: normalized, scope, browsers: targets.length, sessionsEnded }, 200);
   });
   return hono;
 }

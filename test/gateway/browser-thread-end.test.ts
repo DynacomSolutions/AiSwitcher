@@ -138,6 +138,7 @@ describe("DELETE /browser/threads/:thread", () => {
     });
     expect(res.status).toBe(200);
     expect(await res.json()).toEqual({
+      ok: true,
       thread: expectedHash,
       scope: "root",
       browsers: 2,
@@ -149,7 +150,10 @@ describe("DELETE /browser/threads/:thread", () => {
       expect(c.req.args).toEqual({ thread: expectedHash, scope: "root" });
       expect(c.req.session.identity).toBe("alice");
     }
-    expect(metricCalls).toEqual([{ tool: "thread_end", outcome: "ok" }]);
+    expect(metricCalls).toEqual([
+      { tool: "thread_end", outcome: "ok" },
+      { tool: "thread_end", outcome: "ok" },
+    ]);
   });
 
   test("forwards pool:<name> identity for pool bindings", async () => {
@@ -166,5 +170,35 @@ describe("DELETE /browser/threads/:thread", () => {
     expect(calls).toHaveLength(1);
     expect(calls[0]!.req.session.identity).toBe("pool:main-pool");
     expect(calls[0]!.req.args).toEqual({ thread: "t-42", scope: "thread" });
+  });
+
+  test("returns 502 and records failure metrics when a browser rejects or times out", async () => {
+    const { app, metricCalls, mintAgent } = setupRoutes({
+      bindings: [idBinding("chrome-ok", "alice"), idBinding("chrome-old", "alice"), idBinding("chrome-down", "alice")],
+      reply: (browser, req) => {
+        if (browser === "chrome-old") return { id: req.id, ok: false, error: "bad_args", message: "Unknown tool thread_end" };
+        if (browser === "chrome-down") throw new Error("timeout");
+        return { id: req.id, ok: true, content: [{ type: "text", text: JSON.stringify({ sessionsEnded: 1 }) }] };
+      },
+    });
+    const tok = await mintAgent("alice");
+    const res = await app.request("/browser/threads/t-99", {
+      method: "DELETE",
+      headers: { authorization: `Bearer ${tok}` },
+    });
+    expect(res.status).toBe(502);
+    const body = (await res.json()) as {
+      ok: boolean;
+      sessionsEnded: number;
+      failed: Array<{ browser: string; error: string }>;
+    };
+    expect(body.ok).toBe(false);
+    expect(body.sessionsEnded).toBe(1);
+    expect(body.failed.map((f) => `${f.browser}:${f.error}`)).toEqual(["chrome-old:bad_args", "chrome-down:timeout"]);
+    expect(metricCalls).toEqual([
+      { tool: "thread_end", outcome: "ok" },
+      { tool: "thread_end", outcome: "bad_args" },
+      { tool: "thread_end", outcome: "timeout" },
+    ]);
   });
 });

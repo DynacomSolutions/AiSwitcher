@@ -348,19 +348,22 @@ export class Executor {
       return { id: req.id, ok: false, error: "bad_args", message: "scope must be thread or root" };
     }
     const scope = rawScope ?? "thread";
-    const ids: string[] = [];
+    const targets = new Map<string, { identity: string; label: string }>();
     for (const [sid, s] of this.tabs.sessions) {
       if (s.chat === true) continue;
       if (s.identity !== req.session.identity) continue;
       if (scope === "root" ? (s.rootChatId === thread || s.chatId === thread) : s.chatId === thread) {
-        ids.push(sid);
+        targets.set(sid, { identity: s.identity, label: s.label });
       }
     }
+    // Also include expired sessions of the same thread that still hold reuse interests on a sibling's tab,
+    // so ending the sibling does not hand the tab over to an already-exited session.
+    for (const i of this.tabs.interestSessionIdsForThread(req.session.identity, thread, scope)) {
+      if (!targets.has(i.id)) targets.set(i.id, { identity: i.identity, label: i.label });
+    }
     let sessionsEnded = 0;
-    for (const sid of ids) {
-      const s = this.tabs.sessions.get(sid);
-      if (!s) continue;
-      await this.endSession({ id: req.id, session: { id: sid, identity: s.identity, label: s.label }, tool: SESSION_END_TOOL, args: {} });
+    for (const [sid, meta] of targets) {
+      await this.endSession({ id: req.id, session: { id: sid, identity: meta.identity, label: meta.label }, tool: SESSION_END_TOOL, args: {} });
       sessionsEnded += 1;
     }
     return { id: req.id, ok: true, content: [{ type: "text", text: JSON.stringify({ thread, scope, sessionsEnded }) }] };

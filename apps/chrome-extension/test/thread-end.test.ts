@@ -102,4 +102,36 @@ describe("thread_end", () => {
     expect(t.api.tabList.has(childTab)).toBe(false);
     expect(t.api.tabList.has(unrelatedTab)).toBe(true);
   });
+
+  test("drops reuse interest of an expired sibling session so reused tab closes when owner ends", async () => {
+    let now = 9_000_000;
+    const api = new FakeChrome();
+    const tabs = new TabManager(api, () => now);
+    const executor = new Executor({ api, tabs, state: new State(api.storage) });
+    const run = (tool: string, args: Record<string, unknown>, s: SessionMeta) =>
+      executor.run({ id: `r${++n}`, session: s, tool, args } as unknown as CallRequest);
+    const json = (r: Awaited<ReturnType<typeof run>>) =>
+      JSON.parse(r.ok && r.content[0]?.type === "text" ? r.content[0].text : "{}");
+
+    const parent: SessionMeta = { id: "s-parent", identity: "alice", label: "Root", chatId: "t-root", rootChatId: "t-root" };
+    const child: SessionMeta = { id: "s-child", identity: "alice", label: "Child", chatId: "t-child", rootChatId: "t-root" };
+    const tabId = json(await run("tabs_create", { url: "https://a.example.com/shared", newTab: true }, parent)).tabId as number;
+    const reused = json(await run("tabs_create", { url: "https://a.example.com/shared" }, child));
+    expect(reused.tabId).toBe(tabId);
+    expect(reused.reused).toBe(true);
+
+    // Expire the child session (idle > 30 min): its session bookkeeping is pruned, but its reuse interest remains.
+    now += 31 * 60_000;
+    tabs.expireIdle();
+    expect(tabs.sessions.has("s-child")).toBe(false);
+
+    // Ending the child thread clears its interest; ending the parent then closes the shared tab.
+    const rChild = json(await run("thread_end", { thread: "t-child", scope: "thread" }, { id: "thread-end", identity: "alice", label: "thread end" }));
+    expect(rChild).toEqual({ thread: "t-child", scope: "thread", sessionsEnded: 1 });
+    expect(api.tabList.has(tabId)).toBe(true);
+
+    const rParent = json(await run("thread_end", { thread: "t-root", scope: "thread" }, { id: "thread-end", identity: "alice", label: "thread end" }));
+    expect(rParent).toEqual({ thread: "t-root", scope: "thread", sessionsEnded: 1 });
+    expect(api.tabList.has(tabId)).toBe(false);
+  });
 });
