@@ -205,3 +205,12 @@ describe("listRecoveryDays", () => {
     expect(reversed.calls).toHaveLength(0);
   });
 });
+
+describe("AIS_GATEWAY_DISABLE_PROJECT_RECOVERY kill-switch", () => {
+  test("serve.ts and server/historical-ingest.ts disable recoverProjects when env is 1", async () => {
+    const serveSrc = await Bun.file(new URL("../../src/gateway/serve.ts", import.meta.url)).text();
+    const serverSrc = await Bun.file(new URL("../../src/server/historical-ingest.ts", import.meta.url)).text();
+    expect(serveSrc).toContain('recoverProjects: process.env.AIS_GATEWAY_DISABLE_PROJECT_RECOVERY !== "1"');
+    expect(serverSrc).toContain('recoverProjects: env.AIS_GATEWAY_DISABLE_PROJECT_RECOVERY !== "1"');
+  });
+});
