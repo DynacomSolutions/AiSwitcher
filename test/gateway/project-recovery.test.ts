@@ -204,4 +204,42 @@ describe("listRecoveryDays", () => {
     expect(await listRecoveryDays(reversed.tx, "2026-06-03", "2026-06-03")).toEqual([]);
     expect(reversed.calls).toHaveLength(0);
   });
+
+  test("skips compressed days before probing gateway_usage while keeping provenance days", async () => {
+    const { tx, calls } = fakeTx(
+      new Set(["2026-06-01", "2026-06-02", "2026-06-03"]),
+      ["2026-06-02"],
+    );
+    const compressed = new Set(["2026-06-01", "2026-06-02"]);
+    const days = await listRecoveryDays(tx, "2026-06-01", "2026-06-04", compressed);
+    expect(days).toEqual(["2026-06-02", "2026-06-03"]);
+
+    const ledgerCalls = calls.filter((c) => c.sql.includes("FROM gateway_usage g"));
+    expect(ledgerCalls.map((c) => c.params)).toEqual([
+      ["2026-06-03T00:00:00Z", "2026-06-04T00:00:00Z"],
+    ]);
+  });
+
+  test("skips all gateway_usage probes when every day in range is compressed", async () => {
+    const { tx, calls } = fakeTx(new Set(["2026-06-01", "2026-06-02"]), []);
+    const compressed = new Set(["2026-06-01", "2026-06-02"]);
+    const days = await listRecoveryDays(tx, "2026-06-01", "2026-06-03", compressed);
+    expect(days).toEqual([]);
+    expect(calls.filter((c) => c.sql.includes("FROM gateway_usage g"))).toHaveLength(0);
+  });
+});
+
+describe("AIS_GATEWAY_DISABLE_PROJECT_RECOVERY kill-switch", () => {
+  test("serve.ts and server/historical-ingest.ts disable recoverProjects when env is 1", async () => {
+    const serveSrc = await Bun.file(new URL("../../src/gateway/serve.ts", import.meta.url)).text();
+    const serverSrc = await Bun.file(new URL("../../src/server/historical-ingest.ts", import.meta.url)).text();
+    expect(serveSrc).toContain('recoverProjects: process.env.AIS_GATEWAY_DISABLE_PROJECT_RECOVERY !== "1"');
+    expect(serverSrc).toContain('recoverProjects: env.AIS_GATEWAY_DISABLE_PROJECT_RECOVERY !== "1"');
+  });
+
+  test("evaluateRange passes ctx.compressed to listRecoveryDays and preserves compressed stats", async () => {
+    const recoverySrc = await Bun.file(new URL("../../src/gateway/project-recovery-pg.ts", import.meta.url)).text();
+    expect(recoverySrc).toContain("listRecoveryDays(tx, from, through, ctx.compressed)");
+    expect(recoverySrc).toContain("const keepDays = ctx.compressed.size === 0 ? days : [...new Set([...days, ...ctx.compressed])];");
+  });
 });

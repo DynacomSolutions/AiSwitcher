@@ -2462,7 +2462,7 @@ export async function startGateway(opts: GatewayOptions, hooks: GatewayHooks = {
         ...(!hooks.openStore && ledger.depth <= 100
           ? { runHistorical: () => ingestHistoricalUsageBatch(sharedSql, {
             archive: historicalArchive,
-            recoverProjects: true,
+            recoverProjects: process.env.AIS_GATEWAY_DISABLE_PROJECT_RECOVERY !== "1",
             maxLineBytes: historicalIngestLineLimit(process.env),
             ...(homeStore ? { loadBedrockIdentities: () => readHistoricalBedrockIdentities(homeStore) } : {}),
           }) }

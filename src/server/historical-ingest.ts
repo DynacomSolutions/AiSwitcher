@@ -288,7 +288,7 @@ export function startConsoleHistoricalIngestFromEnv(
   const loop = new ConsoleHistoricalIngestLoop({
     runBatch: () => ingestHistoricalUsageBatch(sql, {
       archive, sessionsArchive, maxFiles,
-      recoverProjects: true,
+      recoverProjects: env.AIS_GATEWAY_DISABLE_PROJECT_RECOVERY !== "1",
       maxLineBytes: historicalIngestLineLimit(env),
       loadBedrockIdentities: async () => {
         const deps = { strictReads: true };

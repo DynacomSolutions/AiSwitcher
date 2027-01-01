@@ -535,14 +535,19 @@ interface RangeOutcome { next: string; resume: [string, string, string] | null; 
  * Lists distinct UTC days in `[from, through)` that have blank historical `tr:`/`hh:` rows
  * or recovery provenance rows, sorted ascending.
  *
- * Queries `gateway_usage` per day with `LIMIT 1` (no `UNION`, `GROUP BY`, `DISTINCT`, or `to_char`
+ * Queries `gateway_usage` per uncompressed day with `LIMIT 1` (no `UNION`, `GROUP BY`, `DISTINCT`, or `to_char`
  * over compressed TimescaleDB chunks) and merges with the plain provenance table in TypeScript.
- * This avoids the PG17 + TimescaleDB SIGSEGV triggered by wrapping a compressed hypertable
- * scan inside a `UNION` / `GROUP BY` subquery.
+ * Compressed days are skipped before probing `gateway_usage` to avoid the PG17 + TimescaleDB 2.32.3 SIGSEGV.
  */
-export async function listRecoveryDays(tx: SQL, from: string, through: string): Promise<string[]> {
+export async function listRecoveryDays(
+  tx: SQL,
+  from: string,
+  through: string,
+  compressed: ReadonlySet<string> = new Set(),
+): Promise<string[]> {
   const unique = new Set<string>();
   for (let day = from; day < through; day = addDays(day, 1)) {
+    if (compressed.has(day)) continue;
     const [lo, hi] = dayBounds(day);
     const hit = (await tx.unsafe(
       `SELECT 1 AS found FROM gateway_usage g
@@ -573,11 +578,13 @@ export async function listRecoveryDays(tx: SQL, from: string, through: string): 
 /** Days `[from, through)` in order, from `resume` inside `from`. Stops when the session budget or the time budget is spent. */
 async function evaluateRange(ctx: Ctx, from: string, through: string, resume: [string, string, string] | null, totals: Totals): Promise<RangeOutcome> {
   const { tx } = ctx;
-  const days = await listRecoveryDays(tx, from, through);
+  const days = await listRecoveryDays(tx, from, through, ctx.compressed);
   // A day with nothing blank and nothing recovered has no rows in the statistics any more.
+  // Keep compressed days untouched because listRecoveryDays skips probing their chunks.
+  const keepDays = ctx.compressed.size === 0 ? days : [...new Set([...days, ...ctx.compressed])];
   await tx.unsafe(
     `DELETE FROM gateway_usage_project_recovery_stats WHERE day >= $1::date AND day < $2::date AND NOT (to_char(day, 'YYYY-MM-DD') = ANY($3::text[]))`,
-    [from, through, days]);
+    [from, through, keepDays]);
   for (const day of days) {
     const resumeHere = day === from ? resume : null;
     if (ctx.budget <= 0 || (ctx.worked && Date.now() > ctx.deadline)) return { next: day, resume: resumeHere, reachedThrough: false };
