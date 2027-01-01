@@ -3,7 +3,7 @@ import { GroupPrompt } from "./group-prompt.ts";
 import type { PromptAnswer } from "./group-prompt.ts";
 import { PROMPT_WAIT_MS } from "../shared/request.ts";
 import type { PendingRequest } from "../shared/request.ts";
-import { DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, SESSION_END_TOOL, SWEEP_END_TOOL, SWEEP_LIST_TOOL, WAIT_CALL_TIMEOUT_MS } from "../../../../src/browser/protocol.ts";
+import { DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, SESSION_END_TOOL, SWEEP_END_TOOL, SWEEP_LIST_TOOL, THREAD_END_TOOL, WAIT_CALL_TIMEOUT_MS } from "../../../../src/browser/protocol.ts";
 import type { BrowserErrorCode, CallRequest, CallResult } from "../../../../src/browser/protocol.ts";
 import { TOOL_SCHEMAS, validateToolArgs } from "../../../../src/browser/tool-args.ts";
 import type { ExtensionTool, ToolArgs, UploadFile } from "../../../../src/browser/tool-args.ts";
@@ -252,6 +252,7 @@ export class Executor {
     if (req.tool === SESSION_END_TOOL) return this.endSession(req);
     if (req.tool === SWEEP_LIST_TOOL) return this.sweepList(req);
     if (req.tool === SWEEP_END_TOOL) return this.sweepEnd(req);
+    if (req.tool === THREAD_END_TOOL) return this.threadEnd(req);
     if (this.state.paused) return fail("paused_by_user", "The user paused this browser. Do not retry until they resume it.");
     if (this.state.isStopped(req.session.id)) {
       for (const tabId of this.ui.markedTabs?.(req.session.id) ?? []) void Promise.resolve(this.ui.unmarkSession(tabId, req.session.id)).catch(() => {});
@@ -336,6 +337,36 @@ export class Executor {
       await this.endSession({ id: req.id, session: { id: sid, identity: s.identity, label: s.label }, tool: SESSION_END_TOOL, args: {} });
     }
     return { id: req.id, ok: true, content: [{ type: "text", text: JSON.stringify({ root, sessionsEnded: ids.length }) }] };
+  }
+
+  /** Ends every session of one thread (or root thread tree) belonging strictly to the caller's identity or pool. */
+  private async threadEnd(req: CallRequest): Promise<CallResult> {
+    const thread = req.args.thread;
+    if (typeof thread !== "string" || thread === "") return { id: req.id, ok: false, error: "bad_args", message: "thread is required" };
+    const rawScope = req.args.scope;
+    if (rawScope !== undefined && rawScope !== "thread" && rawScope !== "root") {
+      return { id: req.id, ok: false, error: "bad_args", message: "scope must be thread or root" };
+    }
+    const scope = rawScope ?? "thread";
+    const targets = new Map<string, { identity: string; label: string }>();
+    for (const [sid, s] of this.tabs.sessions) {
+      if (s.chat === true) continue;
+      if (s.identity !== req.session.identity) continue;
+      if (scope === "root" ? (s.rootChatId === thread || s.chatId === thread) : s.chatId === thread) {
+        targets.set(sid, { identity: s.identity, label: s.label });
+      }
+    }
+    // Also include expired sessions of the same thread that still hold reuse interests on a sibling's tab,
+    // so ending the sibling does not hand the tab over to an already-exited session.
+    for (const i of this.tabs.interestSessionIdsForThread(req.session.identity, thread, scope)) {
+      if (!targets.has(i.id)) targets.set(i.id, { identity: i.identity, label: i.label });
+    }
+    let sessionsEnded = 0;
+    for (const [sid, meta] of targets) {
+      await this.endSession({ id: req.id, session: { id: sid, identity: meta.identity, label: meta.label }, tool: SESSION_END_TOOL, args: {} });
+      sessionsEnded += 1;
+    }
+    return { id: req.id, ok: true, content: [{ type: "text", text: JSON.stringify({ thread, scope, sessionsEnded }) }] };
   }
 
   private abortCode(reason: unknown): BrowserErrorCode { return reason === "stopped" ? "stopped_by_user" : "timeout"; }

@@ -13,7 +13,7 @@ import { stableChatId } from "../../browser/chat-id.ts";
  * - A root thread that is idle or failed for longer than the idle limit: close.
  * - A thread that runs or waits: keep.
  * - Only the normal session end runs in the browser: tabs the session created close, a tab that waits for the user stays, a saved group stays.
- * This replaces the "time alone never closes" rule of 12 Dec 2026 for threads that T3 reports as finished or idle for 2 h.
+ * This replaces the "time alone never closes" rule of 12 Dec 2026 for threads that T3 reports as finished or idle for 30 min.
  */
 
 /** The T3 list holds at most this many threads. */
@@ -29,7 +29,7 @@ export function sweepConfigFromEnv(env: Record<string, string | undefined>): Swe
   const urls = (env.BROWSER_SWEEP_T3_URLS ?? "").split(",").map((u) => u.trim()).filter(Boolean);
   if (urls.length === 0) return undefined;
   const num = (v: string | undefined, d: number): number => { const n = Number(v); return v !== undefined && v !== "" && Number.isFinite(n) && n > 0 ? n : d; };
-  return { t3Urls: urls, idleMs: num(env.BROWSER_SWEEP_IDLE_SECONDS, 7200) * 1000, intervalMs: num(env.BROWSER_SWEEP_INTERVAL_SECONDS, 600) * 1000, dryRun: env.BROWSER_SWEEP_DRY_RUN === "true" };
+  return { t3Urls: urls, idleMs: num(env.BROWSER_SWEEP_IDLE_SECONDS, 1800) * 1000, intervalMs: num(env.BROWSER_SWEEP_INTERVAL_SECONDS, 600) * 1000, dryRun: env.BROWSER_SWEEP_DRY_RUN === "true" };
 }
 
 export function decide(root: string, t3: T3View, now: number, idleMs: number): Verdict {

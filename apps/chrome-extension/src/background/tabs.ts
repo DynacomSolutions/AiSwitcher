@@ -1143,6 +1143,22 @@ export class TabManager {
     for (const [t, m] of [...this.interests]) if (m.delete(sessionId) && m.size === 0) this.interests.delete(t);
   }
 
+  /**
+   * Sessions matching `identity` and `thread` (by `chatId` when `scope === "thread"`, or `rootChatId || chatId` when `scope === "root"`)
+   * that still hold reuse interests (even if the session itself already expired from `this.sessions`).
+   */
+  interestSessionIdsForThread(identity: string, thread: string, scope: "thread" | "root"): Array<{ id: string; identity: string; label: string }> {
+    const out = new Map<string, { id: string; identity: string; label: string }>();
+    for (const m of this.interests.values()) {
+      for (const i of m.values()) {
+        if (i.identity !== identity) continue;
+        const match = scope === "root" ? (i.rootChatId === thread || i.chatId === thread) : i.chatId === thread;
+        if (match && !out.has(i.sessionId)) out.set(i.sessionId, { id: i.sessionId, identity: i.identity, label: i.label });
+      }
+    }
+    return [...out.values()];
+  }
+
   /** The live sibling of the same root that uses the same group as `s`: it takes over the tabs of a session that ends. Never a session of another group, root or identity. */
   private heirOf(id: string, s: SessionTabs): SessionTabs | undefined {
     if (s.groupId === -1) return undefined;
