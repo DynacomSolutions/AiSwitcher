@@ -151,10 +151,10 @@ describe("grok route by app path prefix", () => {
     expect(routeFor("grok", "openai", "GET", "/cli-chat-proxy/v1/models")).toEqual({ kind: "upstream", url: `${PROXY}/models`, side: true, models: "list" });
   });
 
-  test("api-key and tokenize-text are side calls of the host the prefix names", () => {
-    expect(routeFor("grok", "openai", "GET", "/xai/v1/api-key")).toEqual({ kind: "upstream", url: `${XAI}/api-key`, side: true });
-    expect(routeFor("grok", "openai", "GET", "/xai/api-key")).toEqual({ kind: "upstream", url: `${XAI}/api-key`, side: true });
-    expect(routeFor("grok", "openai", "GET", "/XAI/V1/API-KEY;x")).toEqual({ kind: "upstream", url: `${XAI}/api-key`, side: true });
+  test("api-key on /xai is served synthetically; /cli-chat-proxy/api-key and tokenize-text are side calls", () => {
+    expect(routeFor("grok", "openai", "GET", "/xai/v1/api-key")).toEqual({ kind: "serve", name: "grok-api-key" });
+    expect(routeFor("grok", "openai", "GET", "/xai/api-key")).toEqual({ kind: "serve", name: "grok-api-key" });
+    expect(routeFor("grok", "openai", "GET", "/XAI/V1/API-KEY;x")).toEqual({ kind: "serve", name: "grok-api-key" });
     expect(routeFor("grok", "openai", "GET", "/cli-chat-proxy/v1/api-key")).toEqual({ kind: "upstream", url: `${PROXY}/api-key`, side: true });
     expect(routeFor("grok", "openai", "POST", "/xai/v1/tokenize-text")).toEqual({ kind: "upstream", url: `${XAI}/tokenize-text`, side: true });
     expect(routeFor("grok", "openai", "POST", "/cli-chat-proxy/v1/tokenize-text")).toEqual({ kind: "upstream", url: `${PROXY}/tokenize-text`, side: true });
@@ -246,17 +246,59 @@ describe("grok through the gateway", () => {
     expect(requestLines().at(-1)).toMatchObject({ status: "ok", http: 200 });
   });
 
-  test("api-key and tokenize-text go to the xAI API with the member's key, and their errors never touch the pool", async () => {
-    await addApp(app("grok", { models: ["only-this-model"] }));
-    reply = (c) => (c.url.endsWith("/api-key") ? json({ error: { type: "rate_limit_error", message: "too many requests (SYNTHETIC_FIXTURE)" } }, 429) : c.url.endsWith("/tokenize-text") ? json({ tokens: 12, token_ids: [] }) : chatSse());
+  test("GET /xai/v1/api-key returns synthetic 200 metadata with no upstream call or secret leak", async () => {
+    await addApp(app("grok"));
     const key = await call("/xai/v1/api-key");
-    expect(key.status).toBe(429);
-    expect(await key.json()).toMatchObject({ error: { type: "rate_limit_error" } });
+    expect(key.status).toBe(200);
+    expect(key.headers.get("cache-control")).toBe("no-store");
+    const raw = await key.text();
+    expect(raw).not.toContain(KEY_PREFIX);
+    expect(raw).not.toContain(token);
+    const body = JSON.parse(raw) as Record<string, unknown>;
+    expect(body).toMatchObject({
+      redacted_api_key: "ais-gateway***",
+      name: `AIS ${APP}`,
+      acls: [],
+      api_key_blocked: false,
+      api_key_disabled: false,
+      team_blocked: false,
+      disabled: false,
+    });
+    expect(typeof body.user_id).toBe("string");
+    expect(typeof body.team_id).toBe("string");
+    expect(typeof body.api_key_id).toBe("string");
+    expect(calls).toHaveLength(0);
+    expect(await rows()).toHaveLength(0); // api-key is meta: no ledger row
+  });
+
+  test("GET /xai/v1/api-key returns 401 when unauthenticated", async () => {
+    await addApp(app("grok"));
+    const gw = createGatewayApp(deps);
+    const missing = await gw.request(`http://gw.test/${APP}/xai/v1/api-key`);
+    expect(missing.status).toBe(401);
+    const bad = await gw.request(`http://gw.test/${APP}/xai/v1/api-key`, {
+      headers: { authorization: "Bearer aisg_SYNTHETIC_FIXTURE_wrong" },
+    });
+    expect(bad.status).toBe(401);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("GET /xai/v1/api-key returns 503 when the pool has no usable members", async () => {
+    await addApp(app("grok"));
+    members = [];
+    const key = await call("/xai/v1/api-key");
+    expect(key.status).toBe(503);
+    expect(calls).toHaveLength(0);
+  });
+
+  test("tokenize-text goes to the xAI API with the member's key, and never touches the pool", async () => {
+    await addApp(app("grok", { models: ["only-this-model"] }));
+    reply = (c) => (c.url.endsWith("/tokenize-text") ? json({ tokens: 12, token_ids: [] }) : chatSse());
     const tokenizeBody = JSON.stringify({ text: "hello", model: "grok-4.6" });
     const tok = await call("/xai/v1/tokenize-text", { method: "POST", body: tokenizeBody });
     expect(tok.status).toBe(200);
     expect(await tok.json()).toEqual({ tokens: 12, token_ids: [] });
-    expect(calls.map((c) => [c.method, c.url, c.body])).toEqual([["GET", `${XAI}/api-key`, ""], ["POST", `${XAI}/tokenize-text`, tokenizeBody]]);
+    expect(calls.map((c) => [c.method, c.url, c.body])).toEqual([["POST", `${XAI}/tokenize-text`, tokenizeBody]]);
     for (const c of calls) expect(c.headers.get("authorization")).toBe(`Bearer ${KEY_PREFIX}a`);
     // No hold and no failover: the next model call is served by the same member.
     calls.length = 0;
@@ -265,7 +307,7 @@ describe("grok through the gateway", () => {
     expect(calls[0]!.headers.get("authorization")).toBe(`Bearer ${KEY_PREFIX}a`);
     expect(logs.some((l) => l.includes('"event":"failover"'))).toBe(false);
     const r = await rows();
-    expect(r.map((row) => [row.status, row.httpStatus])).toEqual([["ok", 200]]); // api-key and tokenize-text are meta: no ledger row
+    expect(r.map((row) => [row.status, row.httpStatus])).toEqual([["ok", 200]]); // tokenize-text is meta: no ledger row
   });
 
   test("the side calls count against the side daily limit, and a model call does not", async () => {
