@@ -62,6 +62,9 @@ describe("runThreadSweep", () => {
 describe("sweepConfigFromEnv", () => {
   test("is off without URLs and reads the limits", () => {
     expect(sweepConfigFromEnv({})).toBeUndefined();
+    const d = sweepConfigFromEnv({ BROWSER_SWEEP_T3_URLS: "http://a" })!;
+    expect(d.idleMs).toBe(7_200_000);
+    expect(d.intervalMs).toBe(600_000);
     const c = sweepConfigFromEnv({ BROWSER_SWEEP_T3_URLS: "http://a, http://b", BROWSER_SWEEP_IDLE_SECONDS: "60" })!;
     expect(c.t3Urls).toEqual(["http://a", "http://b"]);
     expect(c.idleMs).toBe(60_000);

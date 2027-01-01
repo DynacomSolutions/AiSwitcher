@@ -29,7 +29,7 @@ export function sweepConfigFromEnv(env: Record<string, string | undefined>): Swe
   const urls = (env.BROWSER_SWEEP_T3_URLS ?? "").split(",").map((u) => u.trim()).filter(Boolean);
   if (urls.length === 0) return undefined;
   const num = (v: string | undefined, d: number): number => { const n = Number(v); return v !== undefined && v !== "" && Number.isFinite(n) && n > 0 ? n : d; };
-  return { t3Urls: urls, idleMs: num(env.BROWSER_SWEEP_IDLE_SECONDS, 7200) * 1000, intervalMs: num(env.BROWSER_SWEEP_INTERVAL_SECONDS, 3600) * 1000, dryRun: env.BROWSER_SWEEP_DRY_RUN === "true" };
+  return { t3Urls: urls, idleMs: num(env.BROWSER_SWEEP_IDLE_SECONDS, 7200) * 1000, intervalMs: num(env.BROWSER_SWEEP_INTERVAL_SECONDS, 600) * 1000, dryRun: env.BROWSER_SWEEP_DRY_RUN === "true" };
 }
 
 export function decide(root: string, t3: T3View, now: number, idleMs: number): Verdict {
@@ -109,7 +109,7 @@ export async function runThreadSweep(hub: SweepHub, cfg: SweepConfig, opts: { no
   return out;
 }
 
-/** Starts the hourly sweep. Returns a stop function. A run never overlaps itself and never throws. */
+/** Starts the periodic sweep (every `cfg.intervalMs`, plus an initial tick shortly after start). Returns a stop function. A run never overlaps itself and never throws. */
 export function startThreadSweep(hub: SweepHub, cfg: SweepConfig, opts: Parameters<typeof runThreadSweep>[2] = {}): () => void {
   let running = false;
   const tick = async (): Promise<void> => {

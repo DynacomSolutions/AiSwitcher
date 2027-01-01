@@ -311,31 +311,65 @@ async function readActiveTab(): Promise<void> {
   } catch { activeTab = undefined; }
 }
 
-async function refresh(): Promise<void> {
-  await readActiveTab();
-  if (!form.loaded) {
-    form.loaded = true;
-    const saved = (await chrome.storage.local.get([KEYS.consoleUrl]))[KEYS.consoleUrl];
-    if (typeof saved === "string" && !form.draft) form.draft = saved;
+let refreshInflight = false;
+let refreshQueued = false;
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+
+async function runRefresh(): Promise<void> {
+  if (refreshInflight) {
+    refreshQueued = true;
+    return;
   }
-  const s = (await chrome.runtime.sendMessage({ type: "ais-status" })) as PanelStatus | undefined;
-  const ver = document.getElementById("ver");
-  if (ver) ver.textContent = `v${chrome.runtime.getManifest().version}`;
-  if (s) render(s, document.getElementById("status")!, document.getElementById("chip")!);
+  refreshInflight = true;
+  try {
+    await readActiveTab();
+    if (!form.loaded) {
+      form.loaded = true;
+      const saved = (await chrome.storage.local.get([KEYS.consoleUrl]))[KEYS.consoleUrl];
+      if (typeof saved === "string" && !form.draft) form.draft = saved;
+    }
+    const s = (await chrome.runtime.sendMessage({ type: "ais-status" })) as PanelStatus | undefined;
+    const ver = document.getElementById("ver");
+    if (ver) ver.textContent = `v${chrome.runtime.getManifest().version}`;
+    if (s) render(s, document.getElementById("status")!, document.getElementById("chip")!);
+  } finally {
+    refreshInflight = false;
+    if (refreshQueued) {
+      refreshQueued = false;
+      scheduleRefresh(150);
+    }
+  }
+}
+
+/** Immediate refresh (for user-initiated clicks and initial mount). */
+async function refresh(): Promise<void> {
+  if (refreshTimer !== undefined) { clearTimeout(refreshTimer); refreshTimer = undefined; }
+  await runRefresh();
+}
+
+/** Coalesced refresh for bursty Chrome tab/storage events so rapid page activity never storms the service worker. */
+function scheduleRefresh(delayMs = 150): void {
+  if (document.hidden) return;
+  if (refreshTimer !== undefined) return;
+  refreshTimer = setTimeout(() => {
+    refreshTimer = undefined;
+    void runRefresh();
+  }, delayMs);
 }
 
 /** Starts the status refresh loop. Called once by the panel shell. */
 export function initStatus(): void {
   void refresh();
-  chrome.storage.onChanged.addListener(() => void refresh());
+  chrome.storage.onChanged.addListener(() => scheduleRefresh());
   // The tab under the panel changes without any storage write: follow tabs, groups and window focus.
-  chrome.tabs.onActivated.addListener(() => void refresh());
-  chrome.tabs.onUpdated.addListener((_id, info) => { if (info.status !== undefined || info.groupId !== undefined || info.url !== undefined) void refresh(); });
-  chrome.tabs.onAttached.addListener(() => void refresh());
-  chrome.tabs.onRemoved.addListener(() => void refresh());
-  chrome.tabGroups?.onUpdated.addListener(() => void refresh());
-  chrome.tabGroups?.onRemoved.addListener(() => void refresh());
-  chrome.windows.onFocusChanged.addListener(() => void refresh());
+  chrome.tabs.onActivated.addListener(() => scheduleRefresh());
+  chrome.tabs.onUpdated.addListener((_id, info) => { if (info.status !== undefined || info.groupId !== undefined || info.url !== undefined) scheduleRefresh(); });
+  chrome.tabs.onAttached.addListener(() => scheduleRefresh());
+  chrome.tabs.onRemoved.addListener(() => scheduleRefresh());
+  chrome.tabGroups?.onUpdated.addListener(() => scheduleRefresh());
+  chrome.tabGroups?.onRemoved.addListener(() => scheduleRefresh());
+  chrome.windows.onFocusChanged.addListener(() => scheduleRefresh());
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) scheduleRefresh(0); });
   // The worker pushes nothing, so session state (controlling now, pause) comes from the poll below.
-  setInterval(() => { if (!document.hidden) void refresh(); }, 1500); // sessions live in the worker, not in storage
-  }
+  setInterval(() => { if (!document.hidden) scheduleRefresh(0); }, 2500); // sessions live in the worker, not in storage
+}
