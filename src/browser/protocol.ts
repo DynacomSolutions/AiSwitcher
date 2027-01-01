@@ -9,7 +9,9 @@ export const SESSION_END_TOOL = "session_end";
 /** Internal gateway-to-extension calls of the thread sweep. `sweep_list` lists the T3 root threads that own tab groups. `sweep_end` ends every session of one root thread (`args.root`). */
 export const SWEEP_LIST_TOOL = "sweep_list";
 export const SWEEP_END_TOOL = "sweep_end";
-export type InternalTool = typeof SESSION_END_TOOL | typeof SWEEP_LIST_TOOL | typeof SWEEP_END_TOOL;
+/** Internal gateway-to-extension call to end sessions of one T3 thread (or root thread tree) for the caller's identity or pool. */
+export const THREAD_END_TOOL = "thread_end";
+export type InternalTool = typeof SESSION_END_TOOL | typeof SWEEP_LIST_TOOL | typeof SWEEP_END_TOOL | typeof THREAD_END_TOOL;
 
 export const BROWSER_ERROR_CODES = ["paused_by_user", "stopped_by_user", "no_browser", "ambiguous_browser", "forbidden_tab", "tab_closed", "tab_hidden", "dialog_open", "timeout", "browser_disconnected", "bad_args", "internal"] as const;
 export const MAX_ERROR_MESSAGE = 1000;

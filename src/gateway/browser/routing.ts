@@ -1,5 +1,6 @@
 import { Hono } from "hono";
-import { BROWSER_TOOLS, SESSION_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, UPLOAD_CALL_TIMEOUT_MS, WAIT_CALL_TIMEOUT_MS, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type PeerBrowser } from "../../browser/protocol.ts";
+import { BROWSER_TOOLS, SESSION_END_TOOL, THREAD_END_TOOL, DEFAULT_CALL_TIMEOUT_MS, REQUEST_GROUP_CALL_TIMEOUT_MS, UPLOAD_CALL_TIMEOUT_MS, WAIT_CALL_TIMEOUT_MS, validateOpenUrl, type BrowserErrorCode, type BrowserTool, type CallRequest, type CallResult, type PeerBrowser } from "../../browser/protocol.ts";
+import { stableChatId } from "../../browser/chat-id.ts";
 import { validateToolArgs } from "../../browser/tool-args.ts";
 import type { BrowserAgent, BrowserBinding } from "../../browser/types.ts";
 import type { GatewayMetrics } from "../metrics.ts";
@@ -284,6 +285,64 @@ export function createCallRoutes(deps: CallDeps): Hono {
     if (!deps.hub.openUrl) return c.json({ error: "open_url is not available" }, 501);
     const result = await deps.hub.openUrl(body.targetBrowserId.trim(), checked.url);
     return c.json(result, 200);
+  });
+  hono.delete("/threads/:thread", async (c) => {
+    const a = await agentFromRequest(deps, c.req.raw);
+    if (!a) return c.json({ error: "unauthorised" }, 401);
+    const rawThread = c.req.param("thread");
+    if (!rawThread || rawThread.length > 512) return c.json({ error: "thread is required (max 512 chars)" }, 400);
+    const normalized = stableChatId({ T3CODE_THREAD_ID: rawThread });
+    if (!normalized) return c.json({ error: "invalid thread id" }, 400);
+    const scope = c.req.query("scope") ?? "thread";
+    if (scope !== "thread" && scope !== "root") return c.json({ error: "scope must be thread or root" }, 400);
+    const browser = c.req.query("browser")?.trim() || undefined;
+    const poolMembers = async (pool: string, provider?: string): Promise<string[]> => (await deps.browserPoolMembers?.(pool, provider)) ?? [];
+    const connected = deps.hub.connected();
+    const allowed = await allowedBindings(a, connected, poolMembers);
+    let targets: BrowserBinding[];
+    if (browser) {
+      const found = allowed.find((b) => b.name === browser);
+      if (!found) {
+        if (connected.some((b) => b.name === browser)) return c.json({ error: "browser not available to this identity" }, 403);
+        targets = [];
+      } else {
+        targets = [found];
+      }
+    } else {
+      targets = allowed;
+    }
+    const results = await Promise.all(
+      targets.map((b) =>
+        deps.hub
+          .call(
+            b.name,
+            {
+              id: crypto.randomUUID(),
+              session: forwardedSession(b, a.identity, "thread-end", "thread end"),
+              tool: THREAD_END_TOOL,
+              args: { thread: normalized, scope },
+            },
+            5_000,
+          )
+          .catch(() => undefined),
+      ),
+    );
+    let sessionsEnded = 0;
+    for (const r of results) {
+      if (!r?.ok) continue;
+      const text = r.content.find((item) => item.type === "text")?.text;
+      if (!text) continue;
+      try {
+        const parsed = JSON.parse(text) as { sessionsEnded?: unknown };
+        if (typeof parsed.sessionsEnded === "number" && Number.isFinite(parsed.sessionsEnded) && parsed.sessionsEnded > 0) {
+          sessionsEnded += parsed.sessionsEnded;
+        }
+      } catch {
+        // Ignore malformed extension responses.
+      }
+    }
+    deps.metrics?.browserCall(THREAD_END_TOOL, "ok", 0);
+    return c.json({ thread: normalized, scope, browsers: targets.length, sessionsEnded }, 200);
   });
   return hono;
 }
