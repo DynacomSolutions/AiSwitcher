@@ -1,3 +1,4 @@
+import { bannedGatewayModel } from "./banned-models.ts";
 import { DROPPED_KEYS, FILE_SCAN_LIMIT_SLUG, STORED_URI, UNOWNED_FILE_SLUG, norm, pickLevelModel, type StoredFamily } from "./gemini-wire.ts";
 import { isValidSessionKey, sessionKeyFromUserPromptId } from "./session-key.ts";
 import { normalizeThoughtLevel, thoughtLevelFromBudget, type ThoughtLevel } from "./telemetry-labels.ts";
@@ -26,7 +27,10 @@ import { normalizeThoughtLevel, thoughtLevelFromBudget, type ThoughtLevel } from
  */
 
 /** Why a streamed body is refused. `stored` is a stored resource (or a body too deeply nested to check, `slug` `file_scan_limit`). */
-export type StreamFault = { kind: "invalid" | "empty" | "duplicate" | "refuse" } | { kind: "stored"; family: StoredFamily; slug?: string };
+export type StreamFault =
+  | { kind: "invalid" | "empty" | "duplicate" | "refuse" }
+  | { kind: "stored"; family: StoredFamily; slug?: string }
+  | { kind: "banned_model"; model: string };
 
 export interface RewriteOptions {
   /** `code-assist`: `/v1internal:<method>`. `public`: `/v1beta/models/<m>:<method>`, wrapped in the Cloud Code envelope. */
@@ -291,11 +295,18 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       const m = this.opts.model;
       if (m) {
         const id = pickLevelModel(m.base, this.level(), m.known ?? new Set<string>());
+        const banned = bannedGatewayModel(id);
+        if (banned) throw this.fault({ kind: "banned_model", model: banned });
         this.opts.onModel?.(id);
         this.emit(`},"model":${JSON.stringify(id)}}`);
       } else this.emit("}}");
     } else {
-      if (this.envModel !== undefined) this.opts.onModel?.(this.envModel.replace(/^models\//, ""));
+      if (this.envModel !== undefined) {
+        const cleaned = this.envModel.replace(/^models\//i, "");
+        const banned = bannedGatewayModel(cleaned);
+        if (banned) throw this.fault({ kind: "banned_model", model: banned });
+        this.opts.onModel?.(cleaned);
+      }
       if (this.opts.insert && this.projectSeen === 0) this.emit(`${this.members > 0 ? "," : ""}"project":${JSON.stringify(this.opts.project)}`);
       this.emit("}");
     }
@@ -471,7 +482,11 @@ class Rewriter implements Transformer<Uint8Array, Uint8Array> {
       this.smallOver = false;
       const value = over ? OTHER : this.captured();
       if (f.lvlKey) (f.slot as TcSlot).level[f.lvlKey] = value;
-      else if (f.modelKey && typeof value === "string") this.envModel = value;
+      else if (f.modelKey && typeof value === "string") {
+        this.envModel = value;
+        const banned = bannedGatewayModel(value);
+        if (banned) throw this.fault({ kind: "banned_model", model: banned });
+      }
       else if (f.sessSlot && typeof value === "string") this.sess[f.sessSlot] = value;
       this.valueDone(end);
     } else {

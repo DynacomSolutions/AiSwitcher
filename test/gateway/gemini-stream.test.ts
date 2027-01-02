@@ -411,7 +411,7 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
 
   test("Code Assist: HTTP 200, and Google gets the member's project, not 413", async () => {
     const r = await rig();
-    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody(`{"project":"${CACHED}","requestId":"r","request":{"contents":[{"parts":[{"inlineData":{"data":"`, '"}}]}]},"model":"models/gemini-synthetic-1"}', over)));
+    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody(`{"project":"${CACHED}","requestId":"r","model":"models/gemini-synthetic-1","request":{"contents":[{"parts":[{"inlineData":{"data":"`, '"}}]}]}}', over)));
     expect(res.status).toBe(200);
     expect(await res.text()).toContain('"text":"ok"');
     expect(r.calls).toHaveLength(1);
@@ -421,16 +421,24 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
     expect(call.headers.get("content-type")).toBe("application/json");
     expect(call.headers.get("authorization")).toBe("Bearer tok-a-SYNTHETIC_FIXTURE");
     expect(Number(call.body.split("|")[0])).toBeGreaterThan(REPLAY_LIMIT_BYTES);
-    expect(call.body).toContain(`{"project":"${PROJECT}","requestId":"r"`);
+    expect(call.body).toContain(`{"project":"${PROJECT}","requestId":"r","model":"models/gemini-synthetic-1"`);
     expect(call.body).not.toContain(CACHED);
-    expect(call.body.endsWith('"}}]}]},"model":"models/gemini-synthetic-1"}')).toBe(true);
+    expect(call.body.endsWith('"}}]}]}}')).toBe(true);
   }, 60_000);
 
   test("Code Assist: a model call with no project gets the member's project", async () => {
     const r = await rig();
-    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody('{"requestId":"r","request":{"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}]},"model":"models/gemini-synthetic-1"}', over)));
+    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody('{"requestId":"r","model":"models/gemini-synthetic-1","request":{"contents":[{"parts":[{"inlineData":{"data":"', '"}}]}]}}', over)));
     expect(res.status).toBe(200);
-    expect(r.calls[0]!.body.endsWith(`"model":"models/gemini-synthetic-1","project":"${PROJECT}"}`)).toBe(true);
+    expect(r.calls[0]!.body.endsWith(`"}}]}]},"project":"${PROJECT}"}`)).toBe(true);
+  }, 60_000);
+
+  test("Code Assist: a streamed model call with model omitted from the leading head fails closed with 413 and zero upstream calls", async () => {
+    const r = await rig();
+    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody(`{"project":"${CACHED}","requestId":"r","request":{"contents":[{"parts":[{"inlineData":{"data":"`, '"}}]}]},"model":"models/gemini-synthetic-1"}', over)));
+    expect(res.status).toBe(413);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("body_too_large");
+    expect(r.calls).toHaveLength(0);
   }, 60_000);
 
   test("public /v1beta call on Antigravity pool is refused fail-closed with 403 official_cli_required before upstream", async () => {
@@ -451,7 +459,7 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
 
   test("a duplicate project in a streamed body is refused with 400 and no complete body reaches Google", async () => {
     const r = await rig();
-    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody(`{"project":"${PROJECT}","request":{"data":"`, `"},"project":"${CACHED}"}`, over)));
+    const res = await r.call("/gem/v1internal:streamGenerateContent?alt=sse", streamed(bigBody(`{"project":"${PROJECT}","model":"models/gemini-synthetic-1","request":{"data":"`, `"},"project":"${CACHED}"}`, over)));
     expect(res.status).toBe(400);
     expect(res.headers.get("x-ais-gateway-error")).toBe("duplicate_project");
     expect(r.calls.every((c) => c.failed)).toBe(true);
@@ -459,7 +467,7 @@ describe("gateway: a Gemini body over the replay cap is streamed, not refused", 
 
   test("a stored resource in a streamed Code Assist body is refused with 403", async () => {
     const r = await rig();
-    const res = await r.call("/gem/v1internal:generateContent", streamed(bigBody(`{"project":"${PROJECT}","request":{"contents":[{"parts":[{"inlineData":{"data":"`, '"}},{"fileData":{"fileUri":"files/x"}}]}]},"model":"models/gemini-synthetic-1"}', over)));
+    const res = await r.call("/gem/v1internal:generateContent", streamed(bigBody(`{"project":"${PROJECT}","model":"models/gemini-synthetic-1","request":{"contents":[{"parts":[{"inlineData":{"data":"`, '"}},{"fileData":{"fileUri":"files/x"}}]}]}}', over)));
     expect(res.status).toBe(403);
     expect(r.calls.every((c) => c.failed)).toBe(true);
   }, 60_000);

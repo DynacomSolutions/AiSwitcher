@@ -14,6 +14,7 @@ import type { ChatAuth } from "./browser/chat-auth.ts";
 import { createMcpRoutes } from "./browser/mcp.ts";
 import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { validateOAuthCliRequest } from "./cli-guard.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
@@ -522,13 +523,98 @@ function isCodexSubscription429(bytes: Uint8Array): boolean {
   }
 }
 
-/** A streamed body's model, when its JSON names `model` before the head ends (Claude Code sends it first). */
-const HEAD_MODEL = /^\s*\{\s*"model"\s*:\s*"([A-Za-z0-9._:\[\]\/-]{1,200})"/;
+/**
+ * Extracts a top-level `"model"` string from a streamed request's `body.head` prefix.
+ * Walks top-level JSON members until truncated so `"model"` is found whether it appears first
+ * or after small preceding fields (such as `"project"` in Gemini Code Assist envelopes), while
+ * respecting duplicate-key last-wins semantics within the head and never matching nested `"model"` keys.
+ */
+function headModel(head: Uint8Array | undefined): string | undefined {
+  if (!head || head.length === 0) return undefined;
+  const n = head.length;
+  let i = skipJsonWhitespace(head, 0);
+  if (head[i] !== 0x7b) return undefined;
+  i++;
+  const strEnd = (from: number): number => {
+    let j = from + 1;
+    while (j < n) {
+      const c = head[j];
+      if (c === 0x5c) j += 2;
+      else if (c === 0x22) return j;
+      else j++;
+    }
+    return -1;
+  };
+  let found: string | undefined;
+  for (;;) {
+    i = skipJsonWhitespace(head, i);
+    if (i >= n || head[i] !== 0x22) return found;
+    const ke = strEnd(i);
+    if (ke < 0) return found;
+    let key: string;
+    try {
+      key = JSON.parse(new TextDecoder().decode(head.subarray(i, ke + 1))) as string;
+    } catch {
+      return found;
+    }
+    i = skipJsonWhitespace(head, ke + 1);
+    if (i >= n || head[i] !== 0x3a) return found;
+    i = skipJsonWhitespace(head, i + 1);
+    if (i >= n) return found;
+    const vStart = i;
+    const c = head[i];
+    if (c === 0x22) {
+      const ve = strEnd(i);
+      if (ve < 0) return found;
+      i = ve + 1;
+      if (key === "model") {
+        try {
+          const parsed: unknown = JSON.parse(new TextDecoder().decode(head.subarray(vStart, i)));
+          found = typeof parsed === "string" && parsed.trim() !== "" ? parsed : undefined;
+        } catch {
+          return found;
+        }
+      }
+    } else if (c === 0x7b || c === 0x5b) {
+      const stack: number[] = [];
+      while (i < n) {
+        const d = head[i];
+        if (d === 0x22) {
+          const ve = strEnd(i);
+          if (ve < 0) return found;
+          i = ve + 1;
+          continue;
+        }
+        if (d === 0x7b) stack.push(0x7d);
+        else if (d === 0x5b) stack.push(0x5d);
+        else if (d === 0x7d || d === 0x5d) {
+          if (stack.pop() !== d) return found;
+          if (stack.length === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      if (stack.length !== 0) return found;
+      if (key === "model") found = undefined;
+    } else {
+      while (i < n && head[i] !== 0x2c && head[i] !== 0x7d && head[i] !== 0x20 && head[i] !== 0x0a && head[i] !== 0x0d && head[i] !== 0x09) i++;
+      if (i >= n) return found;
+      if (key === "model") found = undefined;
+    }
+    i = skipJsonWhitespace(head, i);
+    if (head[i] === 0x2c) {
+      i++;
+      continue;
+    }
+    return found;
+  }
+}
 
 function requestModel(body: Body): string | undefined {
   if (body.kind === "stream") {
-    if (!body.head) return undefined;
-    return HEAD_MODEL.exec(new TextDecoder().decode(body.head))?.[1];
+    return headModel(body.head);
   }
   if (body.kind !== "buffered") return undefined;
   const start = skipJsonWhitespace(body.bytes, 0);
@@ -1398,7 +1484,27 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (isRealtimeCall) {
     model = await realtimeCallModel(body, req.headers.get("content-type") ?? "");
   } else {
-    model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
+    model =
+      adapter.modelFromPath?.(rest) ??
+      (adapter.modelFromBody
+        ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined)
+        : requestModel(body)) ??
+      (body.kind === "stream"
+        ? app.provider === "gemini"
+          ? headModel(body.head)?.replace(/^models\//i, "")
+          : headModel(body.head)
+        : undefined);
+  }
+  const banned = bannedGatewayModel(model);
+  if (banned) {
+    deps.metrics.rejection(app.name, "banned_model");
+    return reject(403, `model "${banned}" is banned by gateway policy`, identityForRow, model, "banned_model", "banned_model");
+  }
+  // Fail closed before upstream when a streamed model-bearing Gemini request has no verified model in `body.head`
+  // (e.g. `model` placed after a >64 KiB payload in a >32 MiB body), so a banned model cannot bypass the pre-upstream gate.
+  if (app.provider === "gemini" && body.kind === "stream" && !side && !plainCall && !fileUpload && (routeKind === "model" || codeAssist?.model === true) && model === undefined) {
+    deps.metrics.rejection(app.name, "model");
+    return reject(413, "request too large to verify the model before forwarding", identityForRow, model, "body_too_large", "body_too_large");
   }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
@@ -2286,6 +2392,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     let target = upstreamUrl;
     let streamFault: (() => RequestRefusal | undefined) | undefined;
+    let streamBannedModel: string | undefined;
     if (adapter.prepare && route === undefined) {
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
       // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
@@ -2297,6 +2404,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             ...(geminiKnown ? { known: geminiKnown } : {}),
             onModel: (m) => {
               model = m;
+              const streamBanned = bannedGatewayModel(m);
+              if (streamBanned) {
+                streamBannedModel = streamBanned;
+                throw new Error(`model "${streamBanned}" is banned by gateway policy`);
+              }
             },
             onSessionKey: (key) => {
               if (sessionKey === undefined || sessionKeyIsQuoted) {
@@ -2346,10 +2458,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         geminiCall.interactionsToken = undefined;
       }
     }
-    // A streamed body that stopped on a fault (a duplicate project, a stored resource) never reaches Google whole: the client gets the refusal.
+    // A streamed body that stopped on a fault (a duplicate project, a stored resource, a banned model) never reaches Google whole: the client gets the refusal.
     const faulted = (): Response | undefined => {
       const r = streamFault?.();
-      return r ? refusal(refusalAnswer(r.refuse), r.refuse.slug) : undefined;
+      if (r) {
+        if (r.refuse.slug === "banned_model") deps.metrics.rejection(app.name, "banned_model");
+        return refusal(refusalAnswer(r.refuse), r.refuse.slug);
+      }
+      if (streamBannedModel) {
+        deps.metrics.rejection(app.name, "banned_model");
+        return refusal(providerError(style, 403, `model "${streamBannedModel}" is banned by gateway policy`, "banned_model"), "banned_model");
+      }
+      return undefined;
     };
     const first = fetchWithHeadersTimeout(target, init, signal).catch((err: unknown) => {
       if (err instanceof UpstreamHeadersTimeoutError) throw err;

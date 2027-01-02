@@ -587,7 +587,7 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     expect(refusedRpc.status).toBe(403);
     expect(requests.length).toBe(0);
 
-    const refusedCount = await hono.request("/gemini-app/v1beta/models/gemini-4-hydrogen:countTokens", {
+    const refusedCount = await hono.request("/gemini-app/v1beta/models/gemini-4-neon:countTokens", {
       method: "POST",
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "opencode/2.5.1" },
       body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] }),
@@ -621,7 +621,8 @@ describe("Gateway route-aware pool routing for mixed Antigravity + Google AI Ult
     });
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { models: Array<{ name: string; version: string }> };
-    expect(listJson.models.map((m) => m.name)).toEqual(["models/gemini-4-hydrogen", "models/gemini-5-future"]);
+    // Banned gemini-4-hydrogen is filtered out of GET /models even when present in upstream catalog.
+    expect(listJson.models.map((m) => m.name)).toEqual(["models/gemini-5-future"]);
     expect(requests.length).toBe(2);
     expect(requests[1]!.url).toBe(MODELS_DEV_CATALOG_URL);
     expect(requests[1]!.method).toBe("GET");

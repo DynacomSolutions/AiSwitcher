@@ -106,6 +106,27 @@ The admin API owns validation; its reason is shown when a value is refused.
 `--models` or a cap), and it does not move the Secret to another namespace. To do
 either, `add` a new app under a new name and `revoke` the old one. A revoked name cannot be reused.
 
+## Banned models (`src/gateway/banned-models.ts`)
+
+The gateway enforces a gateway-wide banned-model policy (`BANNED_GATEWAY_MODELS`: `gemini-4-hydrogen` and `gemini-flash-worker-agy`)
+at the proxy boundary before any upstream request is sent.
+
+- **Normalisation:** `bannedGatewayModel` trims and lowercases the requested model id, strips leading `models/`, `google/`, and
+  `publishers/google/models/` prefixes, and matches a banned id at a delimiter (`-`, `:`, `/`, `@`, or end-of-string). Suffix variants
+  such as `-high`, `-tiered-high`, `-latest`, `-preview`, `-001`, `-free`, and `:free` are blocked without matching allowed models
+  such as `gemini-4-neon` or `gemini-helium`.
+- **HTTP and Live rejection:** HTTP inference requests for a banned model fail closed before upstream with HTTP `403`,
+  `x-ais-gateway-error: banned_model`, ledger rejection reason `banned_model`, and `ais_gateway_rejections_total{app,reason="banned_model"}`.
+  Gemini Live WebSocket setup messages for a banned model close with code `1008` and reason `banned_model`.
+- **Large streamed Gemini bodies (>32 MiB):** Streamed model-bearing Gemini requests extract any leading top-level `model` from
+  `body.head` before upstream. If the leading model is banned, the gateway returns `403 banned_model` with zero upstream calls. If a
+  streamed model-bearing Gemini request has no verifiable top-level `model` in `body.head` (for example, `model` placed after a >32 MiB
+  payload), the gateway fails closed with `413` (`body_too_large`) before upstream contact. As defence in depth, `rewriteGeminiBody`
+  and `onModel` also fault mid-stream before the closing `}` if a later duplicate `model` key names a banned model.
+- **Model lists and `models-check`:** `GET /models` (`models-union.ts`) strips banned models from list responses and returns `404` on
+  single-model lookups for banned ids. `runModelsCheck` (`models-check.ts`) excludes banned upstream ids from `missing` and surfaces
+  them in `banned`, so Gemini apps stay `verdict: "match"` with zero false mismatches.
+
 ## Out of capacity
 
 When every allowed pool member is over its limit or reserve (or a pinned member is), claude and codex apps answer
