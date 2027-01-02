@@ -2,15 +2,19 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { enrichMomentoAskUserQuestionArgs } from "./momento-thread.ts";
 import { boundAndSpillResult } from "./result-spill.ts";
-import { searchTools, splitName, suggestTools } from "./search.ts";
+import { boundToolName, searchTools, splitName, suggestTools } from "./search.ts";
 import {
-  extractResultText,
   formatMalformedArgsError,
+  formatMalformedArgsHint,
   formatUnknownToolError,
+  formatUnknownToolHint,
   formatUpstreamError,
+  isArgumentValidationResult,
   isArgumentValidationText,
   isMcpInvalidParams,
   isMcpMethodNotFound,
+  isOutputSchemaValidationError,
+  isUnknownToolResult,
   isUnknownToolText,
   MAX_SUGGESTIONS,
 } from "./tool-errors.ts";
@@ -85,19 +89,12 @@ export function boundResult(result: CallToolResult, maxBytes: number = MAX_RESUL
   return { content: kept, ...(result.isError ? { isError: true } : {}) };
 }
 
-function sanitizeErrorText(raw: string, maxChars = 2000): string {
-  const redacted = raw.replace(/(bearer\s+)[^\s"']+/gi, "$1[redacted]");
-  return redacted.length > maxChars ? `${redacted.slice(0, maxChars - 3)}...` : redacted;
+function lookupCachedTool(pool: UpstreamPool, server: string, tool: string) {
+  return pool.cachedServerTools(server)?.find((t) => t.tool === tool);
 }
 
-async function lookupKnownTool(pool: UpstreamPool, server: string, tool: string) {
-  const tools = await pool.serverTools(server);
-  return tools.find((t) => t.tool === tool);
-}
-
-async function suggestMatchingTools(pool: UpstreamPool, requestedName: string, server?: string) {
-  const tools = await pool.bestEffortTools();
-  return suggestTools(tools, requestedName, { ...(server ? { server } : {}), limit: MAX_SUGGESTIONS });
+function suggestCachedTools(pool: UpstreamPool, requestedName: string, server?: string) {
+  return suggestTools(pool.cachedTools(), requestedName, { ...(server ? { server } : {}), limit: MAX_SUGGESTIONS });
 }
 
 /** Handles one call to a gateway tool. Every failure is a tool error the model can read, never a protocol error. */
@@ -152,29 +149,32 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
         hint: 'Pass a non-empty "name" as <server>__<tool> (from tool_search) and retry tool_call.',
       });
     }
+    const displayRawName = boundToolName(rawName);
     const target = splitName(rawName);
     if (!target) {
-      const suggestions = await suggestMatchingTools(pool, rawName);
+      const suggestions = suggestCachedTools(pool, rawName);
       return formatUnknownToolError({
-        message: `tool_call needs "name" as <server>__<tool> (got "${rawName}").`,
+        message: `tool_call needs "name" as <server>__<tool> (got "${displayRawName}").`,
         suggestions,
         availableServers: pool.names(),
       });
     }
     const fullToolName = `${target.server}__${target.tool}`;
+    const displayServer = boundToolName(target.server);
+    const displayToolName = boundToolName(fullToolName);
     if (!pool.hasServer(target.server)) {
-      const suggestions = await suggestMatchingTools(pool, fullToolName, target.server);
+      const suggestions = suggestCachedTools(pool, fullToolName, target.server);
       return formatUnknownToolError({
-        message: `no server named "${target.server}" for tool "${fullToolName}" (see tool_servers).`,
+        message: `no server named "${displayServer}" for tool "${displayToolName}" (see tool_servers).`,
         suggestions,
         availableServers: pool.names(),
       });
     }
     const callArgs = args.arguments ?? {};
     if (typeof callArgs !== "object" || callArgs === null || Array.isArray(callArgs)) {
-      const known = await lookupKnownTool(pool, target.server, target.tool);
+      const known = lookupCachedTool(pool, target.server, target.tool);
       return formatMalformedArgsError({
-        tool: fullToolName,
+        tool: displayToolName,
         message: 'tool_call "arguments" must be an object.',
         inputSchema: known?.inputSchema,
       });
@@ -183,40 +183,56 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
     try {
       const raw = await pool.call(target.server, target.tool, enrichedArgs, signal);
       if (raw.isError) {
-        const errText = sanitizeErrorText(extractResultText(raw));
-        if (isUnknownToolText(errText)) {
-          const suggestions = await suggestMatchingTools(pool, fullToolName, target.server);
-          return formatUnknownToolError({
-            message: `${fullToolName}: ${errText || "unknown tool"}`,
+        const cachedTools = pool.cachedServerTools(target.server);
+        const knownInCache = cachedTools?.find((t) => t.tool === target.tool);
+        if (!knownInCache && isUnknownToolResult(raw)) {
+          const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+          const hintBlock = formatUnknownToolHint({
+            tool: displayToolName,
             suggestions,
           });
+          return await boundAndSpillResult(
+            { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+            { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+          );
         }
-        if (isArgumentValidationText(errText)) {
-          const serverTools = await pool.serverTools(target.server);
-          const known = serverTools.find((t) => t.tool === target.tool);
-          if (known) {
-            return formatMalformedArgsError({
-              tool: fullToolName,
-              message: errText,
-              inputSchema: known.inputSchema,
+        if (isArgumentValidationResult(raw)) {
+          if (knownInCache) {
+            const hintBlock = formatMalformedArgsHint({
+              tool: displayToolName,
+              inputSchema: knownInCache.inputSchema,
             });
+            return await boundAndSpillResult(
+              { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+              { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+            );
           }
-          if (serverTools.length > 0) {
-            const suggestions = await suggestMatchingTools(pool, fullToolName, target.server);
-            return formatUnknownToolError({
-              message: `${fullToolName}: ${errText}`,
+          if (cachedTools && cachedTools.length > 0) {
+            const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+            const hintBlock = formatUnknownToolHint({
+              tool: displayToolName,
               suggestions,
             });
+            return await boundAndSpillResult(
+              { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+              { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+            );
           }
-        } else {
-          const cached = pool.cachedServerTools(target.server);
-          if (cached && cached.length > 0 && !cached.some((t) => t.tool === target.tool)) {
-            const suggestions = await suggestMatchingTools(pool, fullToolName, target.server);
-            return formatUnknownToolError({
-              message: `${fullToolName}: ${errText || "unknown tool"}`,
-              suggestions,
-            });
-          }
+          const hintBlock = formatMalformedArgsHint({ tool: displayToolName });
+          return await boundAndSpillResult(
+            { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+            { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+          );
+        } else if (!knownInCache && cachedTools && cachedTools.length > 0) {
+          const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+          const hintBlock = formatUnknownToolHint({
+            tool: displayToolName,
+            suggestions,
+          });
+          return await boundAndSpillResult(
+            { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+            { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+          );
         }
       }
       return await boundAndSpillResult(raw, {
@@ -227,40 +243,43 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
     } catch (err) {
       const reason = safeReason(err);
       if (!signal?.aborted && !isOutageError(err, false)) {
-        if (isMcpMethodNotFound(err) || isUnknownToolText(reason)) {
-          const suggestions = await suggestMatchingTools(pool, fullToolName, target.server);
+        if (isOutputSchemaValidationError(err)) {
+          return formatUpstreamError(displayToolName, reason);
+        }
+        const cachedTools = pool.cachedServerTools(target.server);
+        const knownInCache = cachedTools?.find((t) => t.tool === target.tool);
+        if (!knownInCache && (isMcpMethodNotFound(err) || isUnknownToolText(reason))) {
+          const suggestions = suggestCachedTools(pool, fullToolName, target.server);
           return formatUnknownToolError({
-            message: `${fullToolName} failed: ${reason}`,
+            message: `${displayToolName} failed: ${reason}`,
             suggestions,
           });
         }
         if (isMcpInvalidParams(err) || isArgumentValidationText(reason)) {
-          const serverTools = await pool.serverTools(target.server);
-          const known = serverTools.find((t) => t.tool === target.tool);
-          if (known) {
+          if (knownInCache) {
             return formatMalformedArgsError({
-              tool: fullToolName,
+              tool: displayToolName,
               message: reason,
-              inputSchema: known.inputSchema,
+              inputSchema: knownInCache.inputSchema,
             });
           }
-          if (serverTools.length > 0) {
-            const suggestions = await suggestMatchingTools(pool, fullToolName, target.server);
+          if (cachedTools && cachedTools.length > 0) {
+            const suggestions = suggestCachedTools(pool, fullToolName, target.server);
             return formatUnknownToolError({
-              message: `${fullToolName} failed: ${reason}`,
+              message: `${displayToolName} failed: ${reason}`,
               suggestions,
             });
           }
           return formatMalformedArgsError({
-            tool: fullToolName,
+            tool: displayToolName,
             message: reason,
           });
         }
       }
-      return formatUpstreamError(fullToolName, reason);
+      return formatUpstreamError(displayToolName, reason);
     }
   }
-  return text(`unknown tool "${name}". This server has tool_search, tool_call and tool_servers.`, true);
+  return text(`unknown tool "${boundToolName(name)}". This server has tool_search, tool_call and tool_servers.`, true);
 }
 
 /** The MCP server with the three gateway tools, ready for a transport. */

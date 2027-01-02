@@ -8,8 +8,15 @@ export interface CatalogueTool {
 }
 
 export const NAME_SEPARATOR = "__";
+export const MAX_TOOL_NAME_CHARS = 256;
 
 export const fullName = (server: string, tool: string): string => `${server}${NAME_SEPARATOR}${tool}`;
+
+/** Bounds a tool or server name for safe display and bounded similarity computation. */
+export function boundToolName(name: string, maxChars: number = MAX_TOOL_NAME_CHARS): string {
+  if (name.length <= maxChars) return name;
+  return maxChars > 3 ? `${name.slice(0, maxChars - 3)}...` : name.slice(0, maxChars);
+}
 
 /** Splits `<server>__<tool>` at the first separator. Server names never hold `__` (config.ts), tool names may. */
 export function splitName(name: string): { server: string; tool: string } | undefined {
@@ -34,30 +41,35 @@ function commonPrefixLength(a: string, b: string): number {
   return i;
 }
 
-/** Space-optimised Levenshtein edit distance for short tool names. */
+/** Space-optimised Levenshtein edit distance for short tool names (inputs capped at MAX_TOOL_NAME_CHARS). */
 export function levenshteinDistance(a: string, b: string): number {
-  if (a === b) return 0;
-  if (a.length === 0) return b.length;
-  if (b.length === 0) return a.length;
-  let prev = new Array<number>(b.length + 1);
-  let curr = new Array<number>(b.length + 1);
-  for (let j = 0; j <= b.length; j++) prev[j] = j;
-  for (let i = 1; i <= a.length; i++) {
+  const left = a.length > MAX_TOOL_NAME_CHARS ? a.slice(0, MAX_TOOL_NAME_CHARS) : a;
+  const right = b.length > MAX_TOOL_NAME_CHARS ? b.slice(0, MAX_TOOL_NAME_CHARS) : b;
+  if (left === right) return 0;
+  if (left.length === 0) return right.length;
+  if (right.length === 0) return left.length;
+  let prev = new Array<number>(right.length + 1);
+  let curr = new Array<number>(right.length + 1);
+  for (let j = 0; j <= right.length; j++) prev[j] = j;
+  for (let i = 1; i <= left.length; i++) {
     curr[0] = i;
-    const ac = a.charCodeAt(i - 1);
-    for (let j = 1; j <= b.length; j++) {
-      const cost = ac === b.charCodeAt(j - 1) ? 0 : 1;
+    const ac = left.charCodeAt(i - 1);
+    for (let j = 1; j <= right.length; j++) {
+      const cost = ac === right.charCodeAt(j - 1) ? 0 : 1;
       curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
     }
     [prev, curr] = [curr, prev];
   }
-  return prev[b.length]!;
+  return prev[right.length]!;
 }
 
-function editSimilarity(a: string, b: string): number {
-  const maxLen = Math.max(a.length, b.length);
+function editSimilarity(a: string, b: string, minSimilarity = 0): number {
+  const left = a.length > MAX_TOOL_NAME_CHARS ? a.slice(0, MAX_TOOL_NAME_CHARS) : a;
+  const right = b.length > MAX_TOOL_NAME_CHARS ? b.slice(0, MAX_TOOL_NAME_CHARS) : b;
+  const maxLen = Math.max(left.length, right.length);
   if (maxLen === 0) return 1;
-  return 1 - levenshteinDistance(a, b) / maxLen;
+  if (minSimilarity > 0 && Math.min(left.length, right.length) / maxLen < minSimilarity) return 0;
+  return 1 - levenshteinDistance(left, right) / maxLen;
 }
 
 /**
@@ -72,10 +84,10 @@ export function suggestTools(
 ): CatalogueTool[] {
   const limit = opts.limit ?? 5;
   if (limit <= 0 || tools.length === 0) return [];
-  const raw = requestedName.trim().toLowerCase();
+  const raw = requestedName.trim().slice(0, MAX_TOOL_NAME_CHARS).toLowerCase();
   const parsed = splitName(raw);
-  const reqServer = (opts.server ?? parsed?.server ?? "").trim().toLowerCase();
-  const reqTool = (parsed?.tool ?? raw).replace(/^_+|_+$/g, "") || raw;
+  const reqServer = (opts.server ?? parsed?.server ?? "").trim().slice(0, MAX_TOOL_NAME_CHARS).toLowerCase();
+  const reqTool = ((parsed?.tool ?? raw).replace(/^_+|_+$/g, "") || raw).slice(0, MAX_TOOL_NAME_CHARS);
   const reqTokens = new Set(identifierTokens(reqTool));
 
   const scored = tools.map((t, i) => {
@@ -115,7 +127,7 @@ export function suggestTools(
       }
 
       // 3. Edit similarity (catches typos such as crete_issue -> create_issue).
-      const toolSim = editSimilarity(reqTool, candTool);
+      const toolSim = editSimilarity(reqTool, candTool, 0.45);
       if (toolSim >= 0.45) {
         score += Math.round(toolSim * 90);
       }
@@ -125,7 +137,7 @@ export function suggestTools(
     if (sameServer && score > 0) {
       score += 25;
     } else if (reqServer !== "" && score > 0) {
-      const serverSim = editSimilarity(reqServer, candServer);
+      const serverSim = editSimilarity(reqServer, candServer, 0.5);
       if (serverSim >= 0.5) score += Math.round(serverSim * 40);
     }
 

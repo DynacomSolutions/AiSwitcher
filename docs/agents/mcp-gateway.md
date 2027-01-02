@@ -69,12 +69,19 @@ provider CLI --stdio--> ais mcp gateway --stdio--> donsetch, cloudwarden-secrets
 - Each call has a timeout (default 120 s, per entry override) and ends with the client's cancel.
 - Upstream errors return as MCP tool errors (`isError: true`) with the upstream text. The gateway never retries a call.
 - `tool_call` separates unknown-tool (`[unknown_tool]`), argument validation (`[malformed_args]`), and upstream/transport
-  (`[upstream_error]`) failures cleanly:
+  (`[upstream_error]`) failures cleanly using only already-cached tool catalogues (never triggering live upstream connects
+  or `listTools` on the error path, so health and Momento outage stamps remain invariant and hung upstreams cannot stall
+  error replies):
   - Unknown tool names (missing `<server>__<tool>` separator, unknown server, `-32601`, or a tool absent from the upstream's
-    catalogue) return up to 5 closest valid matching tool names ranked by prefix, token, and edit similarity alongside a hint.
-  - Argument validation failures (non-object `arguments`, upstream `-32602`, or `missing_field` / `invalid_argument` errors on
-    a known tool) attach the tool's bounded `inputSchema` (required fields, property types, and descriptions, capped at 8 KiB)
-    directly in the error response so callers can correct the call in one retry.
+    cached catalogue) return up to 5 closest valid matching tool names ranked by prefix, token, and edit similarity (with
+    requested names bounded to 256 characters for scoring and echo) alongside a hint. Tools already present in the cached
+    catalogue are never classified as `[unknown_tool]`.
+  - Argument validation failures (non-object `arguments`, upstream `-32602` excluding SDK output-schema/`structuredContent`
+    validation errors which classify as `[upstream_error]` with no retry hint, or structured JSON codes / anchored prefixes
+    for `missing_field` / `invalid_argument` / `invalid_params` on a known tool) attach the tool's bounded `inputSchema`
+    (exact pretty or compact JSON up to 8 KiB, otherwise a summarized schema with `_truncated: true`) directly in the error
+    response. On `isError` results, hints are appended as an extra text block so all original `content`, `structuredContent`,
+    images, and spill behaviour stay intact.
 - The gateway adds no permission layer of its own in this first version. Each provider CLI still asks its own approval for
   `tool_call`, as it does for any MCP tool. The upstream servers keep their own checks (Cloudwarden `secret_request`
   approval, ais-browser tab rules).

@@ -246,19 +246,13 @@ export class UpstreamPool {
     return this.slots.get(server)?.tools;
   }
 
-  /**
-   * Returns the tools of one server (cached when available, otherwise discovered lazily without mutating health/outage state).
-   * Never throws.
-   */
-  async serverTools(server: string): Promise<CatalogueTool[]> {
-    const slot = this.slots.get(server);
-    if (!slot) return [];
-    if (slot.tools) return slot.tools;
-    try {
-      return await this.toolsOf(slot, false);
-    } catch {
-      return [];
+  /** Returns all already-cached tools across every server without issuing any network call or mutating health/outage state. */
+  cachedTools(): CatalogueTool[] {
+    const tools: CatalogueTool[] = [];
+    for (const slot of this.slots.values()) {
+      if (slot.tools) tools.push(...slot.tools);
     }
+    return tools;
   }
 
   private async reportHealth(name: string, state: "ready" | "failed", reason?: string): Promise<void> {
@@ -365,7 +359,7 @@ export class UpstreamPool {
     return slot.connecting;
   }
 
-  private async toolsOf(slot: Slot, updateHealth = true): Promise<CatalogueTool[]> {
+  private async toolsOf(slot: Slot): Promise<CatalogueTool[]> {
     if (slot.tools) return slot.tools;
     if (!slot.listing) {
       slot.listing = (async () => {
@@ -379,10 +373,8 @@ export class UpstreamPool {
           const isCurrent = slot.client === client || (lc.lost && slot.client === undefined);
           if (!this.closing && isCurrent) {
             this.detachClient(slot, client);
-            if (updateHealth) {
-              slot.failure = safeReason(err);
-              await this.reportHealth(slot.upstream.name, "failed", slot.failure);
-            }
+            slot.failure = safeReason(err);
+            await this.reportHealth(slot.upstream.name, "failed", slot.failure);
           }
           throw err;
         } finally {
@@ -394,10 +386,8 @@ export class UpstreamPool {
           // Do not cache an empty tool list or clear the outage stamp: a transient startup blip should re-discover on the next call.
           if (tools.length > 0) {
             slot.tools = tools;
-            if (updateHealth) {
-              slot.failure = undefined;
-              await this.reportHealth(server, "ready");
-            }
+            slot.failure = undefined;
+            await this.reportHealth(server, "ready");
           }
         }
         return tools;
@@ -406,19 +396,6 @@ export class UpstreamPool {
       });
     }
     return slot.listing;
-  }
-
-  /**
-   * Best-effort read of all servers' tools for error suggestions without mutating outage/health state.
-   */
-  async bestEffortTools(): Promise<CatalogueTool[]> {
-    const slots = [...this.slots.values()];
-    const results = await Promise.allSettled(slots.map((s) => this.toolsOf(s, false)));
-    const tools: CatalogueTool[] = [];
-    for (const r of results) {
-      if (r.status === "fulfilled") tools.push(...r.value);
-    }
-    return tools;
   }
 
   /** Every tool of every server that answers, and the state of each server. Servers are read in parallel. */
