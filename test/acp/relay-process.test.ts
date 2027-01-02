@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough, Writable } from "node:stream";
 import { kimiAdapter } from "../../src/acp/kimi-turn.ts";
-import { adapterFor, agentEndMessage, END_MESSAGE_MAX, LineSplitter, MAX_LINE_BYTES, MAX_TURN_BUSY_RETRIES, MAX_TURN_BUSY_RETRY_DELAY_MS, parseTurnBusyRetryDelays, runAcpRelay, STDOUT_HIGH_WATERMARK_BYTES, STDOUT_LOW_WATERMARK_BYTES, StdoutBackpressure, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
+import { adapterFor, agentEndMessage, END_MESSAGE_MAX, LineSplitter, MAX_LINE_BYTES, MAX_TURN_BUSY_RETRIES, MAX_TURN_BUSY_RETRY_DELAY_MS, OVERSIZED_LINE_RPC_CODE, parseTurnBusyRetryDelays, recoverJsonRpcMetaFromSamples, runAcpRelay, STDOUT_HIGH_WATERMARK_BYTES, STDOUT_LOW_WATERMARK_BYTES, STDOUT_PER_LINE_OVERHEAD_BYTES, StdoutBackpressure, type OversizedLineInfo, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
 import { EMPTY_TURN_NOTICE, ERROR_SOURCE, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE } from "../../src/acp/relay.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -2389,8 +2389,8 @@ describe("LineSplitter line cap (mo-zdpqpw)", () => {
   });
 
   test("accepts lines up to the exact cap and discards lines exceeding it, then resynchronises on newline", () => {
-    const overflows: Array<{ observed: number; limit: number }> = [];
-    const splitter = new LineSplitter(16, (observed, limit) => overflows.push({ observed, limit }));
+    const overflows: OversizedLineInfo[] = [];
+    const splitter = new LineSplitter(16, (info) => overflows.push(info));
 
     const exact = "a".repeat(16);
     const tooLong = "b".repeat(17);
@@ -2399,37 +2399,62 @@ describe("LineSplitter line cap (mo-zdpqpw)", () => {
 
     expect(lines.map((b) => b.toString("utf8"))).toEqual([exact, after]);
     expect(splitter.overflowCount).toBe(1);
-    expect(overflows).toEqual([{ observed: 17, limit: 16 }]);
+    expect(overflows.map((o) => ({ observed: o.observedBytes, limit: o.maxLineBytes }))).toEqual([{ observed: 17, limit: 16 }]);
     expect(splitter.midLine()).toBe(false);
   });
 
-  test("discards multi-chunk oversized lines without buffering unboundedly and recovers at the next newline", () => {
-    const overflows: number[] = [];
-    const splitter = new LineSplitter(64, (observed) => overflows.push(observed));
+  test("discards multi-chunk oversized lines without buffering unboundedly, retains bounded head/tail samples, and recovers at the next newline", () => {
+    const overflows: OversizedLineInfo[] = [];
+    const splitter = new LineSplitter(64, (info) => overflows.push(info), 32);
 
-    // Stream 50 chunks of 32 bytes (1600 bytes total) with no newline.
+    // Stream head + 50 chunks of 32 bytes + tail with no newline until the end.
+    expect(splitter.push(Buffer.from('{"jsonrpc":"2.0","id":77,'))).toEqual([]);
     const chunk = Buffer.alloc(32, 0x78);
     for (let i = 0; i < 50; i++) {
       expect(splitter.push(chunk)).toEqual([]);
     }
-    expect(splitter.overflowCount).toBe(1);
-    expect(overflows).toEqual([96]);
     expect(splitter.midLine()).toBe(true);
+    // Callback fires when the oversized line terminates so tail sample is complete.
+    expect(overflows).toEqual([]);
 
-    // Resynchronise on the next newline and emit the valid line after it.
-    const out = splitter.push(Buffer.from('tail\n{"recovered":true}\n'));
+    const out = splitter.push(Buffer.from(',"method":"session/prompt"}\n{"recovered":true}\n'));
     expect(out.map((b) => b.toString("utf8"))).toEqual(['{"recovered":true}']);
     expect(splitter.midLine()).toBe(false);
     expect(splitter.overflowCount).toBe(1);
+    expect(overflows).toHaveLength(1);
+    expect(overflows[0]!.observedBytes).toBe(25 + 50 * 32 + 27);
+    expect(overflows[0]!.head.length).toBeLessThanOrEqual(32);
+    expect(overflows[0]!.tail.length).toBeLessThanOrEqual(32);
+    expect(recoverJsonRpcMetaFromSamples(overflows[0]!.head, overflows[0]!.tail)).toEqual({
+      id: 77,
+      method: "session/prompt",
+    });
   });
 
   test("discards an unterminated oversized line on rest()", () => {
-    const splitter = new LineSplitter(10);
+    const overflows: OversizedLineInfo[] = [];
+    const splitter = new LineSplitter(10, (info) => overflows.push(info));
     expect(splitter.push(Buffer.from("01234567890"))).toEqual([]);
-    expect(splitter.overflowCount).toBe(1);
     expect(splitter.midLine()).toBe(true);
     expect(splitter.rest().length).toBe(0);
+    expect(splitter.overflowCount).toBe(1);
+    expect(overflows).toHaveLength(1);
     expect(splitter.midLine()).toBe(false);
+  });
+
+  test("recoverJsonRpcMetaFromSamples extracts top-level id/method before or after huge payload and ignores nested keys", () => {
+    const before = Buffer.from('{"jsonrpc":"2.0","id":"req-1","method":"session/prompt","params":{"id":"nested","method":"nested","data":"xxxx');
+    const beforeTail = Buffer.from('xxxx"}}');
+    expect(recoverJsonRpcMetaFromSamples(before, beforeTail)).toEqual({ id: "req-1", method: "session/prompt" });
+
+    const afterHead = Buffer.from('{"jsonrpc":"2.0","params":{"id":999,"method":"nested","blob":"xxxx');
+    const afterTail = Buffer.from('xxxx"},"method":"session/prompt","id":42}');
+    expect(recoverJsonRpcMetaFromSamples(afterHead, afterTail)).toEqual({ id: 42, method: "session/prompt" });
+
+    // Notification (no top-level id even if nested object has "id").
+    const notifHead = Buffer.from('{"jsonrpc":"2.0","method":"session/update","params":{"id":"nested-only","text":"xxxx');
+    const notifTail = Buffer.from('xxxx"}}');
+    expect(recoverJsonRpcMetaFromSamples(notifHead, notifTail)).toEqual({ method: "session/update" });
   });
 
   test("rejects invalid maxLineBytes", () => {
@@ -2443,6 +2468,7 @@ describe("StdoutBackpressure (mo-zdpqpw)", () => {
   test("defaults to 4 MiB high watermark and 1 MiB low watermark", () => {
     expect(STDOUT_HIGH_WATERMARK_BYTES).toBe(4 * 1024 * 1024);
     expect(STDOUT_LOW_WATERMARK_BYTES).toBe(1 * 1024 * 1024);
+    expect(STDOUT_PER_LINE_OVERHEAD_BYTES).toBeGreaterThan(0);
     const bp = new StdoutBackpressure();
     expect(bp.highWatermarkBytes).toBe(4 * 1024 * 1024);
     expect(bp.lowWatermarkBytes).toBe(1 * 1024 * 1024);
@@ -2496,6 +2522,48 @@ describe("StdoutBackpressure (mo-zdpqpw)", () => {
     ]);
   });
 
+  test("ties pause state to the specific stream instance across respawns", () => {
+    let s1Resumes = 0;
+    let s2Resumes = 0;
+    const stream1 = { destroyed: false, readableEnded: false, pause: () => {}, resume: () => { s1Resumes += 1; } };
+    const stream2 = { destroyed: false, readableEnded: false, pause: () => {}, resume: () => { s2Resumes += 1; } };
+    const bp = new StdoutBackpressure(100, 25);
+
+    bp.add(60, stream1, false);
+    // Stream 1 ends, child respawns with stream 2, stream 2 gets paused.
+    bp.resetPause(stream1);
+    bp.add(60, stream2, false);
+    expect(bp.paused).toBe(true);
+
+    // Releasing old stream1 bytes must NOT clear or resume stream2's pause state.
+    bp.release(60, stream1, true);
+    expect(bp.paused).toBe(true);
+    expect(s1Resumes).toBe(0);
+    expect(s2Resumes).toBe(0);
+
+    // Releasing stream2 bytes resumes stream2.
+    bp.release(60, stream2, false);
+    expect(bp.paused).toBe(false);
+    expect(s2Resumes).toBe(1);
+  });
+
+  test("resumeIfPaused explicitly resumes only the paused stream", () => {
+    let s1Resumes = 0;
+    const stream1 = { destroyed: false, readableEnded: false, pause: () => {}, resume: () => { s1Resumes += 1; } };
+    const stream2 = { destroyed: false, readableEnded: false, pause: () => {}, resume: () => {} };
+    const bp = new StdoutBackpressure(10, 5);
+    bp.add(20, stream1, false);
+    expect(bp.paused).toBe(true);
+
+    bp.resumeIfPaused(stream2);
+    expect(bp.paused).toBe(true);
+    expect(s1Resumes).toBe(0);
+
+    bp.resumeIfPaused(stream1);
+    expect(bp.paused).toBe(false);
+    expect(s1Resumes).toBe(1);
+  });
+
   test("does not resume an ended, destroyed, or readableEnded stream", () => {
     for (const variant of [
       { ended: true, destroyed: false, readableEnded: false },
@@ -2522,8 +2590,9 @@ describe("StdoutBackpressure (mo-zdpqpw)", () => {
     }
   });
 
-  test("rejects invalid watermarks", () => {
-    expect(() => new StdoutBackpressure(0, 0)).toThrow(RangeError);
+  test("rejects invalid watermarks including lowWatermarkBytes <= 0", () => {
+    expect(() => new StdoutBackpressure(0, 1)).toThrow(RangeError);
+    expect(() => new StdoutBackpressure(100, 0)).toThrow(RangeError);
     expect(() => new StdoutBackpressure(100, -1)).toThrow(RangeError);
     expect(() => new StdoutBackpressure(100, 101)).toThrow(RangeError);
   });
@@ -2722,5 +2791,387 @@ process.stdin.on("end", () => process.exit(0));
       Array.from({ length: TOTAL }, (_, i) => i),
     );
     expect(received[2 + TOTAL]).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+  }, 15_000);
+
+  test("oversized client request (id before params and id after params) returns JSON-RPC error and allows subsequent normal requests", async () => {
+    const dir = join(root, "oversized-client-req");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_cli" } });
+    else if (m.method === "session/prompt") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_cli", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: (l) => notes.push(l),
+      limit: false,
+      maxLineBytes: 512,
+    });
+
+    const waitFor = async (count: number) => {
+      const deadline = Date.now() + 10_000;
+      while (received.length < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count}; got ${received.length}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 20);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    await waitFor(2);
+
+    const secretPayload = "SECRET_PAYLOAD_NEVER_LOG_".repeat(40);
+    // 1. Oversized client request with id BEFORE params.
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: "cli-before", method: "session/prompt", params: { sessionId: "s_cli", prompt: [{ type: "text", text: secretPayload }] } })}\n`);
+    await waitFor(3);
+    expect(received[2]!.id).toBe("cli-before");
+    expect(received[2]!.error.code).toBe(OVERSIZED_LINE_RPC_CODE);
+    expect(received[2]!.error.message).toContain("512-byte line cap");
+    expect(received[2]!.error.message).not.toContain("SECRET_PAYLOAD");
+
+    // 2. Oversized client request with id AFTER params.
+    stdin.write(`{"jsonrpc":"2.0","params":{"sessionId":"s_cli","prompt":[{"type":"text","text":"${secretPayload}"}]},"method":"session/prompt","id":99}\n`);
+    await waitFor(4);
+    expect(received[3]!.id).toBe(99);
+    expect(received[3]!.error.code).toBe(OVERSIZED_LINE_RPC_CODE);
+    expect(received[3]!.error.message).toContain("512-byte line cap");
+    expect(received[3]!.error.message).not.toContain("SECRET_PAYLOAD");
+
+    // 3. Subsequent normal request still succeeds.
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 100, method: "session/prompt", params: { sessionId: "s_cli", prompt: [{ type: "text", text: "ok" }] } })}\n`);
+    await waitFor(6);
+    expect(received[4]!.params.update.content.text).toBe("ok");
+    expect(received[5]).toEqual({ jsonrpc: "2.0", id: 100, result: { stopReason: "end_turn" } });
+
+    stdin.end();
+    expect(await exit).toBe(0);
+    expect(notes.every((n) => !n.includes("SECRET_PAYLOAD"))).toBe(true);
+  }, 15_000);
+
+  test("oversized agent response to session/prompt returns JSON-RPC error, closes prompt state cleanly, and subsequent normal requests succeed", async () => {
+    const dir = join(root, "oversized-agent-resp");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_resp" } });
+    else if (m.method === "session/prompt") {
+      const text = m.params.prompt[0].text;
+      if (text === "huge-response") {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_resp", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "before-oversized-resp" } } } });
+        // Put id at the tail after a huge result payload.
+        process.stdout.write('{"jsonrpc":"2.0","result":{"stopReason":"end_turn","blob":"' + "Z".repeat(2000) + '"},"id":' + JSON.stringify(m.id) + '}\\n');
+      } else {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_resp", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "ok" } } } });
+        send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      }
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      keepaliveIntervalMs: 80,
+      maxLineBytes: 512,
+    });
+
+    const waitFor = async (count: number) => {
+      const deadline = Date.now() + 10_000;
+      while (received.length < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count}; got ${received.length}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 20);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_resp", prompt: [{ type: "text", text: "huge-response" }] } })}\n`);
+
+    await waitFor(4);
+    expect(received[2]!.params.update.content.text).toBe("before-oversized-resp");
+    expect(received[3]!.id).toBe(2);
+    expect(received[3]!.error.code).toBe(OVERSIZED_LINE_RPC_CODE);
+    expect(received[3]!.error.data.direction).toBe("agent_response");
+
+    // Wait past keepaliveIntervalMs to verify the prompt was closed cleanly and no keepalives fire.
+    await new Promise((r) => setTimeout(r, 180));
+    expect(received.length).toBe(4);
+
+    // Subsequent normal prompt succeeds.
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s_resp", prompt: [{ type: "text", text: "normal" }] } })}\n`);
+    await waitFor(6);
+    expect(received[4]!.params.update.content.text).toBe("ok");
+    expect(received[5]).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
+
+    stdin.end();
+    expect(await exit).toBe(0);
+    // Prompt 2 must not be answered a second time on exit.
+    expect(received.filter((m) => m.id === 2)).toHaveLength(1);
+  }, 15_000);
+
+  test("oversized agent-to-client request returns JSON-RPC error to the agent for that id", async () => {
+    const dir = join(root, "oversized-agent-req");
+    await mkdir(dir, { recursive: true });
+    const traceFile = join(dir, "agent-received.jsonl");
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const fs = require("node:fs");
+const traceFile = process.env.TRACE_FILE;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    fs.appendFileSync(traceFile, JSON.stringify(m) + "\\n");
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_areq" } });
+    else if (m.method === "session/prompt") {
+      // Agent sends an oversized request to client.
+      send({ jsonrpc: "2.0", id: "agent-req-7", method: "elicitation/create", params: { sessionId: "s_areq", message: "Q".repeat(2000) } });
+    } else if (m.id === "agent-req-7" && m.error) {
+      // Agent got the relay's error reply and finishes the prompt cleanly.
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_areq", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "handled-oversized-req" } } } });
+      send({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      maxLineBytes: 512,
+      env: { ...process.env, TRACE_FILE: traceFile },
+    });
+
+    const waitFor = async (count: number) => {
+      const deadline = Date.now() + 10_000;
+      while (received.length < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count}; got ${received.length}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 20);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_areq", prompt: [{ type: "text", text: "ask" }] } })}\n`);
+
+    await waitFor(4);
+    expect(received[2]!.params.update.content.text).toBe("handled-oversized-req");
+    expect(received[3]).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    const agentTrace = (await Bun.file(traceFile).text())
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const errReply = agentTrace.find((m) => m.id === "agent-req-7");
+    expect(errReply).toBeDefined();
+    expect(errReply!.error.code).toBe(OVERSIZED_LINE_RPC_CODE);
+    expect(errReply!.error.data.direction).toBe("agent_request");
+  }, 15_000);
+
+  test("explicitly resumes paused child stdout on child exit so relay finishes cleanly without stalling", async () => {
+    const dir = join(root, "paused-stdout-exit");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/prompt") {
+      // Burst small lines (per-line overhead + payload triggers pause) and exit immediately while stdout is paused.
+      for (let i = 0; i < 30; i++) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_exit", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "m" + i } } } });
+      }
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      process.exit(0);
+    }
+  }
+});
+`,
+    );
+
+    const stdin = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let holdWrites = false;
+    const heldCallbacks: Array<() => void> = [];
+    let wake: (() => void) | undefined;
+
+    const slowStdout = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        pending += chunk.toString("utf8");
+        for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+          received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+          pending = pending.slice(nl + 1);
+        }
+        wake?.();
+        if (holdWrites) heldCallbacks.push(callback);
+        else callback();
+      },
+    });
+
+    const bpEvents: Array<{ paused: boolean; queuedBytes: number }> = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout: slowStdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      recoverOnUnexpectedExit0: false,
+      stdoutHighWatermarkBytes: 1024,
+      stdoutLowWatermarkBytes: 256,
+      onStdoutBackpressure: (paused, queuedBytes) => {
+        bpEvents.push({ paused, queuedBytes });
+        wake?.();
+      },
+    });
+
+    const waitUntil = async (cond: () => boolean, label: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!cond()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 15);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    await waitUntil(() => received.length >= 1, "init");
+
+    holdWrites = true;
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s_exit", prompt: [{ type: "text", text: "go" }] } })}\n`);
+    await waitUntil(() => bpEvents.some((e) => e.paused), "stdout pause");
+    // Child exits while writes are still held; exit handler must resume paused stdout immediately.
+    await waitUntil(() => bpEvents.some((e) => !e.paused), "explicit resume on child exit");
+
+    holdWrites = false;
+    while (heldCallbacks.length > 0) heldCallbacks.shift()!();
+
+    expect(await exit).toBe(0);
+    expect(received.at(-1)).toEqual({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } });
   }, 15_000);
 });

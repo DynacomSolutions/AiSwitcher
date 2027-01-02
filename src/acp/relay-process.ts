@@ -46,10 +46,16 @@ export const RESTART_BACKOFF_MS = 100;
 export const RECOVERY_TIMEOUT_MS = 15_000;
 /** Default maximum byte length of a single line buffered by `LineSplitter` (40 MiB). */
 export const MAX_LINE_BYTES = 40 * 1024 * 1024;
+/** Bounded head and tail sample size (bytes each) retained for oversized lines so JSON-RPC `id`/`method` can be recovered. */
+export const OVERSIZED_SAMPLE_BYTES = 4 * 1024;
+/** JSON-RPC error code returned when a client or agent line exceeds `MAX_LINE_BYTES`. */
+export const OVERSIZED_LINE_RPC_CODE = -32000;
 /** Default queued-byte high watermark at which child stdout is paused (4 MiB). */
 export const STDOUT_HIGH_WATERMARK_BYTES = 4 * 1024 * 1024;
 /** Default queued-byte low watermark below which paused child stdout is resumed (1 MiB). */
 export const STDOUT_LOW_WATERMARK_BYTES = 1 * 1024 * 1024;
+/** Fixed per-line queue overhead (bytes) added to backpressure accounting so bursts of tiny lines still trigger pause. */
+export const STDOUT_PER_LINE_OVERHEAD_BYTES = 128;
 
 /** Minimal readable stream surface needed for stdout backpressure control. */
 export interface PausableReadable {
@@ -61,11 +67,11 @@ export interface PausableReadable {
 
 /**
  * Tracks queued stdout bytes in the async processing chain and applies high/low watermark
- * pause/resume backpressure to the child's stdout stream.
+ * pause/resume backpressure to a specific child stdout stream instance.
  */
 export class StdoutBackpressure {
   private _queuedBytes = 0;
-  private _paused = false;
+  private pausedStream: PausableReadable | undefined;
   readonly highWatermarkBytes: number;
   readonly lowWatermarkBytes: number;
   private readonly onStateChange?: (paused: boolean, queuedBytes: number) => void;
@@ -78,8 +84,8 @@ export class StdoutBackpressure {
     if (!Number.isFinite(highWatermarkBytes) || highWatermarkBytes <= 0) {
       throw new RangeError(`highWatermarkBytes must be a positive finite number (got ${highWatermarkBytes})`);
     }
-    if (!Number.isFinite(lowWatermarkBytes) || lowWatermarkBytes < 0 || lowWatermarkBytes > highWatermarkBytes) {
-      throw new RangeError(`lowWatermarkBytes must be between 0 and highWatermarkBytes (${highWatermarkBytes}), got ${lowWatermarkBytes}`);
+    if (!Number.isFinite(lowWatermarkBytes) || lowWatermarkBytes <= 0 || lowWatermarkBytes > highWatermarkBytes) {
+      throw new RangeError(`lowWatermarkBytes must be between 1 and highWatermarkBytes (${highWatermarkBytes}), got ${lowWatermarkBytes}`);
     }
     this.highWatermarkBytes = Math.floor(highWatermarkBytes);
     this.lowWatermarkBytes = Math.floor(lowWatermarkBytes);
@@ -91,36 +97,302 @@ export class StdoutBackpressure {
   }
 
   get paused(): boolean {
-    return this._paused;
+    return this.pausedStream !== undefined;
   }
 
   /** Records `bytes` entering the processing queue and pauses `stream` if above the high watermark. */
   add(bytes: number, stream: PausableReadable | undefined, ended: boolean): void {
     if (bytes <= 0) return;
     this._queuedBytes += bytes;
-    if (!this._paused && this._queuedBytes > this.highWatermarkBytes && stream && !ended && !stream.destroyed && !stream.readableEnded) {
-      this._paused = true;
+    if (this.pausedStream === undefined && this._queuedBytes > this.highWatermarkBytes && stream && !ended && !stream.destroyed && !stream.readableEnded) {
+      this.pausedStream = stream;
       stream.pause();
       this.onStateChange?.(true, this._queuedBytes);
     }
   }
 
-  /** Releases `bytes` after processing finishes and resumes `stream` once below the low watermark. */
+  /** Releases `bytes` after processing finishes and resumes `stream` once below the low watermark (or empty). */
   release(bytes: number, stream: PausableReadable | undefined, ended: boolean): void {
     if (bytes <= 0) return;
     this._queuedBytes = Math.max(0, this._queuedBytes - bytes);
-    if (!this._paused || this._queuedBytes >= this.lowWatermarkBytes) return;
-    this._paused = false;
-    if (stream && !ended && !stream.destroyed && !stream.readableEnded) {
+    if (this.pausedStream === undefined) return;
+    if (this._queuedBytes > 0 && this._queuedBytes >= this.lowWatermarkBytes) return;
+    if (stream !== undefined && stream !== this.pausedStream) return;
+    const target = this.pausedStream;
+    this.pausedStream = undefined;
+    if (!ended && !target.destroyed && !target.readableEnded) {
+      target.resume();
+      this.onStateChange?.(false, this._queuedBytes);
+    }
+  }
+
+  /** Explicitly resumes `stream` if it is currently paused (for example on child exit so remaining buffered stdout drains). */
+  resumeIfPaused(stream: PausableReadable | undefined): void {
+    if (stream === undefined || this.pausedStream !== stream) return;
+    this.pausedStream = undefined;
+    if (!stream.destroyed && !stream.readableEnded) {
       stream.resume();
       this.onStateChange?.(false, this._queuedBytes);
     }
   }
 
-  /** Clears pause state (for example on child respawn or stream end). */
-  resetPause(): void {
-    this._paused = false;
+  /** Clears pause state for `stream` (or unconditionally if omitted), for example on stream end or respawn. */
+  resetPause(stream?: PausableReadable): void {
+    if (stream === undefined || this.pausedStream === stream) {
+      this.pausedStream = undefined;
+    }
   }
+}
+
+/** Bounded metadata passed when `LineSplitter` discards a line exceeding `maxLineBytes`. */
+export interface OversizedLineInfo {
+  observedBytes: number;
+  maxLineBytes: number;
+  /** First up to `OVERSIZED_SAMPLE_BYTES` bytes of the discarded line. */
+  head: Buffer;
+  /** Last up to `OVERSIZED_SAMPLE_BYTES` bytes of the discarded line. */
+  tail: Buffer;
+}
+
+/** Top-level JSON-RPC `id` and `method` recovered from bounded head/tail samples of an oversized JSON object line. */
+export interface RecoveredJsonRpcMeta {
+  id?: string | number;
+  method?: string;
+}
+
+/**
+ * Safely scans a bounded JSON-RPC prefix or suffix for top-level `"id"` and `"method"` without regex backtracking
+ * or full-line parsing. Only depth-1 object keys are inspected (nested `params`/`result` fields are ignored).
+ */
+export function recoverJsonRpcMetaFromSamples(head: Buffer, tail: Buffer): RecoveredJsonRpcMeta {
+  let id: string | number | undefined;
+  let method: string | undefined;
+
+  const parseJsonString = (s: string, quoteIdx: number): { value: string; nextIdx: number } | undefined => {
+    if (s.charCodeAt(quoteIdx) !== 0x22) return undefined;
+    let i = quoteIdx + 1;
+    let escaped = false;
+    while (i < s.length) {
+      const ch = s.charCodeAt(i);
+      if (escaped) {
+        escaped = false;
+        i += 1;
+        continue;
+      }
+      if (ch === 0x5c) {
+        escaped = true;
+        i += 1;
+        continue;
+      }
+      if (ch === 0x22) {
+        const raw = s.slice(quoteIdx, i + 1);
+        try {
+          const parsed = JSON.parse(raw);
+          return typeof parsed === "string" ? { value: parsed, nextIdx: i + 1 } : undefined;
+        } catch {
+          return undefined;
+        }
+      }
+      i += 1;
+    }
+    return undefined;
+  };
+
+  const parseJsonNumber = (s: string, startIdx: number): { value: number; nextIdx: number } | undefined => {
+    let i = startIdx;
+    if (i < s.length && s.charCodeAt(i) === 0x2d) i += 1;
+    const digitsStart = i;
+    while (i < s.length && s.charCodeAt(i) >= 0x30 && s.charCodeAt(i) <= 0x39) i += 1;
+    if (i === digitsStart) return undefined;
+    if (i < s.length && s.charCodeAt(i) === 0x2e) {
+      i += 1;
+      const fracStart = i;
+      while (i < s.length && s.charCodeAt(i) >= 0x30 && s.charCodeAt(i) <= 0x39) i += 1;
+      if (i === fracStart) return undefined;
+    }
+    if (i < s.length && (s.charCodeAt(i) === 0x65 || s.charCodeAt(i) === 0x45)) {
+      i += 1;
+      if (i < s.length && (s.charCodeAt(i) === 0x2b || s.charCodeAt(i) === 0x2d)) i += 1;
+      const expStart = i;
+      while (i < s.length && s.charCodeAt(i) >= 0x30 && s.charCodeAt(i) <= 0x39) i += 1;
+      if (i === expStart) return undefined;
+    }
+    const raw = s.slice(startIdx, i);
+    const num = Number(raw);
+    if (!Number.isFinite(num)) return undefined;
+    return { value: num, nextIdx: i };
+  };
+
+  const isWs = (code: number): boolean => code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a;
+  const skipWs = (s: string, idx: number): number => {
+    let i = idx;
+    while (i < s.length && isWs(s.charCodeAt(i))) i += 1;
+    return i;
+  };
+
+  const scanHead = (s: string): void => {
+    let i = skipWs(s, 0);
+    if (i >= s.length || s.charCodeAt(i) !== 0x7b) return;
+    i += 1;
+    let depth = 1;
+    let expectKey = true;
+
+    while (i < s.length && (id === undefined || method === undefined)) {
+      i = skipWs(s, i);
+      if (i >= s.length) break;
+      const ch = s.charCodeAt(i);
+
+      if (depth === 1 && expectKey && ch === 0x22) {
+        const keyStr = parseJsonString(s, i);
+        if (!keyStr) break;
+        i = skipWs(s, keyStr.nextIdx);
+        if (i >= s.length || s.charCodeAt(i) !== 0x3a) break;
+        i = skipWs(s, i + 1);
+        if (i >= s.length) break;
+        expectKey = false;
+        const valCh = s.charCodeAt(i);
+        if (keyStr.value === "id" && id === undefined) {
+          if (valCh === 0x22) {
+            const valStr = parseJsonString(s, i);
+            if (!valStr) break;
+            id = valStr.value;
+            i = valStr.nextIdx;
+            continue;
+          }
+          if (valCh === 0x2d || (valCh >= 0x30 && valCh <= 0x39)) {
+            const valNum = parseJsonNumber(s, i);
+            if (!valNum) break;
+            id = valNum.value;
+            i = valNum.nextIdx;
+            continue;
+          }
+        } else if (keyStr.value === "method" && method === undefined) {
+          if (valCh === 0x22) {
+            const valStr = parseJsonString(s, i);
+            if (!valStr) break;
+            method = valStr.value;
+            i = valStr.nextIdx;
+            continue;
+          }
+        }
+        // Fall through to generic skipping of this value.
+        continue;
+      }
+
+      if (ch === 0x22) {
+        const skipped = parseJsonString(s, i);
+        if (!skipped) break;
+        i = skipped.nextIdx;
+        continue;
+      }
+      if (ch === 0x7b || ch === 0x5b) {
+        depth += 1;
+        i += 1;
+        continue;
+      }
+      if (ch === 0x7d || ch === 0x5d) {
+        depth -= 1;
+        i += 1;
+        if (depth <= 0) break;
+        continue;
+      }
+      if (ch === 0x2c) {
+        if (depth === 1) expectKey = true;
+        i += 1;
+        continue;
+      }
+      i += 1;
+    }
+  };
+
+  // Scan the bounded tail backwards from the closing `}` of the root JSON object so top-level trailing
+  // `"id"` / `"method"` fields placed after a huge `params`/`result` payload are recovered accurately.
+  const scanTail = (s: string): void => {
+    let end = s.length - 1;
+    while (end >= 0 && isWs(s.charCodeAt(end))) end -= 1;
+    if (end < 0 || s.charCodeAt(end) !== 0x7d) return;
+
+    // Walk backwards from `end - 1` tracking structural depth. At depth 0 (inside the root object),
+    // collect the start positions of trailing top-level `,` separators and parse each `key: value` pair forward.
+    const findStringStartBackward = (closeQuote: number): number => {
+      let j = closeQuote - 1;
+      while (j >= 0) {
+        if (s.charCodeAt(j) === 0x22) {
+          let backslashes = 0;
+          let k = j - 1;
+          while (k >= 0 && s.charCodeAt(k) === 0x5c) {
+            backslashes += 1;
+            k -= 1;
+          }
+          if (backslashes % 2 === 0) return j;
+        }
+        j -= 1;
+      }
+      return -1;
+    };
+
+    const parseTopLevelPair = (pairStart: number, pairEnd: number): void => {
+      let i = skipWs(s, pairStart);
+      if (i >= pairEnd || s.charCodeAt(i) !== 0x22) return;
+      const keyStr = parseJsonString(s, i);
+      if (!keyStr || keyStr.nextIdx > pairEnd) return;
+      i = skipWs(s, keyStr.nextIdx);
+      if (i >= pairEnd || s.charCodeAt(i) !== 0x3a) return;
+      i = skipWs(s, i + 1);
+      if (i >= pairEnd) return;
+      const valCh = s.charCodeAt(i);
+      if (keyStr.value === "id" && id === undefined) {
+        if (valCh === 0x22) {
+          const valStr = parseJsonString(s, i);
+          if (valStr && skipWs(s, valStr.nextIdx) === pairEnd) id = valStr.value;
+        } else if (valCh === 0x2d || (valCh >= 0x30 && valCh <= 0x39)) {
+          const valNum = parseJsonNumber(s, i);
+          if (valNum && skipWs(s, valNum.nextIdx) === pairEnd) id = valNum.value;
+        }
+      } else if (keyStr.value === "method" && method === undefined && valCh === 0x22) {
+        const valStr = parseJsonString(s, i);
+        if (valStr && skipWs(s, valStr.nextIdx) === pairEnd) method = valStr.value;
+      }
+    };
+
+    let depth = 0;
+    let segEnd = end;
+    let j = end - 1;
+    while (j >= 0 && (id === undefined || method === undefined)) {
+      const ch = s.charCodeAt(j);
+      if (ch === 0x22) {
+        const startQuote = findStringStartBackward(j);
+        if (startQuote < 0) break;
+        j = startQuote - 1;
+        continue;
+      }
+      if (ch === 0x7d || ch === 0x5d) {
+        depth += 1;
+        j -= 1;
+        continue;
+      }
+      if (ch === 0x7b || ch === 0x5b) {
+        if (depth === 0) {
+          if (ch === 0x7b) parseTopLevelPair(j + 1, segEnd);
+          break;
+        }
+        depth -= 1;
+        j -= 1;
+        continue;
+      }
+      if (ch === 0x2c && depth === 0) {
+        parseTopLevelPair(j + 1, segEnd);
+        segEnd = j;
+        j -= 1;
+        continue;
+      }
+      j -= 1;
+    }
+  };
+
+  if (head.length > 0) scanHead(head.toString("utf8"));
+  if ((id === undefined || method === undefined) && tail.length > 0) scanTail(tail.toString("utf8"));
+  return { ...(id !== undefined ? { id } : {}), ...(method !== undefined ? { method } : {}) };
 }
 
 /** Splits a byte stream into lines, keeping each line's bytes, up to `maxLineBytes` per line. */
@@ -128,15 +400,24 @@ export class LineSplitter {
   private pending: Buffer[] = [];
   private pendingBytes = 0;
   private discarding = false;
+  private discardObservedBytes = 0;
+  private discardHead: Buffer = Buffer.alloc(0);
+  private discardTail: Buffer = Buffer.alloc(0);
   private _overflowCount = 0;
   readonly maxLineBytes: number;
-  private readonly onOverflow?: (observedBytes: number, maxLineBytes: number) => void;
+  readonly sampleBytes: number;
+  private readonly onOverflow?: (info: OversizedLineInfo) => void;
 
-  constructor(maxLineBytes: number = MAX_LINE_BYTES, onOverflow?: (observedBytes: number, maxLineBytes: number) => void) {
+  constructor(
+    maxLineBytes: number = MAX_LINE_BYTES,
+    onOverflow?: (info: OversizedLineInfo) => void,
+    sampleBytes: number = OVERSIZED_SAMPLE_BYTES,
+  ) {
     if (!Number.isFinite(maxLineBytes) || maxLineBytes <= 0) {
       throw new RangeError(`maxLineBytes must be a positive finite number (got ${maxLineBytes})`);
     }
     this.maxLineBytes = Math.floor(maxLineBytes);
+    this.sampleBytes = Math.max(0, Math.floor(sampleBytes));
     this.onOverflow = onOverflow;
   }
 
@@ -144,46 +425,99 @@ export class LineSplitter {
     return this._overflowCount;
   }
 
-  /** The complete lines in `chunk` (with what was left before it), without their newline. */
-  push(chunk: Buffer): Buffer[] {
-    const out: Buffer[] = [];
+  private appendDiscardSamples(segment: Buffer): void {
+    if (this.sampleBytes <= 0 || segment.length === 0) return;
+    if (this.discardHead.length < this.sampleBytes) {
+      const need = this.sampleBytes - this.discardHead.length;
+      const take = segment.subarray(0, Math.min(need, segment.length));
+      this.discardHead = this.discardHead.length > 0 ? Buffer.concat([this.discardHead, take]) : Buffer.from(take);
+    }
+    if (segment.length >= this.sampleBytes) {
+      this.discardTail = Buffer.from(segment.subarray(segment.length - this.sampleBytes));
+    } else {
+      const combined = this.discardTail.length > 0 ? Buffer.concat([this.discardTail, segment]) : Buffer.from(segment);
+      this.discardTail = combined.length > this.sampleBytes ? Buffer.from(combined.subarray(combined.length - this.sampleBytes)) : combined;
+    }
+  }
+
+  private beginDiscard(segment: Buffer): void {
+    this.discarding = true;
+    this.discardObservedBytes = 0;
+    this.discardHead = Buffer.alloc(0);
+    this.discardTail = Buffer.alloc(0);
+    for (const buf of this.pending) {
+      this.discardObservedBytes += buf.length;
+      this.appendDiscardSamples(buf);
+    }
+    this.pending = [];
+    this.pendingBytes = 0;
+    this.discardObservedBytes += segment.length;
+    this.appendDiscardSamples(segment);
+  }
+
+  private finishDiscard(): void {
+    const info: OversizedLineInfo = {
+      observedBytes: this.discardObservedBytes,
+      maxLineBytes: this.maxLineBytes,
+      head: this.discardHead,
+      tail: this.discardTail,
+    };
+    this.discarding = false;
+    this.discardObservedBytes = 0;
+    this.discardHead = Buffer.alloc(0);
+    this.discardTail = Buffer.alloc(0);
+    this._overflowCount += 1;
+    this.onOverflow?.(info);
+  }
+
+  /**
+   * Streams complete lines in `chunk` to `onLine` in strict wire order, interleaved with `onOverflow`
+   * callbacks so oversized lines are reported at their exact position relative to adjacent valid lines.
+   */
+  pushEach(chunk: Buffer, onLine: (line: Buffer) => void): void {
     let start = 0;
     for (let nl = chunk.indexOf(0x0a, start); nl !== -1; nl = chunk.indexOf(0x0a, start)) {
-      if (this.discarding) {
-        this.discarding = false;
-        start = nl + 1;
-        continue;
-      }
-      const partLen = nl - start;
-      const totalLen = this.pendingBytes + partLen;
-      if (totalLen > this.maxLineBytes) {
-        this.pending = [];
-        this.pendingBytes = 0;
-        this._overflowCount += 1;
-        this.onOverflow?.(totalLen, this.maxLineBytes);
-        start = nl + 1;
-        continue;
-      }
       const part = chunk.subarray(start, nl);
-      out.push(this.pending.length > 0 ? Buffer.concat([...this.pending, part]) : part);
+      if (this.discarding) {
+        this.discardObservedBytes += part.length;
+        this.appendDiscardSamples(part);
+        this.finishDiscard();
+        start = nl + 1;
+        continue;
+      }
+      const totalLen = this.pendingBytes + part.length;
+      if (totalLen > this.maxLineBytes) {
+        this.beginDiscard(part);
+        this.finishDiscard();
+        start = nl + 1;
+        continue;
+      }
+      const line = this.pending.length > 0 ? Buffer.concat([...this.pending, part]) : part;
       this.pending = [];
       this.pendingBytes = 0;
       start = nl + 1;
+      onLine(line);
     }
-    if (start < chunk.length && !this.discarding) {
-      const tailLen = chunk.length - start;
-      const totalLen = this.pendingBytes + tailLen;
-      if (totalLen > this.maxLineBytes) {
-        this.pending = [];
-        this.pendingBytes = 0;
-        this.discarding = true;
-        this._overflowCount += 1;
-        this.onOverflow?.(totalLen, this.maxLineBytes);
+    if (start < chunk.length) {
+      const tail = chunk.subarray(start);
+      if (this.discarding) {
+        this.discardObservedBytes += tail.length;
+        this.appendDiscardSamples(tail);
       } else {
-        this.pending.push(chunk.subarray(start));
-        this.pendingBytes = totalLen;
+        const totalLen = this.pendingBytes + tail.length;
+        if (totalLen > this.maxLineBytes) {
+          this.beginDiscard(tail);
+        } else {
+          this.pending.push(tail);
+          this.pendingBytes = totalLen;
+        }
       }
     }
+  }
+  /** The complete lines in `chunk` (with what was left before it), without their newline. */
+  push(chunk: Buffer): Buffer[] {
+    const out: Buffer[] = [];
+    this.pushEach(chunk, (line) => out.push(line));
     return out;
   }
   /** Whether part of a line is waiting for its newline. */
@@ -193,9 +527,7 @@ export class LineSplitter {
   /** What is left after the last newline. */
   rest(): Buffer {
     if (this.discarding) {
-      this.discarding = false;
-      this.pending = [];
-      this.pendingBytes = 0;
+      this.finishDiscard();
       return Buffer.alloc(0);
     }
     const rest = Buffer.concat(this.pending);
@@ -408,14 +740,17 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     stderr.write(`acp-relay-profile: agent=${agentName} event=${event} elapsedMs=${totalMs.toFixed(2)} deltaMs=${deltaMs.toFixed(2)}${extra ? ` ${extra}` : ""}\n`);
   };
 
+  let onAgentOversized: (info: OversizedLineInfo) => void = () => {};
+  let onClientOversized: (info: OversizedLineInfo) => void = () => {};
+
   const makeAgentSplitter = () =>
-    new LineSplitter(maxLineBytes, (observedBytes, limit) => {
-      log(`acp-relay: discarded agent stdout line exceeding ${limit} bytes (observed ${observedBytes} bytes)`);
+    new LineSplitter(maxLineBytes, (info) => {
+      onAgentOversized(info);
     });
 
   // The relay's own lines to the agent go between the client's lines, never inside one.
-  const fromClient = new LineSplitter(maxLineBytes, (observedBytes, limit) => {
-    log(`acp-relay: discarded client stdin line exceeding ${limit} bytes (observed ${observedBytes} bytes)`);
+  const fromClient = new LineSplitter(maxLineBytes, (info) => {
+    onClientOversized(info);
   });
   let held: string[] = [];
   let capturePreLines: string[] | null = null;
@@ -697,7 +1032,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     // Client to agent.
     stdin.on("data", (chunk: Buffer | string) => {
       const bytes = typeof chunk === "string" ? Buffer.from(chunk) : chunk;
-      for (const line of fromClient.push(bytes)) handleClientLine(line);
+      fromClient.pushEach(bytes, (line) => handleClientLine(line));
       flushHeld();
     });
     stdin.on("end", () => {
@@ -738,9 +1073,80 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       }
       chain = chain.then(() => write(Buffer.from(`${line}\n`, "utf8")));
     };
+    const buildOversizedError = (
+      id: string | number,
+      direction: "client_request" | "agent_response" | "agent_request",
+      info: OversizedLineInfo,
+    ): string => {
+      const label =
+        direction === "client_request"
+          ? "Client JSON-RPC message"
+          : direction === "agent_request"
+            ? "Agent JSON-RPC request"
+            : "Agent JSON-RPC response";
+      return JSON.stringify({
+        jsonrpc: "2.0",
+        id,
+        error: {
+          code: OVERSIZED_LINE_RPC_CODE,
+          message: `${label} exceeded the ${info.maxLineBytes}-byte line cap (observed ${info.observedBytes} bytes) and was discarded by the relay.`,
+          data: {
+            source: "ais-acp-relay",
+            reason: "oversized_line",
+            direction,
+            observedBytes: info.observedBytes,
+            maxLineBytes: info.maxLineBytes,
+          },
+        },
+      });
+    };
+
+    onClientOversized = (info: OversizedLineInfo): void => {
+      log(`acp-relay: discarded client stdin line exceeding ${info.maxLineBytes} bytes (observed ${info.observedBytes} bytes)`);
+      const meta = recoverJsonRpcMetaFromSamples(info.head, info.tail);
+      if (meta.id === undefined) return;
+      const errLine = buildOversizedError(meta.id, "client_request", info);
+      chain = chain.then(() => write(Buffer.from(`${errLine}\n`, "utf8")));
+    };
+
+    onAgentOversized = (info: OversizedLineInfo): void => {
+      log(`acp-relay: discarded agent stdout line exceeding ${info.maxLineBytes} bytes (observed ${info.observedBytes} bytes)`);
+      if (agentClosed || recovering) return;
+      const meta = recoverJsonRpcMetaFromSamples(info.head, info.tail);
+      if (meta.id === undefined) return;
+      if (meta.method !== undefined) {
+        const errLine = buildOversizedError(meta.id, "agent_request", info);
+        toAgent(errLine);
+        return;
+      }
+      const recoveredId = meta.id;
+      chain = chain.then(async () => {
+        const key = idKey(recoveredId);
+        if (key !== undefined) {
+          pendingSessionSetups.delete(key);
+          profilePendingRpcs.delete(key);
+        }
+        const beforePrompts = inFlightPrompts.size;
+        const settled = relay.discardOversizedAgentResponse(recoveredId);
+        pruneInFlightPrompts();
+        if (settled) {
+          const outLines = [...settled.preLines, buildOversizedError(settled.clientId, "agent_response", info)];
+          await write(Buffer.from(outLines.map((l) => `${l}\n`).join(""), "utf8"));
+        }
+        if (inFlightPrompts.size < beforePrompts && settleQueue.length > 0) flushSettleQueue();
+        if (relay.hasOpenPrompts()) {
+          scheduleWatch();
+          resetKeepalive();
+        } else {
+          stopWatch();
+          stopKeepalive();
+        }
+      });
+    };
+
     const pass = (line: Buffer): void => {
       if (agentClosed) return; // the agent's end was taken: no agent line follows the error answer
-      const queuedSize = line.length + 1;
+      const queuedSize = line.length + 1 + STDOUT_PER_LINE_OVERHEAD_BYTES;
       const sourceStdout = child?.stdout;
       stdoutBackpressure.add(queuedSize, sourceStdout, stdoutEnded);
       chain = chain.then(async () => {
@@ -1150,25 +1556,26 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
           sawFirstStdout = true;
           profileMark("first_stdout");
         }
-        for (const line of fromAgent.push(chunk)) {
+        fromAgent.pushEach(chunk, (line) => {
           if (recovering) recoveryLineHandler?.(line);
           else pass(line);
-        }
+        });
       });
       proc.stdout.on("end", () => {
         if (gen !== currentGen) return;
         stdoutEnded = true;
-        stdoutBackpressure.resetPause();
+        stdoutBackpressure.resetPause(proc.stdout);
       });
       proc.stdout.on("error", () => {
         if (gen !== currentGen) return;
         stdoutEnded = true;
-        stdoutBackpressure.resetPause();
+        stdoutBackpressure.resetPause(proc.stdout);
       });
 
       proc.on("error", (err) => {
         if (gen !== currentGen) return;
         agentExited = true;
+        stdoutBackpressure.resumeIfPaused(proc.stdout);
         if (recovering) {
           recoveryExitHandler?.(null, null, err.message);
           return;
@@ -1181,6 +1588,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       proc.on("exit", (code, signal) => {
         if (gen !== currentGen) return;
         agentExited = true;
+        // Explicitly resume paused stdout so any remaining buffered bytes and `end` drain immediately on child exit.
+        stdoutBackpressure.resumeIfPaused(proc.stdout);
         if (recovering) {
           killGroup(proc, "SIGTERM");
           recoveryExitHandler?.(code, signal);
