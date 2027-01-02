@@ -760,7 +760,7 @@ Google sent it, the member is blocked at once and the pool moves to the next mem
 **Pass-through (owner design, 30 Nov 2026, board row 24.453).** The gateway is a proxy to the original API, not a harness of
 its own. `agy` runs in its own Google sign-in mode and builds every call itself: the path, the query, the body (the envelope
 with `project`, `requestId`, `request`, `model`, `userAgent`, `requestType`), the request id and the `User-Agent`. The gateway
-changes two things only: the header `Authorization` (the token of the serving member) and the leading `project` member of the body
+changes two things only: the header `Authorization` (the token of the serving member) and the top-level `project` of the body, wherever it stands
 (the project of the serving member, because agy keeps the project of its latest `loadCodeAssist` answer and any pool member can
 have given it). Everything else passes unchanged, in both directions. The gateway builds nothing and holds no static model list.
 It only reads the answer: the usage tap, the credit balances and the limit errors. These wire facts come from a capture of the
@@ -1032,14 +1032,15 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   `GET /<app>/v1beta/models`, `/v1/models` and `/models` are the union list of the pool, a read for the console (unchanged).
   Every other path and method is refused with a Google-shaped body and no upstream call (see "Gemini fixed vendor API surface"), so a member's login never reaches another Google endpoint.
   The rollout must prove confinement of the CLI account call (`GET www.googleapis.com/oauth2/v2/userinfo`) at the runtime boundary.
-- **Request.** The body passes byte for byte, except its `project` member (`withMemberProject` in `gemini-wire.ts`): when the body
-  starts with `"project":"..."`, the value becomes the project of the serving member. A model method (`streamGenerateContent`,
-  `generateContent`, `countTokens`) always carries the serving member's project as its first member: agy sends a generate envelope
-  with no `project` at all when `loadCodeAssist` gave it none (proved, R7b), so the member is inserted right after the opening brace.
+- **Request.** The body passes byte for byte, except its top-level `project` (`withMemberProject` in `gemini-wire.ts`): its value
+  becomes the project of the serving member, wherever the key stands. agy writes it first, but agent-compaction writes a shortened body
+  with its keys in alphabetical order (`model` before `project`), and the order of the keys has no meaning in JSON. A model method
+  (`streamGenerateContent`, `generateContent`, `countTokens`) always carries the serving member's project: agy sends a generate envelope
+  with no `project` at all when `loadCodeAssist` gave it none (proved, R7b), so the key is inserted right after the opening brace.
   Any other method without a `project` (`loadCodeAssist` is `{"metadata":{...}}`, `onboardUser`, `writeTrajectoryAcls`) passes
   unchanged. A member with no project gets 502 `no_project` for every Code Assist call. Its token never goes out with a body that
   can hold another member's project. Three bodies get 502 `unsupported_request_body` and no upstream call. The first starts with a
-  byte order mark. The second is not UTF-8. The third has a top-level `project` that is not the leading member, or that is not a
+  byte order mark. The second is not UTF-8. The third has a top-level `project` that is not a
   string (every method, not only a model method). A non-empty body that is not one JSON object (an array, a trailing comma,
   single quotes, text after the object) gets 400 `body_invalid` and no upstream call: a looser upstream parser could read a second
   `project` in it. An empty body passes as it came. A `Content-Encoding` other than `identity` gets 415
@@ -1107,8 +1108,7 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
   project gets 502 `no_project`, the upstream content type is `application/json`, the body must be one strict JSON object (UTF-8, no
   byte order mark, no trailing comma), a stored-resource reference is refused (403), and a repeated or non-string top-level `project`
   is refused (400 `duplicate_project`, 502 `unsupported_request_body`). Differences from the buffered path, by design: (1) on Code
-  Assist the top-level `project` is replaced wherever it stands (not only as the first member), and a model call with no `project` gets it
-  as the LAST member (the order of the members of a JSON object has no meaning); (2) top-level members are written again with no space
+  Assist a model call with no `project` gets it as the LAST member (the order of the members of a JSON object has no meaning); (2) top-level members are written again with no space
   between them, nested values pass byte for byte; (3) a fault is found only when the reader reaches it. The reader never writes the
   closing brace of the top-level object until the whole body has passed, so Google never gets a complete body that failed a check
   (the upstream call ends on a broken body, and the client gets the refusal from `fault()`); (4) a public `/v1beta/models/<m>:countTokens`

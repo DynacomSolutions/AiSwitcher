@@ -585,15 +585,9 @@ export function usageDigest(text: string): string | undefined {
   }
 }
 
-/** The bytes of a body that are read as text to find the leading member. A body can be 20 KiB or more, and the member is named in its first bytes. */
-const HEAD_BYTES = 512;
-
-/** The leading `"project"` member of a Code Assist body. agy writes it first in every body it sends (observed, agy 1.5.20). */
-const PROJECT_FIRST = /^(\s*\{\s*"project"\s*:\s*")((?:[^"\\]|\\.)*)(")/;
-
 /**
  * What `withMemberProject` did to a body. `refuse`: the body cannot take the member's project safely (a byte order mark, bytes that are
- * not UTF-8, or a top-level `project` that is not the leading member), so the call gets no upstream.
+ * not UTF-8, or a top-level `project` that is not a string), so the call gets no upstream.
  */
 export type MemberProjectResult = { kind: "unchanged" | "rewritten"; body: Uint8Array } | { kind: "refuse" } | { kind: "duplicate" } | { kind: "invalid" };
 
@@ -601,25 +595,39 @@ const REFUSE: MemberProjectResult = { kind: "refuse" };
 const DUPLICATE: MemberProjectResult = { kind: "duplicate" };
 const INVALID: MemberProjectResult = { kind: "invalid" };
 
+/** The index after the closing quote of the JSON string that starts at `at`. */
+function stringEnd(text: string, at: number): number {
+  let j = at + 1;
+  while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+  return j + 1;
+}
+
 /**
- * True when the top-level object of the text holds the key `name` more than once (keys compared after unescaping, so `"pro\u006aect"` counts).
+ * How often the top-level object of the text holds the key `name` (0, 1, or 2 for "more than once"), and where the string value of the
+ * first one stands (`undefined` when that value is not a string). Keys are compared after unescaping, so `"pro\u006aect"` counts.
  * The text must be one valid JSON object (the caller has parsed it); nested objects are skipped.
  */
-function repeatsTopLevelKey(text: string, name: string): boolean {
+function findTopLevelString(text: string, name: string): { count: 0 | 1 | 2; value?: { start: number; end: number } } {
   let depth = 0;
   let expectKey = false;
-  let seen = 0;
+  let value: { start: number; end: number } | undefined;
+  let seen = false;
   let i = 0;
   while (i < text.length) {
     const ch = text[i];
     if (ch === '"') {
-      let j = i + 1;
-      while (j < text.length && text[j] !== '"') j += text[j] === "\\" ? 2 : 1;
+      const end = stringEnd(text, i);
       if (depth === 1 && expectKey) {
-        if ((JSON.parse(text.slice(i, j + 1)) as string) === name && ++seen > 1) return true;
         expectKey = false;
+        if ((JSON.parse(text.slice(i, end)) as string) === name) {
+          if (seen) return { count: 2, value };
+          seen = true;
+          let start = text.indexOf(":", end) + 1; // valid JSON: only white space stands between the key, the colon and the value
+          while (" \t\n\r".includes(text[start] as string)) start++;
+          if (text[start] === '"') value = { start, end: stringEnd(text, start) };
+        }
       }
-      i = j + 1;
+      i = end;
       continue;
     }
     if (ch === "{" || ch === "[") {
@@ -629,7 +637,7 @@ function repeatsTopLevelKey(text: string, name: string): boolean {
     else if (ch === "," && depth === 1) expectKey = true;
     i++;
   }
-  return false;
+  return { count: seen ? 1 : 0, value };
 }
 
 /** The bytes decoded as UTF-8, or undefined when a byte of them is not UTF-8. `stream` holds back a character that the cut of the head splits. */
@@ -654,7 +662,9 @@ function parseObject(text: string): Json | undefined {
 /**
  * The ONE body field that the gateway changes: `project`. agy caches the project of its latest `loadCodeAssist` answer, and the pool
  * answers that call with any member, so the project in a body may belong to another member than the one whose token goes out. A body
- * whose leading member is `"project"` gets the serving member's own project; every other byte stays.
+ * with a top-level `project` gets the serving member's own project in that place, wherever it stands; every other byte stays. agy
+ * writes it first, but a step between agy and the gateway (agent-compaction) can write the members in another order, and the order of
+ * the members of a JSON object has no meaning (RFC 8259). The streamed form (gemini-stream.ts) has the same rule.
  *
  * When the body has no `project` and `insert` is set (a model method), the member's project is inserted as the FIRST member, right
  * after the opening brace: agy sends a generate envelope without `project` when `loadCodeAssist` gave it none (R7b). Any other body
@@ -662,51 +672,45 @@ function parseObject(text: string): Json | undefined {
  * for a member with no project.
  *
  * Three bodies are refused (`refuse`) and never changed: one that starts with a byte order mark, one that is not UTF-8 (a replacement
- * character would move the bytes that follow), and one with a top-level `project` that is not the leading member or that is not a
- * string (the gateway cannot pair the token with that project), on every method. agy 1.5.20 sends none of them: its capture shows the
- * leading member in every body. A non-empty body that is not one JSON object (an array, a trailing comma, single quotes) is `invalid`:
- * the same refusal, 400, because a looser upstream parser could read another `project` in it.
+ * character would move the bytes that follow), and one with a top-level `project` that is not a string, on every method. A non-empty
+ * body that is not one JSON object (an array, a trailing comma, single quotes) is `invalid`: the same refusal, 400, because a looser
+ * upstream parser could read another `project` in it.
  *
  * A body that names a top-level `project` twice (`{"project":"a","project":"b"}`) is `duplicate`: the gateway would replace the first
  * and the upstream parser would keep the last, so another member's project could ride with this member's token. The call is refused
  * (400), not re-serialised: writing the parsed object again would change number and string bytes that the client sent. The whole body
- * is parsed once (it must be one JSON object); the repeat scan runs only when its bytes hold `project` or a `\u` escape (a key can be
- * spelled with an escape).
+ * is parsed once (it must be one JSON object), then its top-level keys are read once to find `project` and a repeat of it.
  */
 export function withMemberProject(body: Uint8Array, project: string | undefined, insert = false): MemberProjectResult {
   const unchanged: MemberProjectResult = { kind: "unchanged", body };
   if (!project || body.length === 0) return unchanged;
   if (body[0] === 0xef && body[1] === 0xbb && body[2] === 0xbf) return REFUSE;
-  const head = utf8(body.subarray(0, Math.min(body.length, HEAD_BYTES)));
-  if (head === undefined) return REFUSE;
   const text = utf8(body);
   if (text === undefined) return REFUSE;
   // The body must be one JSON object. A looser parser upstream could read a body that this one rejects (a trailing comma, single
   // quotes) with another `project` than the one checked here, so such a body never goes out.
-  const parsed = parseObject(text);
-  if (!parsed) return INVALID;
-  const m = PROJECT_FIRST.exec(head);
-  if (m) {
-    if ((text.includes("project", m[0].length) || text.includes("\\u")) && repeatsTopLevelKey(text, "project")) return DUPLICATE;
-    if (m[2] === project) return unchanged;
-    const headBytes = enc.encode(m[1] as string).length + enc.encode(m[2] as string).length + 1;
-    const replacement = enc.encode(`${m[1]}${JSON.stringify(project).slice(1, -1)}"`);
-    const out = new Uint8Array(replacement.length + body.length - headBytes);
-    out.set(replacement, 0);
-    out.set(body.subarray(headBytes), replacement.length);
-    return { kind: "rewritten", body: out };
-  }
-  // No leading project member. A top-level `project` elsewhere in the object (any value, any method) cannot be replaced where it
-  // stands: the call is refused.
-  if (Object.hasOwn(parsed, "project")) return REFUSE;
-  return insert ? insertProject(body, head, project) : unchanged;
+  if (!parseObject(text)) return INVALID;
+  const { count, value } = findTopLevelString(text, "project");
+  if (count === 0) return insert ? insertProject(body, text, project) : unchanged;
+  if (count > 1) return DUPLICATE;
+  if (!value) return REFUSE;
+  const old = text.slice(value.start, value.end);
+  if (JSON.parse(old) === project) return unchanged;
+  const at = Buffer.byteLength(text.slice(0, value.start));
+  const rest = body.subarray(at + Buffer.byteLength(old));
+  const member = enc.encode(JSON.stringify(project));
+  const out = new Uint8Array(at + member.length + rest.length);
+  out.set(body.subarray(0, at));
+  out.set(member, at);
+  out.set(rest, at + member.length);
+  return { kind: "rewritten", body: out };
 }
 
 const OBJECT_OPEN = /^\s*\{/;
 
 /** `"project":"<id>"` as the first member of a plain JSON object; an empty object gets its closing brace after it. The same array when the body is no object. */
-function insertProject(body: Uint8Array, head: string, project: string): MemberProjectResult {
-  const open = OBJECT_OPEN.exec(head)?.[0];
+function insertProject(body: Uint8Array, text: string, project: string): MemberProjectResult {
+  const open = OBJECT_OPEN.exec(text)?.[0];
   if (!open) return { kind: "unchanged", body };
   const at = enc.encode(open).length;
   const empty = /^\s*\}\s*$/.test(utf8(body.subarray(at, Math.min(body.length, at + 64))) ?? "");

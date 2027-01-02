@@ -52,7 +52,7 @@ import { bearer, BASE_STRIP_HEADERS, unsupportedStyle, type PreparedStreamReques
  *
  * A pass-through (30 Nov 2026, owner design): `agy` runs in its own Google sign-in mode and builds every call (path, query, body,
  * `User-Agent`, envelope, project, model, request id). The gateway forwards the call to the Code Assist host the client asked for
- * and changes two things only: `Authorization` (the member's token) and, in the body, the leading `project` (the member's own
+ * and changes two things only: `Authorization` (the member's token) and, in the body, the top-level `project` (the member's own
  * project, because agy caches the project of the latest `loadCodeAssist` answer, which any pool member may have given).
  * The gateway builds nothing and holds no static model list. It only READS the answer (usage tap, credit balances, limit errors).
  *

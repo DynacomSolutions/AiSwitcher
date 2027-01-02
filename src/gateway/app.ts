@@ -2437,7 +2437,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     let streamFault: (() => RequestRefusal | undefined) | undefined;
     let streamBannedModel: string | undefined;
     if (adapter.prepare && route === undefined) {
-      // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
+      // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the top-level `project`).
       // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
       const input = { cred, style, method: req.method, rest, search: url.search, headers: req.headers, ...(publicModel ? { publicModel } : {}) };
       const prepared = body.kind === "stream" && adapter.prepareStream

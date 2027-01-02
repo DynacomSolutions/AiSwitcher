@@ -135,11 +135,9 @@ describe("gemini wire: paths and the one body change", () => {
     // The member's own project already: the same array.
     const own = enc.encode(envelope({ project: PROJECT }));
     sameAs(own, withMemberProject(own, PROJECT));
-    // A project that is not the leading member cannot be replaced where it stands: the call is refused, for a model method too.
-    expect(withMemberProject(enc.encode('{"request":{"project":"x"},"project":"y"}'), PROJECT)).toEqual({ kind: "refuse" });
-    expect(withMemberProject(enc.encode(`{"requestId":"r","project":"${CACHED}"}`), PROJECT, true)).toEqual({ kind: "refuse" });
     // An object that starts after a long head of whitespace: the same rule.
-    expect(withMemberProject(enc.encode(` ${" ".repeat(600)}{"project":"${CACHED}"}`), PROJECT)).toEqual({ kind: "refuse" });
+    const pad = " ".repeat(600);
+    expect(dec.decode(bytesOf(withMemberProject(enc.encode(`${pad}{"project":"${CACHED}"}`), PROJECT)))).toBe(`${pad}{"project":"${PROJECT}"}`);
     // A byte order mark, and a head with a byte that is not UTF-8: refused, never changed.
     const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode(envelope({ project: CACHED }))]);
     expect(withMemberProject(bom, PROJECT)).toEqual({ kind: "refuse" });
@@ -147,6 +145,32 @@ describe("gemini wire: paths and the one body change", () => {
     // A character that the cut of the head splits is valid UTF-8: the body is not refused.
     const split = enc.encode(`{"requestId":"${"\u00e9".repeat(300)}"}`);
     sameAs(split, withMemberProject(split, PROJECT));
+  });
+
+  test("the order of the top-level members has no meaning: the project is replaced wherever it stands, and every other byte stays", () => {
+    const text = (project: string, body: (p: string) => string): string => body(JSON.stringify(project));
+    const shapes: Array<(p: string) => string> = [
+      // The alphabetical order that agent-compaction writes.
+      (p) => `{"model":"models/gemini-synthetic-1","project":${p},"request":{"contents":[{"parts":[{"text":"hi"}],"role":"user"}]},"requestId":"r","requestType":"agent","userAgent":"x"}`,
+      // The last member, after a nested key and a text with the same name, escapes, and characters of 2, 3 and 4 bytes.
+      (p) => `{"request":{"project":"nested","contents":[{"parts":[{"text":"caf\u00e9 \u0e01 \u{1f600} \\"project\\":\\"text\\" \\\\"}]}]},"project":${p}}`,
+      // White space, and an escaped spelling of the key.
+      (p) => `{ "a" : [1, {"project": 2}] ,\n\t"project" \r\n : \t ${p} , "b" : -1.5e3 }`,
+      (p) => `{"a":true,"pro\\u006aect":${p},"b":null}`,
+      (p) => `{"pro\\u006aect":${p}}`,
+    ];
+    for (const shape of shapes) {
+      for (const insert of [false, true]) {
+        // The client's value can be any string: with escapes, or empty.
+        for (const cached of [CACHED, 'q"\\}{,:', "", "\u0e01"]) {
+          const out = withMemberProject(enc.encode(text(cached, shape)), PROJECT, insert);
+          expect(out.kind).toBe("rewritten");
+          expect(dec.decode(bytesOf(out))).toBe(text(PROJECT, shape));
+        }
+        const own = enc.encode(text(PROJECT, shape));
+        sameAs(own, withMemberProject(own, PROJECT, insert));
+      }
+    }
   });
 
   test("a body that names a top-level project twice is refused as a duplicate; a nested or text project is not", () => {
@@ -157,7 +181,11 @@ describe("gemini wire: paths and the one body change", () => {
     // Later in the body, after nested values and an escaped spelling of the key.
     expect(withMemberProject(dup(`"request":{"project":"n","a":[{"project":1}]},"project":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
     expect(withMemberProject(dup(`"pro\\u006aect":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
-    // A non-string repeat, with no leading member: refused for a model method, which would insert a second key.
+    // Neither of them leads, in any spelling and with any value: still a duplicate.
+    expect(withMemberProject(enc.encode(`{"model":"m","project":"${PROJECT}","request":{},"project":"${CACHED}"}`), PROJECT, true)).toEqual({ kind: "duplicate" });
+    expect(withMemberProject(enc.encode(`{"a":1,"pro\\u006aect":"${CACHED}","project":"${PROJECT}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    expect(withMemberProject(enc.encode(`{"a":1,"project":null,"project":"${CACHED}"}`), PROJECT)).toEqual({ kind: "duplicate" });
+    // One that is not a string, with no leading member: refused for a model method, which would insert a second key.
     expect(withMemberProject(enc.encode('{"model":"models/x","project":null}'), PROJECT, true)).toEqual({ kind: "refuse" });
     // One top-level project, with the word elsewhere (text, nested key): not a duplicate.
     const fine = dup('"request":{"project":"n","contents":[{"parts":[{"text":"project project"}]}]},"model":"models/x"}');
@@ -174,14 +202,14 @@ describe("gemini wire: paths and the one body change", () => {
     expect(withMemberProject(enc.encode(' {"a":[1,{"project":"n"}]} '), PROJECT).kind).toBe("unchanged");
   });
 
-  test("a top-level project that is not a string is refused on every method, as is any project that does not lead", () => {
+  test("a top-level project that is not a string is refused on every method", () => {
     for (const value of ["null", "1", "true", '{"a":1}', '["x"]']) {
       for (const text of [`{"project":${value},"a":1}`, `{"a":1,"project":${value}}`]) {
         for (const insert of [false, true]) expect(withMemberProject(enc.encode(text), PROJECT, insert)).toEqual({ kind: "refuse" });
       }
     }
     // An escaped spelling of the key is the same key.
-    expect(withMemberProject(enc.encode('{"pro\\u006aect":"a"}'), PROJECT)).toEqual({ kind: "refuse" });
+    expect(withMemberProject(enc.encode('{"pro\\u006aect":7}'), PROJECT)).toEqual({ kind: "refuse" });
     expect(withMemberProject(enc.encode('{"project":"a"}'), PROJECT).kind).toBe("rewritten");
   });
 
@@ -709,8 +737,8 @@ describe("gateway: Gemini pass-through", () => {
     const r = await rig(() => sse(wrapped(chunk("ok"))));
     const bom = new Uint8Array([0xef, 0xbb, 0xbf, ...enc.encode(envelope({ project: CACHED }))]);
     const broken = new Uint8Array([...enc.encode('{"project":"x","request":{"parts":[{"text":"'), 0xff, 0xfe, ...enc.encode('"}]},"model":"models/gemini-synthetic-1"}')]);
-    const other = enc.encode(JSON.stringify({ requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", project: CACHED }));
-    const load = enc.encode(JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" }, project: CACHED }));
+    const other = enc.encode(JSON.stringify({ requestId: REQUEST_ID, request: { contents: [] }, model: "models/gemini-synthetic-1", project: { id: CACHED } }));
+    const load = enc.encode(JSON.stringify({ metadata: { ideType: "ANTIGRAVITY" }, project: [CACHED] }));
     for (const [path, body] of [[GEN, bom], [GEN, broken], [GEN, other], ["/gem/v1internal:loadCodeAssist", load]] as const) {
       const res = await r.call(path, { method: "POST", body, headers: CLIENT_HEADERS });
       expect(res.status).toBe(502);
@@ -718,6 +746,26 @@ describe("gateway: Gemini pass-through", () => {
     }
     expect(r.calls).toHaveLength(0);
     expect((await r.rows()).map((x) => [x.status, x.httpStatus])).toEqual([["rejected", 502], ["rejected", 502], ["rejected", 502]]); // the method that runs no model is meta: no row
+    expect(JSON.stringify(r.logs)).not.toContain(CACHED);
+  });
+
+  test("a body whose project does not lead (the key order that agent-compaction writes) goes out with the serving member's project", async () => {
+    const r = await rig(() => sse(wrapped(chunk("ok"))));
+    const body = (project: string): string => `{"model":"models/gemini-synthetic-1","project":"${project}","request":{"contents":[]},"requestId":"${REQUEST_ID}","requestType":"agent","userAgent":"${CLIENT_UA}"}`;
+    const load = (project: string): string => `{"metadata":{"ideType":"ANTIGRAVITY"},"project":"${project}"}`;
+    for (const [path, shape] of [[GEN, body], ["/gem/v1internal:loadCodeAssist", load]] as const) {
+      const before = r.calls.length;
+      const res = await r.call(path, { method: "POST", body: shape(CACHED), headers: CLIENT_HEADERS });
+      expect(res.status).toBe(200);
+      await res.text();
+      expect(r.calls).toHaveLength(before + 1);
+      const call = r.calls[before]!;
+      // The project belongs to the member whose token goes out, and nothing else of the body changed.
+      const sent = JSON.parse(String(call.body)) as { project: string };
+      expect(String(call.body)).toBe(shape(sent.project));
+      expect(sent.project).not.toBe(CACHED);
+      expect(sent.project).toStartWith("SYNTHETIC_FIXTURE-project-");
+    }
     expect(JSON.stringify(r.logs)).not.toContain(CACHED);
   });
 
