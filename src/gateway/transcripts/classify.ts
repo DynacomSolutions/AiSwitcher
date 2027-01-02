@@ -1,6 +1,8 @@
+import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
+import { validProjectLabel } from "../../shared/project-label.ts";
 
 /**
  * Which files under the agent identity root are transcripts, and whose. Layout of the root (one folder for each tool, one
@@ -15,6 +17,9 @@ import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
  *   gemini/<identity>/sessions/<bucket>/<session>.jsonl
  *   gemini/<identity>/agy-state/brain/<conversationId>/.system_generated/logs/transcript.jsonl
  *   gemini/<identity>/agy-state/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl
+ *   gemini/<identity>/agy-state/<org>/<repo>/[antigravity-cli/]brain/<conversationId>/.system_generated/logs/transcript.jsonl
+ *   gemini/<identity>/agy-state/<group>/<sub>/<repo>/[antigravity-cli/]brain/<conversationId>/.system_generated/logs/transcript.jsonl
+ *   gemini/<identity>/agy-state/_unscoped/[antigravity-cli/]brain/<conversationId>/.system_generated/logs/transcript.jsonl
  *   opencode/<identity>/[data/opencode/]opencode.db                     (SQLite online snapshot)
  *   zai/<identity>/[.../]crush.db                                       (SQLite online snapshot)
  *   crush/<identity>/[.../]crush.db                                     (SQLite online snapshot)
@@ -130,6 +135,50 @@ export function claudeProjectFolder(parts: readonly string[]): string | undefine
   return undefined;
 }
 
+/**
+ * Classifies Antigravity/Gemini brain transcript paths under `gemini/<identity>/agy-state/...`.
+ * Supports:
+ * - Legacy flat layouts:
+ *     `agy-state/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ *     `agy-state/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ * - Partitioned 1-segment layouts (`_unscoped` or unknown single-segment partitions -> `projectKey: "_"`):
+ *     `agy-state/<partition>/[antigravity-cli/]brain/<convId>/.system_generated/logs/transcript.jsonl`
+ * - Partitioned 2- and 3-segment layouts (`<org>/<repo>` and `<group>/<sub>/<repo>`):
+ *     `agy-state/<org>/<repo>/[antigravity-cli/]brain/<convId>/.system_generated/logs/transcript.jsonl`
+ *     `agy-state/<group>/<sub>/<repo>/[antigravity-cli/]brain/<convId>/.system_generated/logs/transcript.jsonl`
+ *   When `validProjectLabel` accepts the partition label, it becomes `projectKey`; otherwise the transcript
+ *   still ships under `projectKey: "_"` so no valid partition is ever silently dropped.
+ */
+function classifyGeminiAgyState(identity: string, rest: readonly string[]): TranscriptRef | undefined {
+  if (identity.startsWith(".") || rest[0] !== "agy-state") return undefined;
+  // Minimum shape is `agy-state/brain/<convId>/.system_generated/logs/transcript.jsonl` (length 6).
+  if (rest.length < 6) return undefined;
+  if (rest[rest.length - 1] !== "transcript.jsonl") return undefined;
+  if (rest[rest.length - 2] !== "logs" || rest[rest.length - 3] !== ".system_generated") return undefined;
+  const convId = rest[rest.length - 4];
+  if (!convId || convId.startsWith(".") || convId === "..") return undefined;
+  if (rest[rest.length - 5] !== "brain") return undefined;
+
+  let prefixEnd = rest.length - 5;
+  if (prefixEnd > 1 && rest[prefixEnd - 1] === "antigravity-cli") {
+    prefixEnd -= 1;
+  }
+  const partition = rest.slice(1, prefixEnd);
+  if (partition.length === 0) {
+    return { tool: "gemini", identity, projectKey: NO_PROJECT, sessionId: convId };
+  }
+  if (partition.length > 3) return undefined;
+  if (partition.some((seg) => !seg || seg === "." || seg === ".." || seg === "brain" || seg === "antigravity-cli")) {
+    return undefined;
+  }
+  if (partition.length === 1) {
+    return { tool: "gemini", identity, projectKey: NO_PROJECT, sessionId: convId };
+  }
+  if (partition[0] === "_unscoped") return undefined;
+  const projectKey = validProjectLabel(partition.join("/")) ?? NO_PROJECT;
+  return { tool: "gemini", identity, projectKey, sessionId: convId };
+}
+
 /** Classify a path relative to the supplied root. The root's location does not affect the result. */
 export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   const seg = relPath.split("/");
@@ -145,21 +194,7 @@ export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   if (!file.endsWith(".jsonl")) return undefined;
   // Antigravity/Gemini stores transcripts under `.system_generated/logs/transcript.jsonl`.
   if (tool === "gemini" && rest[0] === "agy-state" && file === "transcript.jsonl") {
-    if (identity.startsWith(".")) return undefined;
-    let convId: string | undefined;
-    if (rest.length === 6 && rest[1] === "brain" && rest[3] === ".system_generated" && rest[4] === "logs") {
-      convId = rest[2];
-    } else if (
-      rest.length === 7 &&
-      rest[1] === "antigravity-cli" &&
-      rest[2] === "brain" &&
-      rest[4] === ".system_generated" &&
-      rest[5] === "logs"
-    ) {
-      convId = rest[3];
-    }
-    if (!convId || convId.startsWith(".")) return undefined;
-    return { tool, identity, projectKey: NO_PROJECT, sessionId: convId };
+    return classifyGeminiAgyState(identity, rest);
   }
   if (seg.some((s) => s.startsWith("."))) return undefined;
   if (tool === "claude") {
@@ -341,10 +376,20 @@ async function* walkFiles(
 const underRoot = (real: string, realRoot: string): boolean =>
   real === realRoot || real.startsWith(realRoot.endsWith(sep) ? realRoot : realRoot + sep);
 
+interface AgyBrainCandidate {
+  /** Expected real path of the partition directory that owns this brain candidate. */
+  realPartition: string;
+  /** Path of the candidate brain directory relative to `root`. */
+  brainRel: string;
+}
+
 /**
  * Walks Antigravity/Gemini brain transcripts under `gemini/<identity>/agy-state`.
- * `agy-state/brain` may be a symlink to `agy-state/antigravity-cli/brain` inside the root; we resolve via `realpath`,
- * enforce containment within `realRoot`, and deduplicate by resolved brain directory so each file is yielded once.
+ * Supports legacy flat layouts (`agy-state/[antigravity-cli/]brain`) and 1-, 2-, and 3-segment partitioned layouts
+ * (`agy-state/<p1>[/<p2>[/<p3>]]/[antigravity-cli/]brain`).
+ * `brain` may be a symlink to `antigravity-cli/brain` (or vice versa) within its own partition; we resolve via `realpath`,
+ * enforce partition-scoped containment (preventing cross-partition, cross-identity, and flat-to-partition hijacking),
+ * report rejected symlinks via `onError`, and deduplicate by resolved brain directory so each file is yielded once.
  */
 async function* walkGeminiAgyBrain(
   root: string,
@@ -353,11 +398,96 @@ async function* walkGeminiAgyBrain(
   opts: WalkTranscriptsOptions | undefined,
 ): AsyncGenerator<{ path: string; rel: string }> {
   const seenBrains = new Set<string>();
-  const candidates = [
-    `gemini/${identity}/agy-state/brain`,
-    `gemini/${identity}/agy-state/antigravity-cli/brain`,
-  ];
-  for (const brainRel of candidates) {
+  const identityRel = `gemini/${identity}`;
+  const identityPath = join(root, identityRel);
+  let realIdentity: string;
+  try {
+    realIdentity = await realpath(identityPath);
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, identityPath, identityRel, "realpath", err);
+    }
+    return;
+  }
+  if (!underRoot(realIdentity, realRoot)) {
+    reportWalkError(
+      opts,
+      identityPath,
+      identityRel,
+      "realpath",
+      Object.assign(new Error("gemini identity path escapes transcript root"), { code: "EPERM" }),
+    );
+    return;
+  }
+
+  const agyStateRel = `${identityRel}/agy-state`;
+  const agyStatePath = join(root, agyStateRel);
+  let realAgyState: string | undefined;
+  try {
+    realAgyState = await realpath(agyStatePath);
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, agyStatePath, agyStateRel, "realpath", err);
+    }
+    return;
+  }
+  if (!realAgyState || !underRoot(realAgyState, realIdentity) || !underRoot(realAgyState, realRoot)) {
+    reportWalkError(
+      opts,
+      agyStatePath,
+      agyStateRel,
+      "realpath",
+      Object.assign(new Error("agy-state path escapes gemini identity root"), { code: "EPERM" }),
+    );
+    return;
+  }
+
+  const candidates: AgyBrainCandidate[] = [];
+
+  const collectPartitions = async (dirPath: string, dirRel: string, realDir: string, depth: number): Promise<void> => {
+    if (depth === 3) {
+      candidates.push(
+        { realPartition: realDir, brainRel: `${dirRel}/brain` },
+        { realPartition: realDir, brainRel: `${dirRel}/antigravity-cli/brain` },
+      );
+      return;
+    }
+    let entries: Dirent[];
+    try {
+      entries = await readdir(dirPath, { withFileTypes: true });
+    } catch (err) {
+      if (!isMissingPathCode(errorCode(err))) {
+        reportWalkError(opts, dirPath, dirRel, "readdir", err);
+      }
+      return;
+    }
+    if (entries.some((e) => e.name === "brain")) {
+      candidates.push({ realPartition: realDir, brainRel: `${dirRel}/brain` });
+    }
+    if (entries.some((e) => e.name === "antigravity-cli")) {
+      candidates.push({ realPartition: realDir, brainRel: `${dirRel}/antigravity-cli/brain` });
+    }
+    for (const entry of entries) {
+      // Never follow symlinks at partition directory levels; allow dot-prefixed orgs/repos (except `.`/`..`).
+      if (!entry.isDirectory() || entry.name === "." || entry.name === "..") continue;
+      if (entry.name === "brain" || entry.name === "antigravity-cli") continue;
+      const childRel = `${dirRel}/${entry.name}`;
+      const childPath = join(dirPath, entry.name);
+      const childReal = join(realDir, entry.name);
+      if (depth === 0 && entry.name === "_unscoped") {
+        candidates.push(
+          { realPartition: childReal, brainRel: `${childRel}/brain` },
+          { realPartition: childReal, brainRel: `${childRel}/antigravity-cli/brain` },
+        );
+        continue;
+      }
+      await collectPartitions(childPath, childRel, childReal, depth + 1);
+    }
+  };
+
+  await collectPartitions(agyStatePath, agyStateRel, realAgyState, 0);
+
+  for (const { realPartition, brainRel } of candidates) {
     const brainPath = join(root, brainRel);
     let realBrain: string | undefined;
     try {
@@ -368,7 +498,19 @@ async function* walkGeminiAgyBrain(
       }
       continue;
     }
-    if (!realBrain || !underRoot(realBrain, realRoot) || seenBrains.has(realBrain)) continue;
+    const allowedBrain = join(realPartition, "brain");
+    const allowedCliBrain = join(realPartition, "antigravity-cli", "brain");
+    if (!realBrain || !underRoot(realBrain, realRoot) || (realBrain !== allowedBrain && realBrain !== allowedCliBrain)) {
+      reportWalkError(
+        opts,
+        brainPath,
+        brainRel,
+        "realpath",
+        Object.assign(new Error("brain symlink escapes its agy-state partition"), { code: "EPERM" }),
+      );
+      continue;
+    }
+    if (seenBrains.has(realBrain)) continue;
     seenBrains.add(realBrain);
     let convs;
     try {
