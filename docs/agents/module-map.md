@@ -152,9 +152,14 @@ src/
                           fails fast in 0 ms and real `session/load|resume` calls time out after
                           `sessionResumeTimeoutMs`, default 45 s; silence keepalives and active
                           tool-call heartbeats run every `KEEPALIVE_INTERVAL_MS` = 30 s across all
-                          six ACP agents; every other line unchanged),
-                          agy-turn.ts reads how an agy turn ended from its SQLite session DB and
-                          tails complete lines from agy task logs (`pollToolOutput`, agy-only;
+                          six ACP agents; steered `session/prompt` requests emit explicit
+                          `_ais/steer_receipt` JSON-RPC extension notifications with a stable
+                          correlation ID and `consumed`/`unconsumed_on_turn_end`/`rejected` state
+                          before the turn-ending prompt response; every other line unchanged),
+                          agy-turn.ts reads how an agy turn ended from its SQLite session DB,
+                          verifies steer consumption against `steps` (`step_type = 14` + `step_type = 15`
+                          `status = 3`, single-claim per index), and tails complete lines from agy
+                          task logs (`pollToolOutput`, agy-only;
                           gateway.md, "Silence keepalive, active tool progress, and provider parity"),
                           browser-entry.ts builds the `ais-browser` MCP server that relay.ts adds to `session/new|load|resume` of kimi-code, zcode and glm-acp-agent (option `browserEntry`),
                           kimi-turn.ts reads how a kimi-code turn ended from its session log,

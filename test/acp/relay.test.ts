@@ -198,7 +198,10 @@ describe("everything else", () => {
     r.fromClient(prompt(2)); // a queued message, before the first had any output
     await r.fromAgent(update("agent_message_chunk"));
     expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
-    expect(await r.fromAgent(endTurn(2))).toEqual([endTurn(2)]);
+    const out2 = await r.fromAgent(endTurn(2));
+    expect(out2).toHaveLength(2);
+    expect(JSON.parse(out2[0]!).method).toBe("_ais/steer_receipt");
+    expect(out2[1]).toBe(endTurn(2));
     // output of an earlier turn does not count for a later one
     r.fromClient(prompt(3));
     expect((await r.fromAgent(endTurn(3))).length).toBe(2);
@@ -1255,8 +1258,11 @@ describe("an empty turn the client cancelled or steered", () => {
     r.fromClient(prompt(2));
     expect(await r.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
     const out = await r.fromAgent(endTurn(2));
-    expect(out.length).toBe(2);
+    expect(out.length).toBe(3);
     expect(JSON.parse(out[0]!).params.update.content.text).toBe(EMPTY_TURN_NOTICE);
+    expect(JSON.parse(out[1]!).method).toBe("_ais/steer_receipt");
+    expect(JSON.parse(out[1]!).params.state).toBe("unconsumed_on_turn_end");
+    expect(out[2]).toBe(endTurn(2));
   });
 
   test("an uncancelled empty end_turn still gets the notice", async () => {
@@ -2581,7 +2587,10 @@ describe("turn.agent_busy retry on session/prompt (mo-1dbrbp)", () => {
     await new Promise((res) => setTimeout(res, 80));
     expect(toAgent).toEqual([]);
     await r.fromAgent(update("agent_message_chunk", "s1"));
-    expect(await r.fromAgent(endTurn(2))).toEqual([endTurn(2)]);
+    const out2 = await r.fromAgent(endTurn(2));
+    expect(out2).toHaveLength(2);
+    expect(JSON.parse(out2[0]!).params).toMatchObject({ promptRequestId: 2, state: "consumed" });
+    expect(out2[1]).toBe(endTurn(2));
   });
 });
 
@@ -2891,7 +2900,10 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     // Prompt 59 finishes cleanly with end_turn and must NOT be turned into an error.
     const ok = textChunk("Steered reply", "s1");
     expect(await r.fromAgent(ok)).toEqual([ok]);
-    expect(await r.fromAgent(endTurn(59))).toEqual([endTurn(59)]);
+    const out59 = await r.fromAgent(endTurn(59));
+    expect(out59).toHaveLength(2);
+    expect(JSON.parse(out59[0]!).params).toMatchObject({ promptRequestId: 59, state: "consumed" });
+    expect(out59[1]).toBe(endTurn(59));
   });
 
   test("late real output during loopback backoff cancels retry instead of resending prompt", async () => {
@@ -3109,8 +3121,9 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(await r.fromAgent(usage)).toEqual([usage]);
     expect(await r.fromAgent(endTurn(74))).toEqual([endTurn(74)]);
     const out = await r.fromAgent(endTurn(75));
-    expect(out).toHaveLength(1);
-    expect(JSON.parse(out[0]!)).toEqual({
+    expect(out).toHaveLength(2);
+    expect(JSON.parse(out[0]!).params).toMatchObject({ promptRequestId: 75, state: "rejected", reason: "rpc_error" });
+    expect(JSON.parse(out[1]!)).toEqual({
       jsonrpc: "2.0",
       id: 75,
       error: {
@@ -3131,8 +3144,9 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(await r.fromAgent(endTurn(80))).toEqual([endTurn(80)]);
     // Prompt 81 answers end_turn: MUST still fail with its own notice reason.
     const out = await r.fromAgent(endTurn(81));
-    expect(out).toHaveLength(1);
-    expect(JSON.parse(out[0]!)).toEqual({
+    expect(out).toHaveLength(2);
+    expect(JSON.parse(out[0]!).params).toMatchObject({ promptRequestId: 81, state: "rejected", reason: "rpc_error" });
+    expect(JSON.parse(out[1]!)).toEqual({
       jsonrpc: "2.0",
       id: 81,
       error: {
@@ -3154,8 +3168,9 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(await r.fromAgent(rpcErr)).toEqual([rpcErr]);
     // Prompt 83 answers end_turn: MUST still fail with its own notice reason.
     const out = await r.fromAgent(endTurn(83));
-    expect(out).toHaveLength(1);
-    expect(JSON.parse(out[0]!)).toEqual({
+    expect(out).toHaveLength(2);
+    expect(JSON.parse(out[0]!).params).toMatchObject({ promptRequestId: 83, state: "rejected", reason: "rpc_error" });
+    expect(JSON.parse(out[1]!)).toEqual({
       jsonrpc: "2.0",
       id: 83,
       error: {
@@ -3177,7 +3192,10 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     const thought = update("agent_thought_chunk", "s1");
     expect(await r.fromAgent(thought)).toEqual([thought]);
     expect(await r.fromAgent(endTurn(84))).toEqual([endTurn(84)]);
-    expect(await r.fromAgent(endTurn(85))).toEqual([endTurn(85)]);
+    const out85 = await r.fromAgent(endTurn(85));
+    expect(out85).toHaveLength(2);
+    expect(JSON.parse(out85[0]!).method).toBe("_ais/steer_receipt");
+    expect(out85[1]).toBe(endTurn(85));
   });
 
   test("extractTurnFailedNotice and fromAgent handle 5,000+ whitespace chars without ReDoS (<50ms)", async () => {
@@ -3348,8 +3366,9 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     // Second prompt immediately hits an agy quota limit message.
     expect(await r.fromAgent(textChunk(quotaText, "s1"))).toEqual([]);
     const out = await r.fromAgent(endTurn(31));
-    expect(out).toHaveLength(1);
-    const parsed = JSON.parse(out[0]!);
+    expect(out).toHaveLength(2);
+    expect(JSON.parse(out[0]!).params).toMatchObject({ promptRequestId: 31, state: "rejected", reason: "usage_limit" });
+    const parsed = JSON.parse(out[1]!);
     expect(parsed.id).toBe(31);
     expect(parsed.error).toBeDefined();
     expect(parsed.result).toBeUndefined();
@@ -3406,8 +3425,9 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     // Prompt 34 hits an agy quota failure line.
     expect(await r.fromAgent(textChunk(agyQuota, "s1"))).toEqual([]);
     const out = await r.fromAgent(endTurn(34));
-    expect(out).toHaveLength(1);
-    const parsed = JSON.parse(out[0]!);
+    expect(out).toHaveLength(2);
+    expect(JSON.parse(out[0]!).params).toMatchObject({ promptRequestId: 34, state: "rejected", reason: "usage_limit" });
+    const parsed = JSON.parse(out[1]!);
     expect(parsed.id).toBe(34);
     expect(parsed.error?.data?.code).toBe("usage_limit");
     expect(parsed.result).toBeUndefined();
@@ -3436,8 +3456,9 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
 
     expect(await r.fromAgent(textChunk(agyQuota, "s1"))).toEqual([]);
     const out = await r.fromAgent(endTurn(36));
-    expect(out).toHaveLength(1);
-    const parsed = JSON.parse(out[0]!);
+    expect(out).toHaveLength(2);
+    expect(JSON.parse(out[0]!).params).toMatchObject({ promptRequestId: 36, state: "rejected", reason: "usage_limit" });
+    const parsed = JSON.parse(out[1]!);
     expect(parsed.id).toBe(36);
     expect(parsed.error?.data?.code).toBe("usage_limit");
     expect(parsed.result).toBeUndefined();

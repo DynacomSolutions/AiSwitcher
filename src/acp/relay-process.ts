@@ -165,6 +165,8 @@ export interface RelayProcessOptions {
   sessionResumeTimeoutMs?: number;
   /** See RelayOptions.turnBusyRetryDelaysMs. */
   turnBusyRetryDelaysMs?: readonly number[];
+  /** See RelayOptions.emitSteerReceipts. */
+  emitSteerReceipts?: boolean;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** Silence interval (ms) during an open `session/prompt` before sending a keepalive update. Default KEEPALIVE_INTERVAL_MS; 0 disables. */
@@ -334,7 +336,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
   const turnBusyRetryDelaysMs = opts.turnBusyRetryDelaysMs ?? envTurnBusyDelays;
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
   let emitToClient = (_line: string): void => {};
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}), ...(turnBusyRetryDelaysMs !== undefined ? { turnBusyRetryDelaysMs } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}), ...(turnBusyRetryDelaysMs !== undefined ? { turnBusyRetryDelaysMs } : {}), ...(opts.emitSteerReceipts !== undefined ? { emitSteerReceipts: opts.emitSteerReceipts } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -717,6 +719,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       await chain;
       const heldLines = relay.takeHeldLines();
       if (heldLines.length > 0) await write(Buffer.from(heldLines.map((l) => `${l}\n`).join(""), "utf8"));
+      const steerReceipts = relay.takeEndSteerReceipts("agent_ended");
+      if (steerReceipts.length > 0) await write(Buffer.from(steerReceipts.map((l) => `${l}\n`).join(""), "utf8"));
       const ids = allOpenPromptIds();
       if (ids.length > 0) {
         const message = agentEndMessage(why);
@@ -746,17 +750,26 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       held = [];
 
       // Finish any already-cancelled prompts cleanly before respawning so we never replay a cancelled turn.
+      // Route cancelled responses through `chain` AFTER `takeCancelledPrompts()` and `resetAfterAgentRestart()` queue
+      // their `_ais/steer_receipt` notifications so every receipt strictly precedes its prompt response on stdout.
       const cancelledIds = relay.takeCancelledPrompts();
-      if (cancelledIds.length > 0) {
-        for (const id of cancelledIds) {
-          const key = idKey(id);
-          if (key !== undefined) inFlightPrompts.delete(key);
-        }
-        await write(Buffer.from(cancelledIds.map((id) => `${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } })}\n`).join(""), "utf8"));
+      for (const id of cancelledIds) {
+        const key = idKey(id);
+        if (key !== undefined) inFlightPrompts.delete(key);
       }
 
-      // Drop pending asks / forms / partial turn state from the dead child so no dangling IDs remain.
+      // Drop pending asks / forms / partial turn state from the dead child so no dangling IDs remain, and queue any
+      // settled-steer receipts before writing the cancelled prompt responses.
       relay.resetAfterAgentRestart();
+
+      if (cancelledIds.length > 0) {
+        const cancelledBytes = Buffer.from(
+          cancelledIds.map((id) => `${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } })}\n`).join(""),
+          "utf8",
+        );
+        chain = chain.then(() => write(cancelledBytes));
+      }
+      await chain;
 
       const attempt = restartTimes.length;
       const delayMs = restartBackoffMs * 2 ** (attempt - 1);

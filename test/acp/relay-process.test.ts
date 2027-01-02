@@ -213,7 +213,11 @@ describe("an agent that ends with a prompt open", () => {
     a.prompt(1, "hang");
     a.prompt(2, "fail7"); // the agent exits at this prompt; prompt 1 is open too
     expect(await a.exit).toBe(1);
-    const answers = a.lines.map((l) => JSON.parse(l));
+    const parsed = a.lines.map((l) => JSON.parse(l));
+    const receipts = parsed.filter((x) => x.method === "_ais/steer_receipt");
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]!.params).toMatchObject({ promptRequestId: 2, state: "unconsumed_on_turn_end", reason: "agent_ended" });
+    const answers = parsed.filter((x) => x.id !== undefined);
     expect(answers.map((x) => x.id).sort()).toEqual([1, 2]);
     for (const x of answers) {
       expect(x.error.code).toBe(TURN_FAILED_CODE);
@@ -890,9 +894,11 @@ process.stdin.on("end", () => process.exit(0));
     a.stdin.write(`${steerLine}\n{"jsonrpc":"2.0","method":"ping"`);
 
     // Agent unwinds elicitation (20 ms), receives steer after settle (60 ms), finishes prompt 2 and answers prompt 3.
-    const [p2End, chunk, p3End] = await a.next(3);
+    const [p2End, chunk, receipt, p3End] = await a.next(4);
     expect(p2End).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
     expect(chunk!.params.update.content.text).toBe("reply:steer:run1");
+    expect(receipt!.method).toBe("_ais/steer_receipt");
+    expect(receipt!.params).toMatchObject({ sessionId: "s_recover", promptRequestId: 3, supersededPromptRequestId: 2, state: "consumed" });
     expect(p3End).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
 
     // Finish the partial line and close cleanly.
@@ -925,9 +931,11 @@ process.stdin.on("end", () => process.exit(0));
 
     // Steer triggers exit 0 on run 1; relay recovers in-place on run 2.
     a.prompt(4, "steer");
-    const [p3Cancelled, chunk, p4End] = await a.next(3);
+    const [p3Cancelled, chunk, receipt, p4End] = await a.next(4);
     expect(p3Cancelled).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "cancelled" } });
     expect(chunk!.params.update.content.text).toBe("reply:steer:run2");
+    expect(receipt!.method).toBe("_ais/steer_receipt");
+    expect(receipt!.params).toMatchObject({ sessionId: "s_recover", promptRequestId: 4, supersededPromptRequestId: 3, state: "consumed" });
     expect(p4End).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
 
     // Late client response to dead-child elicitation is dropped and never sent to run 2.
@@ -967,9 +975,11 @@ process.stdin.on("end", () => process.exit(0));
 
     // Elicitation cancel hits run 1 and kills it while prompt 3 is still waiting in the Layer 1 settle queue.
     a.prompt(3, "queued-steer");
-    const [p2Cancelled, chunk, p3End] = await a.next(3);
+    const [p2Cancelled, chunk, receipt, p3End] = await a.next(4);
     expect(p2Cancelled).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "cancelled" } });
     expect(chunk!.params.update.content.text).toBe("reply:queued-steer:run2");
+    expect(receipt!.method).toBe("_ais/steer_receipt");
+    expect(receipt!.params).toMatchObject({ sessionId: "s_recover", promptRequestId: 3, supersededPromptRequestId: 2, state: "consumed" });
     expect(p3End).toEqual({ jsonrpc: "2.0", id: 3, result: { stopReason: "end_turn" } });
 
     a.stdin.end();
