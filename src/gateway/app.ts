@@ -35,6 +35,7 @@ import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
+import { MODELS_CACHE_HEADER, MODELS_STALE_REASON_HEADER } from "./models-cache.ts";
 import { cachedMemberModels, listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
@@ -1041,7 +1042,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (answered !== undefined && !isClaudeModelLabel(answered)) return answered;
     return isClaudeModelLabel(name) ? target : name;
   };
-  const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta, diag?: { idleMs?: number }): void => {
+  const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta, diag?: { idleMs?: number; stale?: boolean }): void => {
     endInflight();
     if (recorded) return;
     recorded = true;
@@ -1107,6 +1108,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         identity,
         status,
         httpStatus,
+        ...(diag?.stale ? { stale: true } : {}),
         latencyMs,
         ...(row.model ?? model ? { model: row.model ?? model } : {}),
         admitModel: served,
@@ -1461,12 +1463,33 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         ...(app.provider === "gemini" && modelsList.models !== "one" ? { onListed: (ids) => geminiState.noteLiveModels(app.name, ids, deps.now().getTime()) } : {}),
       });
       req.signal.removeEventListener("abort", onAbort);
+      const staleReason = listed.headers.get(MODELS_STALE_REASON_HEADER) ?? undefined;
+      const isStale = staleReason !== undefined || listed.headers.get(MODELS_CACHE_HEADER) === "stale";
       if (listed.status < 400) {
-        record(identityForRow, "ok", listed.status, undefined, false);
+        record(
+          identityForRow,
+          "ok",
+          listed.status,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          staleReason ? `stale:${staleReason}` : undefined,
+          undefined,
+          undefined,
+          isStale ? { stale: true } : undefined,
+        );
         return listed;
       }
       const refused = await peek(listed, ERROR_PEEK_BYTES);
-      record(identityForRow, "upstream_error", listed.status, undefined, false, undefined, undefined, undefined, summariseUpstreamError(refused.bytes));
+      const gwErr = listed.headers.get(GATEWAY_ERROR_HEADER) ?? undefined;
+      const errStatus =
+        gwErr === "no_eligible_login" || gwErr === "login_dead" || gwErr === "credential_unavailable"
+          ? "credential_error"
+          : gwErr === "model_not_found"
+            ? "rejected"
+            : "upstream_error";
+      record(identityForRow, errStatus, listed.status, undefined, false, undefined, undefined, gwErr, summariseUpstreamError(refused.bytes));
       return refused.res;
     }
     if (route?.kind !== "serve") throw new Error("unreachable: not a served route");
@@ -2138,7 +2161,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   ): Promise<Awaited<ReturnType<typeof pickIdentity>>> => {
     if (targetApp.provider === "codex" && targetApp.target.kind === "pool" && targetModel !== undefined && !side) {
       const skip = typeof exclude === "string" ? new Set([exclude]) : exclude;
-      const members = await allowedMembers(targetApp, targetDeps).catch(() => [] as string[]);
+      const members = await eligibleMembers(targetApp, targetDeps).catch(() => [] as string[]);
       const remaining = skip && skip.size > 0 ? members.filter((n) => !skip.has(n)) : members;
       const knownIncapable = new Set<string>();
       for (const name of remaining) {

@@ -95,6 +95,8 @@ export class NotRefreshableError extends Error {
 
 /** A further 401 for the same identity this soon after a 401-triggered refresh is not refreshed again. */
 export const REFRESH_COOLDOWN_MS = 60_000;
+/** Bounded TTL for a `no-grant` dead diagnosis so a transient store mismatch never locks out an identity permanently. */
+export const NO_GRANT_DEAD_TTL_MS = 5 * 60_000;
 
 /** The proxy should pass the upstream 401 through to the client when it sees this. */
 export class RefreshCooldownError extends Error {
@@ -285,6 +287,8 @@ export async function geminiPoolMemberNames(root: string = memberStoreRoot(), re
 
 /** Where a Gemini identity's grant lives: its folder is `<root>/gemini/<identity>`, so the root is two levels up. */
 const geminiRoot = (id: Identity): string => dirname(dirname(id.configDir));
+const geminiGrantKey = (g: GeminiGrant | undefined): string =>
+  g ? createHash("sha256").update(`${g.refreshToken}\u0000${g.mintedAt}\u0000${g.route ?? "antigravity"}`).digest("hex").slice(0, 16) : "none";
 const geminiCred = (id: Identity, g: GeminiGrant): ProviderCredential => ({
   identity: id.name,
   accessToken: g.accessToken,
@@ -462,8 +466,12 @@ export class CredentialCache {
   private readonly deadFor = new Map<string, string>();
   /** Store signature (watched-file mtimes) at the moment a dead-grant diagnosis was made; a new login changes it. */
   private readonly deadSignature = new Map<string, string | undefined>();
+  /** Optional expiry timestamp (ms) for bounded dead diagnoses such as `no-grant`; absent means bound only to store/digest change. */
+  private readonly deadUntil = new Map<string, number>();
+  /** In-memory dead/blocked diagnosis for Gemini logins, bound to both store signature and grant fingerprint so a new sign-in clears it at once. */
+  private readonly geminiDead = new Map<string, { signature: string | undefined; grantKey: string }>();
   /** Confirmed no-credential liveness per member, keyed by the store signature it was read at (a rewrite invalidates it). */
-  private readonly liveness = new Map<string, { signature: string | undefined; dead: boolean; apiKeyExpiresAtMs?: number }>();
+  private readonly liveness = new Map<string, { signature: string | undefined; dead: boolean; apiKeyExpiresAtMs?: number; unrefreshableExpiresAtMs?: number }>();
   /** In-memory exchanged ConnectRPC JWTs for Grok Build, keyed by canonical identity and bound to the source API key. */
   private readonly grokbuildTokens = new Map<string, { apiKey: string; accessToken: string; expiresAtMs: number }>();
   private readonly refresh: RefreshFn;
@@ -519,21 +527,54 @@ export class CredentialCache {
       return err instanceof GatewayCredentialError && (err.code === "unknown-identity" || err.code === "retired");
     }
     const key = `${provider}\u0000${id.name}`;
+    const nowMs = (this.deps.now ?? Date.now)();
     const signature = await mtimeSignature(provider, id, this.deps.claudeRegistryPath);
-    // A dead-grant diagnosis stands while the store still holds the very login it was made for.
-    if (this.deadFor.has(key) && signature !== undefined && this.deadSignature.get(key) === signature) return true;
+    // A dead-grant diagnosis stands while the store still holds the very login it was made for (bounded by deadUntil when set).
+    if (this.deadFor.has(key) && signature !== undefined && this.deadSignature.get(key) === signature) {
+      const until = this.deadUntil.get(key);
+      if (until === undefined || nowMs < until) return true;
+      this.deadFor.delete(key);
+      this.deadSignature.delete(key);
+      this.deadUntil.delete(key);
+    }
     // The durable marker (any gateway replica writes it) applies to the store copy's current refresh token only.
     if (memberStoreEnabled() && isMemberStoreTool(provider) && readLoginRevoked(provider, id.name) !== undefined) return true;
     // A Gemini login whose refresh token Google rejected carries a revoked marker for that very token (a new sign-in ends it).
-    if (provider === "gemini" && ((await readGeminiRevoked(id.name, geminiRoot(id))) || (await readGeminiBlocked(id.name, geminiRoot(id))))) return true;
+    if (provider === "gemini") {
+      if ((await readGeminiRevoked(id.name, geminiRoot(id))) || (await readGeminiBlocked(id.name, geminiRoot(id)))) return true;
+      const deadHit = this.geminiDead.get(key);
+      if (deadHit) {
+        const currentGrantKey = geminiGrantKey(await readGeminiGrant(id.name, geminiRoot(id)));
+        if (deadHit.signature === signature && deadHit.grantKey === currentGrantKey) return true;
+        this.geminiDead.delete(key);
+      }
+    }
     // A plain identity with no credential is logged out. A second read confirms it (a store mid-rewrite is not dead).
-    const nowMs = (this.deps.now ?? Date.now)();
     const hit = this.liveness.get(key);
     if (hit && hit.signature === signature) {
       if (hit.dead) return true;
-      if (provider !== GROKBUILD_PROVIDER || hit.apiKeyExpiresAtMs === undefined || !isGrokbuildKeyExpired({ apiKey: "", apiKeyExpiresAtMs: hit.apiKeyExpiresAtMs }, nowMs)) {
+      const grokbuildExpired = provider === GROKBUILD_PROVIDER && hit.apiKeyExpiresAtMs !== undefined && isGrokbuildKeyExpired({ apiKey: "", apiKeyExpiresAtMs: hit.apiKeyExpiresAtMs }, nowMs);
+      const oauthExpired = hit.unrefreshableExpiresAtMs !== undefined && hit.unrefreshableExpiresAtMs <= nowMs;
+      if (!grokbuildExpired && !oauthExpired) {
         return false;
       }
+    }
+    if (OAUTH_PROVIDERS.has(provider) && !isSwapPool(id)) {
+      let found = await readEffectiveGrant(provider as RefreshableTool, id, { claudeRegistryPath: this.deps.claudeRegistryPath });
+      if (!found) {
+        await new Promise((r) => setTimeout(r, 50));
+        found = await readEffectiveGrant(provider as RefreshableTool, id, { claudeRegistryPath: this.deps.claudeRegistryPath });
+      }
+      if (!found) {
+        this.liveness.set(key, { signature, dead: true });
+        return true;
+      }
+      const { grant } = found;
+      const hasRefresh = nonEmpty(grant.refresh_token);
+      const expiresAtMs = grant.expires_at !== undefined ? grant.expires_at * 1000 : undefined;
+      const dead = !hasRefresh && (isGatewayAccessToken(grant.access_token) || (expiresAtMs !== undefined && expiresAtMs <= nowMs));
+      this.liveness.set(key, { signature, dead, ...(!hasRefresh && expiresAtMs !== undefined ? { unrefreshableExpiresAtMs: expiresAtMs } : {}) });
+      return dead;
     }
     let cred = await readCredential(provider, id, this.deps.claudeRegistryPath, nowMs);
     if (!cred) {
@@ -604,14 +645,35 @@ export class CredentialCache {
    */
   private async geminiFresh(id: Identity, rejected?: string): Promise<ProviderCredential> {
     const root = geminiRoot(id);
+    const key = `${GEMINI_PROVIDER}\u0000${id.name}`;
     const now = this.deps.now ?? Date.now;
+    // Capture the grant fingerprint before the refresh attempt so a concurrent new sign-in landing mid-refresh is never marked dead.
+    const beforeGrantKey = geminiGrantKey(await readGeminiGrant(id.name, root).catch(() => undefined));
+    const rememberDead = async (): Promise<void> => {
+      const [signature, currentGrant] = await Promise.all([
+        mtimeSignature(GEMINI_PROVIDER, id, this.deps.claudeRegistryPath).catch(() => undefined),
+        readGeminiGrant(id.name, root).catch(() => undefined),
+      ]);
+      const currentGrantKey = geminiGrantKey(currentGrant);
+      this.liveness.delete(key);
+      if (currentGrant !== undefined && currentGrantKey !== beforeGrantKey) {
+        this.geminiDead.delete(key);
+        return;
+      }
+      this.geminiDead.set(key, { signature, grantKey: currentGrantKey });
+    };
     // Google blocked this account: no refresh and no upstream call for it, until a later sign-in ends the marker.
-    if (await readGeminiBlocked(id.name, root)) throw this.geminiError(id, new GeminiLoginError("tos_violation", "blocked"));
+    if (await readGeminiBlocked(id.name, root)) {
+      await rememberDead();
+      throw this.geminiError(id, new GeminiLoginError("tos_violation", "blocked"));
+    }
     try {
       const grant = await ensureFreshGeminiGrant(id.name, { root, now, ...this.deps.gemini, ...(rejected !== undefined ? { rejectedAccessToken: rejected } : {}) });
+      this.geminiDead.delete(key);
       return geminiCred(id, grant);
     } catch (err) {
       const error = this.geminiError(id, err);
+      if (error.loggedOut) await rememberDead();
       // A refresh that fails with the old token still valid (Google unreachable, a late renewal) must not stop traffic.
       if (rejected === undefined && !error.loggedOut) {
         const held = await readGeminiGrant(id.name, root);
@@ -639,6 +701,13 @@ export class CredentialCache {
       const id = await this.resolve(provider, identity);
       const err = new GeminiLoginError(status === 412 ? "precondition_failed" : "tos_violation", "Google suspended the account (terms of service)", status);
       await writeGeminiBlocked(id.name, err, () => new Date((this.deps.now ?? Date.now)()), geminiRoot(id));
+      const key = `${GEMINI_PROVIDER}\u0000${id.name}`;
+      this.liveness.delete(key);
+      const [signature, grant] = await Promise.all([
+        mtimeSignature(GEMINI_PROVIDER, id, this.deps.claudeRegistryPath).catch(() => undefined),
+        readGeminiGrant(id.name, geminiRoot(id)).catch(() => undefined),
+      ]);
+      this.geminiDead.set(key, { signature, grantKey: geminiGrantKey(grant) });
       this.deps.onRefresh?.(GEMINI_PROVIDER, "blocked");
     } catch {
       // The answer stands; the next call meets the same refusal.
@@ -688,6 +757,7 @@ export class CredentialCache {
     if (this.deadFor.get(key) === apiKeyDigest) throw new GatewayCredentialError("login-dead", GROKBUILD_PROVIDER, identity);
     this.deadFor.delete(key);
     this.deadSignature.delete(key);
+    this.deadUntil.delete(key);
     // Cooldown applies to 401-triggered re-exchanges; an initial cold exchange (empty staleToken) is never cooled down.
     const last = this.lastRefreshAt.get(key);
     if (staleToken !== "" && last !== undefined && now - last < REFRESH_COOLDOWN_MS) throw new RefreshCooldownError(GROKBUILD_PROVIDER, identity);
@@ -699,6 +769,7 @@ export class CredentialCache {
       if (dead) {
         this.deadFor.set(key, apiKeyDigest);
         this.deadSignature.set(key, await mtimeSignature(GROKBUILD_PROVIDER, id, this.deps.claudeRegistryPath));
+        this.deadUntil.delete(key);
         this.liveness.delete(key);
         this.grokbuildTokens.delete(identity);
       }
@@ -729,10 +800,12 @@ export class CredentialCache {
     staleToken = current.accessToken;
     const key = `${provider}\u0000${identity}`;
     const staleDigest = createHash("sha256").update(staleToken).digest("hex");
-    if (this.deadFor.get(key) === staleDigest) throw new GatewayCredentialError("login-dead", provider, identity);
+    const now = (this.deps.now ?? Date.now)();
+    const deadUntil = this.deadUntil.get(key);
+    if (this.deadFor.get(key) === staleDigest && (deadUntil === undefined || now < deadUntil)) throw new GatewayCredentialError("login-dead", provider, identity);
     this.deadFor.delete(key);
     this.deadSignature.delete(key);
-    const now = (this.deps.now ?? Date.now)();
+    this.deadUntil.delete(key);
     const last = this.lastRefreshAt.get(key);
     if (last !== undefined && now - last < REFRESH_COOLDOWN_MS) throw new RefreshCooldownError(provider, identity);
     // force skips the expiry window (a 401 is the evidence); expectedAccessToken makes the
@@ -747,6 +820,7 @@ export class CredentialCache {
       if (revoked) {
         this.deadFor.set(key, staleDigest);
         this.deadSignature.set(key, await mtimeSignature(provider, id, this.deps.claudeRegistryPath));
+        this.deadUntil.delete(key);
         this.liveness.delete(key);
         await markLoginRevoked(provider, identity, err.oauthCode!, err.refreshFingerprint);
       }
@@ -755,15 +829,18 @@ export class CredentialCache {
     if (result.outcome === "refreshed") this.lastRefreshAt.set(key, now);
     const next = await this.reload(provider, id);
     if (next.accessToken !== staleToken && !isGatewayAccessToken(next.accessToken)) return next;
-    if (result.outcome === "skipped-revoked") {
+    const noGrantDead = result.outcome === "no-grant" && !isSwapPool(id) && !result.readError;
+    if (result.outcome === "skipped-revoked" || noGrantDead) {
       this.deadFor.set(key, staleDigest);
       this.deadSignature.set(key, await mtimeSignature(provider, id, this.deps.claudeRegistryPath));
+      if (noGrantDead) this.deadUntil.set(key, (this.deps.now ?? Date.now)() + NO_GRANT_DEAD_TTL_MS);
+      else this.deadUntil.delete(key);
       this.liveness.delete(key);
-      await markLoginRevoked(provider, identity, "revoked", result.beforeFingerprint);
+      if (result.outcome === "skipped-revoked") await markLoginRevoked(provider, identity, "revoked", result.beforeFingerprint);
     }
     // Detail from the refresher may carry local paths: surface only a reason code.
     // A swap pool's no-grant and any failed refresh are transient here; only a revoked diagnosis or a plain identity with no grant is a dead login.
-    const code = result.outcome === "skipped-revoked" || (result.outcome === "no-grant" && !isSwapPool(id) && !result.readError) ? "login-dead" : result.outcome === "failed" || result.outcome === "no-grant" || result.outcome === "skipped-read-error" ? "refresh-failed" : "token-unchanged";
+    const code = result.outcome === "skipped-revoked" || noGrantDead ? "login-dead" : result.outcome === "failed" || result.outcome === "no-grant" || result.outcome === "skipped-read-error" ? "refresh-failed" : "token-unchanged";
     throw new GatewayCredentialError(code, provider, identity);
   }
 

@@ -1,15 +1,27 @@
+import { createHash } from "node:crypto";
 import type { GatewayDeps } from "./app.ts";
 import { stripHopByHop, upstreamHeaders } from "./app.ts";
 import { bannedGatewayModel } from "./banned-models.ts";
 import { resolveModelDisplayLabel } from "../identities/model-display-label.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
+import { SwrCache } from "./kv-cache.ts";
 import { adapterFor } from "./providers/index.ts";
 import { codexListClientVersion } from "./providers/codex.ts";
 import type { ProviderAdapter, ProviderCredential } from "./providers/index.ts";
-import { MODELS_CACHE_EXEMPT, ModelsListCache, listCacheRequest } from "./models-cache.ts";
+import {
+  CODEX_MODELS_FRESH_MS,
+  CODEX_MODELS_STALE_MS,
+  MODELS_AGE_HEADER,
+  MODELS_CACHE_EXEMPT,
+  MODELS_CACHE_HEADER,
+  MODELS_STALE_REASON_HEADER,
+  MODELS_UPDATED_AT_HEADER,
+  ModelsListCache,
+  listCacheRequest,
+} from "./models-cache.ts";
 import { routeFor } from "./routes.ts";
-import { allowedMembers } from "./select.ts";
+import { partitionMembers } from "./select.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
 
 /**
@@ -66,11 +78,115 @@ interface MemberAnswer {
   credErr?: GatewayCredentialError;
 }
 
-/** The answer when no member gave one and every member failed on its login: a dead login wins (401) over a transient one (502). */
-function credentialFailure(style: ApiStyle, answers: MemberAnswer[]): Response | undefined {
+export interface ModelsCandidateTrace {
+  candidate: string;
+  stage: "selector" | "credential" | "upstream" | "parse" | "ok";
+  outcome: string;
+  status?: number;
+}
+
+/** True when a credential error proves the login itself is unusable (not a transient refresh/network error). */
+function isUnusableLoginError(err: GatewayCredentialError): boolean {
+  return err.loggedOut || err.code === "no-credential" || err.code === "retired" || err.code === "unknown-identity" || err.code === "unmanaged-login";
+}
+
+/** The answer when no member gave one and every tried member failed on its login: unusable login wins (401 no_eligible_login) over transient (502 credential_unavailable). */
+function credentialFailure(style: ApiStyle, answers: MemberAnswer[]): { res: Response; outcome: "no_eligible_login" | "credential_unavailable" } | undefined {
   if (answers.length === 0 || !answers.every((a) => a.credErr !== undefined)) return undefined;
-  const err = answers.find((a) => a.credErr?.loggedOut)?.credErr ?? answers[0]!.credErr!;
-  return providerError(style, err.loggedOut ? 401 : 502, err.clientMessage, err.loggedOut ? "login_dead" : "credential_unavailable");
+  const unusable = answers.find((a) => a.credErr && isUnusableLoginError(a.credErr))?.credErr;
+  if (unusable) {
+    return {
+      res: providerError(style, 401, unusable.clientMessage, "no_eligible_login"),
+      outcome: "no_eligible_login",
+    };
+  }
+  const err = answers[0]!.credErr!;
+  return {
+    res: providerError(style, 502, err.clientMessage, "credential_unavailable"),
+    outcome: "credential_unavailable",
+  };
+}
+
+interface CachedAppCatalogue {
+  body: string;
+  etag: string;
+}
+
+const isCachedAppCatalogue = (v: unknown): v is CachedAppCatalogue =>
+  typeof v === "object" && v !== null && typeof (v as CachedAppCatalogue).body === "string" && typeof (v as CachedAppCatalogue).etag === "string";
+
+/** Last-known merged collection catalogue per app (L1 + optional L2 KV), keyed by gateway store. */
+const appCatalogues = new WeakMap<object, SwrCache<CachedAppCatalogue>>();
+function appCatalogueCacheOf(deps: GatewayDeps): SwrCache<CachedAppCatalogue> {
+  const key = deps.store ?? deps;
+  let c = appCatalogues.get(key);
+  if (!c) {
+    c = new SwrCache<CachedAppCatalogue>({
+      prefix: "app-models-last:",
+      freshTtlMs: CODEX_MODELS_FRESH_MS,
+      staleTtlMs: CODEX_MODELS_STALE_MS,
+      kv: deps.kvCache,
+      now: () => (deps.now ? deps.now().getTime() : Date.now()),
+      validate: isCachedAppCatalogue,
+    });
+    appCatalogues.set(key, c);
+  }
+  return c;
+}
+
+function appCatalogueKey(app: GatewayApp, url: string, incoming: Headers): string | undefined {
+  if (app.provider === "gemini") {
+    const routeTag = app.target.kind === "pool" ? (app.target.route ?? "default") : `pin:${app.target.identity}`;
+    return createHash("sha256").update([app.provider, app.name, routeTag, url].join("\u0000")).digest("hex").slice(0, 40);
+  }
+  const req = listCacheRequest(url, incoming);
+  if (!req) return undefined;
+  return createHash("sha256").update([app.provider, app.name, req.url, req.headerKey].join("\u0000")).digest("hex").slice(0, 40);
+}
+
+async function servePreservedCatalogue(
+  deps: GatewayDeps,
+  catKey: string | undefined,
+  nowMs: number,
+  staleReason: "no_eligible_login" | "upstream_error",
+): Promise<{ res: Response; ageSeconds: number } | undefined> {
+  if (!catKey) return undefined;
+  const env = await appCatalogueCacheOf(deps).readCachedEnvelope(catKey, nowMs);
+  if (!env) return undefined;
+  let body = env.value.body;
+  let etag = env.value.etag;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    const filtered = filterBannedModelList(parsed);
+    if (filtered !== parsed) {
+      const shape = listOf(filtered);
+      if (!shape || shape.entries.length === 0) return undefined;
+      body = JSON.stringify(filtered);
+      etag = `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 32)}"`;
+    }
+  } catch {
+    return undefined;
+  }
+  const ageSeconds = Math.max(0, Math.floor((nowMs - env.updatedAt) / 1000));
+  const headers = new Headers({
+    "content-type": "application/json",
+    etag,
+    age: String(ageSeconds),
+    [MODELS_CACHE_HEADER]: "stale",
+    [MODELS_AGE_HEADER]: String(ageSeconds),
+    [MODELS_UPDATED_AT_HEADER]: new Date(env.updatedAt).toISOString(),
+    [MODELS_STALE_REASON_HEADER]: staleReason,
+  });
+  return { res: new Response(body, { status: 200, headers }), ageSeconds };
+}
+
+function candidateTrace(a: MemberAnswer, single: boolean): ModelsCandidateTrace {
+  if (a.credErr) return { candidate: a.name, stage: "credential", outcome: a.credErr.code };
+  if (!a.res) return { candidate: a.name, stage: "upstream", outcome: "unreachable" };
+  if (!a.res.ok) return { candidate: a.name, stage: "upstream", outcome: "http_error", status: a.res.status };
+  if (!single && listOf(a.json) === undefined) return { candidate: a.name, stage: "parse", outcome: "invalid_body", status: a.res.status };
+  const cacheState = a.res.headers.get(MODELS_CACHE_HEADER) === "stale" ? "stale" : "fresh";
+  return { candidate: a.name, stage: "ok", outcome: cacheState, status: a.res.status };
 }
 
 /**
@@ -164,23 +280,91 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   if (input.single && bannedGatewayModel(input.modelId) !== undefined) {
     return providerError(style, 404, "no pool member offers this model", "model_not_found");
   }
-  let names: string[];
-  try {
-    names = await allowedMembers(app, deps);
-  } catch {
-    return providerError(style, 502, "the model list could not be read from any pool member", "models_unavailable");
-  }
-  if (names.length === 0) return providerError(style, 502, "the model list could not be read from any pool member", "models_unavailable");
-  // Leave out logged-out logins, as the pick does, but keep one name so that an answer (the login error) still comes back.
-  const loggedOut = deps.creds?.loggedOut;
-  if (loggedOut) {
-    const alive = (await Promise.all(names.map(async (n) => ((await loggedOut.call(deps.creds, app.provider, n).catch(() => false)) ? undefined : n)))).filter((n): n is string => n !== undefined);
-    if (alive.length > 0) names = alive;
-  }
-  const adapter = adapterFor(app.provider);
+  const nowMs = deps.now ? deps.now().getTime() : Date.now();
   const incoming = new Headers(input.incoming);
   for (const h of CONDITIONAL) incoming.delete(h);
+  const catKey = !input.single ? appCatalogueKey(app, url, incoming) : undefined;
+  const noteStale = (): void => {
+    if (app.provider === "codex") deps.metrics?.codexModelsCache?.("stale");
+    else deps.metrics?.modelsListCache?.(app.provider, "stale");
+  };
+  const emitTrace = (
+    outcome: string,
+    counts: { configured: number; eligible: number; skipped: number },
+    candidates: ModelsCandidateTrace[],
+    ageSeconds?: number,
+  ): void => {
+    if (outcome === "ok" && counts.skipped === 0 && candidates.every((c) => c.stage === "ok")) return;
+    try {
+      deps.log?.(JSON.stringify({
+        event: "models_list_outcome",
+        app: app.name,
+        provider: app.provider,
+        target: app.target.kind,
+        single: input.single,
+        outcome,
+        configured: counts.configured,
+        eligible: counts.eligible,
+        skipped: counts.skipped,
+        ...(ageSeconds !== undefined ? { ageSeconds } : {}),
+        candidates,
+      }));
+    } catch {
+      // Observation must never affect model-list serving.
+    }
+  };
 
+  let configured: string[];
+  let names: string[];
+  let skipped: string[];
+  try {
+    const part = await partitionMembers(app, deps);
+    configured = part.configured;
+    names = part.eligible;
+    skipped = part.skipped;
+  } catch {
+    const preserved = await servePreservedCatalogue(deps, catKey, nowMs, "upstream_error");
+    if (preserved) {
+      noteStale();
+      emitTrace("stale_upstream_error", { configured: 0, eligible: 0, skipped: 0 }, [], preserved.ageSeconds);
+      return preserved.res;
+    }
+    emitTrace("member_lookup_failed", { configured: 0, eligible: 0, skipped: 0 }, []);
+    return providerError(style, 502, "the model list could not be read from any pool member", "models_unavailable");
+  }
+  const skippedTraces: ModelsCandidateTrace[] = skipped.map((candidate) => ({ candidate, stage: "selector", outcome: "logged_out" }));
+  const counts = { configured: configured.length, eligible: names.length, skipped: skipped.length };
+
+  if (configured.length === 0) {
+    const preserved = await servePreservedCatalogue(deps, catKey, nowMs, "no_eligible_login");
+    if (preserved) {
+      noteStale();
+      emitTrace("stale_no_eligible_login", counts, skippedTraces, preserved.ageSeconds);
+      return preserved.res;
+    }
+    emitTrace("no_eligible_login", counts, skippedTraces);
+    return providerError(style, 502, `no eligible ${app.provider} login is configured for this app`, "no_eligible_login");
+  }
+
+  // Never retain or loop over logged-out/blocked/unusable pool members: when none are eligible,
+  // serve the preserved last-known catalogue with explicit age if available, else return an honest no_eligible_login error.
+  if (names.length === 0) {
+    const preserved = await servePreservedCatalogue(deps, catKey, nowMs, "no_eligible_login");
+    if (preserved) {
+      noteStale();
+      emitTrace("stale_no_eligible_login", counts, skippedTraces, preserved.ageSeconds);
+      return preserved.res;
+    }
+    emitTrace("no_eligible_login", counts, skippedTraces);
+    return providerError(
+      style,
+      401,
+      `no eligible ${app.provider} login is available (all ${skipped.length} configured pool ${skipped.length === 1 ? "member is" : "members are"} logged out, blocked, or unusable); sign in again on the console Auth page`,
+      "no_eligible_login",
+    );
+  }
+
+  const adapter = adapterFor(app.provider);
   const cacheable = !input.single && !MODELS_CACHE_EXEMPT.includes(app.provider) ? listCacheRequest(url, incoming) : undefined;
   const ask = async (name: string): Promise<MemberAnswer> => {
     try {
@@ -223,7 +407,10 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
         // The provider answers with its whole list: the one model is cut from it.
         const entry = listOf(a.json)?.entries.find((e) => entryName(e) === input.modelId);
         await a.res.body?.cancel().catch(() => undefined);
-        if (entry !== undefined) return new Response(JSON.stringify(ensureModelEntryDisplayLabel(withoutAisQuota(entry), style)), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
+        if (entry !== undefined) {
+          emitTrace("ok", counts, [...skippedTraces, ...failed.map((f) => candidateTrace(f, true))]);
+          return new Response(JSON.stringify(ensureModelEntryDisplayLabel(withoutAisQuota(entry), style)), { status: 200, headers: { "content-type": "application/json", [GATEWAY_UPSTREAM_HEADER]: app.provider } });
+        }
         listed = true;
         continue;
       }
@@ -234,6 +421,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
           continue;
         }
         if (first) await first.body?.cancel().catch(() => undefined);
+        emitTrace("ok", counts, [...skippedTraces, ...failed.map((f) => candidateTrace(f, true))]);
         if (isObj(a.json) && entryName(a.json) !== undefined) {
           const enriched = ensureModelEntryDisplayLabel(withoutAisQuota(a.json), style);
           const headers = new Headers(a.res.headers);
@@ -249,34 +437,86 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
       if (!first && a.res) first = a.res;
       else await a.res?.body?.cancel().catch(() => undefined);
     }
-    if (listed && !first) return providerError(style, 404, "no pool member offers this model", "model_not_found");
-    return first ? passThrough(first, app.provider) : (credentialFailure(style, failed) ?? providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable"));
+    const traces = [...skippedTraces, ...failed.map((f) => candidateTrace(f, true))];
+    if (listed && !first) {
+      emitTrace("model_not_found", counts, traces);
+      return providerError(style, 404, "no pool member offers this model", "model_not_found");
+    }
+    if (first) {
+      emitTrace("upstream_error", counts, traces);
+      return passThrough(first, app.provider);
+    }
+    const credFail = credentialFailure(style, failed);
+    if (credFail) {
+      emitTrace(credFail.outcome, counts, traces);
+      return credFail.res;
+    }
+    emitTrace("upstream_error", counts, traces);
+    return providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable");
   }
 
   const answers = await Promise.all(names.map(ask));
+  const traces = [...skippedTraces, ...answers.map((a) => candidateTrace(a, false))];
   const lists = answers.filter((a) => a.res?.ok && listOf(a.json) !== undefined);
   if (lists.length === 0) {
     const first = answers.find((a) => a.res !== undefined)?.res;
+    const credFail = first ? undefined : credentialFailure(style, answers);
+    const staleReason: "no_eligible_login" | "upstream_error" = credFail?.outcome === "no_eligible_login" ? "no_eligible_login" : "upstream_error";
+    const preserved = await servePreservedCatalogue(deps, catKey, nowMs, staleReason);
+    if (preserved) {
+      for (const a of answers) await a.res?.body?.cancel().catch(() => undefined);
+      noteStale();
+      emitTrace(`stale_${staleReason}`, counts, traces, preserved.ageSeconds);
+      return preserved.res;
+    }
     for (const a of answers) if (a.res && a.res !== first) await a.res.body?.cancel().catch(() => undefined);
-    return first ? passThrough(first, app.provider) : (credentialFailure(style, answers) ?? providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable"));
+    if (first) {
+      emitTrace("upstream_error", counts, traces);
+      return passThrough(first, app.provider);
+    }
+    if (credFail) {
+      emitTrace(credFail.outcome, counts, traces);
+      return credFail.res;
+    }
+    emitTrace("upstream_error", counts, traces);
+    return providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable");
   }
   for (const a of answers) if (!lists.includes(a)) await a.res?.body?.cancel().catch(() => undefined);
+  const allStale = lists.every((a) => a.res?.headers.get(MODELS_CACHE_HEADER) === "stale");
   const merged = ensureModelListDisplayLabels(filterBannedModelList(withoutAisQuota(mergeModelLists(lists.map((a) => a.json)))), style);
-  if (input.onListed) {
-    const shape = listOf(merged);
-    if (shape) {
-      const ids = new Set<string>();
-      for (const e of shape.entries) {
-        const id = entryName(e);
-        if (id !== undefined && visibilityRank(e) !== 0) ids.add(id);
-      }
-      if (ids.size > 0) input.onListed(ids);
+  const shape = listOf(merged);
+  if (!allStale && input.onListed && shape) {
+    const ids = new Set<string>();
+    for (const e of shape.entries) {
+      const id = entryName(e);
+      if (id !== undefined && visibilityRank(e) !== 0) ids.add(id);
     }
+    if (ids.size > 0) input.onListed(ids);
   }
   const body = JSON.stringify(merged);
-  const headers = new Headers({ "content-type": "application/json" });
   // Codex keeps the list's ETag in its models cache: give the union its own, stable for the same content.
-  headers.set("etag", `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 32)}"`);
+  const etag = `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 32)}"`;
+  const headers = new Headers({ "content-type": "application/json", etag });
+  if (allStale) {
+    const timestamps = lists
+      .map((a) => Date.parse(a.res?.headers.get(MODELS_UPDATED_AT_HEADER) ?? ""))
+      .filter((t) => Number.isFinite(t));
+    const updatedAt = timestamps.length > 0 ? Math.max(...timestamps) : nowMs;
+    const ageSeconds = Math.max(0, Math.floor((nowMs - updatedAt) / 1000));
+    headers.set("age", String(ageSeconds));
+    headers.set(MODELS_CACHE_HEADER, "stale");
+    headers.set(MODELS_AGE_HEADER, String(ageSeconds));
+    headers.set(MODELS_UPDATED_AT_HEADER, new Date(updatedAt).toISOString());
+    headers.set(MODELS_STALE_REASON_HEADER, "upstream_error");
+    emitTrace("stale_upstream_error", counts, traces, ageSeconds);
+  } else {
+    if (catKey && shape && shape.entries.length > 0) {
+      appCatalogueCacheOf(deps).set(catKey, { body, etag }, nowMs);
+    }
+    headers.set(MODELS_CACHE_HEADER, "fresh");
+    headers.set(MODELS_UPDATED_AT_HEADER, new Date(nowMs).toISOString());
+    emitTrace("ok", counts, traces);
+  }
   return new Response(body, { status: 200, headers });
 }
 

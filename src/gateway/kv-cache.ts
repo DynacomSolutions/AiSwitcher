@@ -267,6 +267,27 @@ export class SwrCache<T> {
     return hit.value;
   }
 
+  /** Returns the L1 envelope (value + timestamps) if present and within the stale window, without triggering I/O. */
+  peekEnvelope(key: string, nowMs = this.now()): SwrEnvelope<T> | undefined {
+    const hit = this.l1.get(key);
+    if (!hit || !this.isUsable(hit, nowMs)) return undefined;
+    return hit;
+  }
+
+  /** Reads an existing cached envelope from L1 or L2 without running any upstream loader. */
+  async readCachedEnvelope(key: string, nowMs = this.now()): Promise<SwrEnvelope<T> | undefined> {
+    const local = this.peekEnvelope(key, nowMs);
+    if (local) return local;
+    if (!this.kv) return undefined;
+    const genBeforeKv = this.gen.get(key) ?? 0;
+    const l2 = await this.readL2(key);
+    if (l2 && (this.gen.get(key) ?? 0) === genBeforeKv && this.isUsable(l2, nowMs)) {
+      this.store(key, l2, nowMs);
+      return l2;
+    }
+    return undefined;
+  }
+
   /** `fresh` or `stale` for an L1 value in the stale window, else undefined. No I/O. */
   freshness(key: string, nowMs = this.now()): "fresh" | "stale" | undefined {
     const hit = this.l1.get(key);

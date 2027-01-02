@@ -373,7 +373,7 @@ describe("model lists never hit the reserve", () => {
     expect(res.status).toBe(502);
   });
 
-  test("the union leaves out logged-out members, and keeps them when all are logged out", async () => {
+  test("the union leaves out logged-out members, and preserves the last-known catalogue with explicit age when all become logged out", async () => {
     await addApp("mc", "codex", "openai");
     (deps.creds as unknown as { loggedOut: (p: string, n: string) => Promise<boolean> }).loggedOut = async (_p, n) => n === "a";
     reply = () => jsonRes(codexList);
@@ -383,7 +383,12 @@ describe("model lists never hit the reserve", () => {
     (deps.creds as unknown as { loggedOut: () => Promise<boolean> }).loggedOut = async () => true;
     const res = await call("mc", "/models", { method: "GET" });
     expect(res.status).toBe(200);
-    expect(seen.length).toBeGreaterThan(0);
+    expect(res.headers.get("x-ais-models-cache")).toBe("stale");
+    expect(res.headers.get("x-ais-models-stale-reason")).toBe("no_eligible_login");
+    expect(res.headers.get("x-ais-models-age-seconds")).toBe("0");
+    expect(res.headers.get("age")).toBe("0");
+    // Logged-out members are never polled or looped over when all members are logged out.
+    expect(seen).toHaveLength(0);
   });
 
   test("a chat request of the same pinned app at its reserve still gets the native limit answer", async () => {

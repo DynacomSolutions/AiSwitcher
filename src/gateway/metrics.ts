@@ -80,6 +80,8 @@ export interface GatewayMetrics {
     identity: string;
     status: string;
     httpStatus: number;
+    /** True when a 2xx response came from a stale cached catalogue rather than a live upstream answer (must not clear refresh alerts). */
+    stale?: boolean;
     /** Upstream request duration in milliseconds. Omit for realtime/live websocket turns where HTTP latency does not apply. */
     latencyMs?: number;
     tokens?: { inputTokens: number; outputTokens: number; cacheReadTokens: number; cacheWriteTokens: number };
