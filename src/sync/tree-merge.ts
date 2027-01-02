@@ -1,7 +1,7 @@
-import { copyFile, mkdir, open, readdir, readFile, readlink, realpath, rename, stat, utimes, writeFile } from "node:fs/promises";
+import { copyFile, mkdir, open, readdir, readFile, readlink, realpath, rename, stat, unlink, utimes, writeFile, type FileHandle } from "node:fs/promises";
 import { dlopen, FFIType } from "bun:ffi";
 import { createHash } from "node:crypto";
-import { existsSync } from "node:fs";
+import { createReadStream, existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { isRetired } from "../identities/retired.ts";
@@ -25,7 +25,7 @@ import { findIdentityByNameOrAlias, loadIdentitiesFile } from "../identities/sto
 import type { ToolConfig } from "../identities/types.ts";
 import { aisRemoteCacheDir } from "../shared/ais-home.ts";
 import { isInBaseCheckout } from "../shared/memory-land.ts";
-import { mergeJsonlFiles, mergeJsonlTail } from "./dedupe.ts";
+import { jsonlLineKey, mergeJsonlFiles, mergeJsonlTail, streamCompleteJsonlLines } from "./dedupe.ts";
 import { listHistories, PrefixCache, hashPrefix, TAIL_MIN_BYTES, TAIL_PLAN_FILE, type HistoryManifest, type TailPlan } from "./tail-sync.ts";
 import { mergeRegistryConflict } from "./registry.ts";
 import { isDeepStrictEqual } from "node:util";
@@ -129,12 +129,14 @@ const EQUAL_CHUNK = 1 << 20;
 
 /** Chunked comparison: never holds a whole file in memory and stops at the first difference.
  * Same size and mtime counts as equal without reading (rsync's own quick check), unless trustMtime is off (JSONL tails). */
-async function filesEqual(a: string, b: string, trustMtime = true): Promise<boolean> {
+export async function filesEqual(a: string, b: string, trustMtime = true): Promise<boolean> {
   const [aStat, bStat] = await Promise.all([stat(a), stat(b)]);
   if (aStat.size !== bStat.size) return false;
   if (trustMtime && aStat.mtimeMs === bStat.mtimeMs) return true;
-  const [ha, hb] = [await open(a, "r"), await open(b, "r")];
+  const ha = await open(a, "r");
+  let hb: FileHandle | undefined;
   try {
+    hb = await open(b, "r");
     const [bufA, bufB] = [Buffer.allocUnsafe(EQUAL_CHUNK), Buffer.allocUnsafe(EQUAL_CHUNK)];
     for (let offset = 0; offset < aStat.size; offset += EQUAL_CHUNK) {
       const [ra, rb] = await Promise.all([ha.read(bufA, 0, EQUAL_CHUNK, offset), hb.read(bufB, 0, EQUAL_CHUNK, offset)]);
@@ -142,7 +144,49 @@ async function filesEqual(a: string, b: string, trustMtime = true): Promise<bool
       if (ra.bytesRead === 0) break;
     }
     return true;
-  } finally { await Promise.all([ha.close(), hb.close()]); }
+  } finally {
+    await ha.close();
+    await hb?.close();
+  }
+}
+
+/** Chunked prefix check: true when `longer` begins with every byte of `shorter`. */
+async function fileStartsWithFile(longer: string, shorter: string, shorterSize: number): Promise<boolean> {
+  if (shorterSize === 0) return true;
+  const ha = await open(longer, "r");
+  let hb: FileHandle | undefined;
+  try {
+    hb = await open(shorter, "r");
+    const [bufA, bufB] = [Buffer.allocUnsafe(EQUAL_CHUNK), Buffer.allocUnsafe(EQUAL_CHUNK)];
+    for (let offset = 0; offset < shorterSize; offset += EQUAL_CHUNK) {
+      const want = Math.min(EQUAL_CHUNK, shorterSize - offset);
+      const [ra, rb] = await Promise.all([ha.read(bufA, 0, want, offset), hb.read(bufB, 0, want, offset)]);
+      if (ra.bytesRead !== rb.bytesRead || !bufA.subarray(0, ra.bytesRead).equals(bufB.subarray(0, rb.bytesRead))) return false;
+      if (ra.bytesRead === 0) break;
+    }
+    return true;
+  } finally {
+    await ha.close();
+    await hb?.close();
+  }
+}
+
+/** Streaming SHA-256 hex digest: never holds a whole file in memory. */
+async function sha256File(path: string): Promise<string> {
+  const hash = createHash("sha256");
+  const stream = createReadStream(path, { highWaterMark: EQUAL_CHUNK });
+  try {
+    for await (const chunk of stream) hash.update(chunk as Buffer);
+  } finally {
+    if (!stream.closed) {
+      await new Promise<void>((resolve) => {
+        stream.once("close", resolve);
+        stream.once("error", () => {});
+        stream.destroy();
+      });
+    }
+  }
+  return hash.digest("hex");
 }
 
 async function endsWithNewlineOrEmpty(path: string, size: number): Promise<boolean> {
@@ -210,8 +254,7 @@ async function alignMergedMtime(source: string, destination: string, rel: string
 async function sourceWinsTie(source: string, destination: string): Promise<boolean> {
   const [a, b] = await Promise.all([stat(source), stat(destination)]);
   if (a.size !== b.size) return a.size > b.size;
-  const digest = async (path: string) => createHash("sha256").update(await readFile(path)).digest("hex");
-  return (await digest(source)) > (await digest(destination));
+  return (await sha256File(source)) > (await sha256File(destination));
 }
 
 /** Machine-local, regenerated state: the newest copy wins and nothing is preserved or counted as a conflict.
@@ -234,7 +277,7 @@ class ConflictLedger {
   }
   /** True when this loser content is new for `rel`; it is recorded. */
   async isNew(rel: string, loser: string): Promise<boolean> {
-    const digest = createHash("sha256").update(await readFile(loser)).digest("hex");
+    const digest = await sha256File(loser);
     const list = this.seen[rel] ?? [];
     if (list.includes(digest)) return false;
     this.seen[rel] = [...list, digest].slice(-8);
@@ -695,13 +738,21 @@ async function applyTails(dir: string, home: string, expected: HistoryManifest, 
     const offsetOk = known !== undefined && (strict ? entry.offset === Math.min(entry.size, known.size) : entry.offset <= Math.min(entry.size, known.size));
     if (!rel.endsWith(".jsonl") || rel.startsWith("/") || rel.split("/").includes("..") || !offsetOk) { full(rel); continue; }
     const destination = join(home, rel);
-    const tail = await readFile(join(dir, rel)).catch(() => undefined);
-    if (!tail || tail.length !== entry.size - entry.offset) { full(rel); continue; }
-    const outcome = await mergeJsonlTail(destination, entry.offset, entry.prefix, tail, ownerPass, cache);
+    const tailPath = join(dir, rel);
+    const tailStat = await stat(tailPath).catch(() => undefined);
+    if (!tailStat || tailStat.size !== entry.size - entry.offset) { full(rel); continue; }
+    const outcome = await mergeJsonlTail(
+      destination,
+      entry.offset,
+      entry.prefix,
+      { path: tailPath, start: 0, end: tailStat.size },
+      ownerPass,
+      cache,
+    );
     if (outcome === "diverged" || outcome === "deferred") { full(rel); continue; }
     if (outcome === "busy") { result.busyPaths.push(rel); continue; }
     if (outcome === "merged") result.mergedJsonlFiles++;
-    const terminated = tail.length === 0 || tail[tail.length - 1] === 10;
+    const terminated = await endsWithNewlineOrEmpty(tailPath, tailStat.size);
     if (!terminated) {
       // The sender's last line is unfinished: it was not copied, exactly like an incomplete staged history.
       result.preservedConflicts++;
@@ -716,16 +767,22 @@ async function applyTails(dir: string, home: string, expected: HistoryManifest, 
 }
 
 /** A newer snapshot supersedes an older one only when it retains every byte
- * of an incomplete tail, or every occurrence of each complete record. */
-function subsumesJsonl(newer: string, older: string): boolean {
-  if (newer.startsWith(older)) return true;
-  if (!older.endsWith("\n")) return false;
+ * of an incomplete tail, or every occurrence of each complete record.
+ * Operates in bounded memory via chunked prefix compare and 128-bit line hashes. */
+async function subsumesJsonlFile(newerPath: string, olderPath: string): Promise<boolean> {
+  const [newerStat, olderStat] = await Promise.all([stat(newerPath), stat(olderPath)]);
+  if (newerStat.size >= olderStat.size && (await fileStartsWithFile(newerPath, olderPath, olderStat.size))) return true;
+  if (!(await endsWithNewlineOrEmpty(olderPath, olderStat.size))) return false;
   const counts = new Map<string, number>();
-  for (const line of newer.split("\n").slice(0, -1)) counts.set(line, (counts.get(line) ?? 0) + 1);
-  for (const line of older.split("\n").slice(0, -1)) {
-    const count = counts.get(line) ?? 0;
+  for await (const line of streamCompleteJsonlLines(newerPath)) {
+    const key = jsonlLineKey(line);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  for await (const line of streamCompleteJsonlLines(olderPath)) {
+    const key = jsonlLineKey(line);
+    const count = counts.get(key) ?? 0;
     if (!count) return false;
-    counts.set(line, count - 1);
+    counts.set(key, count - 1);
   }
   return true;
 }
@@ -741,14 +798,33 @@ async function syncArchiveDirectories(destination: string, home: string): Promis
   }
 }
 
-async function writeDurableArchive(destination: string, bytes: Buffer, home: string): Promise<void> {
+async function copyDurableArchive(source: string, destination: string, home: string): Promise<void> {
   await mkdir(dirname(destination), { recursive: true });
   const temporary = `${destination}.${crypto.randomUUID()}.tmp`;
-  const handle = await open(temporary, "wx", 0o600);
+  const srcHandle = await open(source, "r");
+  let dstHandle: FileHandle | undefined;
+  let ok = false;
   try {
-    await handle.writeFile(bytes);
-    await handle.sync();
-  } finally { await handle.close(); }
+    dstHandle = await open(temporary, "wx", 0o600);
+    const buf = Buffer.allocUnsafe(EQUAL_CHUNK);
+    for (let offset = 0;;) {
+      const { bytesRead } = await srcHandle.read(buf, 0, EQUAL_CHUNK, offset);
+      if (bytesRead === 0) break;
+      let written = 0;
+      while (written < bytesRead) {
+        const res = await dstHandle.write(buf, written, bytesRead - written);
+        if (res.bytesWritten <= 0) throw new Error(`Short write while archiving ${destination}`);
+        written += res.bytesWritten;
+      }
+      offset += bytesRead;
+    }
+    await dstHandle.sync();
+    ok = true;
+  } finally {
+    await srcHandle.close();
+    await dstHandle?.close();
+    if (!ok && dstHandle !== undefined) await unlink(temporary).catch(() => {});
+  }
   await rename(temporary, destination);
   await syncArchiveDirectories(destination, home);
 }
@@ -757,10 +833,8 @@ async function writeDurableArchive(destination: string, bytes: Buffer, home: str
 async function preserveDeferredFile(source: string, home: string, rel: string): Promise<boolean> {
   const root = join(aisRemoteCacheDir(home), "merge-conflicts");
   const destination = join(root, "deferred", "incoming", rel);
-  const incoming = Buffer.from(await Bun.file(source).arrayBuffer());
   if (await exists(destination)) {
-    const previous = Buffer.from(await Bun.file(destination).arrayBuffer());
-    if (incoming.equals(previous)) {
+    if (await filesEqual(source, destination, false)) {
       // A previous attempt may have renamed successfully but failed to flush
       // a directory. Reconfirm durability before allowing staging deletion.
       const handle = await open(destination, "r");
@@ -769,16 +843,15 @@ async function preserveDeferredFile(source: string, home: string, rel: string): 
       await syncArchiveDirectories(destination, home);
       return false;
     }
-    // Latin-1 preserves each byte for comparison, including malformed UTF-8.
-    if (!subsumesJsonl(incoming.toString("latin1"), previous.toString("latin1"))) {
+    if (!(await subsumesJsonlFile(source, destination))) {
       // Divergent records and incomplete tails remain recoverable. Identical
       // unresolved copies share a content hash rather than accumulating UUIDs.
-      const hash = createHash("sha256").update(previous).digest("hex");
+      const hash = await sha256File(destination);
       const unresolved = join(root, "unresolved", hash, "incoming", rel);
-      await writeDurableArchive(unresolved, previous, home);
+      await copyDurableArchive(destination, unresolved, home);
     }
   }
-  await writeDurableArchive(destination, incoming, home);
+  await copyDurableArchive(source, destination, home);
   return true;
 }
 
@@ -878,10 +951,9 @@ export async function mergeIncomingProfileTree(
       const liveSize = incompleteSource ? 0 : (await stat(destination).catch(() => undefined))?.size ?? 0;
       if (liveSize >= TAIL_MIN_BYTES && liveSize <= sourceSize) {
         const prefix = await hashPrefix(source, liveSize);
-        const handle = await open(source, "r");
-        const tail = Buffer.alloc(sourceSize - liveSize);
-        try { await handle.read(tail, 0, tail.length, liveSize); } finally { await handle.close(); }
-        const outcome = prefix ? await mergeJsonlTail(destination, liveSize, prefix, tail, ownerPass, cache) : "diverged";
+        const outcome = prefix
+          ? await mergeJsonlTail(destination, liveSize, prefix, { path: source, start: liveSize, end: sourceSize }, ownerPass, cache)
+          : "diverged";
         if (outcome === "merged" || outcome === "unchanged") {
           if (outcome === "merged") result.mergedJsonlFiles++;
           await alignMergedMtime(source, destination, rel, result.deniedPaths);
