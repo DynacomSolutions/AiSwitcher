@@ -14,6 +14,7 @@ import type { ChatAuth } from "./browser/chat-auth.ts";
 import { createMcpRoutes } from "./browser/mcp.ts";
 import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { validateOAuthCliRequest } from "./cli-guard.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
@@ -1399,6 +1400,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     model = await realtimeCallModel(body, req.headers.get("content-type") ?? "");
   } else {
     model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
+  }
+  const banned = bannedGatewayModel(model);
+  if (banned) {
+    deps.metrics.rejection(app.name, "banned_model");
+    return reject(403, `model "${banned}" is banned by gateway policy`, identityForRow, model, "banned_model", "banned_model");
   }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");

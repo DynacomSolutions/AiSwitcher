@@ -1,5 +1,6 @@
 import type { GatewayDeps } from "./app.ts";
 import { stripHopByHop, upstreamHeaders } from "./app.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { resolveModelDisplayLabel } from "../identities/model-display-label.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
@@ -112,6 +113,21 @@ export function ensureModelEntryDisplayLabel(entry: unknown, style: ApiStyle): u
   return { ...entry, display_name: label };
 }
 
+/** Removes banned gateway models from a model-list body (`data[]`, `models[]`, or `items[]`). */
+export function filterBannedModelList<T>(body: T): T {
+  const shape = listOf(body);
+  if (!isObj(body) || !shape) return body;
+  const entries = shape.entries.filter((e) => bannedGatewayModel(entryName(e)) === undefined);
+  if (entries.length === shape.entries.length) return body;
+  const out: Json = { ...body, [shape.key]: entries };
+  if (shape.key === "data" && ("first_id" in body || "last_id" in body)) {
+    const ids = entries.map(entryName).filter((n): n is string => n !== undefined);
+    if ("first_id" in body) out.first_id = ids[0] ?? null;
+    if ("last_id" in body) out.last_id = ids[ids.length - 1] ?? null;
+  }
+  return out as T;
+}
+
 /** Applies `ensureModelEntryDisplayLabel` to every entry in a model-list body (`data[]`, `models[]`, or `items[]`). */
 export function ensureModelListDisplayLabels<T>(body: T, style: ApiStyle): T {
   const shape = listOf(body);
@@ -145,6 +161,9 @@ export function cachedMemberModels(deps: Partial<Pick<GatewayDeps, "store">>, pr
 
 export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const { app, deps, style, url, signal } = input;
+  if (input.single && bannedGatewayModel(input.modelId) !== undefined) {
+    return providerError(style, 404, "no pool member offers this model", "model_not_found");
+  }
   let names: string[];
   try {
     names = await allowedMembers(app, deps);
@@ -209,6 +228,11 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
         continue;
       }
       if (a.res?.ok) {
+        if (isObj(a.json) && bannedGatewayModel(entryName(a.json)) !== undefined) {
+          await a.res.body?.cancel().catch(() => undefined);
+          listed = true;
+          continue;
+        }
         if (first) await first.body?.cancel().catch(() => undefined);
         if (isObj(a.json) && entryName(a.json) !== undefined) {
           const enriched = ensureModelEntryDisplayLabel(withoutAisQuota(a.json), style);
@@ -237,7 +261,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
     return first ? passThrough(first, app.provider) : (credentialFailure(style, answers) ?? providerError(style, 502, "no pool member answered the model list request", "upstream_unreachable"));
   }
   for (const a of answers) if (!lists.includes(a)) await a.res?.body?.cancel().catch(() => undefined);
-  const merged = ensureModelListDisplayLabels(withoutAisQuota(mergeModelLists(lists.map((a) => a.json))), style);
+  const merged = ensureModelListDisplayLabels(filterBannedModelList(withoutAisQuota(mergeModelLists(lists.map((a) => a.json)))), style);
   if (input.onListed) {
     const shape = listOf(merged);
     if (shape) {

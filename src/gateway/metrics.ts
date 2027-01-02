@@ -98,7 +98,7 @@ export interface GatewayMetrics {
   /** `app` is only given when the app exists (bounded); unknown apps are counted under "-". */
   authFailure(reason: "unknown-app" | "bad-token" | "auth-error", app?: string): void;
   /** A request refused by a policy of the gateway itself. */
-  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void;
+  rejection(app: string, reason: "daily_cap" | "model" | "banned_model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void;
   /** An OAuth request blocked because the caller lacked a valid official CLI signature or attempted protocol switching. */
   blockedNonCli?(provider: string, reason: BlockedNonCliReason): void;
   /** `reason` is `quota`, `credential`, `overloaded` or `server_error`. */
@@ -475,7 +475,7 @@ export class PrometheusMetrics implements GatewayMetrics {
     this.rejections.inc({ app: app ?? "-", reason });
   }
 
-  rejection(app: string, reason: "daily_cap" | "model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void {
+  rejection(app: string, reason: "daily_cap" | "model" | "banned_model" | "reserve" | "no_headroom" | "no_identities" | "model_capacity" | "allowance"): void {
     this.rejections.inc({ app, reason });
   }
 
