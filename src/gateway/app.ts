@@ -4317,6 +4317,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (adapter.transformResponse && !refused) {
     up = await adapter.transformResponse(up, {
       log,
+      bodyBudget: budget,
+      streamIdleTimeoutMs,
       onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()),
       ...(geminiCall.route ? { geminiRoute: geminiCall.route } : {}),
       ...(geminiCall.route === "google-ai-plan"
@@ -4353,9 +4355,12 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     headers.delete("content-length");
   }
   const contentType = up.headers.get("content-type") ?? "";
-  const sideFed = !refused && up.status < 400 && ((publicCall !== undefined && publicFrameOf(publicCall.method, url.search) !== "sse") || (interactionsCall && geminiCall.route === "google-ai-plan"));
+  const sideFed = !refused && (
+    pendingTap.length > 0 ||
+    (up.status < 400 && ((publicCall !== undefined && publicFrameOf(publicCall.method, url.search) !== "sse") || (interactionsCall && geminiCall.route === "google-ai-plan")))
+  );
   // An array frame is tapped as the SSE events it is built from; a JSON frame is tapped as a digest of the answer.
-  const tap = binaryResponse ? undefined : new UsageTap(usageStyle, sideFed && (interactionsCall || publicFrameOf(publicCall!.method, url.search) === "array") ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
+  const tap = binaryResponse ? undefined : new UsageTap(usageStyle, sideFed && (interactionsCall || (publicCall !== undefined && publicFrameOf(publicCall.method, url.search) === "array")) ? "text/event-stream" : contentType, observeShape && !rawShapeTap ? "miss" : undefined);
   if (sideFed && tap) {
     sideTap = (chunk) => tap.write(chunk);
     for (const chunk of pendingTap.splice(0)) tap.write(chunk);

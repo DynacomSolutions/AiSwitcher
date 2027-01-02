@@ -5,7 +5,15 @@
  * budget no matter how many sessions send at once. A single request larger than the whole budget is let through
  * alone.
  */
-export class BodyBudget {
+/** Non-blocking incremental slice of `BodyBudget` for buffered upstream response reads. */
+export interface ResponseBodyBudget {
+  readonly limit: number;
+  readonly inUse: number;
+  /** Reserves `bytes` immediately if `inUse + bytes <= limit`; returns a one-shot release callback, or `undefined` when exhausted. */
+  tryReserve(bytes: number): (() => void) | undefined;
+}
+
+export class BodyBudget implements ResponseBodyBudget {
   private used = 0;
   private readonly waiters: Array<{ bytes: number; grant: () => void }> = [];
 
@@ -20,6 +28,22 @@ export class BodyBudget {
 
   get waiting(): number {
     return this.waiters.length;
+  }
+
+  /**
+   * Immediately reserves `bytes` if enough headroom remains within `limit`, returning an idempotent release function.
+   * Returns `undefined` without queuing when the budget is exhausted (used for incremental response buffering so an
+   * upstream read cannot deadlock waiting on itself or exceed the gateway memory cap).
+   *
+   * Intentionally bypasses queued `reserve()` waiters: response drains must be able to take free headroom to finish
+   * and release their own buffers (and upstream sockets) rather than deadlocking behind admitted request bodies.
+   * Rejects negative, non-finite, or non-integer values so `inUse` never accumulates floating-point residue.
+   */
+  tryReserve(bytes: number): (() => void) | undefined {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return undefined;
+    if (bytes === 0) return () => undefined;
+    if (this.used + bytes > this.limit) return undefined;
+    return this.take(bytes);
   }
 
   /** Resolves with a release function (idempotent). Rejects when `signal` aborts while waiting. */
