@@ -147,7 +147,7 @@ export interface RelayOptions {
   limitInMessage?: boolean;
   /**
    * An `elicitation/create` or `session/request_permission` request that the client never answers is cancelled towards the
-   * agent when the next `session/prompt` of its session arrives (see the header). Needs `toAgent`. On for agy only.
+   * agent when the next `session/prompt` of its session arrives (see the header). Needs `toAgent`. On for agy, zcode, and opencode.
    */
   cancelOrphanedAsks?: boolean;
   /**
@@ -725,12 +725,45 @@ const STALE_ASKS_MAX = 200;
 /** Most timed-out `session/load` / `session/resume` ids kept for late-response suppression. */
 const STALE_SESSION_LOADS_MAX = 200;
 
+/** Extracts `configId -> currentValue` from an ACP result's `configOptions` array. */
+export function extractSessionConfigOptions(result: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  const r = obj(result);
+  const list = Array.isArray(r?.configOptions) ? r.configOptions : [];
+  for (const entry of list) {
+    const o = obj(entry);
+    const id = str(o?.id);
+    const val = str(o?.currentValue);
+    if (id !== undefined && val !== undefined) out.set(id, val);
+  }
+  return out;
+}
+
+/** Extracts the active model id from an ACP `session/new`, `session/load`, `session/resume`, or `session/set_model` result. */
+export function extractSessionModel(result: unknown): string | undefined {
+  const r = obj(result);
+  if (!r) return undefined;
+  const models = obj(r.models);
+  const direct = str(models?.currentModelId) ?? str(r.currentModelId) ?? str(r.modelId);
+  if (direct !== undefined) return direct;
+  return extractSessionConfigOptions(r).get("model");
+}
+
 interface PendingSessionLoad {
   id: string | number;
   method: "session/load" | "session/resume";
   sessionId: string;
   timer: ReturnType<typeof setTimeout>;
 }
+
+interface SessionState {
+  modelId?: string;
+  configOptions: Map<string, string>;
+}
+
+type PendingSessionMutation =
+  | { kind: "set_model"; sessionId: string; modelId: string }
+  | { kind: "set_config_option"; sessionId: string; configId: string; value: string };
 
 interface PermissionAsked {
   sessionId: string;
@@ -796,6 +829,12 @@ export class AcpRelay {
   private readonly finishedTools = new Set<string>();
   /** In-flight real `session/load` and `session/resume` requests awaiting a child response within the timeout. */
   private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
+  /** In-flight real `session/load` and `session/resume` requests tracked for model/effort read-back verification (even when timeout is disabled). */
+  private readonly pendingSessionResumes = new Map<string, { method: "session/load" | "session/resume"; sessionId: string }>();
+  /** In-flight `session/set_model` and `session/set_config_option` requests awaiting agent acknowledgement. */
+  private readonly pendingSessionMutations = new Map<string, PendingSessionMutation>();
+  /** Confirmed per-session model and config option choices (e.g. `thought_level` / `reasoning_effort`). */
+  private readonly sessionStates = new Map<string, SessionState>();
   /** Ids of timed-out `session/load` / `session/resume` requests so a late child answer is dropped once. */
   private readonly timedOutSessionLoads = new Set<string>();
   /** Synthesized client error lines emitted when `opts.toClient` is not supplied. */
@@ -880,6 +919,9 @@ export class AcpRelay {
       this.opts.log?.(`acp-relay: rejected ${method} for placeholder sessionId ${sessionId} (0 ms fail-fast)`);
       return true;
     }
+    if (key !== undefined) {
+      this.pendingSessionResumes.set(key, { method, sessionId });
+    }
     const timeoutMs = this.opts.sessionResumeTimeoutMs ?? DEFAULT_SESSION_RESUME_TIMEOUT_MS;
     if (key !== undefined && timeoutMs > 0) {
       this.timedOutSessionLoads.delete(key);
@@ -895,6 +937,7 @@ export class AcpRelay {
     const entry = this.pendingSessionLoads.get(key);
     if (!entry) return;
     this.pendingSessionLoads.delete(key);
+    this.pendingSessionResumes.delete(key);
     this.timedOutSessionLoads.add(key);
     if (this.timedOutSessionLoads.size > STALE_SESSION_LOADS_MAX) {
       this.timedOutSessionLoads.delete(this.timedOutSessionLoads.values().next().value as string);
@@ -918,6 +961,8 @@ export class AcpRelay {
   clearSessionLoadTimers(): void {
     for (const entry of this.pendingSessionLoads.values()) clearTimeout(entry.timer);
     this.pendingSessionLoads.clear();
+    this.pendingSessionResumes.clear();
+    this.pendingSessionMutations.clear();
   }
 
   /**
@@ -1062,9 +1107,80 @@ export class AcpRelay {
     return JSON.stringify({ ...msg, result: fromButtonAnswer(result, map, () => this.opts.log?.("acp-relay: a typed question answer matches no option, so the agent gets it as typed"), (action) => this.opts.log?.(`acp-relay: question form closed with action ${action}`)) });
   }
 
+  private getOrCreateSessionState(sessionId: string): SessionState {
+    let state = this.sessionStates.get(sessionId);
+    if (!state) {
+      state = { configOptions: new Map<string, string>() };
+      this.sessionStates.set(sessionId, state);
+    }
+    return state;
+  }
+
+  /** Returns the last confirmed model and config option values for `sessionId`, if any. */
+  rememberedSessionState(sessionId: string): { modelId?: string; configOptions: ReadonlyMap<string, string> } | undefined {
+    const state = this.sessionStates.get(sessionId);
+    if (!state || (state.modelId === undefined && state.configOptions.size === 0)) return undefined;
+    return {
+      ...(state.modelId !== undefined ? { modelId: state.modelId } : {}),
+      configOptions: new Map(state.configOptions),
+    };
+  }
+
+  private noteSessionMutation(line: string): void {
+    if (!line.includes('"session/set_model"') && !line.includes('"session/set_config_option"')) return;
+    let msg: Json | undefined;
+    try {
+      msg = obj(JSON.parse(line));
+    } catch {
+      return;
+    }
+    if (!msg) return;
+    const key = idKey(msg.id);
+    const params = obj(msg.params);
+    const sessionId = str(params?.sessionId);
+    if (key === undefined || sessionId === undefined) return;
+    if (msg.method === "session/set_model") {
+      const modelId = str(params?.modelId);
+      if (modelId !== undefined) this.pendingSessionMutations.set(key, { kind: "set_model", sessionId, modelId });
+    } else if (msg.method === "session/set_config_option") {
+      const configId = str(params?.configId);
+      const value = str(params?.value);
+      if (configId !== undefined && value !== undefined) {
+        this.pendingSessionMutations.set(key, { kind: "set_config_option", sessionId, configId, value });
+      }
+    }
+  }
+
+  private verifyResumeReadBack(method: "session/load" | "session/resume", sessionId: string, result: unknown): void {
+    const actualModel = extractSessionModel(result);
+    const actualOpts = extractSessionConfigOptions(result);
+    const remembered = this.sessionStates.get(sessionId);
+    if (remembered) {
+      if (remembered.modelId !== undefined && actualModel !== remembered.modelId) {
+        this.opts.log?.(
+          `acp-relay: ${method} read-back mismatch for session ${sessionId} (model: expected ${remembered.modelId}, got ${actualModel ?? "unset"})`,
+        );
+      }
+      for (const [cid, expectedVal] of remembered.configOptions) {
+        const actualVal = actualOpts.get(cid);
+        if (actualVal !== expectedVal) {
+          this.opts.log?.(
+            `acp-relay: ${method} read-back mismatch for session ${sessionId} (${cid}: expected ${expectedVal}, got ${actualVal ?? "unset"})`,
+          );
+        }
+      }
+    }
+    if (actualModel !== undefined || actualOpts.size > 0) {
+      const state = this.getOrCreateSessionState(sessionId);
+      if (actualModel !== undefined) state.modelId = actualModel;
+      for (const [cid, val] of actualOpts) state.configOptions.set(cid, val);
+    }
+  }
+
   private trackClient(line: string): string | undefined {
     if (this.asked.size > 0 && line.includes('"outcome"')) this.notePermissionAnswer(line);
     if (this.opts.limit && /"session\/(new|load|resume|fork)"/.test(line)) this.noteSessionSetup(line);
+    this.noteSessionMutation(line);
     if (this.prompts.size > 0 && (line.includes('"session/cancel"') || line.includes('"$/cancelRequest"') || line.includes('"$/cancel_request"'))) {
       const rewritten = this.noteCancel(line);
       if (rewritten !== undefined) return rewritten;
@@ -1388,6 +1504,8 @@ export class AcpRelay {
       );
     }
     this.pendingSessionLoads.clear();
+    this.pendingSessionResumes.clear();
+    this.pendingSessionMutations.clear();
   }
 
   /** Whether any prompt is open. The process runs the in-turn limit watch only while one is. */
@@ -1671,7 +1789,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (this.prompts.size === 0 && this.newSessions.size === 0 && this.pendingSessionLoads.size === 0 && this.timedOutSessionLoads.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
+    if (this.prompts.size === 0 && this.newSessions.size === 0 && this.pendingSessionLoads.size === 0 && this.pendingSessionResumes.size === 0 && this.pendingSessionMutations.size === 0 && this.timedOutSessionLoads.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -1745,10 +1863,51 @@ export class AcpRelay {
       this.opts.log?.(`acp-relay: dropped late response to timed-out session request ${String(msg.id)}`);
       return [];
     }
+    const pendingMut = this.pendingSessionMutations.get(key);
+    if (pendingMut) {
+      this.pendingSessionMutations.delete(key);
+      if (msg.error !== undefined) {
+        const rpcName = pendingMut.kind === "set_model" ? "session/set_model" : "session/set_config_option";
+        this.opts.log?.(`acp-relay: ${rpcName} rejected for session ${pendingMut.sessionId}; remembered choice unchanged`);
+        return [line];
+      }
+      const state = this.getOrCreateSessionState(pendingMut.sessionId);
+      if (pendingMut.kind === "set_model") {
+        const actual = extractSessionModel(msg.result);
+        if (actual !== undefined && actual !== pendingMut.modelId) {
+          this.opts.log?.(
+            `acp-relay: session/set_model read-back mismatch for session ${pendingMut.sessionId} (requested ${pendingMut.modelId}, got ${actual})`,
+          );
+          state.modelId = actual;
+        } else {
+          state.modelId = pendingMut.modelId;
+        }
+      } else {
+        const actualOpts = extractSessionConfigOptions(msg.result);
+        const actual = actualOpts.get(pendingMut.configId);
+        if (actual !== undefined && actual !== pendingMut.value) {
+          this.opts.log?.(
+            `acp-relay: session/set_config_option read-back mismatch for session ${pendingMut.sessionId} (${pendingMut.configId}: requested ${pendingMut.value}, got ${actual})`,
+          );
+          state.configOptions.set(pendingMut.configId, actual);
+        } else {
+          state.configOptions.set(pendingMut.configId, pendingMut.value);
+        }
+      }
+      return [line];
+    }
     const pendingLoad = this.pendingSessionLoads.get(key);
-    if (pendingLoad) {
-      clearTimeout(pendingLoad.timer);
-      this.pendingSessionLoads.delete(key);
+    const pendingResume = this.pendingSessionResumes.get(key);
+    if (pendingLoad || pendingResume) {
+      if (pendingLoad) {
+        clearTimeout(pendingLoad.timer);
+        this.pendingSessionLoads.delete(key);
+      }
+      if (pendingResume) this.pendingSessionResumes.delete(key);
+      const entry = pendingResume ?? pendingLoad;
+      if (entry && msg.error === undefined) {
+        this.verifyResumeReadBack(entry.method, entry.sessionId, msg.result);
+      }
       return [line];
     }
     const continueMappedKey = this.continueToPrompt.get(key);

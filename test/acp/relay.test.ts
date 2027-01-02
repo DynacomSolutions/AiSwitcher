@@ -3444,3 +3444,140 @@ describe("Turn failed notice suppression and loopback ECONNREFUSED retry (mo-4dp
     expect(toAgent).toEqual([]);
   });
 });
+
+describe("ZCode & OpenCode orphaned ask recovery and model/effort resume read-back (mo-0va77v)", () => {
+  const zcodeForm = (id: number | string, sessionId = "s_zcode") =>
+    JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "elicitation/create",
+      params: {
+        sessionId,
+        mode: "form",
+        message: "Pick a target",
+        requestedSchema: {
+          type: "object",
+          properties: {
+            q_0: {
+              type: "string",
+              title: "Target",
+              oneOf: [
+                { const: "alpha", title: "Alpha" },
+                { const: "beta", title: "Beta" },
+                { const: "__skip__", title: "Skip" },
+              ],
+            },
+            q_0_other: { type: "string", title: "Other" },
+          },
+        },
+      },
+    });
+
+  test("ZCode (questionForms + cancelOrphanedAsks): normal button answer still translates back without regression", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({ toAgent: (l) => toAgent.push(l), questionForms: true, cancelOrphanedAsks: true, answerIdlePermissions: false });
+    r.fromClient(prompt(1, "s_zcode"));
+    const [rewritten] = await r.fromAgent(zcodeForm("zf-1", "s_zcode"));
+    expect(JSON.parse(rewritten!).params.requestedSchema.properties.q_0.enum).toEqual(["Alpha", "Beta", "Skip"]);
+
+    const translated = r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: "zf-1", result: { action: "accept", content: { q_0: "Beta" } } }));
+    expect(JSON.parse(translated!).result).toEqual({ action: "accept", content: { q_0: "beta" } });
+    // Answered ask is not treated as orphaned on the next prompt.
+    r.fromClient(prompt(2, "s_zcode"));
+    expect(r.consumeOrphanCancelled()).toBe(false);
+    expect(toAgent).toEqual([]);
+  });
+
+  test("ZCode (questionForms + cancelOrphanedAsks): dropped question card is cancelled before next prompt and late answer is dropped", async () => {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      log: (l) => logs.push(l),
+      toAgent: (l) => toAgent.push(l),
+      questionForms: true,
+      cancelOrphanedAsks: true,
+      answerIdlePermissions: false,
+    });
+    r.fromClient(prompt(1, "s_zcode"));
+    const [rewritten] = await r.fromAgent(zcodeForm("zf-2", "s_zcode"));
+    expect(JSON.parse(rewritten!).params.requestedSchema.properties.q_0.enum).toEqual(["Alpha", "Beta", "Skip"]);
+
+    // Client dropped the card without answering; next prompt arrives.
+    expect(r.fromClient(prompt(2, "s_zcode"))).toBeUndefined();
+    expect(r.consumeOrphanCancelled()).toBe(true);
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "zf-2", result: { action: "cancel" } }]);
+    expect(logs).toContain("acp-relay: cancelled orphaned elicitation zf-2 of session s_zcode before new prompt");
+
+    // Late answer from client is dropped cleanly instead of reaching the agent.
+    expect(r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: "zf-2", result: { action: "accept", content: { q_0: "Alpha" } } }))).toBeNull();
+  });
+
+  test("OpenCode (answerIdlePermissions: false + cancelOrphanedAsks): dropped permission request is cancelled before next prompt", async () => {
+    const toAgent: string[] = [];
+    const logs: string[] = [];
+    const r = new AcpRelay({
+      log: (l) => logs.push(l),
+      toAgent: (l) => toAgent.push(l),
+      cancelOrphanedAsks: true,
+      answerIdlePermissions: false,
+    });
+    r.fromClient(prompt(1, "s_oc"));
+    const perm = JSON.stringify({
+      jsonrpc: "2.0",
+      id: "perm-oc-1",
+      method: "session/request_permission",
+      params: { sessionId: "s_oc", options: [{ optionId: "allow", kind: "allow_once" }, { optionId: "deny", kind: "reject_once" }] },
+    });
+    expect(await r.fromAgent(perm)).toEqual([perm]);
+    expect(r.fromClient(prompt(2, "s_oc"))).toBeUndefined();
+    expect(r.consumeOrphanCancelled()).toBe(true);
+    expect(toAgent.map((l) => JSON.parse(l))).toEqual([{ jsonrpc: "2.0", id: "perm-oc-1", result: { outcome: { outcome: "cancelled" } } }]);
+    expect(logs).toContain("acp-relay: cancelled orphaned permission request perm-oc-1 of session s_oc before new prompt");
+    expect(r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: "perm-oc-1", result: { outcome: { outcome: "selected", optionId: "allow" } } }))).toBeNull();
+  });
+
+  test("ASTRA-08: tracks confirmed model/effort and logs read-back mismatch on refused switch or divergent session/load", async () => {
+    const logs: string[] = [];
+    const r = new AcpRelay({ log: (l) => logs.push(l), sessionResumeTimeoutMs: 0 });
+
+    // Confirm model + thought_level choices.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 10, method: "session/set_model", params: { sessionId: "s_z", modelId: "glm-5.2" } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 10, result: { models: { currentModelId: "glm-5.2" } } }));
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 11, method: "session/set_config_option", params: { sessionId: "s_z", configId: "thought_level", value: "xhigh" } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 11, result: { configOptions: [{ id: "thought_level", currentValue: "xhigh" }] } }));
+
+    expect(r.rememberedSessionState("s_z")?.modelId).toBe("glm-5.2");
+    expect(r.rememberedSessionState("s_z")?.configOptions.get("thought_level")).toBe("xhigh");
+
+    // Rejected set_model leaves remembered choice unchanged and logs rejection.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 12, method: "session/set_model", params: { sessionId: "s_z", modelId: "bad-model" } }));
+    await r.fromAgent(JSON.stringify({ jsonrpc: "2.0", id: 12, error: { code: -32602, message: "unsupported model" } }));
+    expect(r.rememberedSessionState("s_z")?.modelId).toBe("glm-5.2");
+    expect(logs).toContain("acp-relay: session/set_model rejected for session s_z; remembered choice unchanged");
+
+    // Matching session/load read-back logs no mismatch.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 13, method: "session/load", params: { sessionId: "s_z", cwd: "/w", mcpServers: [] } }));
+    await r.fromAgent(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 13,
+        result: { models: { currentModelId: "glm-5.2" }, configOptions: [{ id: "thought_level", currentValue: "xhigh" }] },
+      }),
+    );
+    expect(logs.some((l) => l.includes("read-back mismatch"))).toBe(false);
+
+    // Divergent session/resume read-back logs explicit mismatch for both model and thought_level and records truthful state.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 14, method: "session/resume", params: { sessionId: "s_z", cwd: "/w", mcpServers: [] } }));
+    await r.fromAgent(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 14,
+        result: { models: { currentModelId: "glm-4.5-air" }, configOptions: [{ id: "thought_level", currentValue: "medium" }] },
+      }),
+    );
+    expect(logs).toContain("acp-relay: session/resume read-back mismatch for session s_z (model: expected glm-5.2, got glm-4.5-air)");
+    expect(logs).toContain("acp-relay: session/resume read-back mismatch for session s_z (thought_level: expected xhigh, got medium)");
+    expect(r.rememberedSessionState("s_z")?.modelId).toBe("glm-4.5-air");
+    expect(r.rememberedSessionState("s_z")?.configOptions.get("thought_level")).toBe("medium");
+  });
+});

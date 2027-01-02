@@ -1712,3 +1712,165 @@ process.stdin.on("end", () => process.exit(0));
     expect(parseTurnBusyRetryDelays(Array.from({ length: MAX_TURN_BUSY_RETRIES + 1 }, () => "10").join(","))).toBeUndefined();
   });
 });
+
+describe("in-place recovery model and effort restoration with read-back verification (ASTRA-08 / mo-0va77v)", () => {
+  async function startZcodeRecovery(label: string, mode: "restore-ok" | "refuse-model" | "mismatch-effort") {
+    const dir = join(root, `zcode-recover-${label}`);
+    await mkdir(dir, { recursive: true });
+    const countFile = join(dir, "count");
+    const traceFile = join(dir, "trace.jsonl");
+    const script = join(dir, "fake-zcode.mjs");
+    await writeFile(
+      script,
+      `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const countFile = process.env.FAKE_COUNT;
+const traceFile = process.env.FAKE_TRACE;
+const mode = process.env.FAKE_MODE;
+const run = (existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0) + 1;
+writeFileSync(countFile, String(run));
+const trace = (o) => appendFileSync(traceFile, JSON.stringify({ run, ...o }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let curModel = "glm-4.5-air";
+let curEffort = "medium";
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  trace({ method: m.method ?? null, id: m.id ?? null, params: m.params ?? null });
+  if (m.method === "initialize") { send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }); return; }
+  if (m.method === "session/new") { send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_zcode_rec" } }); return; }
+  if (m.method === "session/load") {
+    // Simulate ZCode forgetting model & effort on load, returning fallback defaults.
+    curModel = "glm-4.5-air";
+    curEffort = "medium";
+    send({ jsonrpc: "2.0", id: m.id, result: { models: { currentModelId: curModel }, configOptions: [{ id: "thought_level", currentValue: curEffort }] } });
+    return;
+  }
+  if (m.method === "session/set_model") {
+    if (run > 1 && mode === "refuse-model") {
+      send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "model switch refused" } });
+      return;
+    }
+    curModel = m.params.modelId;
+    send({ jsonrpc: "2.0", id: m.id, result: { models: { currentModelId: curModel } } });
+    return;
+  }
+  if (m.method === "session/set_config_option") {
+    if (run > 1 && mode === "mismatch-effort") {
+      // Simulate ASTRA-08: non-error response but read-back still shows the old effort.
+      send({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: "medium" }] } });
+      return;
+    }
+    if (m.params.configId === "thought_level") curEffort = m.params.value;
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: m.params.value }] } });
+    return;
+  }
+  if (m.method === "session/prompt") {
+    if (run === 1) { process.exit(0); }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "model=" + curModel + ";effort=" + curEffort } } } });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+});
+`,
+    );
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr,
+      log: (l) => notes.push(l),
+      agentName: "zcode",
+      limit: false,
+      answerIdlePermissions: false,
+      cancelOrphanedAsks: true,
+      questionForms: true,
+      restartBackoffMs: 10,
+      env: { ...process.env, FAKE_COUNT: countFile, FAKE_TRACE: traceFile, FAKE_MODE: mode },
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+    const trace = async () => (await Bun.file(traceFile).text()).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>);
+    return { stdin, send, next, exit, notes, trace };
+  }
+
+  test("re-applies and verifies remembered model and thought_level after session/load resets them", async () => {
+    const z = await startZcodeRecovery("ok", "restore-ok");
+    z.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await z.next(1);
+    z.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await z.next(1);
+    z.send({ jsonrpc: "2.0", id: 2, method: "session/set_model", params: { sessionId: "s_zcode_rec", modelId: "glm-5.2" } });
+    await z.next(1);
+    z.send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s_zcode_rec", configId: "thought_level", value: "xhigh" } });
+    await z.next(1);
+
+    // Run 1 exits 0 on prompt; relay respawns, reloads, re-applies model+effort, and completes prompt on glm-5.2 + xhigh.
+    z.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s_zcode_rec", prompt: [{ type: "text", text: "go" }] } });
+    const [chunk, done] = await z.next(2);
+    expect(chunk!.params.update.content.text).toBe("model=glm-5.2;effort=xhigh");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
+
+    z.stdin.end();
+    expect(await z.exit).toBe(0);
+    const events = await z.trace();
+    const run2Methods = events.filter((e) => e.run === 2).map((e) => e.method);
+    expect(run2Methods).toEqual(["initialize", "session/load", "session/set_model", "session/set_config_option", "session/prompt"]);
+  }, 15_000);
+
+  test("fails recovery honestly when re-applied model is refused or effort read-back mismatches (no silent wrong-model turn)", async () => {
+    for (const mode of ["refuse-model", "mismatch-effort"] as const) {
+      const z = await startZcodeRecovery(mode, mode);
+      z.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+      await z.next(1);
+      z.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+      await z.next(1);
+      z.send({ jsonrpc: "2.0", id: 2, method: "session/set_model", params: { sessionId: "s_zcode_rec", modelId: "glm-5.2" } });
+      await z.next(1);
+      z.send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s_zcode_rec", configId: "thought_level", value: "xhigh" } });
+      await z.next(1);
+
+      z.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s_zcode_rec", prompt: [{ type: "text", text: "go" }] } });
+      const [errResp] = await z.next(1);
+      expect(errResp!.id).toBe(4);
+      expect(errResp!.error).toBeDefined();
+
+      z.stdin.end();
+      await z.exit;
+      const events = await z.trace();
+      // The prompt must NEVER be dispatched on run 2 when model/effort restoration failed.
+      expect(events.filter((e) => e.run === 2 && e.method === "session/prompt")).toEqual([]);
+      expect(z.notes.some((n) => n.includes("in-place recovery of zcode failed"))).toBe(true);
+    }
+  }, 15_000);
+});

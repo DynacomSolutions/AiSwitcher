@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { AcpRelay } from "../../src/acp/relay.ts";
 import { matchChoice } from "../../src/acp/question-form.ts";
-import { questionFormsFor } from "../../src/cli/gateway/t3-acp.ts";
+import { cancelOrphanedAsksFor, questionFormsFor } from "../../src/cli/gateway/t3-acp.ts";
 
 // The form Kimi Code (@moonshot-ai/kimi-code 2.5.2, acp-server `questionRequestToElicitationParams`) sends for its
 // AskUserQuestion tool. One field per question, `q<i>`: a string with `oneOf` {const, title, description} choices (a
@@ -262,6 +262,13 @@ describe("relay wiring", () => {
     expect(questionFormsFor("zcode")).toBe(true);
     expect(questionFormsFor("kimi-code")).toBe(true);
     for (const id of ["grok-build", "glm-acp-agent", "gemini", "opencode", "kimi", ""]) expect(questionFormsFor(id)).toBe(false);
+  });
+
+  test("cancelOrphanedAsks is on for agy, zcode, and opencode", () => {
+    expect(cancelOrphanedAsksFor("agy")).toBe(true);
+    expect(cancelOrphanedAsksFor("zcode")).toBe(true);
+    expect(cancelOrphanedAsksFor("opencode")).toBe(true);
+    for (const id of ["kimi-code", "grok-build", "glm-acp-agent", "gemini", ""]) expect(cancelOrphanedAsksFor(id)).toBe(false);
   });
 });
 

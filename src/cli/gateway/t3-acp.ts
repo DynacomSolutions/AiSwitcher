@@ -62,6 +62,11 @@ export function questionFormsFor(agentId: string): boolean {
   return agentId === ZCODE_AGENT_ID || agentId === "kimi-code";
 }
 
+/** Agents whose unanswered permission/elicitation asks are cancelled before a new `session/prompt` (relay.ts `cancelOrphanedAsks`). */
+export function cancelOrphanedAsksFor(agentId: string): boolean {
+  return agentId === AGY_AGENT_ID || agentId === ZCODE_AGENT_ID || agentId === OPENCODE_AGENT_ID;
+}
+
 /**
  * `ais __acp_relay <agentId> [--binary=<executable> | --fallback=<executable>] [agent arguments]`: what a launcher starts.
  * Takes the agent's place on stdin and stdout and runs the agent T3 Code installed behind the relay; with no install
@@ -120,5 +125,5 @@ export async function runAcpRelayProcess(argv: string[], opts: AcpRelayOptions =
   // The idle-permission answer was measured with kimi-code only; other agents keep their own wake turns and approval mode.
   // Native Antigravity owns quota recovery. A relay wake would resume the same prompt twice.
   // zcode: plain pass-through plus the error for a prompt left open when the agent ends (no adapter, no limit snooze).
-  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(profileStartNs !== undefined ? { profileStartNs } : {}), ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID || agentId === AGY_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(agentId === AGY_AGENT_ID ? { limitInMessage: true, cancelOrphanedAsks: true, recoverMidstreamInvalidArgument: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
+  return runAcpRelay({ command: install.executable, args: agentArgs, env, agentName: agentId, ...(profileStartNs !== undefined ? { profileStartNs } : {}), ...(adapter ? { adapter } : {}), ...(agentId === "kimi-code" ? {} : { answerIdlePermissions: false }), ...(agentId === ZCODE_AGENT_ID || agentId === AGY_AGENT_ID ? { limit: false as const } : {}), ...(questionFormsFor(agentId) ? { questionForms: true } : {}), ...(cancelOrphanedAsksFor(agentId) ? { cancelOrphanedAsks: true } : {}), ...(agentId === AGY_AGENT_ID ? { limitInMessage: true, recoverMidstreamInvalidArgument: true } : {}), ...(browserEntry ? { browserEntry } : {}) });
 }

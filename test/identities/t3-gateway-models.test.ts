@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { runT3ModelsCommand } from "../../src/cli/gateway/t3-models.ts";
 import type { GatewayCliDeps } from "../../src/cli/gateway/apps.ts";
-import { kimiCapabilities, parseGatewayModels, syncT3GatewayModels, transformKimiConfig, transformZcodeConfig, zcodeConfigPathFromLauncher } from "../../src/identities/t3-gateway-models.ts";
+import { kimiCapabilities, parseGatewayModels, syncT3GatewayModels, transformKimiConfig, transformZcodeConfig, zcodeConfigPathFromLauncher, zcodeModelDefaults } from "../../src/identities/t3-gateway-models.ts";
 import { createT3ModelsTicker } from "../../src/sync/t3-models-ticker.ts";
 
 const root = await mkdtemp(join(tmpdir(), "ais-t3models-"));
@@ -382,8 +382,61 @@ test("transformZcodeConfig: a file with no model rules, or only providerModelRul
     expect(Object.keys(out.config)).toEqual(["providerConfigRules", "modelConfigRules"]);
     expect(Object.keys(out.config.modelConfigRules)).toEqual(["providerModelRules", "manualProviderModelRules"]);
     expect(out.config.modelConfigRules.manualProviderModelRules).toEqual([]);
-    expect(out.config.modelConfigRules.providerModelRules).toEqual([{ modelId: "glm-5.3", config: {}, providerId: "ais-gateway" }]);
+    expect(out.config.modelConfigRules.providerModelRules).toEqual([
+      {
+        modelId: "glm-5.3",
+        config: {
+          properties: { contextWindow: 1000000, supportsToolCall: true },
+          optionSpecs: { maxOutputTokens: { max: 131072 } },
+        },
+        providerId: "ais-gateway",
+      },
+    ]);
   }
+});
+
+test("transformZcodeConfig & zcodeModelDefaults: reconciles glm-5.2/glm-5.3/glm-5.4 defaults when gateway omits limits, leaves unknown models sparse", () => {
+  expect(zcodeModelDefaults("glm-5.2")).toEqual({ contextWindow: 1000000, maxOutputTokens: 131072, supportsToolCall: true });
+  expect(zcodeModelDefaults("glm-5.3")).toEqual({ contextWindow: 1000000, maxOutputTokens: 131072, supportsToolCall: true });
+  expect(zcodeModelDefaults("glm-5.3-highspeed")).toEqual({ contextWindow: 1000000, maxOutputTokens: 131072, supportsToolCall: true });
+  expect(zcodeModelDefaults("glm-5.4")).toEqual({ contextWindow: 1000000, maxOutputTokens: 131072, supportsToolCall: true });
+  expect(zcodeModelDefaults("glm-5.3-flash")).toEqual({ contextWindow: 200000, maxOutputTokens: 65536, supportsToolCall: true });
+  expect(zcodeModelDefaults("zai/glm-5.2")).toEqual({ contextWindow: 1000000, maxOutputTokens: 131072, supportsToolCall: true });
+  expect(zcodeModelDefaults("unknown-custom-model")).toBeUndefined();
+
+  const bare = { config: { providerConfigRules: { providerRules: [{ providerId: "ais-gateway", config: { personalModelIds: [] } }] } } };
+  const models = parseGatewayModels({
+    data: [
+      { id: "glm-5.2" },
+      { id: "glm-5.3" },
+      { id: "glm-5.3-flash" },
+      { id: "unknown-custom-model" },
+    ],
+  });
+  const out = transformZcodeConfig(bare as Record<string, any>, "ais-gateway", models) as Record<string, any>;
+  const rules = out.config.modelConfigRules.providerModelRules as Array<Record<string, any>>;
+  expect(rules.find((r) => r.modelId === "glm-5.2")?.config).toEqual({
+    properties: { contextWindow: 1000000, supportsToolCall: true },
+    optionSpecs: { maxOutputTokens: { max: 131072 } },
+  });
+  expect(rules.find((r) => r.modelId === "glm-5.3")?.config).toEqual({
+    properties: { contextWindow: 1000000, supportsToolCall: true },
+    optionSpecs: { maxOutputTokens: { max: 131072 } },
+  });
+  expect(rules.find((r) => r.modelId === "glm-5.3-flash")?.config).toEqual({
+    properties: { contextWindow: 200000, supportsToolCall: true },
+    optionSpecs: { maxOutputTokens: { max: 65536 } },
+  });
+  expect(rules.find((r) => r.modelId === "unknown-custom-model")?.config).toEqual({});
+  // Gateway-supplied limits take precedence over defaults when present.
+  const explicit = parseGatewayModels({ data: [{ id: "glm-5.3", limit: { context: 512000, output: 64000 } }] });
+  const outExplicit = transformZcodeConfig(bare as Record<string, any>, "ais-gateway", explicit) as Record<string, any>;
+  expect(outExplicit.config.modelConfigRules.providerModelRules[0].config).toEqual({
+    properties: { contextWindow: 512000, supportsToolCall: true },
+    optionSpecs: { maxOutputTokens: { max: 64000 } },
+  });
+  // Idempotent on second pass.
+  expect(transformZcodeConfig(out, "ais-gateway", models)).toEqual(out);
 });
 
 test("sync: a rule whose base URL is off the gateway origin is never called", async () => {

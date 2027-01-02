@@ -28,7 +28,7 @@ import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
 import { agyAdapter, agyLogRoots } from "./agy-turn.ts";
-import { AcpRelay, isPendingSessionId, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
+import { AcpRelay, extractSessionConfigOptions, extractSessionModel, isPendingSessionId, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
 
 export { KEEPALIVE_INTERVAL_MS };
 
@@ -788,17 +788,17 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       let handshakeTimer: ReturnType<typeof setTimeout> | undefined;
       let failExitCode = 0;
 
-      const sendAndWait = (reqId: string, method: string, params: unknown): Promise<void> =>
-        new Promise<void>((res, rej) => {
+      const sendAndWait = (reqId: string, method: string, params: unknown): Promise<unknown> =>
+        new Promise<unknown>((res, rej) => {
           let settled = false;
-          const finishStep = (err?: Error) => {
+          const finishStep = (err?: Error, result?: unknown) => {
             if (settled) return;
             settled = true;
             recoveryLineHandler = undefined;
             recoveryExitHandler = undefined;
             recoveryAbort = undefined;
             if (err) rej(err);
-            else res();
+            else res(result);
           };
           recoveryLineHandler = (line: Buffer) => {
             let msg: Json | undefined;
@@ -815,7 +815,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
               finishStep(new Error(`${method} failed: ${redactText(detail, 200)}`));
               return;
             }
-            finishStep();
+            finishStep(undefined, msg.result);
           };
           recoveryExitHandler = (code, signal, startError) => {
             failExitCode = code ?? (signal ? 128 + (signalNumber(signal) ?? 15) : startError ? 127 : 1);
@@ -842,11 +842,40 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
             await sendAndWait(`__ais_relay_recover_${gen}_init`, "initialize", cachedInitParams);
             if (hasCachedAuth) await sendAndWait(`__ais_relay_recover_${gen}_auth`, "authenticate", cachedAuthParams);
             if (activeSession) {
-              await sendAndWait(`__ais_relay_recover_${gen}_load`, "session/load", {
+              const remembered = relay.rememberedSessionState(activeSession.sessionId);
+              const loadResult = await sendAndWait(`__ais_relay_recover_${gen}_load`, "session/load", {
                 sessionId: activeSession.sessionId,
                 cwd: activeSession.cwd,
                 mcpServers: activeSession.mcpServers,
               });
+              if (remembered) {
+                const loadedModel = extractSessionModel(loadResult);
+                const loadedOpts = extractSessionConfigOptions(loadResult);
+                if (remembered.modelId !== undefined && loadedModel !== remembered.modelId) {
+                  const setModelResult = await sendAndWait(`__ais_relay_recover_${gen}_model`, "session/set_model", {
+                    sessionId: activeSession.sessionId,
+                    modelId: remembered.modelId,
+                  });
+                  const confirmedModel = extractSessionModel(setModelResult);
+                  if (confirmedModel !== undefined && confirmedModel !== remembered.modelId) {
+                    throw new Error(`session/set_model read-back mismatch after recovery: requested ${remembered.modelId}, got ${confirmedModel}`);
+                  }
+                }
+                let optSeq = 0;
+                for (const [configId, value] of remembered.configOptions) {
+                  if (loadedOpts.get(configId) === value) continue;
+                  const setOptResult = await sendAndWait(`__ais_relay_recover_${gen}_opt_${++optSeq}`, "session/set_config_option", {
+                    sessionId: activeSession.sessionId,
+                    configId,
+                    value,
+                  });
+                  const confirmedOpts = extractSessionConfigOptions(setOptResult);
+                  const confirmedVal = confirmedOpts.get(configId);
+                  if (confirmedVal !== undefined && confirmedVal !== value) {
+                    throw new Error(`session/set_config_option read-back mismatch after recovery (${configId}): requested ${value}, got ${confirmedVal}`);
+                  }
+                }
+              }
             }
           })(),
           timeoutPromise,
