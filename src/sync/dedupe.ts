@@ -335,7 +335,7 @@ function writeAllJsonl(fd: number, payload: Buffer): number {
   return written > 0 ? written : 0;
 }
 
-/** Re-check before a subsequent batch write that `fd` still has the expected byte size
+/** Re-check before a batch write that `fd` still has the expected byte size
  * and `destination` still resolves to the same `(dev, ino)` (catching concurrent appends
  * or rename/replace between async source reads). */
 function destinationUnchangedForBatch(fd: number, destination: string, expectedSize: number): boolean {
@@ -360,17 +360,15 @@ class JsonlBatchWriter {
     private readonly destination: string,
     private readonly baseSize: number,
     private readonly limit = JSONL_STREAM_CHUNK,
-    private hasWrittenBatch = false,
   ) {}
 
   private writePayload(payload: Buffer): boolean {
-    if (this.hasWrittenBatch && !destinationUnchangedForBatch(this.fd, this.destination, this.baseSize + this.totalWritten)) {
+    if (!destinationUnchangedForBatch(this.fd, this.destination, this.baseSize + this.totalWritten)) {
       this.failed = true;
       return false;
     }
     const written = writeAllJsonl(this.fd, payload);
     this.totalWritten += written;
-    this.hasWrittenBatch = true;
     if (written !== payload.length) {
       this.failed = true;
       return false;
@@ -465,15 +463,13 @@ async function streamCopyRangeToFd(
   if (length <= 0) return { written: 0, failed: false };
   const stream = createReadStream(source, { highWaterMark: JSONL_STREAM_CHUNK, start: 0, end: length - 1 });
   let total = 0;
-  let hasWrittenBatch = false;
   let carry: Buffer[] = [];
   let carryLen = 0;
 
   const writeBatch = (payload: Buffer): boolean => {
-    if (hasWrittenBatch && !destinationUnchangedForBatch(fd, destination, baseSize + total)) return false;
+    if (!destinationUnchangedForBatch(fd, destination, baseSize + total)) return false;
     const written = writeAllJsonl(fd, payload);
     total += written;
-    hasWrittenBatch = true;
     return written === payload.length;
   };
 
@@ -707,11 +703,10 @@ async function streamMissingLinesToFd(
   fd: number,
   destination: string,
   baseSize: number,
-  hasWrittenBatch: boolean,
   present: Map<string, number>,
   sources: string[],
 ): Promise<{ written: number; failed: boolean }> {
-  const writer = new JsonlBatchWriter(fd, destination, baseSize, JSONL_STREAM_CHUNK, hasWrittenBatch);
+  const writer = new JsonlBatchWriter(fd, destination, baseSize, JSONL_STREAM_CHUNK);
   for (const source of sources) {
     const seen = new Map<string, number>();
     for await (const line of streamCompleteJsonlLines(source)) {
@@ -787,7 +782,7 @@ export async function mergeJsonlFiles(
             present.set(key, (present.get(key) ?? 0) + 1);
           }
         }
-        const extra = await streamMissingLinesToFd(target, destination, preSize + totalWritten, totalWritten > 0, present, extraSources);
+        const extra = await streamMissingLinesToFd(target, destination, preSize + totalWritten, present, extraSources);
         totalWritten += extra.written;
         if (extra.failed) return "deferred";
       }

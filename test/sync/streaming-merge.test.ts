@@ -9,6 +9,7 @@ import {
   mergeJsonlLineSets,
   mergeJsonlTail,
   readRecordedCwdFromJsonl,
+  setJsonlAfterCreateHook,
   setJsonlWriter,
 } from "../../src/sync/dedupe.ts";
 import { hashPrefix, TAIL_MIN_BYTES, TAIL_PLAN_FILE, type HistoryManifest } from "../../src/sync/tail-sync.ts";
@@ -26,6 +27,7 @@ const tempDirs: string[] = [];
 afterEach(async () => {
   setDirectOwnerProbe();
   setOpenScanner();
+  setJsonlAfterCreateHook();
   setJsonlWriter();
   await Promise.all(tempDirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true })));
 });
@@ -714,5 +716,69 @@ describe("streaming security review regressions (B1, N1-N5, edge cases)", () => 
 
     expect(await mergeJsonlFiles([src], dst, false)).toBe("deferred");
     expect(batchCount).toBe(2);
+  });
+
+  test("B1b missing destination: partial append after create before first source read aborts before batch 1 with 0 torn records", async () => {
+    const dir = await makeDir();
+    const src = join(dir, "src.jsonl");
+    const dst = join(dir, "missing-first-batch.jsonl");
+
+    await writeBytes(src, '{"seq":0,"text":"SYNTHETIC_FIXTURE_first"}\n{"seq":1,"text":"SYNTHETIC_FIXTURE_second"}\n');
+
+    const partialRecord = '{"live":"half';
+    let writeCount = 0;
+    setJsonlWriter((fd, payload) => {
+      writeCount++;
+      return writeSync(fd, payload, 0, payload.length);
+    });
+    setJsonlAfterCreateHook((destination) => {
+      setImmediate(() => {
+        appendFileSync(destination, partialRecord);
+      });
+    });
+
+    expect(await mergeJsonlFiles([src], dst, false)).toBe("deferred");
+    expect(writeCount).toBe(0);
+    expect(await readFile(dst, "utf8")).toBe(partialRecord);
+  });
+
+  test("B1b JsonlBatchWriter: partial append after base copy aborts before flushing extra source with 0 torn records", async () => {
+    const dir = await makeDir();
+    const baseSrc = join(dir, "base.jsonl");
+    const extraSrc = join(dir, "extra.jsonl");
+    const dst = join(dir, "missing-extra-race.jsonl");
+
+    const baseContent = [
+      '{"seq":0,"text":"SYNTHETIC_FIXTURE_base_0"}',
+      '{"seq":1,"text":"SYNTHETIC_FIXTURE_base_1"}',
+      '{"seq":2,"text":"SYNTHETIC_FIXTURE_base_2"}',
+    ].join("\n") + "\n";
+    const extraContent = [
+      '{"seq":0,"text":"SYNTHETIC_FIXTURE_base_0"}',
+      '{"seq":3,"text":"SYNTHETIC_FIXTURE_extra_only"}',
+    ].join("\n") + "\n";
+    await writeBytes(baseSrc, baseContent);
+    await writeBytes(extraSrc, extraContent);
+
+    const partialRecord = '{"live":"SYNTHETIC_FIXTURE_extra_half';
+    let batchCount = 0;
+    setJsonlWriter((fd, payload) => {
+      batchCount++;
+      const written = writeSync(fd, payload, 0, payload.length);
+      if (batchCount === 1) {
+        appendFileSync(dst, partialRecord);
+      }
+      return written;
+    });
+
+    expect(await mergeJsonlFiles([baseSrc, extraSrc], dst, false)).toBe("deferred");
+    expect(batchCount).toBe(1);
+    const finalContent = await readFile(dst, "utf8");
+    expect(finalContent).toBe(baseContent + partialRecord);
+    const completePrefix = finalContent.slice(0, finalContent.length - partialRecord.length);
+    expect(completePrefix.endsWith("\n")).toBe(true);
+    for (const line of completePrefix.slice(0, -1).split("\n")) {
+      expect(() => JSON.parse(line)).not.toThrow();
+    }
   });
 });
