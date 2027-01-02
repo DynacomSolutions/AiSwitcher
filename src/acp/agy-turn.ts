@@ -121,9 +121,10 @@ const lastStepAfter = (index: number) => (db: Database): LastStep | undefined =>
   return { index: row.idx, type: row.type, ...(payload ? { payload } : {}) };
 };
 
-interface SteerStepMatch {
+interface SteerStepRow {
   userIdx: number;
-  plannerIdx: number;
+  payload: Uint8Array | null;
+  plannerIdx: number | null;
 }
 
 const hasStatusColumn = (db: Database): boolean => {
@@ -131,27 +132,180 @@ const hasStatusColumn = (db: Database): boolean => {
   return cols.some((c) => c.name === "status");
 };
 
-const MAX_STEER_NEEDLE_CHARS = 4096;
-const MAX_STEER_NEEDLES = 8;
+const MAX_STEER_STEP_PAYLOAD_BYTES = 1024 * 1024;
+const MAX_STEER_SCAN_ROWS = 256;
+const utf8Decoder = new TextDecoder();
 
-const matchedSteerStepsAfter = (startIndex: number, textNeedles: readonly Uint8Array[]) => (db: Database): { matches: SteerStepMatch[]; userIndices: number[] } | undefined => {
+/** Normalizes user prompt text for deterministic full-text equality matching (never substring). */
+function normalizeSteerText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim().replace(/\s+/g, " ");
+}
+
+/** Joins prompt text blocks into a canonical normalized string, or undefined when the prompt has no text (e.g. image-only). */
+function canonicalSteerText(textBlocks: readonly string[]): string | undefined {
+  const parts = textBlocks.map((b) => normalizeSteerText(b)).filter((b) => b !== "");
+  if (parts.length === 0) return undefined;
+  return normalizeSteerText(parts.join("\n"));
+}
+
+/**
+ * Minimal wire-format protobuf field reader (returns field number -> length-delimited slices) used to extract the
+ * exact user prompt text from agy's `step_type = 14` protobuf payload without loose substring scanning.
+ * Returns undefined if the buffer is not valid protobuf wire format.
+ */
+function parseProtobufLengthDelimitedFields(buf: Uint8Array): Array<{ field: number; bytes: Uint8Array }> | undefined {
+  const fields: Array<{ field: number; bytes: Uint8Array }> = [];
+  let i = 0;
+  while (i < buf.length) {
+    let tag = 0;
+    let shift = 0;
+    let doneTag = false;
+    while (i < buf.length) {
+      const b = buf[i++]!;
+      tag |= (b & 0x7f) << shift;
+      if ((b & 0x80) === 0) {
+        doneTag = true;
+        break;
+      }
+      shift += 7;
+      if (shift > 28) return undefined;
+    }
+    if (!doneTag) return undefined;
+    const field = tag >>> 3;
+    const wireType = tag & 7;
+    if (field === 0) return undefined;
+    if (wireType === 0) {
+      let vShift = 0;
+      let doneVal = false;
+      while (i < buf.length) {
+        const b = buf[i++]!;
+        if ((b & 0x80) === 0) {
+          doneVal = true;
+          break;
+        }
+        vShift += 7;
+        if (vShift > 63) return undefined;
+      }
+      if (!doneVal) return undefined;
+    } else if (wireType === 1) {
+      if (i + 8 > buf.length) return undefined;
+      i += 8;
+    } else if (wireType === 5) {
+      if (i + 4 > buf.length) return undefined;
+      i += 4;
+    } else if (wireType === 2) {
+      let len = 0;
+      let lShift = 0;
+      let doneLen = false;
+      while (i < buf.length) {
+        const b = buf[i++]!;
+        len |= (b & 0x7f) << lShift;
+        if ((b & 0x80) === 0) {
+          doneLen = true;
+          break;
+        }
+        lShift += 7;
+        if (lShift > 28) return undefined;
+      }
+      if (!doneLen || len < 0 || i + len > buf.length) return undefined;
+      fields.push({ field, bytes: buf.subarray(i, i + len) });
+      i += len;
+    } else {
+      return undefined;
+    }
+  }
+  return fields;
+}
+
+/**
+ * Extracts exact normalized user-text candidates from an agy `step_type = 14` `step_payload`.
+ * - Real agy protobuf (`top.field(19)` UserInput): extracts `field 2` (full user text) and `repeated field 3 -> field 1`
+ *   (individual text items and their joined form, stripping any trailing `<runtime_info>...</runtime_info>` item if
+ *   multiple items are present).
+ * - Synthetic plain-text payloads (e.g. tests writing raw UTF-8): returns the normalized full decoded text (never
+ *   matching substrings inside a different sentence).
+ */
+function extractUserStepTextCandidates(payload: Uint8Array | null): string[] {
+  if (!payload || payload.length === 0) return [];
+  const candidates = new Set<string>();
+  const add = (raw: string): void => {
+    const norm = normalizeSteerText(raw);
+    if (norm !== "") candidates.add(norm);
+  };
+
+  const top = parseProtobufLengthDelimitedFields(payload);
+  if (top !== undefined) {
+    const f19 = top.find((f) => f.field === 19)?.bytes;
+    if (f19) {
+      const userInput = parseProtobufLengthDelimitedFields(f19);
+      if (userInput !== undefined) {
+        const f2Parts = userInput.filter((f) => f.field === 2).map((f) => utf8Decoder.decode(f.bytes));
+        if (f2Parts.length > 0) add(f2Parts.join(""));
+        const f3Items: string[] = [];
+        for (const f of userInput) {
+          if (f.field !== 3) continue;
+          const itemFields = parseProtobufLengthDelimitedFields(f.bytes);
+          if (!itemFields) continue;
+          const itemText = itemFields
+            .filter((sf) => sf.field === 1)
+            .map((sf) => utf8Decoder.decode(sf.bytes))
+            .join("");
+          if (itemText !== "") f3Items.push(itemText);
+        }
+        if (f3Items.length > 0) {
+          add(f3Items.join(""));
+          add(f3Items.join("\n"));
+          // agy sometimes appends a harness `<runtime_info>...</runtime_info>` item after the user's prompt blocks.
+          const nonRuntimeItems = f3Items.filter((item) => !/^\s*<runtime_info>[\s\S]*<\/runtime_info>\s*$/.test(item));
+          if (nonRuntimeItems.length > 0 && nonRuntimeItems.length < f3Items.length) {
+            add(nonRuntimeItems.join(""));
+            add(nonRuntimeItems.join("\n"));
+          }
+        }
+        return [...candidates];
+      }
+      // `field 19` existed but failed to parse as a valid UserInput protobuf: fail closed rather than guessing.
+      return [];
+    }
+  }
+
+  // Plain-text fallback for non-protobuf payloads (e.g. unit-test synthetic steps): accept only valid UTF-8 without
+  // embedded NUL bytes or decoding replacement characters, and require full normalized equality.
+  let rawText: string;
+  try {
+    rawText = new TextDecoder("utf-8", { fatal: true }).decode(payload);
+  } catch {
+    return [];
+  }
+  if (rawText.includes("\x00")) return [];
+  add(rawText);
+  return [...candidates];
+}
+
+const userStepsAfter = (startIndex: number) => (db: Database): SteerStepRow[] | undefined => {
   if (!hasStatusColumn(db)) return undefined;
-  const textClause = textNeedles.map(() => " AND instr(CAST(i.step_payload AS BLOB), ?) > 0").join("");
-  const matches = db
+  const rows = db
     .query(
-      "SELECT i.idx AS userIdx, MIN(p.idx) AS plannerIdx " +
+      "SELECT i.idx AS userIdx, substr(i.step_payload, 1, ?) AS payload, " +
+        "(SELECT MIN(p.idx) FROM steps p WHERE p.idx > i.idx AND p.step_type = ? AND p.status = ?) AS plannerIdx " +
         "FROM steps i " +
-        "JOIN steps p ON p.idx > i.idx " +
-        `WHERE i.idx > ? AND i.step_type = ?${textClause} ` +
-        "AND p.step_type = ? AND p.status = ? " +
-        "GROUP BY i.idx " +
-        "ORDER BY i.idx ASC",
+        "WHERE i.idx > ? AND i.step_type = ? " +
+        "ORDER BY i.idx ASC " +
+        "LIMIT ?",
     )
-    .all(startIndex, USER_STEP_TYPE, ...textNeedles, PLANNER_STEP_TYPE, PLANNER_DONE_STATUS) as SteerStepMatch[];
-  const userRows = db
-    .query(`SELECT i.idx AS userIdx FROM steps i WHERE i.idx > ? AND i.step_type = ?${textClause} ORDER BY i.idx ASC`)
-    .all(startIndex, USER_STEP_TYPE, ...textNeedles) as Array<{ userIdx: number }>;
-  return { matches, userIndices: userRows.map((r) => r.userIdx) };
+    .all(
+      MAX_STEER_STEP_PAYLOAD_BYTES,
+      PLANNER_STEP_TYPE,
+      PLANNER_DONE_STATUS,
+      startIndex,
+      USER_STEP_TYPE,
+      MAX_STEER_SCAN_ROWS,
+    ) as Array<{ userIdx: number; payload: Uint8Array | string | null; plannerIdx: number | null }>;
+  return rows.map((r) => ({
+    userIdx: r.userIdx,
+    payload: r.payload instanceof Uint8Array ? r.payload : typeof r.payload === "string" ? new TextEncoder().encode(r.payload) : null,
+    plannerIdx: typeof r.plannerIdx === "number" ? r.plannerIdx : null,
+  }));
 };
 
 export interface AgyTurnOptions {
@@ -226,7 +380,79 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     }
     return undefined;
   };
+  const probeSteerSync = (
+    sessionId: string,
+    mark: unknown,
+    textBlocks: readonly string[],
+    reserveOnly = false,
+  ): { check: SteerConsumptionCheck; terminal: boolean } => {
+    const m = mark as Mark | undefined;
+    if (!m || typeof m.index !== "number") {
+      return { check: { state: "unknown", evidence: { dbAvailable: false } }, terminal: true };
+    }
+    const expectedText = canonicalSteerText(textBlocks);
+    if (expectedText === undefined) {
+      // Non-text / image-only steer cannot be disambiguated by user text in SQLite steps: never claim arbitrary
+      // later user steps; fail closed as unknown (`noVerifiableText`).
+      return { check: { state: "unknown", evidence: { dbAvailable: true, noVerifiableText: true } }, terminal: true };
+    }
+    let used = matchedSteerIndicesBySession.get(sessionId);
+    if (!used) {
+      used = new Set<number>();
+      matchedSteerIndicesBySession.set(sessionId, used);
+    }
+    const file = logOf(sessionId);
+    let rows: SteerStepRow[] | undefined;
+    try {
+      rows = file ? withDb(file, userStepsAfter(m.index)) : undefined;
+    } catch {
+      rows = undefined;
+    }
+    if (rows === undefined) {
+      return { check: { state: "unknown", evidence: { dbAvailable: false } }, terminal: false };
+    }
+    let userStepFound = false;
+    for (const row of rows) {
+      if (used.has(row.userIdx)) continue;
+      const candidates = extractUserStepTextCandidates(row.payload);
+      if (!candidates.includes(expectedText)) continue;
+      userStepFound = true;
+      if (reserveOnly) {
+        used.add(row.userIdx);
+        return {
+          check: {
+            state: "consumed",
+            evidence: {
+              dbAvailable: true,
+              userStepIdx: row.userIdx,
+              ...(row.plannerIdx !== null ? { plannerStepIdx: row.plannerIdx } : {}),
+            },
+          },
+          terminal: true,
+        };
+      }
+      if (row.plannerIdx !== null) {
+        used.add(row.userIdx);
+        return {
+          check: {
+            state: "consumed",
+            evidence: { dbAvailable: true, userStepIdx: row.userIdx, plannerStepIdx: row.plannerIdx },
+          },
+          terminal: true,
+        };
+      }
+    }
+    return {
+      check: { state: "unconsumed", evidence: { dbAvailable: true, userStepFound } },
+      terminal: false,
+    };
+  };
   return {
+    steerWaitMs: waitMs,
+    createSteerWaitBudget(): () => number {
+      const deadline = now() + waitMs;
+      return () => Math.max(0, deadline - now());
+    },
     nativeQuotaRefusal: true,
     promptStarting(sessionId: string): Mark | undefined {
       if (!SESSION_ID.test(sessionId)) return undefined;
@@ -245,60 +471,29 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
         return { ...taskField };
       }
     },
+    steerConsumedSync(
+      sessionId: string,
+      mark: unknown,
+      textBlocks: readonly string[],
+      checkOpts?: { reserveOnly?: boolean },
+    ): SteerConsumptionCheck {
+      return probeSteerSync(sessionId, mark, textBlocks, checkOpts?.reserveOnly === true).check;
+    },
     async steerConsumed(
       sessionId: string,
       mark: unknown,
       textBlocks: readonly string[],
-      checkOpts?: { waitMs?: number },
+      checkOpts?: { waitMs?: number; deadlineMs?: number; reserveOnly?: boolean },
     ): Promise<SteerConsumptionCheck> {
-      const m = mark as Mark | undefined;
-      if (!m || typeof m.index !== "number") return { state: "unknown", evidence: { dbAvailable: false } };
-      const enc = new TextEncoder();
-      const needles = textBlocks
-        .map((b) => b.trim())
-        .filter((b) => b !== "")
-        .slice(0, MAX_STEER_NEEDLES)
-        .map((b) => enc.encode(b.slice(0, MAX_STEER_NEEDLE_CHARS)));
-      let used = matchedSteerIndicesBySession.get(sessionId);
-      if (!used) {
-        used = new Set<number>();
-        matchedSteerIndicesBySession.set(sessionId, used);
-      }
-      const budgetMs = checkOpts?.waitMs ?? waitMs;
-      const deadline = now() + budgetMs;
-      let sawReadableSteps = false;
-      let lastUserStepFound = false;
+      const reserveOnly = checkOpts?.reserveOnly === true;
+      const deadline =
+        checkOpts?.deadlineMs !== undefined
+          ? checkOpts.deadlineMs
+          : now() + (checkOpts?.waitMs ?? waitMs);
       for (;;) {
-        const file = logOf(sessionId);
-        let res: { matches: SteerStepMatch[]; userIndices: number[] } | undefined;
-        try {
-          res = file ? withDb(file, matchedSteerStepsAfter(m.index, needles)) : undefined;
-        } catch {
-          res = undefined;
-        }
-        if (res !== undefined) {
-          sawReadableSteps = true;
-          lastUserStepFound = res.userIndices.some((idx) => !used.has(idx));
-          for (const row of res.matches) {
-            if (!used.has(row.userIdx)) {
-              used.add(row.userIdx);
-              return {
-                state: "consumed",
-                evidence: { dbAvailable: true, userStepIdx: row.userIdx, plannerStepIdx: row.plannerIdx },
-              };
-            }
-          }
-        }
-        if (now() >= deadline) {
-          return {
-            state: sawReadableSteps ? "unconsumed" : "unknown",
-            evidence: {
-              dbAvailable: sawReadableSteps,
-              ...(sawReadableSteps ? { userStepFound: lastUserStepFound } : {}),
-            },
-          };
-        }
-        await sleep(STEP_MS);
+        const { check, terminal } = probeSteerSync(sessionId, mark, textBlocks, reserveOnly);
+        if (terminal || now() >= deadline) return check;
+        await sleep(Math.min(STEP_MS, Math.max(1, deadline - now())));
       }
     },
     async turnOutcome(sessionId: string, mark: unknown, expectFailure = false): Promise<TurnOutcome> {

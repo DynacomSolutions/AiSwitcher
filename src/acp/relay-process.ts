@@ -750,17 +750,26 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       held = [];
 
       // Finish any already-cancelled prompts cleanly before respawning so we never replay a cancelled turn.
+      // Route cancelled responses through `chain` AFTER `takeCancelledPrompts()` and `resetAfterAgentRestart()` queue
+      // their `_ais/steer_receipt` notifications so every receipt strictly precedes its prompt response on stdout.
       const cancelledIds = relay.takeCancelledPrompts();
-      if (cancelledIds.length > 0) {
-        for (const id of cancelledIds) {
-          const key = idKey(id);
-          if (key !== undefined) inFlightPrompts.delete(key);
-        }
-        await write(Buffer.from(cancelledIds.map((id) => `${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } })}\n`).join(""), "utf8"));
+      for (const id of cancelledIds) {
+        const key = idKey(id);
+        if (key !== undefined) inFlightPrompts.delete(key);
       }
 
-      // Drop pending asks / forms / partial turn state from the dead child so no dangling IDs remain.
+      // Drop pending asks / forms / partial turn state from the dead child so no dangling IDs remain, and queue any
+      // settled-steer receipts before writing the cancelled prompt responses.
       relay.resetAfterAgentRestart();
+
+      if (cancelledIds.length > 0) {
+        const cancelledBytes = Buffer.from(
+          cancelledIds.map((id) => `${JSON.stringify({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } })}\n`).join(""),
+          "utf8",
+        );
+        chain = chain.then(() => write(cancelledBytes));
+      }
+      await chain;
 
       const attempt = restartTimes.length;
       const delayMs = restartBackoffMs * 2 ** (attempt - 1);

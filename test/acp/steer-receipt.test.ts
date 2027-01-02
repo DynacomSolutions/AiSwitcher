@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { agyAdapter, agyLogRoots } from "../../src/acp/agy-turn.ts";
+import { kimiAdapter } from "../../src/acp/kimi-turn.ts";
 import {
   AcpRelay,
   ERROR_SOURCE,
@@ -54,7 +55,63 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function createAgySessionDb(sessionId = SESSION, opts: { quotaOnlySchema?: boolean } = {}) {
+function encodeVarint(n: number): Uint8Array {
+  const bytes: number[] = [];
+  let v = n >>> 0;
+  while (v >= 0x80) {
+    bytes.push((v & 0x7f) | 0x80);
+    v >>>= 7;
+  }
+  bytes.push(v);
+  return new Uint8Array(bytes);
+}
+
+function encodePbBytes(fieldNum: number, payload: Uint8Array): Uint8Array {
+  const tag = encodeVarint((fieldNum << 3) | 2);
+  const len = encodeVarint(payload.length);
+  const out = new Uint8Array(tag.length + len.length + payload.length);
+  out.set(tag, 0);
+  out.set(len, tag.length);
+  out.set(payload, tag.length + len.length);
+  return out;
+}
+
+function encodePbVarint(fieldNum: number, value: number): Uint8Array {
+  const tag = encodeVarint(fieldNum << 3);
+  const val = encodeVarint(value);
+  const out = new Uint8Array(tag.length + val.length);
+  out.set(tag, 0);
+  out.set(val, tag.length);
+  return out;
+}
+
+function concatBytes(parts: readonly Uint8Array[]): Uint8Array {
+  const total = parts.reduce((sum, p) => sum + p.length, 0);
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const p of parts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+/** Encodes a `step_type = 14` protobuf payload matching real agy SQLite layout (`top.field(19)` UserInput). */
+function encodeAgyUserStepPayload(text: string, opts: { runtimeInfo?: string; omitField2?: boolean } = {}): Uint8Array {
+  const items: Uint8Array[] = [];
+  if (text !== "") items.push(encodePbBytes(3, encodePbBytes(1, enc.encode(text))));
+  if (opts.runtimeInfo !== undefined) {
+    items.push(encodePbBytes(3, encodePbBytes(1, enc.encode(opts.runtimeInfo))));
+  }
+  const fullText = opts.runtimeInfo !== undefined ? `${text}${opts.runtimeInfo}` : text;
+  const userInput = concatBytes([
+    ...(!opts.omitField2 && fullText !== "" ? [encodePbBytes(2, enc.encode(fullText))] : []),
+    ...items,
+  ]);
+  return concatBytes([encodePbVarint(1, 14), encodePbVarint(4, 3), encodePbBytes(19, userInput)]);
+}
+
+function createAgySessionDb(sessionId = SESSION, opts: { quotaOnlySchema?: boolean; plainTextSteps?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "ais-steer-receipt-"));
   dirs.push(dir);
   const conv = join(dir, "antigravity-cli", "conversations");
@@ -70,8 +127,16 @@ function createAgySessionDb(sessionId = SESSION, opts: { quotaOnlySchema?: boole
       "CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER, status INTEGER, has_subtrajectory INTEGER, metadata BLOB, error_details BLOB, permissions BLOB, task_details BLOB, render_info BLOB, step_payload BLOB, step_format INTEGER)",
     );
   }
-  const addStep = (idx: number, stepType: number, status: number, text = "") => {
-    const payload = enc.encode(`\x0a\x10SYNTHETIC_FIXTURE ${text}`);
+  const addStep = (
+    idx: number,
+    stepType: number,
+    status: number,
+    text = "",
+    stepOpts?: { runtimeInfo?: string; omitField2?: boolean; rawPayload?: Uint8Array },
+  ) => {
+    const payload =
+      stepOpts?.rawPayload ??
+      (stepType === 14 && !opts.plainTextSteps ? encodeAgyUserStepPayload(text, stepOpts) : enc.encode(text));
     if (opts.quotaOnlySchema) {
       db.query("INSERT INTO steps (idx, step_type, step_payload) VALUES (?, ?, ?)").run(idx, stepType, payload);
     } else {
@@ -483,8 +548,8 @@ rl.on("line", (raw) => {
     if (text === "consumed-steer") {
       // Finish prior turn, record user+planner steps for the steer, emit reply, and end turn.
       if (openId !== null) { send({ jsonrpc: "2.0", id: openId, result: { stopReason: "end_turn" } }); openId = null; }
-      db.query("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)").run(stepIdx++, Buffer.from("SYNTHETIC_FIXTURE " + text));
-      db.query("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)").run(stepIdx++, Buffer.from("SYNTHETIC_FIXTURE answer"));
+      db.query("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 14, 3, ?)").run(stepIdx++, Buffer.from(text));
+      db.query("INSERT INTO steps (idx, step_type, status, step_payload) VALUES (?, 15, 3, ?)").run(stepIdx++, Buffer.from("answer"));
       send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: ${JSON.stringify(SESSION)}, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "steer applied" } } } });
       send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
       return;
@@ -653,27 +718,514 @@ rl.on("close", () => { db.close(); process.exit(0); });
     });
   });
 
-  test("adapter turnOutcome='ok' (e.g. kimi-code) marks steer consumed even without streamed chunks", async () => {
+  test("kimi-code: adapter turnOutcome='ok' from superseded cancelled turn never marks empty dropped steer consumed", async () => {
+    const home = mkdtempSync(join(tmpdir(), "ais-kimi-steer-"));
+    dirs.push(home);
+    const agentDir = join(home, "sessions", "w", SESSION, "agents", "main");
+    mkdirSync(agentDir, { recursive: true });
+    const wirePath = join(agentDir, "wire.jsonl");
+    writeFileSync(wirePath, "", "utf8");
+
     const relay = new AcpRelay({
       now: () => T0,
-      adapter: {
-        promptStarting: () => "mark",
-        turnOutcome: async () => "ok",
-      },
+      adapter: kimiAdapter(home, { waitMs: 0 }),
     });
-    relay.fromClient(promptReq(1, "base"));
-    relay.fromClient(promptReq(2, "silent command steer", { meta: { "ais/steer_correlation_id": "corr-kimi-ok" } }));
-    expect(await relay.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+    relay.fromClient(promptReq(1, "initial task"));
+    relay.fromClient(promptReq(2, "dropped steer", { meta: { "ais/steer_correlation_id": "corr-kimi-dropped" } }));
+
+    // Only p1's cancelled turn.ended was written to wire.jsonl; kimiAdapter.turnOutcome returns "ok" for it.
+    writeFileSync(wirePath, `${JSON.stringify({ type: "turn.ended", reason: "cancelled" })}\n`, "utf8");
+
+    expect(await relay.fromAgent(endTurn(1, "cancelled"))).toEqual([endTurn(1, "cancelled")]);
     const out2 = await relay.fromAgent(endTurn(2));
     const receipts = parseReceipts(out2);
     expect(receipts).toHaveLength(1);
-    expect(receipts[0]!.params).toMatchObject({
-      correlationId: "corr-kimi-ok",
+    expect(receipts[0]!.params).toEqual({
+      version: STEER_RECEIPT_SCHEMA_VERSION,
+      source: ERROR_SOURCE,
+      sessionId: SESSION,
+      correlationId: "corr-kimi-dropped",
       promptRequestId: 2,
+      supersededPromptRequestId: 1,
+      state: "unconsumed_on_turn_end",
+      evidenceSource: "acp_stream",
+      reason: "no_output_on_turn_end",
+      stopReason: "end_turn",
+      emittedAtMs: T0,
+    });
+    expect(out2[out2.length - 1]).toBe(endTurn(2));
+
+    // When a subsequent Kimi steer actually produces post-steer output + end_turn, it IS marked consumed.
+    relay.fromClient(promptReq(3, "next base"));
+    relay.fromClient(promptReq(4, "real steer", { meta: { "ais/steer_correlation_id": "corr-kimi-real" } }));
+    expect(await relay.fromAgent(endTurn(3, "cancelled"))).toEqual([endTurn(3, "cancelled")]);
+    const reply = chunk("Applied your steer");
+    expect(await relay.fromAgent(reply)).toEqual([reply]);
+    writeFileSync(wirePath, `${JSON.stringify({ type: "turn.ended", reason: "completed" })}\n`, "utf8");
+    const out4 = await relay.fromAgent(endTurn(4));
+    const receipts4 = parseReceipts(out4);
+    expect(receipts4).toHaveLength(1);
+    expect(receipts4[0]!.params).toMatchObject({
+      correlationId: "corr-kimi-real",
+      promptRequestId: 4,
       state: "consumed",
       evidenceSource: "acp_stream",
-      reason: "adapter_turn_ok",
+      reason: "acp_output_and_end_turn",
       stopReason: "end_turn",
     });
   });
+
+  test("agy: exact normalized full-text match rejects substring false positives (protobuf + plain text + runtime_info)", async () => {
+    for (const plainTextSteps of [false, true]) {
+      const g = createAgySessionDb(SESSION, { plainTextSteps });
+      g.addStep(0, 14, 3, "initial");
+      const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+      const relay = new AcpRelay({ adapter, now: () => T0 });
+
+      relay.fromClient(promptReq(1, "initial"));
+      relay.fromClient(promptReq(2, "deploy", { meta: { "ais/steer_correlation_id": "corr-sub-dropped" } }));
+      relay.fromClient(promptReq(3, "do   not\ndeploy yet", { meta: { "ais/steer_correlation_id": "corr-sub-consumed" } }));
+
+      g.addStep(1, 15, 3, "initial answer");
+      // Only "do not deploy yet" (with optional harness <runtime_info> item in protobuf mode) was persisted.
+      g.addStep(2, 14, 3, "do not deploy yet", {
+        ...(plainTextSteps ? {} : { runtimeInfo: "<runtime_info>Synthetic harness footer.</runtime_info>", omitField2: true }),
+      });
+      g.addStep(3, 15, 3, "held deploy");
+
+      const all = [...(await relay.fromAgent(endTurn(1))), ...(await relay.fromAgent(endTurn(2))), ...(await relay.fromAgent(endTurn(3)))];
+      const receipts = parseReceipts(all);
+      expect(receipts).toHaveLength(2);
+      expect(receipts[0]!.params).toMatchObject({
+        correlationId: "corr-sub-dropped",
+        promptRequestId: 2,
+        state: "unconsumed_on_turn_end",
+        evidenceSource: "session_log",
+        reason: "session_log_unmatched",
+        dbAvailable: true,
+        userStepFound: false,
+      });
+      expect(receipts[1]!.params).toMatchObject({
+        correlationId: "corr-sub-consumed",
+        promptRequestId: 3,
+        state: "consumed",
+        evidenceSource: "session_log",
+        reason: "session_log_verified",
+        userStepIdx: 2,
+        plannerStepIdx: 3,
+        dbAvailable: true,
+      });
+      g.close();
+    }
+  });
+
+  test("agy: image-only steer (no text blocks) never claims arbitrary later user steps", async () => {
+    const g = createAgySessionDb();
+    g.addStep(0, 14, 3, "initial");
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const relay = new AcpRelay({ adapter, now: () => T0 });
+
+    relay.fromClient(promptReq(1, "initial"));
+    // Image-only steer with no text block at all.
+    relay.fromClient(
+      line({
+        id: 2,
+        method: "session/prompt",
+        params: {
+          sessionId: SESSION,
+          prompt: [{ type: "image", data: "SYNTHETIC_FIXTURE", mimeType: "image/png" }],
+          _meta: { "ais/steer_correlation_id": "corr-image-only" },
+        },
+      }),
+    );
+    relay.fromClient(promptReq(3, "other text", { meta: { "ais/steer_correlation_id": "corr-after-image" } }));
+
+    g.addStep(1, 15, 3, "initial done");
+    g.addStep(2, 14, 3, "other text");
+    g.addStep(3, 15, 3, "other text done");
+
+    const all = [...(await relay.fromAgent(endTurn(1))), ...(await relay.fromAgent(endTurn(2))), ...(await relay.fromAgent(endTurn(3)))];
+    const receipts = parseReceipts(all);
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]!.params).toMatchObject({
+      correlationId: "corr-image-only",
+      promptRequestId: 2,
+      state: "unconsumed_on_turn_end",
+      evidenceSource: "session_log",
+      reason: "steer_text_unavailable",
+      dbAvailable: true,
+    });
+    expect(receipts[1]!.params).toMatchObject({
+      correlationId: "corr-after-image",
+      promptRequestId: 3,
+      state: "consumed",
+      evidenceSource: "session_log",
+      userStepIdx: 2,
+      plannerStepIdx: 3,
+    });
+    g.close();
+  });
+
+  test("agy: superseded prompt ending cancelled or with RPC error still reserves its user step so identical dropped steer cannot steal it", async () => {
+    // Case A: p1 ends cancelled after writing user+planner steps; identical p2 is dropped.
+    const g1 = createAgySessionDb();
+    const relay1 = new AcpRelay({
+      adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g1.dir}`]), { waitMs: 0, now: () => T0 }),
+      now: () => T0,
+    });
+    relay1.fromClient(promptReq(1, "run the tests"));
+    relay1.fromClient(promptReq(2, "run the tests", { meta: { "ais/steer_correlation_id": "corr-cancelled-p1" } }));
+    g1.addStep(0, 14, 3, "run the tests");
+    g1.addStep(1, 15, 3, "p1 planner");
+
+    expect(await relay1.fromAgent(endTurn(1, "cancelled"))).toEqual([endTurn(1, "cancelled")]);
+    const out2 = await relay1.fromAgent(endTurn(2));
+    const receipts1 = parseReceipts(out2);
+    expect(receipts1).toHaveLength(1);
+    expect(receipts1[0]!.params).toMatchObject({
+      correlationId: "corr-cancelled-p1",
+      promptRequestId: 2,
+      state: "unconsumed_on_turn_end",
+      evidenceSource: "session_log",
+      reason: "session_log_unmatched",
+      userStepFound: false,
+    });
+    g1.close();
+
+    // Case B: p1 ends cancelled after writing ONLY user step 0 (no planner step yet); p2 dropped; p3 runs and writes
+    // user step 2 + planner step 3. Step 0 was reserved by p1 even without a planner step, so p2 cannot pair step 0 with step 3.
+    const g2 = createAgySessionDb();
+    const relay2 = new AcpRelay({
+      adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g2.dir}`]), { waitMs: 0, now: () => T0 }),
+      now: () => T0,
+    });
+    relay2.fromClient(promptReq(1, "run the tests"));
+    relay2.fromClient(promptReq(2, "run the tests", { meta: { "ais/steer_correlation_id": "corr-no-planner-p1" } }));
+    relay2.fromClient(promptReq(3, "different follow-up", { meta: { "ais/steer_correlation_id": "corr-p3-ok" } }));
+    g2.addStep(0, 14, 3, "run the tests");
+
+    expect(await relay2.fromAgent(endTurn(1, "cancelled"))).toEqual([endTurn(1, "cancelled")]);
+    g2.addStep(2, 14, 3, "different follow-up");
+    g2.addStep(3, 15, 3, "answered p3");
+
+    const all2 = [...(await relay2.fromAgent(endTurn(2))), ...(await relay2.fromAgent(endTurn(3)))];
+    const receipts2 = parseReceipts(all2);
+    expect(receipts2).toHaveLength(2);
+    expect(receipts2[0]!.params).toMatchObject({
+      correlationId: "corr-no-planner-p1",
+      promptRequestId: 2,
+      state: "unconsumed_on_turn_end",
+      reason: "session_log_unmatched",
+      userStepFound: false,
+    });
+    expect(receipts2[1]!.params).toMatchObject({
+      correlationId: "corr-p3-ok",
+      promptRequestId: 3,
+      state: "consumed",
+      userStepIdx: 2,
+      plannerStepIdx: 3,
+    });
+    g2.close();
+  });
+
+  test("agy: multiple unmatched steers share ONE common waitMs deadline instead of serial waits per steer", async () => {
+    const g = createAgySessionDb();
+    g.addStep(0, 14, 3, "initial");
+    let clock = T0;
+    let totalSleepMs = 0;
+    let sleepCalls = 0;
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), {
+      waitMs: 600,
+      now: () => clock,
+      sleep: async (ms) => {
+        sleepCalls += 1;
+        totalSleepMs += ms;
+        clock += ms;
+      },
+    });
+    const relay = new AcpRelay({ adapter, now: () => clock });
+
+    relay.fromClient(promptReq(1, "initial"));
+    relay.fromClient(promptReq(2, "unmatched steer one", { meta: { "ais/steer_correlation_id": "corr-wait-1" } }));
+    relay.fromClient(promptReq(3, "unmatched steer two", { meta: { "ais/steer_correlation_id": "corr-wait-2" } }));
+    relay.fromClient(promptReq(4, "unmatched steer three", { meta: { "ais/steer_correlation_id": "corr-wait-3" } }));
+    relay.fromClient(promptReq(5, "unmatched steer four", { meta: { "ais/steer_correlation_id": "corr-wait-4" } }));
+    // Write p1's planner step so `turnOutcome` sees a non-error step and returns immediately without polling.
+    g.addStep(1, 15, 3, "initial done");
+
+    expect(await relay.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+    expect(parseReceipts(await relay.fromAgent(endTurn(2)))).toEqual([]);
+    expect(parseReceipts(await relay.fromAgent(endTurn(3)))).toEqual([]);
+    expect(parseReceipts(await relay.fromAgent(endTurn(4)))).toEqual([]);
+    expect(totalSleepMs).toBe(0);
+
+    // Last prompt settles: all 4 unmatched steers flush under ONE 600 ms budget, not 4 * 600 ms = 2400 ms.
+    const out5 = await relay.fromAgent(endTurn(5));
+    const receipts = parseReceipts(out5);
+    expect(receipts).toHaveLength(4);
+    expect(receipts.map((r) => r.params.correlationId)).toEqual(["corr-wait-1", "corr-wait-2", "corr-wait-3", "corr-wait-4"]);
+    expect(receipts.every((r) => r.params.state === "unconsumed_on_turn_end")).toBe(true);
+    expect(totalSleepMs).toBe(600);
+    expect(sleepCalls).toBe(15); // 600 / 40ms step
+    expect(clock - T0).toBe(600);
+    g.close();
+  });
+
+  test("backoff cancel, stale busy retry drop, and loopback error exit all flush deferred steers strictly before final response", async () => {
+    const busyErr = (id: number) =>
+      line({
+        id,
+        error: {
+          code: -32603,
+          message: "turn.agent_busy: another turn is already in progress",
+          data: { code: "turn.agent_busy" },
+        },
+      });
+
+    // 1. Last prompt cancels during turn.agent_busy backoff while an earlier steer (p2) was deferred.
+    {
+      const g = createAgySessionDb();
+      g.addStep(0, 14, 3, "initial");
+      const out: string[] = [];
+      const relay = new AcpRelay({
+        adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 }),
+        toAgent: () => {},
+        toClient: (l) => out.push(l),
+        turnBusyRetryDelaysMs: [60_000],
+        now: () => T0,
+      });
+      relay.fromClient(promptReq(1, "initial"));
+      relay.fromClient(promptReq(2, "steer two", { meta: { "ais/steer_correlation_id": "corr-backoff-p2" } }));
+      out.push(...(await relay.fromAgent(endTurn(1))));
+      relay.fromClient(promptReq(3, "steer three", { meta: { "ais/steer_correlation_id": "corr-backoff-p3" } }));
+      out.push(...(await relay.fromAgent(endTurn(2))));
+      out.push(...(await relay.fromAgent(busyErr(3))));
+
+      // Client cancels while p3 is sleeping in busy backoff -> settles last open prompt synchronously.
+      relay.fromClient(line({ method: "session/cancel", params: { sessionId: SESSION } }));
+      expect(relay.hasOpenPrompts()).toBe(false);
+
+      const parsed = out.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const idxP2Receipt = parsed.findIndex(
+        (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-backoff-p2",
+      );
+      const idxP3Receipt = parsed.findIndex(
+        (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-backoff-p3",
+      );
+      const idxP3Resp = parsed.findIndex((m) => m.id === 3);
+      expect(idxP2Receipt).toBeGreaterThan(-1);
+      expect(idxP3Receipt).toBeGreaterThan(-1);
+      expect(idxP3Resp).toBeGreaterThan(-1);
+      expect(idxP2Receipt).toBeLessThan(idxP3Resp);
+      expect(idxP3Receipt).toBeLessThan(idxP3Resp);
+      expect((parsed[idxP2Receipt]!.params as SteerReceiptParams).state).toBe("unconsumed_on_turn_end");
+      expect((parsed[idxP3Receipt]!.params as SteerReceiptParams).state).toBe("rejected");
+      expect(relay.takeEndSteerReceipts()).toEqual([]); // nothing left orphaned in pendingSteers
+      g.close();
+    }
+
+    // 2. Last prompt's held busy retry is dropped via isStaleBusyRetryLine while p2 was deferred.
+    {
+      const g = createAgySessionDb();
+      g.addStep(0, 14, 3, "initial");
+      const sentToAgent: string[] = [];
+      const out: string[] = [];
+      const relay = new AcpRelay({
+        adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 }),
+        toAgent: (l) => sentToAgent.push(l),
+        toClient: (l) => out.push(l),
+        turnBusyRetryDelaysMs: [5],
+        now: () => T0,
+      });
+      relay.fromClient(promptReq(1, "initial"));
+      relay.fromClient(promptReq(2, "steer two", { meta: { "ais/steer_correlation_id": "corr-stale-p2" } }));
+      out.push(...(await relay.fromAgent(endTurn(1))));
+      relay.fromClient(promptReq(3, "steer three", { meta: { "ais/steer_correlation_id": "corr-stale-p3" } }));
+      out.push(...(await relay.fromAgent(endTurn(2))));
+      out.push(...(await relay.fromAgent(busyErr(3))));
+      // Wait for retry line to be emitted to `sentToAgent` (simulating relay-process `held` queue).
+      await Bun.sleep(25);
+      expect(sentToAgent).toHaveLength(1);
+      // Cancel arrives while retry line is still in `held` (timer already fired, so prompt stays open until drop).
+      relay.fromClient(line({ method: "session/cancel", params: { sessionId: SESSION } }));
+      expect(relay.isStaleBusyRetryLine(sentToAgent[0]!)).toBe(true);
+      expect(relay.hasOpenPrompts()).toBe(false);
+
+      const parsed = out.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const idxP2Receipt = parsed.findIndex(
+        (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-stale-p2",
+      );
+      const idxP3Receipt = parsed.findIndex(
+        (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-stale-p3",
+      );
+      const idxP3Resp = parsed.findIndex((m) => m.id === 3);
+      expect(idxP2Receipt).toBeGreaterThan(-1);
+      expect(idxP3Receipt).toBeGreaterThan(-1);
+      expect(idxP2Receipt).toBeLessThan(idxP3Resp);
+      expect(idxP3Receipt).toBeLessThan(idxP3Resp);
+      expect((parsed[idxP2Receipt]!.params as SteerReceiptParams).state).toBe("unconsumed_on_turn_end");
+      expect((parsed[idxP3Receipt]!.params as SteerReceiptParams).state).toBe("rejected");
+      expect(relay.takeEndSteerReceipts()).toEqual([]);
+      g.close();
+    }
+
+    // 3. Last prompt aborts loopback ECONNREFUSED retry when real output arrives during backoff while p2 was deferred.
+    {
+      const g = createAgySessionDb();
+      g.addStep(0, 14, 3, "initial");
+      const out: string[] = [];
+      const relay = new AcpRelay({
+        adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 }),
+        toAgent: () => {},
+        toClient: (l) => out.push(l),
+        loopbackRetryDelaysMs: [15],
+        now: () => T0,
+      });
+      relay.fromClient(promptReq(1, "initial"));
+      relay.fromClient(promptReq(2, "steer two", { meta: { "ais/steer_correlation_id": "corr-loop-p2" } }));
+      out.push(...(await relay.fromAgent(endTurn(1))));
+      relay.fromClient(promptReq(3, "steer three", { meta: { "ais/steer_correlation_id": "corr-loop-p3" } }));
+      out.push(...(await relay.fromAgent(endTurn(2))));
+      out.push(
+        ...(await relay.fromAgent(
+          line({ id: 3, error: { code: -32603, message: "connect ECONNREFUSED 127.0.0.1:43210" } }),
+        )),
+      );
+      // Real assistant output arrives during loopback backoff -> timer fires and settles p3 with original error.
+      out.push(...(await relay.fromAgent(chunk("partial output"))));
+      await Bun.sleep(40);
+      expect(relay.hasOpenPrompts()).toBe(false);
+
+      const parsed = out.map((l) => JSON.parse(l) as Record<string, unknown>);
+      const idxP2Receipt = parsed.findIndex(
+        (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-loop-p2",
+      );
+      const idxP3Receipt = parsed.findIndex(
+        (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-loop-p3",
+      );
+      const idxP3Resp = parsed.findIndex((m) => m.id === 3);
+      expect(idxP2Receipt).toBeGreaterThan(-1);
+      expect(idxP3Receipt).toBeGreaterThan(-1);
+      expect(idxP2Receipt).toBeLessThan(idxP3Resp);
+      expect(idxP3Receipt).toBeLessThan(idxP3Resp);
+      expect((parsed[idxP2Receipt]!.params as SteerReceiptParams).state).toBe("unconsumed_on_turn_end");
+      expect((parsed[idxP3Receipt]!.params as SteerReceiptParams).state).toBe("rejected");
+      expect(relay.takeEndSteerReceipts()).toEqual([]);
+      g.close();
+    }
+  });
+
+  test("runAcpRelay: in-place child restart emits ALL steer receipts strictly BEFORE cancelled prompt responses", async () => {
+    const g = createAgySessionDb(SESSION);
+    g.addStep(0, 14, 3, "initial");
+    const flag = join(g.dir, "restarted.flag");
+    const script = join(g.dir, "restart-agent.ts");
+    writeFileSync(
+      script,
+      `
+import { existsSync, writeFileSync } from "node:fs";
+const flag = ${JSON.stringify(flag)};
+const first = !existsSync(flag);
+writeFileSync(flag, "1");
+let buf = "";
+const send = (m: Record<string, unknown>) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...m }) + "\\n");
+process.stdin.on("data", (c) => {
+  buf += c.toString("utf8");
+  for (let nl = buf.indexOf("\\n"); nl >= 0; nl = buf.indexOf("\\n")) {
+    const m = JSON.parse(buf.slice(0, nl));
+    buf = buf.slice(nl + 1);
+    if (m.method === "initialize" || m.method === "session/load") {
+      send({ id: m.id, result: {} });
+    } else if (m.method === "session/prompt" && first && m.id === 2) {
+      // Acknowledge deferred steer p2 early without writing to SQLite; p1 and p3 stay open.
+      send({ id: m.id, result: { stopReason: "end_turn" } });
+    } else if (m.method === "session/cancel" && first) {
+      process.exit(0);
+    } else if (m.method === "session/prompt" && !first) {
+      send({ id: m.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+      "utf8",
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Record<string, unknown>[] = [];
+    let buf = "";
+    const waiters: Array<() => void> = [];
+    stdout.on("data", (d: Buffer) => {
+      buf += d.toString("utf8");
+      for (let nl = buf.indexOf("\n"); nl !== -1; nl = buf.indexOf("\n")) {
+        const raw = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (raw) received.push(JSON.parse(raw) as Record<string, unknown>);
+      }
+      for (const w of waiters.splice(0)) w();
+    });
+    const waitFor = async (pred: () => boolean, timeoutMs = 5000) => {
+      const deadline = Date.now() + timeoutMs;
+      while (!pred()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting; got=${JSON.stringify(received)}`);
+        await new Promise<void>((r) => {
+          waiters.push(r);
+          setTimeout(r, 25);
+        });
+      }
+    };
+
+    const done = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      adapter: agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0 }),
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      keepaliveIntervalMs: 0,
+      restartBackoffMs: 5,
+    });
+
+    const send = (raw: string) => stdin.write(`${raw}\n`);
+    send(line({ id: 0, method: "initialize", params: { protocolVersion: 1 } }));
+    await waitFor(() => received.some((m) => m.id === 0));
+
+    // p1 open, p2 deferred steer (answered early by child), p3 open steer -> client sends session/cancel -> child exits 0.
+    send(promptReq(1, "initial"));
+    send(promptReq(2, "deferred steer", { meta: { "ais/steer_correlation_id": "corr-restart-p2" } }));
+    await waitFor(() => received.some((m) => m.id === 2));
+    send(promptReq(3, "cancelled steer", { meta: { "ais/steer_correlation_id": "corr-restart-p3" } }));
+    send(line({ method: "session/cancel", params: { sessionId: SESSION } }));
+
+    // Wait for both cancelled prompt responses (1 and 3) to arrive after in-place restart handling.
+    await waitFor(() => received.some((m) => m.id === 1) && received.some((m) => m.id === 3));
+
+    const idxP2Receipt = received.findIndex(
+      (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-restart-p2",
+    );
+    const idxP3Receipt = received.findIndex(
+      (m) => m.method === STEER_RECEIPT_METHOD && (m.params as SteerReceiptParams)?.correlationId === "corr-restart-p3",
+    );
+    const idxResp1 = received.findIndex((m) => m.id === 1);
+    const idxResp3 = received.findIndex((m) => m.id === 3);
+
+    expect(idxP2Receipt).toBeGreaterThan(-1);
+    expect(idxP3Receipt).toBeGreaterThan(-1);
+    expect(idxResp1).toBeGreaterThan(-1);
+    expect(idxResp3).toBeGreaterThan(-1);
+    // BOTH receipts (deferred p2 and cancelled p3) MUST strictly precede BOTH cancelled responses (1 and 3).
+    const firstCancelledRespIdx = Math.min(idxResp1, idxResp3);
+    expect(idxP2Receipt).toBeLessThan(firstCancelledRespIdx);
+    expect(idxP3Receipt).toBeLessThan(firstCancelledRespIdx);
+    expect((received[idxP2Receipt]!.params as SteerReceiptParams).state).toBe("unconsumed_on_turn_end");
+    expect((received[idxP3Receipt]!.params as SteerReceiptParams).state).toBe("rejected");
+    expect((received[idxP3Receipt]!.params as SteerReceiptParams).reason).toBe("cancelled");
+
+    stdin.end();
+    expect(await done).toBe(0);
+    g.close();
+  }, 15_000);
 });
