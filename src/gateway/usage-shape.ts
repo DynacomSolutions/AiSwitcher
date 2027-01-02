@@ -31,6 +31,7 @@ const PATH_SEGMENTS = new Set([
   "v1", "v2", "v3", "v4", "v1beta", "api", "coding", "paas", "backend-api", "codex", "xai", "cli-chat-proxy",
   "chat", "completions", "messages", "responses", "compact", "embeddings", "systemone", "models", "files",
   "batches", "count_tokens", "audio", "images", "rerank", "invoke", "invoke-with-response-stream", "converse", "converse-stream",
+  "oauth", "usage", "profile", "organizations", "reset_rate_limits", "wham", "billing", "zen", "go", "ws", "voice", "webrtc", "realtime",
 ]);
 
 const HTTP_METHODS = new Set(["GET", "HEAD", "POST", "PUT", "DELETE", "CONNECT", "OPTIONS", "TRACE", "PATCH"]);

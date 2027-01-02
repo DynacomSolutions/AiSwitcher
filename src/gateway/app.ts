@@ -4,7 +4,7 @@ import { isClaudeModelLabel, ROUTE_MODEL_ALIASES } from "../identities/model-pri
 import type { PoolUsage } from "../identities/pool/adapter.ts";
 import { exhaustedWeeklyReset, RECOVERY_MS, type AutoResetRecovery } from "./auto-reset.ts";
 import { isAutoResetProvider, type AutoResetProvider } from "./auto-reset-view.ts";
-import { extractToken } from "./auth.ts";
+import { badTokenLogEntry, extractToken } from "./auth.ts";
 import { BodyBudget } from "./body-budget.ts";
 import type { BrowserHub } from "./browser/hub.ts";
 import { createPairRoutes } from "./browser/pair.ts";
@@ -725,9 +725,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (appName === GROKBUILD_SHARED_PREFIX) {
     // T3 0.1.14 reads one process-wide `CURSOR_BACKEND_URL` across all `cursor` instances in a pod.
     // On `/_grokbuild/*`, resolve the active `grokbuild` app that owns the presented gateway token.
-    const candidate = queryCarriesToken(url.search) ? undefined : extractToken(req, GROKBUILD_SHARED_PREFIX);
+    const queryTokenRejected = queryCarriesToken(url.search);
+    const candidate = queryTokenRejected ? undefined : extractToken(req, GROKBUILD_SHARED_PREFIX);
     if (!candidate) {
       deps.metrics.authFailure("bad-token");
+      log(badTokenLogEntry({ req, app: GROKBUILD_SHARED_PREFIX, provider: "grokbuild", path: rest || "/", queryTokenRejected }));
       return providerError("cursor", 401, "invalid or missing gateway token", "bad_token");
     }
     try {
@@ -746,6 +748,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     if (!found) {
       deps.metrics.authFailure("bad-token");
+      log(badTokenLogEntry({ req, app: GROKBUILD_SHARED_PREFIX, provider: "grokbuild", path: rest || "/" }));
       return providerError("cursor", 401, "invalid or missing gateway token", "bad_token");
     }
   } else {
@@ -794,7 +797,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     queryKey = url.searchParams.get("key") ?? undefined;
     url.searchParams.delete("key");
   }
-  const token = sharedToken ?? (queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? (queryKey !== undefined && parseToken(queryKey) !== undefined ? queryKey : undefined)));
+  const queryTokenRejected = queryCarriesToken(url.search);
+  const token = sharedToken ?? (queryTokenRejected ? undefined : (extractToken(req, app.name) ?? (queryKey !== undefined && parseToken(queryKey) !== undefined ? queryKey : undefined)));
   let valid = sharedToken !== undefined;
   if (token && !valid) {
     try {
@@ -806,6 +810,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   }
   if (!valid) {
     deps.metrics.authFailure("bad-token", app.name);
+    log(badTokenLogEntry({ req, app: app.name, provider: app.provider, path: rest || "/", queryTokenRejected, queryKey }));
     return providerError(style, 401, "invalid or missing gateway token", "bad_token");
   }
   const agyKey = app.provider === "gemini" ? agyQuotaKey(req.headers.get(AGY_QUOTA_HEADER)) : undefined;

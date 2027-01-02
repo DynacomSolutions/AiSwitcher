@@ -11,6 +11,7 @@ import type { ProviderCredential } from "./providers/shared.ts";
 import { claudeManualOutcome, codexResultOutcome, failureOutcome, type ResetAttempt, type ResetAttemptResult } from "./reset-log.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
 import { SwrCache, type HoardKvClient } from "./kv-cache.ts";
+import { validateClaudeUsageBody } from "../identities/claude-usage-api.ts";
 
 /**
  * Account-feature requests (usage, reset credits, profile, plugins, ...) forwarded to the provider with the REAL login of the member
@@ -590,6 +591,9 @@ async function run(r: AccountRequest, cls: string): Promise<AccountResult> {
     // Pool: the served windows of the member the pool would use; the real reset grants of that member merged in when asked for.
     const ctx = { app: r.app, cache: {}, style: r.style, deps: r.deps, signal: r.signal };
     const served = await claudeUsageBody(ctx);
+    if (!validateClaudeUsageBody(served).ok) {
+      return { res: providerError(r.style, 503, "no usage figures are available for this app", "usage_unavailable"), cls };
+    }
     if (!wantsResets(r.search)) return { res: json(served), cls };
     let member: string | undefined;
     try {
@@ -772,6 +776,13 @@ async function fetchPinnedUsage(r: AccountRequest, member: string, key: string, 
     const res = await callAs({ ...r, signal: ac.signal }, member, { method: r.method, url: url + r.search });
     if (res.ok) {
       const body = new Uint8Array(await res.arrayBuffer());
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(body));
+      } catch {
+        return { kind: "transient" };
+      }
+      if (!validateClaudeUsageBody(parsed).ok) return { kind: "transient" };
       const contentType = res.headers.get("content-type") ?? "application/json";
       const entry: CachedAccountBody = { body, contentType, at: r.deps.now().getTime() };
       r.state.usage.set(key, entry);
