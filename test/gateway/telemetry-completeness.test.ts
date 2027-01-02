@@ -230,6 +230,46 @@ describe("ASTRA-16: incomplete_stream detection across SSE and framed protocols"
     })).text();
     expect((await rCodex.rows())[0]).toMatchObject({ status: "incomplete_stream", streamed: true });
 
+    const rCodexOk = await setupRig({
+      provider: "codex",
+      style: "openai",
+      fetchImpl: (async () =>
+        new Response(
+          `event: response.completed\ndata: {"type":"response.completed","response":{"model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","text":"${"x".repeat(1536 * 1024)}"}],"usage":{"input_tokens":600,"output_tokens":150,"input_tokens_details":{"cached_tokens":100}}}}\n\n`,
+          { headers: { "content-type": "text/event-stream" } },
+        )) as unknown as typeof fetch,
+    });
+    const resCodexOk = await rCodexOk.gw.request(`http://gw.test/${rCodexOk.app.name}/v1/responses`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${rCodexOk.token}`, "content-type": "application/json", "user-agent": "codex_cli_rs/0.180.0" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", stream: true, input: [] }),
+    });
+    expect(resCodexOk.status).toBe(200);
+    await resCodexOk.text();
+    expect((await rCodexOk.rows())[0]).toMatchObject({
+      status: "ok",
+      inputTokens: 500,
+      outputTokens: 150,
+      cacheReadTokens: 100,
+      streamed: true,
+    });
+
+    // Gemini blocked prompt (promptFeedback.blockReason without candidates) -> ok, not incomplete_stream
+    const rGemBlocked = await setupRig({
+      provider: "gemini",
+      style: "gemini",
+      fetchImpl: (async () =>
+        new Response('data: {"response":{"modelVersion":"gemini-4-neon","promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":42,"candidatesTokenCount":0}}}\n\n', {
+          headers: { "content-type": "text/event-stream" },
+        })) as unknown as typeof fetch,
+    });
+    await (await rGemBlocked.gw.request(`http://gw.test/${rGemBlocked.app.name}/v1internal:streamGenerateContent?alt=sse`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${rGemBlocked.token}`, "content-type": "application/json", "user-agent": "antigravity/1.6.7" },
+      body: JSON.stringify({ model: "gemini-4-neon", request: { contents: [] } }),
+    })).text();
+    expect((await rGemBlocked.rows())[0]).toMatchObject({ status: "ok", inputTokens: 42, outputTokens: 0, streamed: true });
+
     // Gemini truncated SSE (intermediate usageMetadata without finishReason)
     const rGem = await setupRig({
       provider: "gemini",
@@ -462,6 +502,10 @@ describe("CARBON-05: cyber_policy_violation classification, metrics, and logs", 
     expect(isCyberPolicyViolation({ message: "Blocked by our safety classifier." })).toBe(true);
     expect(isCyberPolicyViolation({ type: "invalid_request_error", message: "bad parameter" })).toBe(false);
     expect(isCyberPolicyViolation({ type: "rate_limit_error", code: "rate_limit_exceeded", message: "slow down" })).toBe(false);
+    expect(isCyberPolicyViolation({ message: "Request blocked: retry policy exceeded" })).toBe(false);
+    expect(isCyberPolicyViolation({ message: "Request was blocked by billing policy" })).toBe(false);
+    expect(isCyberPolicyViolation({ message: "Request was blocked by network policy" })).toBe(false);
+    expect(isCyberPolicyViolation({ message: "Request blocked: safety policy triggered" })).toBe(true);
     expect(isCyberPolicyViolation(undefined)).toBe(false);
   });
 
@@ -617,5 +661,59 @@ describe("ASTRA-17: effort extraction across 4,194,304 byte boundary", () => {
       FOUR_MIB + 1024,
     );
     expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: spoofedPersistent })).toBe("none");
+  });
+
+  test("terminates quickly when `]` sits at byte 0 of the 64 KiB tail window (with or without a trailing comma)", () => {
+    const TAIL_WINDOW = 64 * 1024;
+    // Place `]` at exact byte 0 of the 64 KiB tail window with NO trailing comma and no subsequent `]`.
+    const withoutCommaSuffix = `]${"x".repeat(TAIL_WINDOW - 1)}`;
+    expect(Buffer.byteLength(withoutCommaSuffix, "utf8")).toBe(TAIL_WINDOW);
+    const bodyWithoutComma = ENC.encode(
+      `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"${"a".repeat(FOUR_MIB)}${withoutCommaSuffix}"}]}`,
+    );
+    // Re-slice check: construct exact byte layout so byte `byteLength - TAIL_WINDOW` is `]`.
+    const tailWithoutComma = `]${"x".repeat(TAIL_WINDOW - 5)}"}]}`;
+    expect(Buffer.byteLength(tailWithoutComma, "utf8")).toBe(TAIL_WINDOW);
+    const exactWithoutComma = ENC.encode(
+      `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"${"a".repeat(FOUR_MIB)}${tailWithoutComma}`,
+    );
+    expect(exactWithoutComma[exactWithoutComma.byteLength - TAIL_WINDOW]).toBe(0x5d);
+    const t0 = performance.now();
+    expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: exactWithoutComma })).toBe("none");
+    expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: bodyWithoutComma })).toBe("none");
+
+    // Place `],` at exact byte 0 of the 64 KiB tail window (invalid JSON suffix, no later `]`).
+    const tailWithComma = `],${"x".repeat(TAIL_WINDOW - 6)}"}]}`;
+    expect(Buffer.byteLength(tailWithComma, "utf8")).toBe(TAIL_WINDOW);
+    const exactWithComma = ENC.encode(
+      `{"model":"gpt-6.3-astra","input":[{"role":"user","content":"${"a".repeat(FOUR_MIB)}${tailWithComma}`,
+    );
+    expect(exactWithComma[exactWithComma.byteLength - TAIL_WINDOW]).toBe(0x5d);
+    expect(exactWithComma[exactWithComma.byteLength - TAIL_WINDOW + 1]).toBe(0x2c);
+    expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: exactWithComma })).toBe("none");
+
+    // Also test a valid tail where `]` is at byte 0 of the 64 KiB tail window and NO later `]` exists at all.
+    const noOtherBracket = `]${"x".repeat(TAIL_WINDOW - 3)}"}`;
+    expect(Buffer.byteLength(noOtherBracket, "utf8")).toBe(TAIL_WINDOW);
+    const bodyNoOtherBracket = ENC.encode(
+      `{"model":"gpt-6.3-astra","content":"${"a".repeat(FOUR_MIB)}${noOtherBracket}`,
+    );
+    expect(bodyNoOtherBracket[bodyNoOtherBracket.byteLength - TAIL_WINDOW]).toBe(0x5d);
+    expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: bodyNoOtherBracket })).toBe("none");
+
+    const noOtherBracketComma = `],${"x".repeat(TAIL_WINDOW - 4)}"}`;
+    expect(Buffer.byteLength(noOtherBracketComma, "utf8")).toBe(TAIL_WINDOW);
+    const bodyNoOtherBracketComma = ENC.encode(
+      `{"model":"gpt-6.3-astra","content":"${"a".repeat(FOUR_MIB)}${noOtherBracketComma}`,
+    );
+    expect(bodyNoOtherBracketComma[bodyNoOtherBracketComma.byteLength - TAIL_WINDOW]).toBe(0x5d);
+    expect(bodyNoOtherBracketComma[bodyNoOtherBracketComma.byteLength - TAIL_WINDOW + 1]).toBe(0x2c);
+    expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: bodyNoOtherBracketComma })).toBe("none");
+
+    // Many non-comma `]` characters must also stay bounded by the per-iteration cap.
+    const manyBrackets = `${"]".repeat(TAIL_WINDOW - 2)}"}`;
+    const bodyManyBrackets = ENC.encode(`{"model":"gpt-6.3-astra","content":"${"a".repeat(FOUR_MIB)}${manyBrackets}`);
+    expect(extractThoughtLevel({ provider: "codex", model: "gpt-6.3-astra", bodyBytes: bodyManyBrackets })).toBe("none");
+    expect(performance.now() - t0).toBeLessThan(2_000);
   });
 });

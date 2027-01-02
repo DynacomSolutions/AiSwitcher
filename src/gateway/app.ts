@@ -4267,7 +4267,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       okStatus === "ok" &&
       httpStatus < 400 &&
       !inBody &&
-      tapStatus === "ok" &&
+      (tapStatus === "ok" || (tapStatus === "overflow" && counts !== undefined && hasUsageTokens(counts))) &&
       isCompleteStream
         ? okStatus
         : status === "ok" &&
@@ -4279,6 +4279,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             !fileUpload &&
             !binaryResponse &&
             isStreamedBody &&
+            tapStatus !== "overflow" &&
             !isCompleteStream
           ? "incomplete_stream"
           : status;

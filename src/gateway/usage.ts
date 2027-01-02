@@ -76,7 +76,16 @@ const MAX_CAPTURED_USAGE_OBJ_CHARS = 64 * 1024;
 const MAX_CAPTURED_SCALAR_CHARS = 512;
 
 const WATCHED_OBJECT_KEYS = new Set(["usage", "usageMetadata", "tokenUsage"]);
-const WATCHED_STRING_KEYS = new Set(["model", "modelVersion", "stop_reason", "finish_reason", "stopReason", "finishReason"]);
+const WATCHED_STRING_KEYS = new Set([
+  "model",
+  "modelVersion",
+  "stop_reason",
+  "finish_reason",
+  "stopReason",
+  "finishReason",
+  "blockReason",
+  "type",
+]);
 
 /**
  * Streaming JSON lexer that extracts usage objects (`usage`, `usageMetadata`,
@@ -712,6 +721,18 @@ export class UsageTap {
       (key, value) => {
         if (key === "model" || key === "modelVersion") {
           if (!opts?.ignoreModel) this.setModel(value);
+        } else if (key === "type") {
+          if (
+            (this.style === "openai-responses" && (value === "response.completed" || value === "response.incomplete")) ||
+            ((this.style === "anthropic" || this.style === "bedrock") && value === "message_stop")
+          ) {
+            this.terminal = true;
+          }
+        } else if (key === "blockReason") {
+          if (this.style === "gemini" && cleanLabel(value, MAX_STOP_REASON_CHARS)) {
+            this.noteStop(value);
+            this.terminal = true;
+          }
         } else {
           this.noteStop(value);
           if (
@@ -944,10 +965,25 @@ export class UsageTap {
     this.eventTooBig = false;
     this.eventScanner = undefined;
     if (scanner) {
+      if (
+        (this.style === "openai-responses" && (eventName === "response.completed" || eventName === "response.incomplete")) ||
+        (this.style === "anthropic" && eventName === "message_stop")
+      ) {
+        this.terminal = true;
+      }
       scanner.finish();
       return;
     }
-    if (skip || data.length === 0) return;
+    if (skip || data.length === 0) {
+      if (
+        skip &&
+        ((this.style === "openai-responses" && (eventName === "response.completed" || eventName === "response.incomplete")) ||
+          (this.style === "anthropic" && eventName === "message_stop"))
+      ) {
+        this.terminal = true;
+      }
+      return;
+    }
     const joined = data.join("\n");
     if (joined === "[DONE]") {
       if (this.style === "openai-chat") this.terminal = true;
@@ -1150,8 +1186,12 @@ export class UsageTap {
     this.setOpenAi(prompt, (num(u.candidatesTokenCount) ?? 0) + (num(u.thoughtsTokenCount) ?? 0), num(u.cachedContentTokenCount));
   }
 
-  /** Gemini: `finishReason` of a candidate, and `functionCall` parts (name only; no arguments are read). */
+  /** Gemini: `promptFeedback.blockReason`, `finishReason` of a candidate, and `functionCall` parts (name only; no arguments are read). */
   private noteGeminiMeta(root: Obj): void {
+    if (isObj(root.promptFeedback) && cleanLabel(root.promptFeedback.blockReason, MAX_STOP_REASON_CHARS)) {
+      this.noteStop(root.promptFeedback.blockReason);
+      this.terminal = true;
+    }
     if (!Array.isArray(root.candidates)) return;
     for (const candidate of root.candidates) {
       if (!isObj(candidate)) continue;

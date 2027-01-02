@@ -453,12 +453,12 @@ function extractThoughtLevelFromTail(
   if (tail.byteLength === 0) return undefined;
   const raw = dec.decode(tail);
   let pos = raw.lastIndexOf("]");
-  let attempts = 0;
-  while (pos !== -1 && attempts < 12) {
+  let iterations = 0;
+  while (pos >= 0 && iterations < 12) {
+    iterations += 1;
     let comma = pos + 1;
     while (comma < raw.length && (raw[comma] === " " || raw[comma] === "\t" || raw[comma] === "\r" || raw[comma] === "\n")) comma += 1;
     if (raw[comma] === ",") {
-      attempts += 1;
       const rest = raw.slice(comma + 1);
       for (const prefix of ["{", '{"request":{']) {
         try {
@@ -476,6 +476,7 @@ function extractThoughtLevelFromTail(
         }
       }
     }
+    if (pos <= 0) break;
     pos = raw.lastIndexOf("]", pos - 1);
   }
   return undefined;

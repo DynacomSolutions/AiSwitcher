@@ -126,7 +126,7 @@ export class ErrorPeek {
 
 const CYBER_POLICY_CODE_RE = /^(?:(?:cyber|content|safety|usage)[_-])?policy[_-]violation$|^cyber[_-]safety[_-]violation$/i;
 const CYBER_POLICY_MESSAGE_RE =
-  /\bcyber[_ -]?policy[_ -]?violation\b|\b(?:cyber(?:security)?|safety|content|usage)\s+policy\s+violation\b|\bviolat(?:es?|ing)\s+(?:our\s+)?(?:cyber(?:security)?|safety|usage|content)\s+polic(?:y|ies)\b|\bblocked\s+by\s+(?:our\s+)?(?:cyber(?:security)?|safety|content)\s+(?:filtering\s+)?(?:policy|filter|classifier|system)\b|\brequest\s+(?:was\s+)?blocked\b.*\b(?:policy|safety|cyber)\b/i;
+  /\bcyber[_ -]?policy[_ -]?violation\b|\b(?:cyber(?:security)?|safety|content|usage)\s+policy\s+violation\b|\bviolat(?:es?|ing)\s+(?:our\s+)?(?:cyber(?:security)?|safety|usage|content)\s+polic(?:y|ies)\b|\bblocked\s+by\s+(?:our\s+)?(?:cyber(?:security)?|safety|content)\s+(?:filtering\s+)?(?:policy|filter|classifier|system)\b|\brequest\s+(?:was\s+)?blocked\b.*\b(?:(?:cyber(?:security)?|safety|content|usage)\s+polic(?:y|ies)|safety|cyber(?:security)?)\b/i;
 
 /** True when an upstream or stream error summary represents a cyber or safety policy violation. */
 export function isCyberPolicyViolation(summary: UpstreamErrorSummary | undefined): boolean {
