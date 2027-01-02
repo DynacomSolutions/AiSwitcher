@@ -243,6 +243,7 @@ describe("gateway proxy fail-closed enforcement and ais_gateway_blocked_non_cli_
         const url = String(input);
         const ua = new Headers(init?.headers).get("user-agent");
         upstreamCalls.push({ url, ua });
+        if (url.includes("/api/oauth/usage")) return Response.json({ five_hour: { utilization: 10 } });
         return Response.json({ ok: true });
       }) as unknown as typeof fetch,
       now: () => new Date("2026-12-23T00:00:00.000Z"),

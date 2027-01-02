@@ -3,6 +3,7 @@ import net from "node:net";
 import { join } from "node:path";
 import { X509Certificate } from "node:crypto";
 import { queryCarriesToken, UNLIMITED_REQUEST_BODY_BYTES } from "./app.ts";
+import { badTokenLogEntry } from "./auth.ts";
 import { connectRefusalLabel, type ConnectRefusalLabel, isLoopbackAddress, logHost, normaliseConnectHost } from "./connect-guard.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_MESSAGE_PREFIX } from "./errors.ts";
 import { collapseSlashes } from "./routes.ts";
@@ -202,7 +203,10 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
     if (token?.startsWith(GATEWAY_TOKEN_PREFIX)) {
       // A gateway token is never handed to the real host, known or not.
       const app = await opts.appForToken(token, target.providers).catch(() => undefined);
-      if (!app) return denied(401, "authentication_error", "invalid gateway token", "bad_token");
+      if (!app) {
+        log(badTokenLogEntry({ req, app: `connect-proxy:${host}`, path }));
+        return denied(401, "authentication_error", "invalid gateway token", "bad_token");
+      }
       const servePath = (app.provider === "kimi" || app.provider === "zai") && app.style !== "anthropic" ? undefined : target.servePath(req.method, path, app.provider);
       if (servePath === undefined) {
         // On api.anthropic.com a kimi or zai app gets an Anthropic-shaped 404; the other hosts keep their 403.
@@ -213,7 +217,9 @@ export async function startUsageProxy(opts: UsageProxyOptions): Promise<RunningU
       return res;
     }
     // A gateway token in a place tokenOf did not read (query, extra text, doubled header) is never sent upstream.
-    if (queryCarriesToken(url.search) || [...req.headers.values()].some((v) => v.toLowerCase().includes(GATEWAY_TOKEN_PREFIX))) {
+    const queryTokenRejected = queryCarriesToken(url.search);
+    if (queryTokenRejected || [...req.headers.values()].some((v) => v.toLowerCase().includes(GATEWAY_TOKEN_PREFIX))) {
+      log(badTokenLogEntry({ req, app: `connect-proxy:${host}`, path, queryTokenRejected }));
       return denied(401, "authentication_error", "invalid gateway token", "bad_token");
     }
     const headers = hopClean(req.headers);

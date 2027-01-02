@@ -16,7 +16,7 @@ import { decodeSegment, upstreamHeaders, queryCarriesToken, type GatewayDeps } f
 import { dayStartIct } from "./caps.ts";
 import { validateOAuthRealtimeRequest } from "./cli-guard.ts";
 import { fallbackCount } from "./side-count.ts";
-import { extractToken } from "./auth.ts";
+import { badTokenLogEntry, extractToken } from "./auth.ts";
 import { providerError } from "./errors.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
 import { CLAUDE_ORG_UUID_RE, collapseSlashes, realtimeSocketUrl, sideDailyLimitFromEnv } from "./routes.ts";
@@ -543,7 +543,9 @@ export async function prepareRealtime(
   if (app.provider === "gemini") {
     if (!isGeminiLivePath(rest)) return { kind: "none" };
     const style = app.style;
-    const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
+    const queryTokenRejected = queryCarriesToken(url.search);
+    const subprotocolToken = extractSubprotocolToken(req);
+    const token = queryTokenRejected ? undefined : (extractToken(req, app.name) ?? subprotocolToken);
     let valid = false;
     if (token) {
       try {
@@ -554,6 +556,7 @@ export async function prepareRealtime(
     }
     if (!valid) {
       deps.metrics.authFailure("bad-token", app.name);
+      log(badTokenLogEntry({ req, app: app.name, provider: app.provider, path: rest || "/", queryTokenRejected, subprotocolToken }));
       return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
     }
     const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"));
@@ -599,7 +602,9 @@ export async function prepareRealtime(
           ? `claude:${isClaudeWebrtc ? "voice" : isClaudeTts ? "tts" : "stt"}`
           : "codex:realtime";
   const style = app.style;
-  const token = queryCarriesToken(url.search) ? undefined : (extractToken(req, app.name) ?? extractSubprotocolToken(req));
+  const queryTokenRejected = queryCarriesToken(url.search);
+  const subprotocolToken = extractSubprotocolToken(req);
+  const token = queryTokenRejected ? undefined : (extractToken(req, app.name) ?? subprotocolToken);
   let valid = false;
   if (token) {
     try {
@@ -610,6 +615,7 @@ export async function prepareRealtime(
   }
   if (!valid) {
     deps.metrics.authFailure("bad-token", app.name);
+    log(badTokenLogEntry({ req, app: app.name, provider: app.provider, path: rest || "/", queryTokenRejected, subprotocolToken }));
     return { kind: "refused", res: providerError(style, 401, "invalid or missing gateway token", "bad_token") };
   }
   const cliVerdict = validateOAuthRealtimeRequest(app.provider, req.headers.get("user-agent"));

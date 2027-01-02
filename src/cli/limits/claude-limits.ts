@@ -2,7 +2,7 @@ import { mkdir, readFile, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { aisCacheDir } from "../../shared/ais-home.ts";
 import type { Identity } from "../../identities/types.ts";
-import { FRESH_READ_TTL_MS, freshLastGood, fetchUsageBodyWithResets, manualResetFromCedarEmber, carriedManualReset, fetchMemberResets, extraUsageFromBody, claudePlanLabelFor, usageWindowsFromBody } from "../../identities/claude-usage-api.ts";
+import { FRESH_READ_TTL_MS, freshLastGood, fetchUsageBodyWithResets, manualResetFromCedarEmber, carriedManualReset, fetchMemberResets, extraUsageFromBody, claudePlanLabelFor, usageWindowsFromBody, validateClaudeUsageBody } from "../../identities/claude-usage-api.ts";
 import { claudeReadsViaGateway, fetchClaudeLimitsViaGateway, type ClaudeGatewayUsageDeps } from "../../identities/claude-gateway-usage.ts";
 import { reconcileOnceForFetch } from "../../identities/oauth-refresh.ts";
 import { spawnCapturedBounded } from "../../shared/exec.ts";
@@ -309,7 +309,8 @@ export async function fetchClaudeLimits(identity: Identity, deps: ClaudeLimitsDe
 
   // Fast path: one HTTP call. Any failure falls through to the spawn path below.
   const { body, status } = await (deps.fetchBody ?? fetchUsageBodyWithResets)(identity);
-  const apiWindows = body === undefined ? [] : windowsFromUsageBody(body);
+  const bodyValid = body !== undefined && validateClaudeUsageBody(body).ok;
+  const apiWindows = bodyValid ? windowsFromUsageBody(body) : [];
   if (apiWindows.length > 0) {
     const overage = overageFromUsageBody(body);
     const extraUsage = extraUsageFromBody(body);

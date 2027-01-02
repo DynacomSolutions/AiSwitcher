@@ -550,9 +550,11 @@ describe("served from pool state", () => {
     expect(body.limits).toContainEqual({ kind: "weekly_scoped", group: "weekly", percent: 100, resets_at: "2026-11-05T01:00:00.000Z", scope: { model: { id: null, display_name: "Fable" }, surface: null } });
   });
 
-  test("claude usage with no figures answers null windows", async () => {
+  test("claude usage with no figures answers 503 usage_unavailable instead of 200 with null windows", async () => {
     await addApp("cl", "claude", "anthropic");
-    expect(await (await call("cl", "/api/oauth/usage", { method: "GET" })).json()).toMatchObject({ five_hour: null, seven_day: null });
+    const res = await call("cl", "/api/oauth/usage", { method: "GET" });
+    expect(res.status).toBe(503);
+    expect(res.headers.get("x-ais-gateway-error")).toBe("usage_unavailable");
   });
 
   test("these claude routes are not special for a provider without them", async () => {
@@ -1156,6 +1158,7 @@ describe("claude account paths", () => {
   test("an account call is counted as a side call (no token rows) and not refused at the reserve", async () => {
     await addApp("cl", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
     usage.a = { status: "live", maxUtilization: 100, capturedAt: "" };
+    reply = () => Response.json({ five_hour: { utilization: 100, resets_at: "2026-11-02T13:00:00.000Z" } });
     expect((await call("cl", "/api/oauth/usage?cedar_ember=1", { method: "GET" })).status).toBe(200);
     expect(requests.at(-1)).toMatchObject({ provider: "claude", status: "ok", httpStatus: 200 });
     expect(await store.usageSince("cl", new Date(0))).toBe(0);
@@ -1181,6 +1184,7 @@ describe("claude account paths", () => {
   });
   test("plain pool usage is still served from pool state, trailing slash included", async () => {
     await addApp("cl", "claude", "anthropic");
+    usage.a = { status: "live", maxUtilization: 25, capturedAt: "", windows: [{ label: "five-hour", utilization: 25, resetsAt: "2026-11-02T13:00:00.000Z" }] };
     expect((await call("cl", "/api/oauth/usage/", { method: "GET" })).status).toBe(200);
     expect(seen).toHaveLength(0);
   });
@@ -1249,6 +1253,7 @@ describe("daily limits", () => {
   });
   test("served routes count against the same limit, and the count restarts the next day", async () => {
     await addApp("cl", "claude", "anthropic");
+    usage.a = { status: "live", maxUtilization: 25, capturedAt: "", windows: [{ label: "five-hour", utilization: 25 }] };
     deps.sideDailyLimit = 2;
     let t = NOW.getTime();
     deps.now = () => new Date(t);

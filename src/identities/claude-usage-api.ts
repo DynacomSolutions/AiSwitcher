@@ -186,11 +186,76 @@ export function bodyHasNoSessionLimit(body: unknown): boolean {
   return found.fiveHour === undefined && found.sevenDay !== undefined;
 }
 
-/** Defensive parse of the usage body: unknown/missing windows are skipped. */
+function validateClaudeUsageStructure(body: unknown): { ok: true; rec: Record<string, unknown> } | { ok: false; reason: string } {
+  if (typeof body !== "object" || body === null || Array.isArray(body)) {
+    return { ok: false, reason: "usage response body is not a JSON object" };
+  }
+  const rec = body as Record<string, unknown>;
+  if ("rate_limits" in rec) {
+    const rl = rec.rate_limits;
+    if (typeof rl !== "object" || rl === null || Array.isArray(rl) || Object.keys(rl).length === 0) {
+      return { ok: false, reason: "usage response carried an empty or malformed rate_limits object" };
+    }
+    const rlRec = rl as Record<string, unknown>;
+    if ("five_hour" in rlRec && rlRec.five_hour !== null && rlRec.five_hour !== undefined && window(rlRec.five_hour) === undefined) {
+      return { ok: false, reason: "usage response carried a malformed rate_limits.five_hour window" };
+    }
+    if ("seven_day" in rlRec && rlRec.seven_day !== null && rlRec.seven_day !== undefined && window(rlRec.seven_day) === undefined) {
+      return { ok: false, reason: "usage response carried a malformed rate_limits.seven_day window" };
+    }
+  }
+  if ("five_hour" in rec && rec.five_hour !== null && rec.five_hour !== undefined && window(rec.five_hour) === undefined) {
+    return { ok: false, reason: "usage response carried a malformed five_hour window" };
+  }
+  if ("seven_day" in rec && rec.seven_day !== null && rec.seven_day !== undefined && window(rec.seven_day) === undefined) {
+    return { ok: false, reason: "usage response carried a malformed seven_day window" };
+  }
+  return { ok: true, rec };
+}
+
+/**
+ * Validates a Claude `/api/oauth/usage` JSON body separately from HTTP 200 envelope success.
+ * Rejects non-objects, empty/malformed `rate_limits` objects, malformed non-null `five_hour`/`seven_day`
+ * windows, and bodies that carry neither a valid `five_hour` nor a valid `seven_day` utilisation reading.
+ */
+export function validateClaudeUsageBody(body: unknown): { ok: true } | { ok: false; reason: string } {
+  const structured = validateClaudeUsageStructure(body);
+  if (!structured.ok) return structured;
+  const { fiveHour, sevenDay } = usageWindowsFromBody(body);
+  if (fiveHour === undefined && sevenDay === undefined) {
+    return { ok: false, reason: "usage response carried no five_hour/seven_day utilisation" };
+  }
+  return { ok: true };
+}
+
+/**
+ * True when a Claude `/api/oauth/usage` body is structurally valid (no malformed `rate_limits` or window
+ * objects) and carries valid `cedar_ember` reset-credit grants, even when usage windows are null/absent.
+ * With `allowEmpty: true` (used when `cedar_ember=1` was explicitly requested), an empty `grants: []` list
+ * also counts as a valid reset-credit response.
+ */
+export function hasValidClaudeResetGrants(
+  body: unknown,
+  now: number = Date.now(),
+  opts: { allowEmpty?: boolean } = {},
+): body is { cedar_ember: unknown } {
+  const structured = validateClaudeUsageStructure(body);
+  if (!structured.ok) return false;
+  const cedar = structured.rec.cedar_ember;
+  const info = manualResetFromCedarEmber(cedar, now);
+  if (!info) return false;
+  const grants = info.grants ?? [];
+  const rawGrants = (cedar as { grants?: unknown }).grants;
+  if (Array.isArray(rawGrants) && rawGrants.length > 0 && grants.length === 0) return false;
+  return opts.allowEmpty === true || grants.length > 0;
+}
+
+/** Defensive parse of the usage body: unknown/missing/malformed windows are rejected. */
 export function parseUsageBody(body: unknown, capturedAt: string = new Date().toISOString()): MemberUsage {
+  const valid = validateClaudeUsageBody(body);
+  if (!valid.ok) return { status: "unavailable", error: valid.reason, capturedAt };
   const { fiveHour, sevenDay, scoped } = usageWindowsFromBody(body);
   const values = [fiveHour?.utilization, sevenDay?.utilization].filter((v): v is number => v !== undefined);
-  if (values.length === 0) return { status: "unavailable", error: "usage response carried no five_hour/seven_day utilisation", capturedAt };
   const extraUsage = extraUsageFromBody(body);
   return {
     status: "live",
@@ -596,8 +661,12 @@ export async function fetchUsageBodyWithResets(
     const response = await getUsage(token, CLAUDE_RESETS_URL, deps, true);
     if (response.status === 429) await recordBackoff(member, cacheDir, nowMs, num(response.headers.get("retry-after")));
     if (!response.ok) return { error: `usage endpoint answered HTTP ${response.status}`, status: response.status };
+    const body = await response.json();
+    if (typeof body !== "object" || body === null || Array.isArray(body)) {
+      return { error: "usage response body is not a JSON object", status: response.status };
+    }
     await clearBackoff(member, cacheDir);
-    return { body: await response.json() };
+    return { body };
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
   }
@@ -669,9 +738,9 @@ async function readMemberUsage(member: Identity, deps: FetchUsageDeps, cacheDir:
     return { status: "unavailable", error: "usage endpoint returned non-JSON", capturedAt };
   }
   const usage = parseUsageBody(body, capturedAt);
-  await clearBackoff(member, cacheDir);
-  await saveProviderBody(member, cacheDir, body, capturedAt);
   if (usage.status === "live") {
+    await clearBackoff(member, cacheDir);
+    await saveProviderBody(member, cacheDir, body, capturedAt);
     // Keep ais limits' extra fields (overage); replace what this read knows. Anthropic sends cedar_ember only near a limit:
     // without it the last seen grant list stays, marked stale.
     const { extraUsage: _old, manualReset: prevReset, ...prev } = (await loadLastGood(member, cacheDir)) ?? { toolName: "claude" as const };

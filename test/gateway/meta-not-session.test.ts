@@ -12,7 +12,7 @@ import type { ApiStyle, GatewayApp, GatewayProvider, UsageRow } from "../../src/
  */
 const FIXED = "SYNTHETIC_FIXTURE-app-session";
 const NOW = new Date("2026-12-05T08:00:00.000Z");
-const live = (u: number) => ({ status: "live" as const, maxUtilization: u, capturedAt: NOW.toISOString() });
+const live = (u: number) => ({ status: "live" as const, maxUtilization: u, windows: [{ label: "five-hour", utilization: u }], capturedAt: NOW.toISOString() });
 
 /** Usage tap results seen by the last `send` (a meta call must add none). */
 const taps: string[] = [];
