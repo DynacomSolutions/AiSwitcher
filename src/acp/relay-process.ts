@@ -165,6 +165,8 @@ export interface RelayProcessOptions {
   sessionResumeTimeoutMs?: number;
   /** See RelayOptions.turnBusyRetryDelaysMs. */
   turnBusyRetryDelaysMs?: readonly number[];
+  /** See RelayOptions.emitSteerReceipts. */
+  emitSteerReceipts?: boolean;
   /** The in-turn limit watch interval. Default IN_TURN_WATCH_MS. Only used when the adapter has inTurnLimit. */
   inTurnWatchMs?: number;
   /** Silence interval (ms) during an open `session/prompt` before sending a keepalive update. Default KEEPALIVE_INTERVAL_MS; 0 disables. */
@@ -334,7 +336,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
   const turnBusyRetryDelaysMs = opts.turnBusyRetryDelaysMs ?? envTurnBusyDelays;
   const limit = opts.limit === false ? undefined : (opts.limit ?? new LimitSnoozer({ log, env: opts.env ?? process.env }));
   let emitToClient = (_line: string): void => {};
-  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}), ...(turnBusyRetryDelaysMs !== undefined ? { turnBusyRetryDelaysMs } : {}) });
+  const relay = new AcpRelay({ ...(opts.adapter ? { adapter: opts.adapter } : {}), log, toAgent, toClient: (line) => emitToClient(line), ...(limit ? { limit } : {}), ...(opts.answerIdlePermissions === false ? { answerIdlePermissions: false } : {}), ...(opts.questionForms ? { questionForms: true } : {}), ...(opts.browserEntry ? { browserEntry: opts.browserEntry } : {}), ...(opts.limitInMessage ? { limitInMessage: true } : {}), ...(opts.cancelOrphanedAsks ? { cancelOrphanedAsks: true } : {}), ...(opts.recoverMidstreamInvalidArgument ? { recoverMidstreamInvalidArgument: true } : {}), ...(opts.maxMidstreamInvalidArgumentRetries !== undefined ? { maxMidstreamInvalidArgumentRetries: opts.maxMidstreamInvalidArgumentRetries } : {}), ...(opts.sessionResumeTimeoutMs !== undefined ? { sessionResumeTimeoutMs: opts.sessionResumeTimeoutMs } : {}), ...(turnBusyRetryDelaysMs !== undefined ? { turnBusyRetryDelaysMs } : {}), ...(opts.emitSteerReceipts !== undefined ? { emitSteerReceipts: opts.emitSteerReceipts } : {}) });
 
   return new Promise<number>((resolve) => {
     let done = false;
@@ -717,6 +719,8 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       await chain;
       const heldLines = relay.takeHeldLines();
       if (heldLines.length > 0) await write(Buffer.from(heldLines.map((l) => `${l}\n`).join(""), "utf8"));
+      const steerReceipts = relay.takeEndSteerReceipts("agent_ended");
+      if (steerReceipts.length > 0) await write(Buffer.from(steerReceipts.map((l) => `${l}\n`).join(""), "utf8"));
       const ids = allOpenPromptIds();
       if (ids.length > 0) {
         const message = agentEndMessage(why);

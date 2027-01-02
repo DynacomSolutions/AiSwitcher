@@ -18,9 +18,12 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { RelayAdapter, TurnFailure, TurnOutcome } from "./relay.ts";
+import type { RelayAdapter, SteerConsumptionCheck, TurnFailure, TurnOutcome } from "./relay.ts";
 
 const SESSION_ID = /^[\w-]{1,128}$/;
+const USER_STEP_TYPE = 14;
+const PLANNER_STEP_TYPE = 15;
+const PLANNER_DONE_STATUS = 3;
 const ERROR_STEP_TYPE = 17;
 const MAX_ERROR_PAYLOAD_BYTES = 16384;
 /** Maximum bytes read per task log file on a single keepalive poll tick. */
@@ -118,6 +121,39 @@ const lastStepAfter = (index: number) => (db: Database): LastStep | undefined =>
   return { index: row.idx, type: row.type, ...(payload ? { payload } : {}) };
 };
 
+interface SteerStepMatch {
+  userIdx: number;
+  plannerIdx: number;
+}
+
+const hasStatusColumn = (db: Database): boolean => {
+  const cols = db.query("PRAGMA table_info(steps)").all() as Array<{ name?: string }>;
+  return cols.some((c) => c.name === "status");
+};
+
+const MAX_STEER_NEEDLE_CHARS = 4096;
+const MAX_STEER_NEEDLES = 8;
+
+const matchedSteerStepsAfter = (startIndex: number, textNeedles: readonly Uint8Array[]) => (db: Database): { matches: SteerStepMatch[]; userIndices: number[] } | undefined => {
+  if (!hasStatusColumn(db)) return undefined;
+  const textClause = textNeedles.map(() => " AND instr(CAST(i.step_payload AS BLOB), ?) > 0").join("");
+  const matches = db
+    .query(
+      "SELECT i.idx AS userIdx, MIN(p.idx) AS plannerIdx " +
+        "FROM steps i " +
+        "JOIN steps p ON p.idx > i.idx " +
+        `WHERE i.idx > ? AND i.step_type = ?${textClause} ` +
+        "AND p.step_type = ? AND p.status = ? " +
+        "GROUP BY i.idx " +
+        "ORDER BY i.idx ASC",
+    )
+    .all(startIndex, USER_STEP_TYPE, ...textNeedles, PLANNER_STEP_TYPE, PLANNER_DONE_STATUS) as SteerStepMatch[];
+  const userRows = db
+    .query(`SELECT i.idx AS userIdx FROM steps i WHERE i.idx > ? AND i.step_type = ?${textClause} ORDER BY i.idx ASC`)
+    .all(startIndex, USER_STEP_TYPE, ...textNeedles) as Array<{ userIdx: number }>;
+  return { matches, userIndices: userRows.map((r) => r.userIdx) };
+};
+
 export interface AgyTurnOptions {
   waitMs?: number;
   sleep?: (ms: number) => Promise<void>;
@@ -180,6 +216,8 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const now = opts.now ?? (() => Date.now());
   const taskStateByMark = new WeakMap<object, TaskPollState>();
+  /** Per-session consumed `step_type = 14` indices so repeated identical steer texts never share a single proof. */
+  const matchedSteerIndicesBySession = new Map<string, Set<number>>();
   const logOf = (sessionId: string): string | undefined => {
     if (!SESSION_ID.test(sessionId)) return undefined;
     for (const root of roots) {
@@ -205,6 +243,62 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
         // DB unreadable/locked at prompt start: omit `index` so `turnOutcome` will not blame an older step on this turn,
         // while keeping `taskLogOffsets` for live task log tailing.
         return { ...taskField };
+      }
+    },
+    async steerConsumed(
+      sessionId: string,
+      mark: unknown,
+      textBlocks: readonly string[],
+      checkOpts?: { waitMs?: number },
+    ): Promise<SteerConsumptionCheck> {
+      const m = mark as Mark | undefined;
+      if (!m || typeof m.index !== "number") return { state: "unknown", evidence: { dbAvailable: false } };
+      const enc = new TextEncoder();
+      const needles = textBlocks
+        .map((b) => b.trim())
+        .filter((b) => b !== "")
+        .slice(0, MAX_STEER_NEEDLES)
+        .map((b) => enc.encode(b.slice(0, MAX_STEER_NEEDLE_CHARS)));
+      let used = matchedSteerIndicesBySession.get(sessionId);
+      if (!used) {
+        used = new Set<number>();
+        matchedSteerIndicesBySession.set(sessionId, used);
+      }
+      const budgetMs = checkOpts?.waitMs ?? waitMs;
+      const deadline = now() + budgetMs;
+      let sawReadableSteps = false;
+      let lastUserStepFound = false;
+      for (;;) {
+        const file = logOf(sessionId);
+        let res: { matches: SteerStepMatch[]; userIndices: number[] } | undefined;
+        try {
+          res = file ? withDb(file, matchedSteerStepsAfter(m.index, needles)) : undefined;
+        } catch {
+          res = undefined;
+        }
+        if (res !== undefined) {
+          sawReadableSteps = true;
+          lastUserStepFound = res.userIndices.some((idx) => !used.has(idx));
+          for (const row of res.matches) {
+            if (!used.has(row.userIdx)) {
+              used.add(row.userIdx);
+              return {
+                state: "consumed",
+                evidence: { dbAvailable: true, userStepIdx: row.userIdx, plannerStepIdx: row.plannerIdx },
+              };
+            }
+          }
+        }
+        if (now() >= deadline) {
+          return {
+            state: sawReadableSteps ? "unconsumed" : "unknown",
+            evidence: {
+              dbAvailable: sawReadableSteps,
+              ...(sawReadableSteps ? { userStepFound: lastUserStepFound } : {}),
+            },
+          };
+        }
+        await sleep(STEP_MS);
       }
     },
     async turnOutcome(sessionId: string, mark: unknown, expectFailure = false): Promise<TurnOutcome> {

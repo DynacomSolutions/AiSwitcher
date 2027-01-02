@@ -63,11 +63,72 @@
  *   to the client prompt key, preserving the original prompt params. Cancel, steer, child exit, or restart clears the
  *   pending timer cleanly; retry exhaustion surfaces the final error honestly.
  *
+ * Explicit steer-consumption receipts (`_ais/steer_receipt`, ASTRA-14/15, mo-hz16wl):
+ * - When a `session/prompt` steers an active session (arrives while another prompt is open on the same session, or carries
+ *   explicit `_meta["ais/steer_correlation_id"]` / `_meta["ais/steer"]` metadata), the relay tracks it with a stable
+ *   correlation ID and emits a JSON-RPC 2.0 extension notification (`method: "_ais/steer_receipt"`, no `id`) strictly
+ *   before the turn-ending prompt response reaches T3.
+ * - For `agy`, `agyAdapter.steerConsumed` verifies against the pod-local SQLite `steps` table (`step_type = 14` matching
+ *   the steer text after the prompt baseline followed by `step_type = 15` with `status = 3`), claiming each `step_type = 14`
+ *   index at most once so identical repeated steer text is never conflated. If the local DB is missing or unreadable, it
+ *   fails closed (`unconsumed_on_turn_end`, `reason: "session_log_unavailable"`).
+ * - For other ACP children without a local session-log verifier, `consumed` requires `stopReason: "end_turn"` with real
+ *   post-steer output (or `adapter.turnOutcome === "ok"`); otherwise `unconsumed_on_turn_end` or `rejected` is emitted.
+ *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
 import { redactText } from "../gateway/upstream-error.ts";
 import { fromButtonAnswer, toButtonForm, type FormMap } from "./question-form.ts";
 import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, MAX_RESET_MS, resetFromRetryDelay, resetFromText, USAGE_LIMIT_RPC_CODE, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
+
+/** Explicit steer-consumption receipt notification method emitted on the ACP stdio stream (`ASTRA-14/15`, `mo-hz16wl`). */
+export const STEER_RECEIPT_METHOD = "_ais/steer_receipt";
+/** Schema version for `_ais/steer_receipt` notification payloads. */
+export const STEER_RECEIPT_SCHEMA_VERSION = 1;
+/** Final consumption states emitted on `_ais/steer_receipt`. */
+export type SteerReceiptState = "consumed" | "unconsumed_on_turn_end" | "rejected";
+/** How the relay determined a steer receipt state. */
+export type SteerReceiptEvidenceSource = "session_log" | "acp_stream" | "rpc_response" | "relay_lifecycle";
+
+/** Result returned by an adapter's `steerConsumed` probe against the child agent's local session log. */
+export interface SteerConsumptionCheck {
+  state: "consumed" | "unconsumed" | "unknown";
+  evidence?: {
+    dbAvailable?: boolean;
+    userStepFound?: boolean;
+    userStepIdx?: number;
+    plannerStepIdx?: number;
+  };
+}
+
+/** Structured payload carried by `_ais/steer_receipt` notifications (`params`). */
+export interface SteerReceiptParams {
+  version: typeof STEER_RECEIPT_SCHEMA_VERSION;
+  source: typeof ERROR_SOURCE;
+  sessionId: string;
+  /** Stable per-steer correlation ID: client-provided (`_meta["ais/steer_correlation_id"]` / `_meta["ais/steerId"]` / `_meta["ais/steer"].correlationId` / `messageId`) or deterministic relay fallback. */
+  correlationId: string;
+  /** JSON-RPC `id` of the steered `session/prompt` request. */
+  promptRequestId: string | number;
+  /** JSON-RPC `id` of the active `session/prompt` that was open when this steer arrived, if one was open. */
+  supersededPromptRequestId?: string | number;
+  state: SteerReceiptState;
+  evidenceSource: SteerReceiptEvidenceSource;
+  /** Machine-readable diagnostic reason (e.g. `session_log_verified`, `session_log_unmatched`, `planner_step_incomplete`, `session_log_unavailable`, `acp_output_and_end_turn`, `no_output_on_turn_end`, `cancelled`, `rpc_error`, `prompt_refusal`, `agent_ended`, `agent_restarted`). */
+  reason: string;
+  /** Child agent's stopReason when the prompt ended with a JSON-RPC result. */
+  stopReason?: string;
+  /** JSON-RPC error code or error data code when the prompt ended with a JSON-RPC error. */
+  errorCode?: number | string;
+  /** Session-log step indices when verified against the child's local SQLite steps table (`agy`). */
+  userStepIdx?: number;
+  plannerStepIdx?: number;
+  /** Whether the child's local session log was readable with the required schema (`agy`). */
+  dbAvailable?: boolean;
+  /** Whether an unclaimed user input step matching the steer text was found in the session log (`agy`). */
+  userStepFound?: boolean;
+  emittedAtMs: number;
+}
 
 /** Why a turn failed, from the agent's own records. */
 export interface TurnFailure {
@@ -103,6 +164,17 @@ export interface RelayAdapter {
    * whose `promptStarting` returned `mark`. Returns undefined when no new output is available. Must never throw.
    */
   pollToolOutput?(sessionId: string, mark: unknown): Promise<string | undefined>;
+  /**
+   * Verifies against the agent's local session log whether a steered `session/prompt` (whose `promptStarting` returned
+   * `mark`) was actually persisted and answered by the child agent. Each matched user step is claimed at most once so
+   * identical repeated steer text cannot share a single proof. Must never throw.
+   */
+  steerConsumed?(
+    sessionId: string,
+    mark: unknown,
+    textBlocks: readonly string[],
+    opts?: { waitMs?: number },
+  ): Promise<SteerConsumptionCheck>;
 }
 
 export interface RelayOptions {
@@ -170,6 +242,12 @@ export interface RelayOptions {
    * was already streamed to the client. Default `DEFAULT_LOOPBACK_RETRY_DELAYS_MS`. Pass `[]` to disable retries.
    */
   loopbackRetryDelaysMs?: readonly number[];
+  /**
+   * Whether the relay emits explicit `_ais/steer_receipt` JSON-RPC notifications when a steered `session/prompt`
+   * settles (`consumed`, `unconsumed_on_turn_end`, or `rejected`). Default true for all ACP relays; set false only when
+   * testing legacy non-receipt streams.
+   */
+  emitSteerReceipts?: boolean;
 }
 
 /** Default silence interval (ms) during an open `session/prompt` before emitting an ACP keepalive update. */
@@ -661,6 +739,79 @@ interface Prompt {
   loopbackTimer?: ReturnType<typeof setTimeout>;
   /** Original error/reason saved when scheduling a loopback `ECONNREFUSED` retry, in case output arrives during backoff. */
   loopbackPendingError?: { msgError?: unknown; reason: string };
+  /** True when `adapter.turnOutcome` explicitly returned `"ok"` for this prompt's response. */
+  adapterTurnOk?: boolean;
+  /** Trimmed non-empty user text blocks from `params.prompt` (never logged; used only for local session-log disambiguation). */
+  textBlocks?: string[];
+}
+
+interface PendingSteer {
+  promptKey: string;
+  promptId: string | number;
+  supersededPromptId?: string | number;
+  sessionId: string;
+  correlationId: string;
+  mark: unknown;
+  /** Trimmed non-empty text blocks from `params.prompt` (never logged or emitted; used only for local session-log checks). */
+  textBlocks: string[];
+  hadRealOutput: boolean;
+  promptResponded: boolean;
+  promptStopReason?: string;
+  adapterTurnOk: boolean;
+  explicitlyCancelled: boolean;
+}
+
+const MAX_CORRELATION_ID_LEN = 256;
+const MAX_PROMPT_TEXT_BLOCK_CHARS = 4096;
+const MAX_PROMPT_TEXT_BLOCKS = 8;
+
+function safeCorrelationId(v: unknown): string | undefined {
+  const s = str(v);
+  if (s === undefined || s.length > MAX_CORRELATION_ID_LEN || /[\x00-\x1f\x7f]/.test(s)) return undefined;
+  return s;
+}
+
+function extractSteerMeta(params: Json | undefined): { explicit: boolean; correlationId?: string } {
+  const meta = obj(params?._meta);
+  const steerMetaObj = obj(meta?.["ais/steer"]);
+  const steerFlag = meta?.["ais/steer"] === true || steerMetaObj !== undefined;
+  const explicitId =
+    safeCorrelationId(meta?.["ais/steer_correlation_id"]) ??
+    safeCorrelationId(meta?.["ais/steerId"]) ??
+    safeCorrelationId(steerMetaObj?.correlationId) ??
+    safeCorrelationId(steerMetaObj?.id) ??
+    safeCorrelationId(steerMetaObj?.messageId);
+  if (explicitId !== undefined) return { explicit: true, correlationId: explicitId };
+  const fallbackId =
+    safeCorrelationId(meta?.["ais/correlationId"]) ??
+    safeCorrelationId(meta?.correlationId) ??
+    safeCorrelationId(meta?.messageId) ??
+    safeCorrelationId(params?.correlationId) ??
+    safeCorrelationId(params?.messageId);
+  return { explicit: steerFlag, ...(fallbackId !== undefined ? { correlationId: fallbackId } : {}) };
+}
+
+function extractPromptTextBlocks(promptField: unknown): string[] {
+  const out: string[] = [];
+  const push = (v: unknown): void => {
+    if (out.length >= MAX_PROMPT_TEXT_BLOCKS || typeof v !== "string") return;
+    const trimmed = v.trim();
+    if (trimmed !== "") out.push(trimmed.slice(0, MAX_PROMPT_TEXT_BLOCK_CHARS));
+  };
+  if (typeof promptField === "string") {
+    push(promptField);
+    return out;
+  }
+  if (!Array.isArray(promptField)) return out;
+  for (const item of promptField) {
+    if (out.length >= MAX_PROMPT_TEXT_BLOCKS) break;
+    if (typeof item === "string") push(item);
+    else {
+      const b = obj(item);
+      if (b && (b.type === undefined || b.type === "text")) push(b.text);
+    }
+  }
+  return out;
 }
 
 /**
@@ -798,6 +949,11 @@ export class AcpRelay {
   private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
   /** Ids of timed-out `session/load` / `session/resume` requests so a late child answer is dropped once. */
   private readonly timedOutSessionLoads = new Set<string>();
+  /** Steered `session/prompt` entries awaiting a deterministic `_ais/steer_receipt` notification (FIFO order). */
+  private readonly pendingSteers = new Map<string, PendingSteer>();
+  /** Superseded non-steer prompts that completed with `end_turn` whose local log step should be reserved before matching same-text steers. */
+  private readonly unclaimedSuperseded = new Map<string, Array<{ mark: unknown; textBlocks: string[] }>>();
+  private steerReceiptSeq = 0;
   /** Synthesized client error lines emitted when `opts.toClient` is not supplied. */
   private readonly pendingClientLines: string[] = [];
 
@@ -1078,11 +1234,24 @@ export class AcpRelay {
     }
     if (!msg || msg.method !== "session/prompt") return;
     const key = idKey(msg.id);
-    const sessionId = str(obj(msg.params)?.sessionId);
+    const params = obj(msg.params);
+    const sessionId = str(params?.sessionId);
     if (key === undefined || sessionId === undefined) return;
     this.cancelOrphans(sessionId);
+    let supersededPromptId: string | number | undefined;
     for (const [pk, p] of this.prompts) {
-      if (p.sessionId === sessionId) this.cancelPrompt(pk, p); // a steer ends the open prompt
+      if (p.sessionId === sessionId) {
+        if (!p.cancelled && supersededPromptId === undefined) supersededPromptId = p.id;
+        this.cancelPrompt(pk, p, "superseded"); // a steer ends the open prompt
+      }
+    }
+    if (supersededPromptId === undefined) {
+      for (const p of this.prompts.values()) {
+        if (p.sessionId === sessionId) {
+          supersededPromptId = p.id;
+          break;
+        }
+      }
     }
     // A new prompt (including a steer) starts a fresh turn: retire the previous turn's open tools into `finishedTools`
     // (preserving already-finished keys) so late `tool_call_update` frames from turn 1 cannot reopen old/completed cards.
@@ -1099,7 +1268,34 @@ export class AcpRelay {
       mark = undefined;
     }
     this.messageTail.delete(sessionId);
-    this.prompts.set(key, { id: msg.id as string | number, sessionId, mark, outputAtStart: this.output.get(sessionId) ?? 0, startedAt: this.now(), rawLine: line });
+    const promptId = msg.id as string | number;
+    const textBlocks = extractPromptTextBlocks(params?.prompt);
+    this.prompts.set(key, {
+      id: promptId,
+      sessionId,
+      mark,
+      outputAtStart: this.output.get(sessionId) ?? 0,
+      startedAt: this.now(),
+      rawLine: line,
+      ...(textBlocks.length > 0 ? { textBlocks } : {}),
+    });
+    const steerMeta = extractSteerMeta(params);
+    if (this.opts.emitSteerReceipts !== false && (supersededPromptId !== undefined || steerMeta.explicit)) {
+      const correlationId = steerMeta.correlationId ?? `ais-steer:${sessionId}:${String(promptId)}:${++this.steerReceiptSeq}`;
+      this.pendingSteers.set(key, {
+        promptKey: key,
+        promptId,
+        ...(supersededPromptId !== undefined ? { supersededPromptId } : {}),
+        sessionId,
+        correlationId,
+        mark,
+        textBlocks,
+        hadRealOutput: false,
+        promptResponded: false,
+        adapterTurnOk: false,
+        explicitlyCancelled: false,
+      });
+    }
     return undefined;
   }
 
@@ -1162,6 +1358,18 @@ export class AcpRelay {
         this.dropPendingAsks(p.sessionId);
         this.dropActiveTools(p.sessionId);
       }
+      const steer = this.pendingSteers.get(promptKey);
+      if (steer) {
+        this.pendingSteers.delete(promptKey);
+        this.emitToClient(
+          this.formatSteerReceipt(steer, {
+            state: "rejected",
+            evidenceSource: "relay_lifecycle",
+            reason: steer.explicitlyCancelled ? "cancelled" : "superseded_before_dispatch",
+            stopReason: "cancelled",
+          }),
+        );
+      }
       this.emitToClient(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }));
       this.opts.log?.(
         isBusyId
@@ -1193,8 +1401,12 @@ export class AcpRelay {
    * backoff (already rejected by the child), the timer is cancelled and a synthetic `stopReason: "cancelled"` response is
    * emitted immediately so the client does not hang waiting for a child that will never answer.
    */
-  private cancelPrompt(promptKey: string, p: Prompt): void {
+  private cancelPrompt(promptKey: string, p: Prompt, cause: "client_cancel" | "superseded" | "in_turn_limit" = "client_cancel"): void {
     p.cancelled = true;
+    if (cause !== "superseded") {
+      const steer = this.pendingSteers.get(promptKey);
+      if (steer) steer.explicitlyCancelled = true;
+    }
     const hadBusyTimer = p.turnBusyTimer !== undefined;
     const hadLoopbackTimer = p.loopbackTimer !== undefined;
     if (hadBusyTimer || hadLoopbackTimer) {
@@ -1214,6 +1426,18 @@ export class AcpRelay {
       if (!this.promptOpen(p.sessionId)) {
         this.dropPendingAsks(p.sessionId);
         this.dropActiveTools(p.sessionId);
+      }
+      const steer = this.pendingSteers.get(promptKey);
+      if (steer) {
+        this.pendingSteers.delete(promptKey);
+        this.emitToClient(
+          this.formatSteerReceipt(steer, {
+            state: "rejected",
+            evidenceSource: "relay_lifecycle",
+            reason: cause === "in_turn_limit" ? "in_turn_limit_cancelled" : cause === "superseded" ? "superseded_during_backoff" : "cancelled",
+            stopReason: "cancelled",
+          }),
+        );
       }
       this.emitToClient(JSON.stringify({ jsonrpc: "2.0", id: p.id, result: { stopReason: "cancelled" } }));
       this.opts.log?.(
@@ -1345,8 +1569,302 @@ export class AcpRelay {
       this.clearPromptBusyRetry(key, p);
       ids.push(p.id);
       this.prompts.delete(key);
+      const steer = this.pendingSteers.get(key);
+      if (steer) {
+        this.pendingSteers.delete(key);
+        this.emitToClient(
+          this.formatSteerReceipt(steer, {
+            state: "rejected",
+            evidenceSource: "relay_lifecycle",
+            reason: steer.explicitlyCancelled ? "cancelled" : "agent_restarted",
+            stopReason: "cancelled",
+          }),
+        );
+      }
     }
     return ids;
+  }
+
+  /**
+   * Formats one `_ais/steer_receipt` JSON-RPC notification line. Uses an underscore-prefixed extension notification
+   * method (ACP extension namespace) with no `id` so standard ACP parsers safely ignore it while T3's steer tracker
+   * can consume deterministic per-steer receipts.
+   */
+  private formatSteerReceipt(
+    steer: PendingSteer,
+    detail: {
+      state: SteerReceiptState;
+      evidenceSource: SteerReceiptEvidenceSource;
+      reason: string;
+      stopReason?: string;
+      errorCode?: number | string;
+      userStepIdx?: number;
+      plannerStepIdx?: number;
+      dbAvailable?: boolean;
+      userStepFound?: boolean;
+    },
+  ): string {
+    const params: SteerReceiptParams = {
+      version: STEER_RECEIPT_SCHEMA_VERSION,
+      source: ERROR_SOURCE,
+      sessionId: steer.sessionId,
+      correlationId: steer.correlationId,
+      promptRequestId: steer.promptId,
+      ...(steer.supersededPromptId !== undefined ? { supersededPromptRequestId: steer.supersededPromptId } : {}),
+      state: detail.state,
+      evidenceSource: detail.evidenceSource,
+      reason: detail.reason,
+      ...(detail.stopReason !== undefined ? { stopReason: detail.stopReason } : {}),
+      ...(detail.errorCode !== undefined ? { errorCode: detail.errorCode } : {}),
+      ...(detail.userStepIdx !== undefined ? { userStepIdx: detail.userStepIdx } : {}),
+      ...(detail.plannerStepIdx !== undefined ? { plannerStepIdx: detail.plannerStepIdx } : {}),
+      ...(detail.dbAvailable !== undefined ? { dbAvailable: detail.dbAvailable } : {}),
+      ...(detail.userStepFound !== undefined ? { userStepFound: detail.userStepFound } : {}),
+      emittedAtMs: this.now(),
+    };
+    return JSON.stringify({ jsonrpc: "2.0", method: STEER_RECEIPT_METHOD, params });
+  }
+
+  /**
+   * Evaluates one pending steer against either the adapter's local session-log verifier (`steerConsumed`, e.g. `agy`
+   * SQLite `steps`) or the ACP wire evidence (`hadRealOutput` / `adapterTurnOk` / `stopReason`).
+   * Returns a formatted `_ais/steer_receipt` line, or `undefined` if `deferIfUnconfirmed` is true and the steer is not
+   * yet proven consumed while other prompts remain open on the session.
+   */
+  private async evaluateSteerReceipt(
+    steer: PendingSteer,
+    opts: { deferIfUnconfirmed: boolean; waitMs?: number },
+  ): Promise<string | undefined> {
+    if (steer.explicitlyCancelled) {
+      return this.formatSteerReceipt(steer, {
+        state: "rejected",
+        evidenceSource: "rpc_response",
+        reason: "cancelled",
+        ...(steer.promptStopReason !== undefined ? { stopReason: steer.promptStopReason } : {}),
+      });
+    }
+    const verify = this.opts.adapter?.steerConsumed?.bind(this.opts.adapter);
+    if (verify) {
+      let check: SteerConsumptionCheck;
+      try {
+        check = await verify(
+          steer.sessionId,
+          steer.mark,
+          steer.textBlocks,
+          opts.waitMs !== undefined ? { waitMs: opts.waitMs } : undefined,
+        );
+      } catch {
+        check = { state: "unknown", evidence: { dbAvailable: false } };
+      }
+      if (check.state === "consumed") {
+        return this.formatSteerReceipt(steer, {
+          state: "consumed",
+          evidenceSource: "session_log",
+          reason: "session_log_verified",
+          ...(steer.promptStopReason !== undefined ? { stopReason: steer.promptStopReason } : {}),
+          ...(check.evidence?.userStepIdx !== undefined ? { userStepIdx: check.evidence.userStepIdx } : {}),
+          ...(check.evidence?.plannerStepIdx !== undefined ? { plannerStepIdx: check.evidence.plannerStepIdx } : {}),
+          dbAvailable: true,
+        });
+      }
+      if (opts.deferIfUnconfirmed) return undefined;
+      if (check.state === "unconsumed") {
+        return this.formatSteerReceipt(steer, {
+          state: "unconsumed_on_turn_end",
+          evidenceSource: "session_log",
+          reason: check.evidence?.userStepFound ? "planner_step_incomplete" : "session_log_unmatched",
+          ...(steer.promptStopReason !== undefined ? { stopReason: steer.promptStopReason } : {}),
+          dbAvailable: true,
+          userStepFound: Boolean(check.evidence?.userStepFound),
+        });
+      }
+      // Fail-closed: when a session-log verifier is configured (agy) and the DB is unavailable or unreadable, never
+      // fabricate `consumed` from attempted dispatch alone.
+      return this.formatSteerReceipt(steer, {
+        state: "unconsumed_on_turn_end",
+        evidenceSource: "session_log",
+        reason: "session_log_unavailable",
+        ...(steer.promptStopReason !== undefined ? { stopReason: steer.promptStopReason } : {}),
+        dbAvailable: false,
+      });
+    }
+
+    // Generic ACP child (no local session-log verifier): require an accepted `end_turn` plus real post-steer output
+    // or explicit adapter turn-ok proof before declaring `consumed`.
+    if (steer.promptStopReason === "end_turn" && (steer.hadRealOutput || steer.adapterTurnOk)) {
+      return this.formatSteerReceipt(steer, {
+        state: "consumed",
+        evidenceSource: "acp_stream",
+        reason: steer.adapterTurnOk ? "adapter_turn_ok" : "acp_output_and_end_turn",
+        stopReason: steer.promptStopReason,
+      });
+    }
+    if (opts.deferIfUnconfirmed) return undefined;
+    return this.formatSteerReceipt(steer, {
+      state: "unconsumed_on_turn_end",
+      evidenceSource: "acp_stream",
+      reason: steer.promptStopReason === "end_turn" ? "no_output_on_turn_end" : "unconfirmed_on_turn_end",
+      ...(steer.promptStopReason !== undefined ? { stopReason: steer.promptStopReason } : {}),
+    });
+  }
+
+  /**
+   * Produces `_ais/steer_receipt` notification lines for steers whose prompt ended or whose session turn is now ending.
+   * Returned lines are placed strictly BEFORE the triggering prompt's JSON-RPC response so T3 sees the receipt before
+   * running turn-end `requeueUnreadSteers`.
+   */
+  private async resolveSteerReceiptsAfterAnswer(
+    promptKey: string,
+    prompt: Prompt,
+    answer: readonly string[],
+  ): Promise<string[]> {
+    if (this.opts.emitSteerReceipts === false) return [];
+    const receipts: string[] = [];
+    const sessionId = prompt.sessionId;
+    const sessionStillOpen = this.promptOpen(sessionId);
+
+    const ownSteer = this.pendingSteers.get(promptKey);
+    // Inspect the final JSON-RPC response line we are returning to the client for this prompt.
+    const finalLine = answer[answer.length - 1];
+    let finalMsg: Json | undefined;
+    if (finalLine !== undefined) {
+      try {
+        finalMsg = obj(JSON.parse(finalLine));
+      } catch {
+        finalMsg = undefined;
+      }
+    }
+    const rpcError = obj(finalMsg?.error);
+    const stopReason = str(obj(finalMsg?.result)?.stopReason);
+
+    const hasPendingSteerForSession = (): boolean => {
+      for (const s of this.pendingSteers.values()) {
+        if (s.sessionId === sessionId) return true;
+      }
+      return false;
+    };
+
+    // If a superseded non-steer prompt completed with `end_turn` while a steer is pending on the same session,
+    // reserve its own `step_type = 14` row in the local session log so a subsequent steer with identical text and
+    // the same baseline cannot falsely claim the superseded prompt's step.
+    const verify = this.opts.adapter?.steerConsumed?.bind(this.opts.adapter);
+    if (!ownSteer && verify && rpcError === undefined && stopReason === "end_turn" && hasPendingSteerForSession()) {
+      let claimed = false;
+      try {
+        const res = await verify(sessionId, prompt.mark, prompt.textBlocks ?? [], { waitMs: 0 });
+        claimed = res.state === "consumed";
+      } catch {
+        claimed = false;
+      }
+      if (!claimed) {
+        const list = this.unclaimedSuperseded.get(sessionId) ?? [];
+        list.push({ mark: prompt.mark, textBlocks: prompt.textBlocks ?? [] });
+        this.unclaimedSuperseded.set(sessionId, list);
+      }
+    }
+
+    if (ownSteer) {
+      if (prompt.adapterTurnOk) ownSteer.adapterTurnOk = true;
+      ownSteer.promptResponded = true;
+      ownSteer.promptStopReason = stopReason;
+
+      if (rpcError !== undefined) {
+        this.pendingSteers.delete(promptKey);
+        const dataCode = str(obj(rpcError.data)?.code);
+        const errorCode = dataCode ?? (typeof rpcError.code === "number" ? rpcError.code : undefined);
+        receipts.push(
+          this.formatSteerReceipt(ownSteer, {
+            state: "rejected",
+            evidenceSource: "rpc_response",
+            reason: dataCode === "usage_limit" ? "usage_limit" : "rpc_error",
+            ...(errorCode !== undefined ? { errorCode } : {}),
+          }),
+        );
+      } else if (stopReason === "cancelled" || ownSteer.explicitlyCancelled) {
+        this.pendingSteers.delete(promptKey);
+        receipts.push(
+          this.formatSteerReceipt(ownSteer, {
+            state: "rejected",
+            evidenceSource: "rpc_response",
+            reason: "cancelled",
+            ...(stopReason !== undefined ? { stopReason } : {}),
+          }),
+        );
+      } else if (stopReason !== undefined && stopReason !== "end_turn") {
+        this.pendingSteers.delete(promptKey);
+        receipts.push(
+          this.formatSteerReceipt(ownSteer, {
+            state: "rejected",
+            evidenceSource: "rpc_response",
+            reason: stopReason === "refusal" ? "prompt_refusal" : `stop_reason_${stopReason}`,
+            stopReason,
+          }),
+        );
+      } else if (sessionStillOpen) {
+        // Another prompt is still open on this session (for example, the superseded prompt that had not settled yet,
+        // or a subsequent steer). Only probe early if the superseded prompt itself has already settled so we never
+        // claim the superseded prompt's step before it reserves its own.
+        const supersededStillOpen =
+          ownSteer.supersededPromptId !== undefined && this.hasPrompt(ownSteer.supersededPromptId);
+        if (!supersededStillOpen) {
+          const receipt = await this.evaluateSteerReceipt(ownSteer, { deferIfUnconfirmed: true, waitMs: 0 });
+          if (receipt !== undefined) {
+            this.pendingSteers.delete(promptKey);
+            receipts.push(receipt);
+          }
+        }
+      }
+    }
+
+    // When the last open prompt of this session finishes, claim any deferred superseded non-steer steps first, then
+    // emit final authoritative receipts (in FIFO order) for every remaining pending steer before the turn-ending reply.
+    if (!sessionStillOpen) {
+      const unclaimed = this.unclaimedSuperseded.get(sessionId);
+      if (unclaimed) {
+        this.unclaimedSuperseded.delete(sessionId);
+        if (verify && hasPendingSteerForSession()) {
+          for (const prev of unclaimed) {
+            try {
+              await verify(sessionId, prev.mark, prev.textBlocks, { waitMs: 0 });
+            } catch {
+              // ignore claim errors; fail-closed verification continues
+            }
+          }
+        }
+      }
+      const remaining = [...this.pendingSteers.values()].filter((s) => s.sessionId === sessionId);
+      for (const steer of remaining) {
+        this.pendingSteers.delete(steer.promptKey);
+        const receipt = await this.evaluateSteerReceipt(steer, { deferIfUnconfirmed: false });
+        if (receipt !== undefined) receipts.push(receipt);
+      }
+    }
+
+    return receipts;
+  }
+
+  /**
+   * Produces terminal `unconsumed_on_turn_end` receipts for any still-pending steers when the child ACP process exits
+   * unexpectedly (called by `relay-process.ts` in `end()` before sending open-prompt errors).
+   */
+  takeEndSteerReceipts(reason = "agent_ended"): string[] {
+    if (this.opts.emitSteerReceipts === false || this.pendingSteers.size === 0) {
+      this.pendingSteers.clear();
+      return [];
+    }
+    const out: string[] = [];
+    for (const steer of this.pendingSteers.values()) {
+      out.push(
+        this.formatSteerReceipt(steer, {
+          state: steer.explicitlyCancelled ? "rejected" : "unconsumed_on_turn_end",
+          evidenceSource: "relay_lifecycle",
+          reason: steer.explicitlyCancelled ? "cancelled" : reason,
+        }),
+      );
+    }
+    this.pendingSteers.clear();
+    this.unclaimedSuperseded.clear();
+    return out;
   }
 
   /**
@@ -1370,8 +1888,24 @@ export class AcpRelay {
     for (const p of this.prompts.values()) {
       p.turnFailedReason = undefined;
     }
+    // Any pending steer whose prompt already responded on the dead child without being proven consumed cannot
+    // be replayed after restart; emit its terminal receipt now while keeping in-flight steers that will replay.
+    for (const [pk, steer] of this.pendingSteers) {
+      if (this.prompts.has(pk)) continue;
+      this.pendingSteers.delete(pk);
+      if (this.opts.emitSteerReceipts !== false) {
+        this.emitToClient(
+          this.formatSteerReceipt(steer, {
+            state: steer.explicitlyCancelled ? "rejected" : "unconsumed_on_turn_end",
+            evidenceSource: "relay_lifecycle",
+            reason: steer.explicitlyCancelled ? "cancelled" : "agent_restarted",
+          }),
+        );
+      }
+    }
     this.activeTools.clear();
     this.finishedTools.clear();
+    this.unclaimedSuperseded.clear();
     for (const entry of this.pendingSessionLoads.values()) {
       clearTimeout(entry.timer);
       this.opts.log?.(`acp-relay: ${entry.method} for session ${entry.sessionId} aborted because agent process restarted; returning error to client`);
@@ -1598,9 +2132,13 @@ export class AcpRelay {
     for (const [pk, p] of this.prompts) {
       if (p.sessionId !== sessionId) continue;
       if (p.turnBusyTimer !== undefined || p.loopbackTimer !== undefined) pendingBusy.push([pk, p]);
-      else p.cancelled = true;
+      else {
+        p.cancelled = true;
+        const steer = this.pendingSteers.get(pk);
+        if (steer) steer.explicitlyCancelled = true;
+      }
     }
-    for (const [pk, p] of pendingBusy) this.cancelPrompt(pk, p);
+    for (const [pk, p] of pendingBusy) this.cancelPrompt(pk, p, "in_turn_limit");
     await limit.flushSession(sessionId);
     const resetIso = reset.toISOString();
     const outcome = limit.lastSnoozeOutcome(sessionId);
@@ -1780,7 +2318,9 @@ export class AcpRelay {
       }
       this.clearHeldForPrompt(prompt.sessionId, promptKey);
       this.opts.log?.("acp-relay: suppressed turn.agent_busy error after prompt cancel; returning cancelled");
-      return [JSON.stringify({ jsonrpc: "2.0", id: prompt.id, result: { stopReason: "cancelled" } })];
+      const cancelledLine = JSON.stringify({ jsonrpc: "2.0", id: prompt.id, result: { stopReason: "cancelled" } });
+      const receipts = await this.resolveSteerReceiptsAfterAnswer(promptKey, prompt, [cancelledLine]);
+      return [...receipts, cancelledLine];
     }
     if (this.maybeRetryTurnBusy(clientMsg, prompt, promptKey, busySourceLine, busyIsContinue)) {
       return [];
@@ -1818,15 +2358,27 @@ export class AcpRelay {
     }
     this.suppressHeld = false;
     const answer = await this.answerPrompt(clientMsg, prompt, clientLine, held?.text, turnFailedReason);
+    const receipts = await this.resolveSteerReceiptsAfterAnswer(promptKey, prompt, answer);
     // Held chunks are dropped when the turn is answered with a structured error that replaces them.
-    return held && !this.suppressHeld ? [...held.lines, ...answer] : answer;
+    const prefix = held && !this.suppressHeld ? held.lines : [];
+    // Place steer receipts strictly before the final prompt response line (after any streamed notice/held chunks)
+    // so T3 observes the deterministic receipt before running turn-end `requeueUnreadSteers`.
+    if (receipts.length === 0) return [...prefix, ...answer];
+    if (answer.length <= 1) return [...prefix, ...receipts, ...answer];
+    return [...prefix, ...answer.slice(0, -1), ...receipts, answer[answer.length - 1]!];
   }
 
   private markRealOutput(sessionId: string, clearTurnFailed = false): void {
+    let openOnSession = 0;
     for (const p of this.prompts.values()) {
+      if (p.sessionId === sessionId) openOnSession++;
+    }
+    for (const [pk, p] of this.prompts) {
       if (p.sessionId === sessionId) {
         p.hadRealOutput = true;
         if (clearTurnFailed && !p.cancelled) p.turnFailedReason = undefined;
+        const steer = this.pendingSteers.get(pk);
+        if (steer && !p.cancelled && openOnSession === 1) steer.hadRealOutput = true;
       }
     }
   }
@@ -1912,6 +2464,8 @@ export class AcpRelay {
       } catch {
         current.mark = undefined;
       }
+      const steer = this.pendingSteers.get(promptKey);
+      if (steer && !isContinue) steer.mark = current.mark;
       if (!isContinue) current.outputAtStart = this.output.get(current.sessionId) ?? 0;
       this.busyRetryToPrompt.set(retryKey, promptKey);
       this.opts.toAgent(JSON.stringify({ ...parsed, id: retryId }));
@@ -1999,6 +2553,21 @@ export class AcpRelay {
           this.limitFailure(current.sessionId, reason, undefined, code);
           void this.opts.limit?.flushSession(current.sessionId);
         }
+        const steer = this.pendingSteers.get(promptKey);
+        if (steer) {
+          this.pendingSteers.delete(promptKey);
+          const errObj = obj(errPayload);
+          const dataCode = str(obj(errObj?.data)?.code);
+          const errorCode = dataCode ?? (typeof errObj?.code === "number" ? errObj.code : undefined);
+          this.emitToClient(
+            this.formatSteerReceipt(steer, {
+              state: "rejected",
+              evidenceSource: "rpc_response",
+              reason: "rpc_error",
+              ...(errorCode !== undefined ? { errorCode } : {}),
+            }),
+          );
+        }
         this.emitToClient(JSON.stringify({ jsonrpc: "2.0", id: current.id, error: errPayload }));
         this.opts.log?.("acp-relay: cancelled pending loopback ECONNREFUSED retry because real output arrived during backoff; returning original error");
         return;
@@ -2012,6 +2581,8 @@ export class AcpRelay {
       } catch {
         current.mark = undefined;
       }
+      const steer = this.pendingSteers.get(promptKey);
+      if (steer) steer.mark = current.mark;
       current.outputAtStart = this.output.get(current.sessionId) ?? 0;
       current.hadRealOutput = undefined;
       this.loopbackRetryToPrompt.set(retryKey, promptKey);
@@ -2347,6 +2918,7 @@ export class AcpRelay {
       outcome = undefined;
     }
     if (outcome === "ok") {
+      prompt.adapterTurnOk = true;
       this.opts.limit?.onSuccess(prompt.sessionId);
       return [line];
     }
