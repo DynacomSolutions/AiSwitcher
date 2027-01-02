@@ -3196,9 +3196,9 @@ process.stdin.on("data", (d) => {
     const dir = join(root, "paused-exit-large-backlog");
     await mkdir(dir, { recursive: true });
     const script = join(dir, "agent.cjs");
-    // 64 updates * ~72 KiB = ~4.6 MiB (> 4 MiB default high watermark), followed by 12 small tail updates + end_turn.
-    const BIG_COUNT = 64;
-    const TAIL_COUNT = 12;
+    // 60 updates * 73,728 chars (~4.4 MiB > 4 MiB default high watermark) plus end_turn in one write so the remaining
+    // tail after pause fits in the kernel pipe + Bun buffers and the child exits while client stdout is still stalled.
+    const BIG_COUNT = 60;
     await writeFile(
       script,
       `
@@ -3215,33 +3215,21 @@ process.stdin.on("data", (d) => {
     else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_big" } });
     else if (m.method === "session/prompt") {
       const pad = "x".repeat(72 * 1024);
-      let idx = 0;
-      const writeNext = () => {
-        while (idx < ${BIG_COUNT}) {
-          const ok = send({
+      const lines = [];
+      for (let idx = 0; idx < ${BIG_COUNT}; idx++) {
+        lines.push(
+          JSON.stringify({
             jsonrpc: "2.0",
             method: "session/update",
             params: { sessionId: "s_big", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "big:" + idx + ":" + pad } } },
-          });
-          idx += 1;
-          if (!ok) {
-            process.stdout.once("drain", writeNext);
-            return;
-          }
-        }
-        // Once the >4 MiB burst has pushed the relay over its high watermark, write final small updates + end_turn and exit with code 3.
-        for (let t = 0; t < ${TAIL_COUNT}; t++) {
-          send({
-            jsonrpc: "2.0",
-            method: "session/update",
-            params: { sessionId: "s_big", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tail:" + t } } },
-          });
-        }
-        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }) + "\\n", () => {
-          process.exit(3);
-        });
-      };
-      writeNext();
+          }),
+        );
+      }
+      lines.push(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }));
+      const all = lines.join("\\n") + "\\n";
+      process.stdout.write(all, () => {
+        process.exit(3);
+      });
     }
   }
 });
@@ -3303,8 +3291,16 @@ process.stdin.on("data", (d) => {
     stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_big", prompt: [{ type: "text", text: "flood" }] } })}\n`);
     await waitUntil(() => bpEvents.some((e) => e.paused), "stdout pause above 4 MiB");
 
-    // Keep client stalled for 700 ms (> 500 ms STDOUT_DRAIN_MS) while child exits.
-    await new Promise((r) => setTimeout(r, 700));
+    // The child must actually exit and trigger the exit-time resume BEFORE the client stall is released.
+    await waitUntil(() => bpEvents.some((e) => !e.paused), "exit-time resume while client stalled");
+    const resumedBeforeRelease = bpEvents.some((e) => !e.paused);
+    expect(resumedBeforeRelease).toBe(true);
+
+    // Keep client stalled for 1,500 ms (well past 500 ms STDOUT_DRAIN_MS) so any post-exit re-pause would time out drain.
+    await new Promise((r) => setTimeout(r, 1500));
+
+    // Must not have re-paused after the exit-time resume while draining the remaining post-exit tail.
+    expect(bpEvents.filter((e) => e.paused)).toHaveLength(1);
 
     // Release the client stall and let the queued chain drain.
     holdWrites = false;
@@ -3314,12 +3310,8 @@ process.stdin.on("data", (d) => {
     expect(pending).toBe("");
 
     const bigUpdates = received.filter((m) => String(m.params?.update?.content?.text ?? "").startsWith("big:"));
-    const tailUpdates = received.filter((m) => String(m.params?.update?.content?.text ?? "").startsWith("tail:"));
     expect(bigUpdates.map((m) => Number(String(m.params.update.content.text).split(":")[1]))).toEqual(
       Array.from({ length: BIG_COUNT }, (_, i) => i),
-    );
-    expect(tailUpdates.map((m) => Number(String(m.params.update.content.text).split(":")[1]))).toEqual(
-      Array.from({ length: TAIL_COUNT }, (_, i) => i),
     );
     const promptResponses = received.filter((m) => m.id === 2);
     expect(promptResponses).toEqual([{ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } }]);
