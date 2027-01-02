@@ -1855,6 +1855,81 @@ export class AcpRelay {
     return key !== undefined && this.prompts.has(key);
   }
 
+  /**
+   * Resolves and cleans up any pending relay state (open prompt, session setup/load/resume/mutation, or retry mapping)
+   * when an oversized agent response for `id` was discarded by `LineSplitter`.
+   * Returns the client-facing `id` to answer (resolving synthetic retry ids back to the client prompt id), or
+   * `undefined` if the response belongs to an already-timed-out session load whose late answer should be dropped.
+   */
+  discardOversizedAgentResponse(id: string | number): { clientId: string | number; preLines: string[] } | undefined {
+    const key = idKey(id);
+    if (key === undefined) return { clientId: id, preLines: [] };
+
+    if (this.timedOutSessionLoads.delete(key)) {
+      this.opts.log?.(`acp-relay: dropped oversized late response to timed-out session request ${String(id)}`);
+      return undefined;
+    }
+
+    this.newSessions.delete(key);
+    this.pendingNewSessionState.delete(key);
+    this.pendingSessionMutations.delete(key);
+    const pendingLoad = this.pendingSessionLoads.get(key);
+    if (pendingLoad) {
+      clearTimeout(pendingLoad.timer);
+      this.pendingSessionLoads.delete(key);
+    }
+    this.pendingSessionResumes.delete(key);
+
+    const continueMappedKey = this.continueToPrompt.get(key);
+    if (continueMappedKey !== undefined) this.continueToPrompt.delete(key);
+    const busyMappedKey = continueMappedKey === undefined ? this.busyRetryToPrompt.get(key) : undefined;
+    if (busyMappedKey !== undefined) this.busyRetryToPrompt.delete(key);
+    const loopbackMappedKey = continueMappedKey === undefined && busyMappedKey === undefined ? this.loopbackRetryToPrompt.get(key) : undefined;
+    if (loopbackMappedKey !== undefined) this.loopbackRetryToPrompt.delete(key);
+
+    const promptKey = continueMappedKey ?? busyMappedKey ?? loopbackMappedKey ?? key;
+    const isSyntheticRetry = continueMappedKey !== undefined || busyMappedKey !== undefined || loopbackMappedKey !== undefined;
+    const prompt = this.prompts.get(promptKey);
+    if (!prompt) {
+      return isSyntheticRetry ? undefined : { clientId: id, preLines: [] };
+    }
+
+    this.clearPromptBusyRetry(promptKey, prompt);
+    this.prompts.delete(promptKey);
+
+    const preLines: string[] = [];
+    const heldEntry = this.held.get(prompt.sessionId);
+    if (heldEntry && heldEntry.promptKey === promptKey) {
+      this.held.delete(prompt.sessionId);
+      preLines.push(...heldEntry.lines);
+    }
+
+    if (!this.promptOpen(prompt.sessionId)) {
+      this.dropPendingAsks(prompt.sessionId);
+      this.dropActiveTools(prompt.sessionId);
+      this.messageTail.delete(prompt.sessionId);
+      this.inMessage.delete(prompt.sessionId);
+      this.output.delete(prompt.sessionId);
+    }
+
+    const ownSteer = this.pendingSteers.get(promptKey);
+    if (ownSteer) {
+      this.pendingSteers.delete(promptKey);
+      if (this.opts.emitSteerReceipts !== false) {
+        preLines.push(
+          this.formatSteerReceipt(ownSteer, {
+            state: "rejected",
+            evidenceSource: "rpc_response",
+            reason: "oversized_response",
+          }),
+        );
+      }
+    }
+    preLines.push(...this.flushPendingSteersOnLastPromptSettledSync(prompt.sessionId));
+
+    return { clientId: prompt.id, preLines };
+  }
+
   /** Removes and returns the ids of open prompts already marked cancelled (for example by a steer or `session/cancel`). */
   takeCancelledPrompts(): Array<string | number> {
     const ids: Array<string | number> = [];
