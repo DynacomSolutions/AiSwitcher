@@ -378,7 +378,9 @@ describe("LedgerBuffer durable spool", () => {
         if (this.down) throw new Error("db down");
         if (bufferRef) {
           observedIdCounts.push(bufferRef.replayedIdCount);
-          observedFileCounts.push(readdirSync(spoolDir).filter((f) => f.startsWith("seg-") && f.endsWith(".jsonl")).length);
+          observedFileCounts.push(
+            readdirSync(spoolDir).filter((f) => (f.startsWith("seg-") || f.startsWith("inflight-")) && f.endsWith(".jsonl")).length,
+          );
         }
         await super.appendUsage(rows);
       }
@@ -737,7 +739,10 @@ describe("LedgerBuffer durable spool", () => {
     expect(b2.spooledDepth).toBe(500);
     expect(existsSync(join(spoolDir, "inflight-1700000000000-000001.jsonl"))).toBe(false);
     expect(existsSync(join(spoolDir, "inflight-1700000000000-000001.jsonl.ckpt"))).toBe(false);
-    expect(existsSync(join(spoolDir, "seg-001700000000001-000001.jsonl.ckpt"))).toBe(true);
+    expect(existsSync(join(spoolDir, "seg-001700000000001-000001.jsonl"))).toBe(false);
+    expect(
+      readdirSync(spoolDir).some((f) => f.startsWith("inflight-seg-001700000000001-000001-") && f.endsWith(".jsonl.ckpt")),
+    ).toBe(true);
 
     // Phase 3: fresh LedgerBuffer b3 finishes the remaining 500 rows of the segment cleanly.
     store.failAfterBatches = 0;
@@ -984,5 +989,254 @@ describe("LedgerBuffer durable spool", () => {
     expect(await store.usageSince("a", new Date(0))).toBe(2);
     expect(readdirSync(spoolDir)).toEqual([]);
     await b.close();
+  });
+
+  test("25+ consecutive checkpoint write failures on a >10,000-row file produce 0 duplicates once disk recovers", async () => {
+    const spoolDir = makeSpool();
+    const totalRows = 12_000;
+    const lines: string[] = [];
+    for (let i = 1; i <= totalRows; i++) {
+      lines.push(JSON.stringify({ id: `enospc-loop-${i}`, row: row(i) }));
+    }
+    writeFileSync(join(spoolDir, "inflight-1700000000000-000010.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    const receivedTokens: number[] = [];
+    class RecordingStore extends MemoryGatewayStore {
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+
+    class PersistentEnospcBuffer extends LedgerBuffer {
+      failCkpt = true;
+      ckptAttempts = 0;
+      protected override writeCheckpoint(filePath: string, offset: number): void {
+        this.ckptAttempts += 1;
+        if (this.failCkpt) {
+          throw Object.assign(new Error("no space left on device"), { code: "ENOSPC" });
+        }
+        super.writeCheckpoint(filePath, offset);
+      }
+    }
+
+    const store = new RecordingStore();
+    const b = new PersistentEnospcBuffer(store, { max: 10, flushMs: 60_000, spoolDir });
+    expect(b.spooledDepth).toBe(totalRows);
+
+    // Run 30 consecutive flushes while checkpoint writes fail.
+    // Flush 1 commits batch 1 (500 rows) and fails its checkpoint.
+    // Flushes 2..30 must attempt to write batch 1's pending checkpoint FIRST and halt
+    // before committing any further batch, preventing replayedIds FIFO eviction.
+    for (let attempt = 1; attempt <= 30; attempt++) {
+      await b.flush();
+      expect(receivedTokens).toHaveLength(500);
+      expect(b.replayedIdCount).toBe(500);
+    }
+    expect(b.ckptAttempts).toBe(30);
+
+    // Disk becomes writable again: replay writes the pending checkpoint, then drains all remaining rows with 0 duplicates.
+    b.failCkpt = false;
+    await b.flush();
+
+    expect(receivedTokens).toHaveLength(totalRows);
+    expect(b.replayed).toBe(totalRows);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.replayedIdCount).toBe(0);
+    expect(b.dropped).toBe(0);
+    expect(readdirSync(spoolDir)).toEqual([]);
+    for (let i = 0; i < totalRows; i++) {
+      expect(receivedTokens[i]).toBe(i + 1);
+    }
+    await b.close();
+  });
+
+  test("concurrent external late append to seg-*.jsonl during flush is never lost and pre-existing .ckpt is carried across rename", async () => {
+    const spoolDir = makeSpool();
+    const segName = "seg-001700000000050-000001.jsonl";
+    const line1 = `${JSON.stringify({ id: "seg-race-1", row: row(1) })}\n`;
+    const line2 = `${JSON.stringify({ id: "seg-race-2", row: row(2) })}\n`;
+    writeFileSync(join(spoolDir, segName), `${line1}${line2}`, "utf8");
+    // Pre-existing checkpoint after line 1 must be carried across the atomic rename so row 1 is not duplicated.
+    writeFileSync(join(spoolDir, `${segName}.ckpt`), `${JSON.stringify({ offset: Buffer.byteLength(line1, "utf8") })}\n`, "utf8");
+
+    const receivedTokens: number[] = [];
+    let appendedConcurrently = false;
+    class ConcurrentSegAppendStore extends MemoryGatewayStore {
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (!appendedConcurrently) {
+          appendedConcurrently = true;
+          // seg-*.jsonl and its .ckpt must already be renamed to inflight-seg-* before the DB await.
+          expect(existsSync(join(spoolDir, segName))).toBe(false);
+          expect(existsSync(join(spoolDir, `${segName}.ckpt`))).toBe(false);
+          const filesNow = readdirSync(spoolDir);
+          expect(filesNow.some((f) => f.startsWith("inflight-seg-001700000000050-000001-") && f.endsWith(".jsonl"))).toBe(true);
+          expect(filesNow.some((f) => f.startsWith("inflight-seg-001700000000050-000001-") && f.endsWith(".jsonl.ckpt"))).toBe(true);
+          // Simulate another closing process appending a late row to the original seg-*.jsonl filename during the DB await.
+          appendFileSync(join(spoolDir, segName), `${JSON.stringify({ id: "seg-race-late-3", row: row(3) })}\n`, "utf8");
+        }
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store = new ConcurrentSegAppendStore();
+    const b = new LedgerBuffer(store, { max: 10, flushMs: 60_000, spoolDir });
+    expect(b.spooledDepth).toBe(1); // Only line 2 is unread past the .ckpt at startup.
+    await b.flush();
+
+    expect(appendedConcurrently).toBe(true);
+    expect(receivedTokens).toEqual([2, 3]);
+    expect(b.replayed).toBe(2);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.dropped).toBe(0);
+    expect(readdirSync(spoolDir)).toEqual([]);
+    await b.close();
+  });
+
+  test("corrupt spool lines are quarantined exactly once across repeated DB and checkpoint failures", async () => {
+    const spoolDir = makeSpool();
+    const lines = [
+      "{corrupt-leading-line",
+      JSON.stringify({ id: "good-1", row: row(10) }),
+      "{corrupt-mid-batch-line",
+      JSON.stringify({ id: "good-2", row: row(20) }),
+      '{"missing":"row-field"}',
+    ];
+    writeFileSync(join(spoolDir, "inflight-1700000000000-000020.jsonl"), `${lines.join("\n")}\n`, "utf8");
+
+    class ToggleFailStore extends MemoryGatewayStore {
+      down = true;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (this.down) throw Object.assign(new Error("db down"), { code: "ECONNREFUSED" });
+        await super.appendUsage(rows);
+      }
+    }
+
+    class ToggleCkptBuffer extends LedgerBuffer {
+      failCkpt = true;
+      protected override writeCheckpoint(filePath: string, offset: number): void {
+        if (this.failCkpt) {
+          throw Object.assign(new Error("no space left"), { code: "ENOSPC" });
+        }
+        super.writeCheckpoint(filePath, offset);
+      }
+    }
+
+    const store = new ToggleFailStore();
+    const b = new ToggleCkptBuffer(store, { max: 10, flushMs: 60_000, spoolDir });
+
+    // 1) Checkpoint failing: even across 10 failed flushes, nothing is quarantined yet.
+    for (let i = 0; i < 10; i++) {
+      await b.flush();
+    }
+    expect(b.quarantined).toBe(0);
+    expect(existsSync(join(spoolDir, "rejected.jsonl"))).toBe(false);
+
+    // 2) Checkpoint writable, DB still down for 20 consecutive flushes:
+    //    leading corrupt line is checkpointed + quarantined ONCE on flush 1;
+    //    mid-batch and trailing corrupt lines are deferred until their covering batch commits.
+    b.failCkpt = false;
+    for (let i = 0; i < 20; i++) {
+      await b.flush();
+    }
+    expect(b.quarantined).toBe(1);
+    const rejectedMid = readFileSync(join(spoolDir, "rejected.jsonl"), "utf8").trim().split("\n");
+    expect(rejectedMid).toHaveLength(1);
+    expect(JSON.parse(rejectedMid[0] as string).raw).toBe("{corrupt-leading-line");
+
+    // 3) DB recovers: remaining two corrupt lines are quarantined exactly once, good rows commit.
+    store.down = false;
+    await b.flush();
+
+    expect(b.replayed).toBe(2);
+    expect(b.quarantined).toBe(3);
+    expect(b.spooledDepth).toBe(0);
+    expect(await store.usageSince("a", new Date(0))).toBe(30);
+    const rejectedFinal = readFileSync(join(spoolDir, "rejected.jsonl"), "utf8")
+      .trim()
+      .split("\n")
+      .map((l) => JSON.parse(l) as { raw: string; error: string });
+    expect(rejectedFinal).toHaveLength(3);
+    expect(rejectedFinal.map((r) => r.raw)).toEqual([
+      "{corrupt-leading-line",
+      "{corrupt-mid-batch-line",
+      '{"missing":"row-field"}',
+    ]);
+    expect(readdirSync(spoolDir)).toEqual(["rejected.jsonl"]);
+    await b.close();
+  });
+
+  test(".ckpt validation rejects out-of-range and non-line-boundary offsets and uses atomic .ckpt.tmp rename", async () => {
+    // 1) offset > fileSize is rejected/ignored (replays from 0).
+    const spoolDir1 = makeSpool();
+    const file1 = "inflight-1700000000000-000030.jsonl";
+    const line1 = `${JSON.stringify({ id: "oob-1", row: row(7) })}\n`;
+    const line2 = `${JSON.stringify({ id: "oob-2", row: row(13) })}\n`;
+    const content1 = `${line1}${line2}`;
+    writeFileSync(join(spoolDir1, file1), content1, "utf8");
+    writeFileSync(join(spoolDir1, `${file1}.ckpt`), `${JSON.stringify({ offset: Buffer.byteLength(content1, "utf8") + 100 })}\n`, "utf8");
+
+    const store1 = new MemoryGatewayStore();
+    const b1 = new LedgerBuffer(store1, { max: 10, flushMs: 60_000, spoolDir: spoolDir1 });
+    expect(b1.spooledDepth).toBe(2);
+    await b1.flush();
+    expect(b1.replayed).toBe(2);
+    expect(await store1.usageSince("a", new Date(0))).toBe(20);
+    expect(readdirSync(spoolDir1)).toEqual([]);
+    await b1.close();
+
+    // 2) non-line-boundary offset (mid-JSON on line 1) is rejected/ignored (replays from 0 without corrupting line 1).
+    const spoolDir2 = makeSpool();
+    const file2 = "inflight-1700000000000-000031.jsonl";
+    writeFileSync(join(spoolDir2, file2), content1, "utf8");
+    writeFileSync(join(spoolDir2, `${file2}.ckpt`), `${JSON.stringify({ offset: 5 })}\n`, "utf8");
+
+    const store2 = new MemoryGatewayStore();
+    const b2 = new LedgerBuffer(store2, { max: 10, flushMs: 60_000, spoolDir: spoolDir2 });
+    expect(b2.spooledDepth).toBe(2);
+    await b2.flush();
+    expect(b2.replayed).toBe(2);
+    expect(b2.quarantined).toBe(0);
+    expect(await store2.usageSince("a", new Date(0))).toBe(20);
+    expect(readdirSync(spoolDir2)).toEqual([]);
+    await b2.close();
+
+    // 3) atomic .ckpt.tmp -> .ckpt rename leaves no .ckpt.tmp behind and persists valid JSON offset.
+    const spoolDir3 = makeSpool();
+    const lines3: string[] = [];
+    for (let i = 1; i <= 700; i++) {
+      lines3.push(JSON.stringify({ id: `atomic-${i}`, row: row(i) }));
+    }
+    const file3 = "inflight-1700000000000-000032.jsonl";
+    writeFileSync(join(spoolDir3, file3), `${lines3.join("\n")}\n`, "utf8");
+    // Pre-existing stale .ckpt.tmp from a simulated crash during rename must be cleaned up without disturbing replay.
+    writeFileSync(join(spoolDir3, `${file3}.ckpt.tmp`), '{"offset":999999', "utf8");
+
+    class FailSecondBatchStore extends MemoryGatewayStore {
+      calls = 0;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        this.calls += 1;
+        if (this.calls === 2) throw Object.assign(new Error("transient"), { code: "ECONNRESET" });
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store3 = new FailSecondBatchStore();
+    const b3 = new LedgerBuffer(store3, { max: 10, flushMs: 60_000, spoolDir: spoolDir3 });
+    expect(existsSync(join(spoolDir3, `${file3}.ckpt.tmp`))).toBe(false);
+    await b3.flush();
+
+    // After batch 1 commits and batch 2 fails: .ckpt exists with exact byte offset of line 500, no .ckpt.tmp remains.
+    expect(existsSync(join(spoolDir3, `${file3}.ckpt`))).toBe(true);
+    expect(existsSync(join(spoolDir3, `${file3}.ckpt.tmp`))).toBe(false);
+    const expectedOffset = Buffer.byteLength(`${lines3.slice(0, 500).join("\n")}\n`, "utf8");
+    const parsedCkpt = JSON.parse(readFileSync(join(spoolDir3, `${file3}.ckpt`), "utf8")) as { offset: number };
+    expect(parsedCkpt.offset).toBe(expectedOffset);
+
+    await b3.flush();
+    expect(b3.replayed).toBe(700);
+    expect(readdirSync(spoolDir3)).toEqual([]);
+    await b3.close();
   });
 });

@@ -312,6 +312,7 @@ export class LedgerBuffer {
   private activeSegment: ActiveSegment | undefined;
   private lastSegTs = 0;
   private spoolSeq = 0;
+  private claimSeq = 0;
   private readonly replayedIds = new Set<string>();
   private replayedFile: string | undefined;
 
@@ -618,7 +619,7 @@ export class LedgerBuffer {
         unlinkCheckpointBestEffort(pendingPath);
         return;
       }
-      const seq = String(++this.spoolSeq).padStart(6, "0");
+      const seq = String(++this.claimSeq).padStart(6, "0");
       const target = join(this.spoolDir, `${INFLIGHT_PREFIX}${Date.now()}-${seq}${INFLIGHT_SUFFIX}`);
       renameSync(pendingPath, target);
       const pendingCkpt = checkpointPathFor(pendingPath);
@@ -720,14 +721,72 @@ export class LedgerBuffer {
   }
 
   /**
+   * Atomically claims a `seg-*.jsonl` file by renaming it to
+   * `inflight-seg-<ts>-<seq>-<claimTs>-<claimSeq>.jsonl` before reading,
+   * carrying any `.ckpt` sidecar across. Prevents a concurrent process
+   * appending late rows to the same segment filename from having those rows
+   * unlinked when replay completes.
+   */
+  private claimSegment(file: string): { status: "ready"; file: string } | { status: "gone" } | { status: "error" } {
+    if (!this.spoolDir || !isSegmentFile(file)) {
+      return { status: "ready", file };
+    }
+    const srcPath = join(this.spoolDir, file);
+    try {
+      const stem = file.slice(0, -SEGMENT_SUFFIX.length);
+      const seq = String(++this.claimSeq).padStart(6, "0");
+      const claimedName = `${INFLIGHT_PREFIX}${stem}-${Date.now()}-${seq}${INFLIGHT_SUFFIX}`;
+      const claimedPath = join(this.spoolDir, claimedName);
+      renameSync(srcPath, claimedPath);
+      const srcCkpt = checkpointPathFor(srcPath);
+      if (existsSync(srcCkpt)) {
+        try {
+          renameSync(srcCkpt, checkpointPathFor(claimedPath));
+        } catch {
+          // Best-effort carry-over if a checkpoint existed on the segment.
+        }
+      }
+      if (this.replayedFile === file) {
+        this.replayedFile = claimedName;
+      }
+      return { status: "ready", file: claimedName };
+    } catch (err) {
+      if ((err as { code?: string })?.code === "ENOENT") {
+        return { status: "gone" };
+      }
+      console.warn(`gateway ledger spool claim failed: ${errorTag(err)}`);
+      return { status: "error" };
+    }
+  }
+
+  private flushPendingCorrupt(pendingCorrupt: Array<{ raw: string; endOffset: number }>, upToOffset: number): void {
+    while (pendingCorrupt.length > 0 && (pendingCorrupt[0]?.endOffset ?? Infinity) <= upToOffset) {
+      const item = pendingCorrupt.shift();
+      if (item) this.quarantineCorruptLine(item.raw);
+    }
+  }
+
+  /**
    * Streams one spool file from its validated `.ckpt` byte offset in bounded
    * `BATCH_SIZE` batches, persisting an atomic O(1) `.ckpt` sidecar after every
-   * committed batch. Halts immediately if checkpoint persistence fails. Deletes
-   * the data file and its `.ckpt` once fully flushed. Returns false if replay
-   * halted due to a transient error or persistence failure.
+   * committed batch. Claims `seg-*.jsonl` files via atomic rename before
+   * reading, writes any pending prior checkpoint before committing a new batch,
+   * and defers corrupt-line quarantine until the covering checkpoint succeeds.
+   * Halts immediately if checkpoint persistence fails. Deletes the data file
+   * and its `.ckpt` once fully flushed. Returns false if replay halted due to a
+   * transient error or persistence failure.
    */
-  private async replaySpoolFile(file: string): Promise<boolean> {
+  private async replaySpoolFile(rawFile: string): Promise<boolean> {
     if (!this.spoolDir) return true;
+    const claimed = this.claimSegment(rawFile);
+    if (claimed.status === "gone") {
+      this.spooledDepthCount = this.countPendingOnDisk();
+      return true;
+    }
+    if (claimed.status === "error") {
+      return false;
+    }
+    const file = claimed.file;
     const filePath = join(this.spoolDir, file);
     let fileSize: number;
     try {
@@ -778,11 +837,15 @@ export class LedgerBuffer {
     try {
       for (;;) {
         const batch: Array<{ entry: SpoolEntry; endOffset: number; linesCovered: number }> = [];
+        const pendingCorrupt: Array<{ raw: string; endOffset: number }> = [];
         const seenInBatch = new Set<string>();
         let pendingSkipped = 0;
+        let skippedBeforeBatch = 0;
+        let firstNewRowStartOffset = durableOffset;
 
         try {
           while (batch.length < BATCH_SIZE) {
+            const lineStartOffset = reader.byteOffset;
             const rawLine = reader.nextLine();
             if (rawLine === null) break;
             const lineEndOffset = reader.byteOffset;
@@ -791,7 +854,7 @@ export class LedgerBuffer {
             try {
               const parsed: unknown = JSON.parse(trimmed);
               if (!isSpoolEntry(parsed)) {
-                this.quarantineCorruptLine(trimmed);
+                pendingCorrupt.push({ raw: trimmed, endOffset: lineEndOffset });
                 pendingSkipped += 1;
                 continue;
               }
@@ -800,10 +863,17 @@ export class LedgerBuffer {
                 continue;
               }
               seenInBatch.add(parsed.id);
-              batch.push({ entry: parsed, endOffset: lineEndOffset, linesCovered: pendingSkipped + 1 });
-              pendingSkipped = 0;
+              if (batch.length === 0) {
+                firstNewRowStartOffset = lineStartOffset;
+                skippedBeforeBatch = pendingSkipped;
+                pendingSkipped = 0;
+                batch.push({ entry: parsed, endOffset: lineEndOffset, linesCovered: 1 });
+              } else {
+                batch.push({ entry: parsed, endOffset: lineEndOffset, linesCovered: pendingSkipped + 1 });
+                pendingSkipped = 0;
+              }
             } catch {
-              this.quarantineCorruptLine(trimmed);
+              pendingCorrupt.push({ raw: trimmed, endOffset: lineEndOffset });
               pendingSkipped += 1;
             }
           }
@@ -819,6 +889,7 @@ export class LedgerBuffer {
             try {
               this.writeCheckpoint(filePath, endOffset);
               durableOffset = endOffset;
+              this.flushPendingCorrupt(pendingCorrupt, endOffset);
               if (pendingSkipped > 0) {
                 this.spooledDepthCount = Math.max(0, this.spooledDepthCount - pendingSkipped);
               }
@@ -830,6 +901,21 @@ export class LedgerBuffer {
           break;
         }
 
+        if (firstNewRowStartOffset > durableOffset) {
+          try {
+            this.writeCheckpoint(filePath, firstNewRowStartOffset);
+            durableOffset = firstNewRowStartOffset;
+            this.flushPendingCorrupt(pendingCorrupt, firstNewRowStartOffset);
+            if (skippedBeforeBatch > 0) {
+              this.spooledDepthCount = Math.max(0, this.spooledDepthCount - skippedBeforeBatch);
+            }
+          } catch (ckptErr) {
+            console.warn(`gateway ledger spool checkpoint write failed: ${errorTag(ckptErr)}`);
+            halted = true;
+            break;
+          }
+        }
+
         const batchEndOffset = reader.byteOffset;
         const batchTotalLines = batch.reduce((sum, b) => sum + b.linesCovered, 0) + pendingSkipped;
         try {
@@ -839,6 +925,7 @@ export class LedgerBuffer {
           try {
             this.writeCheckpoint(filePath, batchEndOffset);
             durableOffset = batchEndOffset;
+            this.flushPendingCorrupt(pendingCorrupt, batchEndOffset);
             this.spooledDepthCount = Math.max(0, this.spooledDepthCount - batchTotalLines);
           } catch (ckptErr) {
             console.warn(`gateway ledger spool checkpoint write failed: ${errorTag(ckptErr)}`);
@@ -883,6 +970,7 @@ export class LedgerBuffer {
                 try {
                   this.writeCheckpoint(filePath, lastResolvedOffset);
                   durableOffset = lastResolvedOffset;
+                  this.flushPendingCorrupt(pendingCorrupt, lastResolvedOffset);
                   if (resolvedLines > 0) {
                     this.spooledDepthCount = Math.max(0, this.spooledDepthCount - resolvedLines);
                   }
@@ -897,6 +985,7 @@ export class LedgerBuffer {
             try {
               this.writeCheckpoint(filePath, batchEndOffset);
               durableOffset = batchEndOffset;
+              this.flushPendingCorrupt(pendingCorrupt, batchEndOffset);
               this.spooledDepthCount = Math.max(0, this.spooledDepthCount - batchTotalLines);
             } catch (ckptErr) {
               console.warn(`gateway ledger spool checkpoint write failed: ${errorTag(ckptErr)}`);
