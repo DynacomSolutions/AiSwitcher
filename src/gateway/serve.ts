@@ -464,6 +464,7 @@ export function watchCredentialReads(creds: GatewayDeps["creds"], alerter: Alert
     ...creds,
     ...(creds.geminiRouteOf ? { geminiRouteOf: creds.geminiRouteOf.bind(creds) } : {}),
     ...(creds.markBlocked ? { markBlocked: creds.markBlocked.bind(creds) } : {}),
+    ...(creds.scopesOf ? { scopesOf: creds.scopesOf.bind(creds) } : {}),
     get: async (provider, identity) => {
       // A login the gateway does not manage is never used or renewed here: a request that names it fails with a plain reason.
       if (refuse && (await refuse(provider, identity))) throw new GatewayCredentialError("unmanaged-login", provider, identity);
@@ -478,7 +479,10 @@ export function watchCredentialReads(creds: GatewayDeps["creds"], alerter: Alert
     },
     refreshAfter401: (...a) => creds.refreshAfter401(...a),
     signature: (...a) => creds.signature?.(...a) ?? Promise.resolve(undefined),
-    loggedOut: (...a) => creds.loggedOut?.(...a) ?? Promise.resolve(false),
+    loggedOut: async (provider, identity) => {
+      if (refuse && (await refuse(provider, identity).catch(() => false))) return true;
+      return creds.loggedOut ? creds.loggedOut(provider, identity) : false;
+    },
   } as GatewayDeps["creds"];
 }
 

@@ -110,20 +110,48 @@ export async function allowedMembers(
   return checked.filter((name): name is string => name !== undefined);
 }
 
-async function filterLoggedOut(
+export interface CandidatePartition {
+  /** All members allowed by the app target (pin or route-filtered pool). */
+  configured: string[];
+  /** Members that passed the liveness probe (not logged out, blocked, retired, or unmanaged). */
+  eligible: string[];
+  /** Members skipped because `creds.loggedOut` reported them logged out, blocked, or unusable. */
+  skipped: string[];
+}
+
+/**
+ * Splits an app's allowed members into eligible candidates and skipped (logged-out/blocked/unusable) candidates.
+ * Uses `.call(deps.creds, ...)` so `CredentialCache` instances keep their `this` binding.
+ * Pinned apps are never filtered by `loggedOut` unless `checkPin` is explicitly requested.
+ */
+export async function partitionMembers(
   app: GatewayApp,
-  names: string[],
-  deps: Partial<Pick<GatewayDeps, "creds">>,
-): Promise<string[]> {
+  deps: Pick<GatewayDeps, "poolMembers"> & Partial<Pick<GatewayDeps, "creds">>,
+  opts: { checkPin?: boolean } = {},
+): Promise<CandidatePartition> {
+  const configured = await allowedMembers(app, deps);
   const loggedOut = deps.creds?.loggedOut;
-  if (app.target.kind !== "pool" || !loggedOut || names.length === 0) return names;
-  return (await Promise.all(names.map(async (name) => ((await loggedOut(app.provider, name).catch(() => false)) ? undefined : name))))
-    .filter((name): name is string => name !== undefined);
+  if (!loggedOut || configured.length === 0 || (app.target.kind === "pin" && !opts.checkPin)) {
+    return { configured, eligible: configured, skipped: [] };
+  }
+  const results = await Promise.all(
+    configured.map(async (name) => ({
+      name,
+      dead: await loggedOut.call(deps.creds, app.provider, name).catch(() => false),
+    })),
+  );
+  const eligible: string[] = [];
+  const skipped: string[] = [];
+  for (const r of results) {
+    if (r.dead) skipped.push(r.name);
+    else eligible.push(r.name);
+  }
+  return { configured, eligible, skipped };
 }
 
 /** Members that selection can actually use. Keep logged-out filtering shared with pool capacity checks. */
 export async function eligibleMembers(app: GatewayApp, deps: Pick<GatewayDeps, "poolMembers"> & Partial<Pick<GatewayDeps, "creds">>): Promise<string[]> {
-  return filterLoggedOut(app, await allowedMembers(app, deps), deps);
+  return (await partitionMembers(app, deps)).eligible;
 }
 
 /** The usage readings of the members an app may use, for the native limit answer (reset times), as they apply to `model`; `unfiltered` keeps every per-model window. */
@@ -218,10 +246,10 @@ export async function pickIdentity(
     }
     return { identity: app.target.identity };
   }
-  const configured = await allowedMembers(app, deps);
+  const { configured, eligible } = await partitionMembers(app, deps);
   // Nothing configured at all (as opposed to every member being logged out or full): say so.
   if (configured.length === 0) return { reject: "no-identities" };
-  let names = await filterLoggedOut(app, configured, deps);
+  let names = eligible;
   if (names.length === 0) return { reject: "login-dead" };
   const skip = typeof exclude === "string" ? new Set([exclude]) : exclude;
   if (skip && skip.size > 0) names = names.filter((n) => !skip.has(n));

@@ -69,6 +69,12 @@ export function listCacheRequest(url: string, incoming: Headers | undefined): { 
 /** Providers without this cache, and why: gemini (its list carries live quota and has its own GeminiState cache of model ids). */
 export const MODELS_CACHE_EXEMPT: readonly string[] = ["gemini"];
 
+/** Headers exposing model-list freshness and explicit age when a cached or stale catalogue is served. */
+export const MODELS_CACHE_HEADER = "x-ais-models-cache";
+export const MODELS_AGE_HEADER = "x-ais-models-age-seconds";
+export const MODELS_UPDATED_AT_HEADER = "x-ais-models-updated-at";
+export const MODELS_STALE_REASON_HEADER = "x-ais-models-stale-reason";
+
 export type CodexModelsEvent = "hit" | "stale" | "upstream" | "upstream_error";
 
 interface CachedList {
@@ -241,11 +247,26 @@ export class ModelsListCache {
       this.rememberModels(identity, value.body);
       // A value read from the KV layer is in L1 now: its state after the read tells a stale one (revalidation starts in the background).
       const state = before ?? (loaded ? undefined : this.swr.freshness(key, t));
+      const env = this.swr.peekEnvelope(key, t);
+      const updatedAt = env?.updatedAt ?? t;
+      const ageSeconds = Math.max(0, Math.floor((t - updatedAt) / 1000));
+      const headers = new Headers({
+        "content-type": value.contentType,
+        [MODELS_UPDATED_AT_HEADER]: new Date(updatedAt).toISOString(),
+      });
       if (state === "stale") {
         this.note("stale");
-        this.log(JSON.stringify({ event: `${this.provider}_models_stale_served`, identity, failed: live?.status ?? null }));
-      } else if (state === "fresh" || !loaded) this.note("hit");
-      return new Response(value.body, { status: 200, headers: { "content-type": value.contentType } });
+        this.log(JSON.stringify({ event: `${this.provider}_models_stale_served`, identity, failed: live?.status ?? null, ageSeconds }));
+        headers.set("age", String(ageSeconds));
+        headers.set(MODELS_CACHE_HEADER, "stale");
+        headers.set(MODELS_AGE_HEADER, String(ageSeconds));
+        headers.set(MODELS_STALE_REASON_HEADER, "upstream_error");
+      } else {
+        if (state === "fresh" || !loaded) this.note("hit");
+        headers.set(MODELS_CACHE_HEADER, "fresh");
+        headers.set(MODELS_AGE_HEADER, String(ageSeconds));
+      }
+      return new Response(value.body, { status: 200, headers });
     }
     // The callers that waited for the read get its error whole. A later caller starts a new read.
     const failure = live ?? this.flightError.get(key);
