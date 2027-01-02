@@ -561,6 +561,32 @@ describe("Usage preservation on 503 after upstream completion", () => {
     expect(budget.inUse).toBe(0);
   });
 
+  test("providers/gemini.ts writes usage digest to tapWrite before returning 503 on multi-chunk readFull assembled-copy overflow", async () => {
+    const payload = JSON.stringify({
+      response: {
+        candidates: [{ content: { parts: [{ text: "y".repeat(120) }] }, finishReason: "STOP" }],
+        usageMetadata: { promptTokenCount: 23, candidatesTokenCount: 14 },
+      },
+    });
+    const raw = enc.encode(payload);
+    const c1 = raw.subarray(0, 80);
+    const c2 = raw.subarray(80);
+    // Fits c1 + c2 (raw.length) during readFull, fails when reserving the assembled copy (another raw.length).
+    const { budget, spy } = spyBudget(raw.length + 10);
+    const tapped: string[] = [];
+
+    const res = await geminiAdapter.transformResponse!(
+      new Response(chunkedStream([c1, c2]), { status: 200, headers: { "content-type": "application/json" } }),
+      { log: () => undefined, frame: "json", bodyBudget: spy, tapWrite: (c) => tapped.push(new TextDecoder().decode(c)) },
+    );
+
+    expect(res.status).toBe(503);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("body_budget_exhausted");
+    expect(tapped.join("")).toContain('"promptTokenCount":23');
+    expect(tapped.join("")).toContain('"candidatesTokenCount":14');
+    expect(budget.inUse).toBe(0);
+  });
+
   test("translateInteractionsResponse writes usage digest to tapWrite before returning 503 on serialised copy overflow", async () => {
     const text = "z".repeat(100);
     const frames = [
@@ -666,7 +692,8 @@ describe("End-to-end gateway app.ts BodyBudget & idle timeout wiring", () => {
   async function buildApp(opts: {
     bodyBudgetBytes: number;
     streamIdleTimeoutMs?: number;
-    answer: () => Response;
+    answer: () => Response | Promise<Response>;
+    onStreamTimeout?: (labels: { provider: string; phase: "headers" | "idle" }) => void;
   }) {
     const store = new CapturingStore();
     const app: GatewayApp = {
@@ -696,9 +723,12 @@ describe("End-to-end gateway app.ts BodyBudget & idle timeout wiring", () => {
       },
       usageFor: async () => ({ status: "unavailable", windows: [], quotaUnknown: true, error: "unknown", capturedAt: "2026-12-01T00:00:00.000Z" }),
       poolMembers: async () => ["ultra-1"],
-      fetch: (async () => opts.answer()) as unknown as typeof fetch,
+      fetch: (async () => await opts.answer()) as unknown as typeof fetch,
       now: () => new Date("2026-12-12T00:00:00.000Z"),
-      metrics: noopMetrics,
+      metrics: {
+        ...noopMetrics,
+        ...(opts.onStreamTimeout ? { streamTimeout: opts.onStreamTimeout } : {}),
+      },
       log: () => undefined,
     };
     const hono = createGatewayApp(deps);
@@ -800,5 +830,121 @@ describe("End-to-end gateway app.ts BodyBudget & idle timeout wiring", () => {
     expect(res.status).toBe(504);
     expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("stream_idle_timeout");
     expect(cancelled).toBe(true);
+  });
+
+  test("streamed Ultra (sse) succeeds with full output and ok + token counts when BodyBudget is completely full", async () => {
+    let callNum = 0;
+    let releaseStreamChunks!: () => void;
+    const streamGate = new Promise<void>((resolve) => { releaseStreamChunks = resolve; });
+    let holderEnteredFetch!: () => void;
+    const holderReady = new Promise<void>((resolve) => { holderEnteredFetch = resolve; });
+    let releaseHolder!: () => void;
+    const holderGate = new Promise<void>((resolve) => { releaseHolder = resolve; });
+
+    const sseFrames = [
+      { event_type: "step.start", index: 0, step: { type: "model_output" } },
+      { event_type: "step.delta", index: 0, delta: { type: "text", text: "streamed hello " } },
+      { event_type: "step.delta", index: 0, delta: { type: "text", text: "under full budget" } },
+      { event_type: "interaction.completed", interaction: { status: "completed", usage: { total_input_tokens: 55, total_output_tokens: 21 } } },
+    ];
+    const sseChunks = sseFrames.map((f) => enc.encode(`data: ${JSON.stringify(f)}\n\n`));
+
+    // Craft a second request whose body fills 100% of `bodyBudgetBytes` while waiting for upstream headers.
+    const holderBody = JSON.stringify({ model: "gemini-4-neon", input: "h".repeat(320), stream: false, store: false });
+    const holderBytes = Buffer.byteLength(holderBody, "utf8");
+
+    const { post, rows } = await buildApp({
+      bodyBudgetBytes: holderBytes,
+      answer: async () => {
+        callNum += 1;
+        if (callNum === 1) {
+          // Streamed Ultra response: emit the initial step.start frame so upstream headers/peek complete,
+          // then wait until the holder fills 100% of BodyBudget before emitting the remaining SSE chunks.
+          let idx = 0;
+          const gated = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              if (idx === 1) await streamGate;
+              if (idx >= sseChunks.length) {
+                controller.close();
+                return;
+              }
+              controller.enqueue(sseChunks[idx++]!);
+            },
+          });
+          return new Response(gated, { status: 200, headers: { "content-type": "text/event-stream" } });
+        }
+        // Second request holds the entire BodyBudget until the streamed Ultra response finishes.
+        holderEnteredFetch();
+        await holderGate;
+        return new Response(JSON.stringify({ id: "ix-holder", status: "completed", steps: [] }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+
+    const streamReqBody = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] });
+    const streamRes = await post("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", streamReqBody);
+    expect(streamRes.status).toBe(200);
+
+    // Now fill 100% of BodyBudget with the concurrent holder request before letting any SSE bytes flow.
+    const holderPromise = post("/v1beta/interactions", holderBody);
+    await holderReady;
+
+    releaseStreamChunks();
+    const sseText = await streamRes.text();
+    expect(sseText).toContain("streamed hello ");
+    expect(sseText).toContain("under full budget");
+
+    releaseHolder();
+    const holderRes = await holderPromise;
+    await holderRes.text();
+
+    const written = await rows();
+    const streamRow = written.find((r) => r.inputTokens === 55);
+    expect(streamRow).toMatchObject({
+      identity: "ultra-1",
+      model: "gemini-4-neon",
+      status: "ok",
+      inputTokens: 55,
+      outputTokens: 21,
+      httpStatus: 200,
+    });
+  });
+
+  test("streamed Ultra (sse) idle timeout is recorded as stream_idle_timeout and increments streamTimeout metric", async () => {
+    let cancelled = false;
+    const timeouts: Array<{ provider: string; phase: "headers" | "idle" }> = [];
+    const first = enc.encode(
+      `data: ${JSON.stringify({ event_type: "step.start", index: 0, step: { type: "model_output" } })}\n\n` +
+      `data: ${JSON.stringify({ event_type: "step.delta", index: 0, delta: { type: "text", text: "before stall" } })}\n\n`,
+    );
+
+    const { post, rows } = await buildApp({
+      bodyBudgetBytes: 2048,
+      streamIdleTimeoutMs: 40,
+      onStreamTimeout: (labels) => timeouts.push(labels),
+      answer: () =>
+        new Response(stallingStream(first, () => { cancelled = true; }), {
+          status: 200,
+          headers: { "content-type": "text/event-stream" },
+        }),
+    });
+
+    const reqBody = JSON.stringify({ contents: [{ role: "user", parts: [{ text: "hi" }] }] });
+    const res = await post("/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", reqBody);
+    expect(res.status).toBe(200);
+    await expect(res.text()).rejects.toThrow("upstream stream idle timeout");
+
+    expect(cancelled).toBe(true);
+    expect(timeouts).toEqual([{ provider: "gemini", phase: "idle" }]);
+    const written = await rows();
+    expect(written).toHaveLength(1);
+    expect(written[0]).toMatchObject({
+      identity: "ultra-1",
+      model: "gemini-4-neon",
+      status: "stream_idle_timeout",
+      httpStatus: 200,
+    });
   });
 });

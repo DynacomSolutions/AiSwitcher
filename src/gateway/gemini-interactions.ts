@@ -646,6 +646,7 @@ interface ParseSseOptions {
   maxLineBytes?: number;
   maxTotalBytes?: number;
   idleTimeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 async function* parseSseJsonFrames(body: ReadableStream<Uint8Array>, opts: ParseSseOptions = {}): AsyncGenerator<Json> {
@@ -666,6 +667,21 @@ async function* parseSseJsonFrames(body: ReadableStream<Uint8Array>, opts: Parse
     cancelled = true;
     await reader.cancel().catch(() => undefined);
   };
+  const onAbort = (): void => {
+    void cancelReader();
+  };
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      await cancelReader();
+      try {
+        reader.releaseLock();
+      } catch {
+        // Reader may already be released after cancel.
+      }
+      return;
+    }
+    opts.signal.addEventListener("abort", onAbort, { once: true });
+  }
   const parseLines = (lines: string[]): Json[] => {
     const out: Json[] = [];
     for (const raw of lines) {
@@ -747,6 +763,7 @@ async function* parseSseJsonFrames(body: ReadableStream<Uint8Array>, opts: Parse
     await cancelReader();
     throw err;
   } finally {
+    opts.signal?.removeEventListener("abort", onAbort);
     if (!completed) await cancelReader();
     releaseLineBudget();
     try {
@@ -885,8 +902,10 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
       bodyBudget?: ResponseBodyBudget;
       maxLineBytes?: number;
       maxBufferedBytes?: number;
+      maxTotalBytes?: number;
       idleTimeoutMs?: number;
       partReleases?: Array<() => void>;
+      signal?: AbortSignal;
     } = {},
   ): Promise<void> {
     let currentRes: Response | undefined = initial;
@@ -935,8 +954,9 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
       const parseOpts: ParseSseOptions = {
         ...(opts.bodyBudget ? { bodyBudget: opts.bodyBudget } : {}),
         ...(opts.maxLineBytes !== undefined ? { maxLineBytes: opts.maxLineBytes } : {}),
-        ...(opts.maxBufferedBytes !== undefined ? { maxTotalBytes: opts.maxBufferedBytes } : {}),
+        ...(opts.maxTotalBytes !== undefined ? { maxTotalBytes: opts.maxTotalBytes } : {}),
         ...(opts.idleTimeoutMs !== undefined ? { idleTimeoutMs: opts.idleTimeoutMs } : {}),
+        ...(opts.signal ? { signal: opts.signal } : {}),
       };
       const gen = parseSseJsonFrames(currentRes.body, parseOpts);
       try {
@@ -1109,6 +1129,8 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
         await gen.return(undefined).catch(() => undefined);
       }
 
+      if (opts.signal?.aborted) return;
+
       if (continuationToken && ctx.retryContinuation && hops < MAX_CONTINUATION_HOPS) {
         hops += 1;
         const nextRes = await ctx.retryContinuation(continuationToken);
@@ -1172,6 +1194,7 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
           ...(budget ? { bodyBudget: budget } : {}),
           maxLineBytes,
           maxBufferedBytes: maxJsonBytes,
+          maxTotalBytes: maxJsonBytes,
           ...(ctx.streamIdleTimeoutMs !== undefined ? { idleTimeoutMs: ctx.streamIdleTimeoutMs } : {}),
           partReleases,
         });
@@ -1208,22 +1231,31 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
     }
   }
 
+  const streamAbort = new AbortController();
   const sseStream = new ReadableStream<Uint8Array>({
     async start(controller) {
       try {
+        // Streamed (`sse`/`array`) responses do NOT use `bodyBudget`, total-stream `maxTotalBytes`, or an inner `idleTimeoutMs`:
+        // - `bodyBudget` only accounts for buffered non-streamed JSON answers; applying it here would kill live streams when
+        //   another request fills the budget.
+        // - `app.ts`'s response pump already enforces the stream idle timeout and records `stream_idle_timeout` + `streamTimeout`.
+        // Keep only the per-line `maxLineBytes` and per-step `maxBufferedBytes` (`argsText`/signature) safety caps.
         await processStream(res, (chunk) => {
+          if (streamAbort.signal.aborted) return;
           const line = enc.encode(`data: ${JSON.stringify(wrap(chunk))}\n\n`);
           controller.enqueue(line);
         }, {
-          ...(ctx.bodyBudget ? { bodyBudget: ctx.bodyBudget } : {}),
           maxLineBytes,
           maxBufferedBytes: maxJsonBytes,
-          ...(ctx.streamIdleTimeoutMs !== undefined ? { idleTimeoutMs: ctx.streamIdleTimeoutMs } : {}),
+          signal: streamAbort.signal,
         });
-        controller.close();
+        if (!streamAbort.signal.aborted) controller.close();
       } catch (err) {
-        controller.error(err);
+        if (!streamAbort.signal.aborted) controller.error(err);
       }
+    },
+    cancel() {
+      streamAbort.abort();
     },
   });
 

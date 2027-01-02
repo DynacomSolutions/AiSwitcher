@@ -258,7 +258,24 @@ async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response>
   const seen = ctx.onCredits ? observeCredits(res.body, ctx.onCredits) : res.body;
   const tapWrite = ctx.tapWrite;
   if (ctx.frame === "json") {
-    const read = await readFull(new Response(seen, { status: res.status, headers }), MAX_JSON_ANSWER_BYTES, ctx.bodyBudget, ctx.streamIdleTimeoutMs);
+    const read = await readFull(
+      new Response(seen, { status: res.status, headers }),
+      MAX_JSON_ANSWER_BYTES,
+      ctx.bodyBudget,
+      ctx.streamIdleTimeoutMs,
+      tapWrite
+        ? (chunks) => {
+            // Upstream already finished delivering all chunks before the assembled-copy budget check failed:
+            // decode the received chunks and write the usage digest so spent tokens are never dropped on 503.
+            const decoder = new TextDecoder();
+            let rawText = "";
+            for (const c of chunks) rawText += decoder.decode(c, { stream: true });
+            rawText += decoder.decode();
+            const digest = usageDigest(rawText);
+            if (digest) tapWrite(new TextEncoder().encode(digest));
+          }
+        : undefined,
+    );
     if (read.kind !== "ok") return upstreamFailure(read.kind);
     let releaseUnwrapped: (() => void) | undefined;
     try {
@@ -302,6 +319,7 @@ async function readFull(
   cap: number,
   budget?: ResponseBodyBudget,
   idleTimeoutMs?: number,
+  onCopyBudgetExhausted?: (chunks: readonly Uint8Array[]) => void,
 ): Promise<{ kind: "ok"; bytes: Uint8Array; release: () => void } | { kind: "big" | "failed" | "budget" | "timeout" }> {
   const rawLen = res.headers.get("content-length");
   const declared = rawLen !== null && rawLen.trim() !== "" ? Number(rawLen) : Number.NaN;
@@ -355,7 +373,10 @@ async function readFull(
     let copyRelease: (() => void) | undefined;
     if (budget && size > 0) {
       copyRelease = budget.tryReserve(size);
-      if (!copyRelease) return { kind: "budget" };
+      if (!copyRelease) {
+        onCopyBudgetExhausted?.(chunks);
+        return { kind: "budget" };
+      }
     }
     const bytes = new Uint8Array(size);
     let at = 0;
