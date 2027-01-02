@@ -44,31 +44,163 @@ export const RESTART_WINDOW_MS = 60_000;
 export const RESTART_BACKOFF_MS = 100;
 /** Maximum time to wait for `initialize` + `authenticate` + `session/load` during in-place recovery. */
 export const RECOVERY_TIMEOUT_MS = 15_000;
+/** Default maximum byte length of a single line buffered by `LineSplitter` (40 MiB). */
+export const MAX_LINE_BYTES = 40 * 1024 * 1024;
+/** Default queued-byte high watermark at which child stdout is paused (4 MiB). */
+export const STDOUT_HIGH_WATERMARK_BYTES = 4 * 1024 * 1024;
+/** Default queued-byte low watermark below which paused child stdout is resumed (1 MiB). */
+export const STDOUT_LOW_WATERMARK_BYTES = 1 * 1024 * 1024;
 
-/** Splits a byte stream into lines, keeping each line's bytes. */
+/** Minimal readable stream surface needed for stdout backpressure control. */
+export interface PausableReadable {
+  pause(): unknown;
+  resume(): unknown;
+  readonly destroyed?: boolean;
+  readonly readableEnded?: boolean;
+}
+
+/**
+ * Tracks queued stdout bytes in the async processing chain and applies high/low watermark
+ * pause/resume backpressure to the child's stdout stream.
+ */
+export class StdoutBackpressure {
+  private _queuedBytes = 0;
+  private _paused = false;
+  readonly highWatermarkBytes: number;
+  readonly lowWatermarkBytes: number;
+  private readonly onStateChange?: (paused: boolean, queuedBytes: number) => void;
+
+  constructor(
+    highWatermarkBytes: number = STDOUT_HIGH_WATERMARK_BYTES,
+    lowWatermarkBytes: number = Math.min(STDOUT_LOW_WATERMARK_BYTES, highWatermarkBytes),
+    onStateChange?: (paused: boolean, queuedBytes: number) => void,
+  ) {
+    if (!Number.isFinite(highWatermarkBytes) || highWatermarkBytes <= 0) {
+      throw new RangeError(`highWatermarkBytes must be a positive finite number (got ${highWatermarkBytes})`);
+    }
+    if (!Number.isFinite(lowWatermarkBytes) || lowWatermarkBytes < 0 || lowWatermarkBytes > highWatermarkBytes) {
+      throw new RangeError(`lowWatermarkBytes must be between 0 and highWatermarkBytes (${highWatermarkBytes}), got ${lowWatermarkBytes}`);
+    }
+    this.highWatermarkBytes = Math.floor(highWatermarkBytes);
+    this.lowWatermarkBytes = Math.floor(lowWatermarkBytes);
+    this.onStateChange = onStateChange;
+  }
+
+  get queuedBytes(): number {
+    return this._queuedBytes;
+  }
+
+  get paused(): boolean {
+    return this._paused;
+  }
+
+  /** Records `bytes` entering the processing queue and pauses `stream` if above the high watermark. */
+  add(bytes: number, stream: PausableReadable | undefined, ended: boolean): void {
+    if (bytes <= 0) return;
+    this._queuedBytes += bytes;
+    if (!this._paused && this._queuedBytes > this.highWatermarkBytes && stream && !ended && !stream.destroyed && !stream.readableEnded) {
+      this._paused = true;
+      stream.pause();
+      this.onStateChange?.(true, this._queuedBytes);
+    }
+  }
+
+  /** Releases `bytes` after processing finishes and resumes `stream` once below the low watermark. */
+  release(bytes: number, stream: PausableReadable | undefined, ended: boolean): void {
+    if (bytes <= 0) return;
+    this._queuedBytes = Math.max(0, this._queuedBytes - bytes);
+    if (!this._paused || this._queuedBytes >= this.lowWatermarkBytes) return;
+    this._paused = false;
+    if (stream && !ended && !stream.destroyed && !stream.readableEnded) {
+      stream.resume();
+      this.onStateChange?.(false, this._queuedBytes);
+    }
+  }
+
+  /** Clears pause state (for example on child respawn or stream end). */
+  resetPause(): void {
+    this._paused = false;
+  }
+}
+
+/** Splits a byte stream into lines, keeping each line's bytes, up to `maxLineBytes` per line. */
 export class LineSplitter {
   private pending: Buffer[] = [];
+  private pendingBytes = 0;
+  private discarding = false;
+  private _overflowCount = 0;
+  readonly maxLineBytes: number;
+  private readonly onOverflow?: (observedBytes: number, maxLineBytes: number) => void;
+
+  constructor(maxLineBytes: number = MAX_LINE_BYTES, onOverflow?: (observedBytes: number, maxLineBytes: number) => void) {
+    if (!Number.isFinite(maxLineBytes) || maxLineBytes <= 0) {
+      throw new RangeError(`maxLineBytes must be a positive finite number (got ${maxLineBytes})`);
+    }
+    this.maxLineBytes = Math.floor(maxLineBytes);
+    this.onOverflow = onOverflow;
+  }
+
+  get overflowCount(): number {
+    return this._overflowCount;
+  }
+
   /** The complete lines in `chunk` (with what was left before it), without their newline. */
   push(chunk: Buffer): Buffer[] {
     const out: Buffer[] = [];
     let start = 0;
     for (let nl = chunk.indexOf(0x0a, start); nl !== -1; nl = chunk.indexOf(0x0a, start)) {
+      if (this.discarding) {
+        this.discarding = false;
+        start = nl + 1;
+        continue;
+      }
+      const partLen = nl - start;
+      const totalLen = this.pendingBytes + partLen;
+      if (totalLen > this.maxLineBytes) {
+        this.pending = [];
+        this.pendingBytes = 0;
+        this._overflowCount += 1;
+        this.onOverflow?.(totalLen, this.maxLineBytes);
+        start = nl + 1;
+        continue;
+      }
       const part = chunk.subarray(start, nl);
       out.push(this.pending.length > 0 ? Buffer.concat([...this.pending, part]) : part);
       this.pending = [];
+      this.pendingBytes = 0;
       start = nl + 1;
     }
-    if (start < chunk.length) this.pending.push(chunk.subarray(start));
+    if (start < chunk.length && !this.discarding) {
+      const tailLen = chunk.length - start;
+      const totalLen = this.pendingBytes + tailLen;
+      if (totalLen > this.maxLineBytes) {
+        this.pending = [];
+        this.pendingBytes = 0;
+        this.discarding = true;
+        this._overflowCount += 1;
+        this.onOverflow?.(totalLen, this.maxLineBytes);
+      } else {
+        this.pending.push(chunk.subarray(start));
+        this.pendingBytes = totalLen;
+      }
+    }
     return out;
   }
-  /** What is left after the last newline. */
   /** Whether part of a line is waiting for its newline. */
   midLine(): boolean {
-    return this.pending.length > 0;
+    return this.pending.length > 0 || this.discarding;
   }
+  /** What is left after the last newline. */
   rest(): Buffer {
+    if (this.discarding) {
+      this.discarding = false;
+      this.pending = [];
+      this.pendingBytes = 0;
+      return Buffer.alloc(0);
+    }
     const rest = Buffer.concat(this.pending);
     this.pending = [];
+    this.pendingBytes = 0;
     return rest;
   }
 }
@@ -192,6 +324,14 @@ export interface RelayProcessOptions {
   restartBackoffMs?: number;
   /** See RECOVERY_TIMEOUT_MS. */
   recoveryTimeoutMs?: number;
+  /** Maximum byte length of a single line on stdin or stdout. Default MAX_LINE_BYTES (40 MiB). */
+  maxLineBytes?: number;
+  /** Queued stdout bytes above which child stdout is paused. Default STDOUT_HIGH_WATERMARK_BYTES (4 MiB). */
+  stdoutHighWatermarkBytes?: number;
+  /** Queued stdout bytes below which paused child stdout is resumed. Default STDOUT_LOW_WATERMARK_BYTES (1 MiB). */
+  stdoutLowWatermarkBytes?: number;
+  /** Optional observer called when child stdout backpressure pauses or resumes the stream. */
+  onStdoutBackpressure?: (paused: boolean, queuedBytes: number) => void;
   /** Optional monotonic origin timestamp used with `AIS_ACP_RELAY_PROFILE=1`. */
   profileStartNs?: bigint;
 }
@@ -247,6 +387,10 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
   const restartWindowMs = opts.restartWindowMs ?? RESTART_WINDOW_MS;
   const restartBackoffMs = opts.restartBackoffMs ?? RESTART_BACKOFF_MS;
   const recoveryTimeoutMs = opts.recoveryTimeoutMs ?? RECOVERY_TIMEOUT_MS;
+  const maxLineBytes = opts.maxLineBytes ?? MAX_LINE_BYTES;
+  const stdoutHighWatermarkBytes = opts.stdoutHighWatermarkBytes ?? STDOUT_HIGH_WATERMARK_BYTES;
+  const stdoutLowWatermarkBytes = opts.stdoutLowWatermarkBytes ?? Math.min(STDOUT_LOW_WATERMARK_BYTES, stdoutHighWatermarkBytes);
+  const stdoutBackpressure = new StdoutBackpressure(stdoutHighWatermarkBytes, stdoutLowWatermarkBytes, opts.onStdoutBackpressure);
 
   const NEWLINE = Buffer.from("\n");
   stderr.on("error", () => {});
@@ -264,8 +408,15 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     stderr.write(`acp-relay-profile: agent=${agentName} event=${event} elapsedMs=${totalMs.toFixed(2)} deltaMs=${deltaMs.toFixed(2)}${extra ? ` ${extra}` : ""}\n`);
   };
 
+  const makeAgentSplitter = () =>
+    new LineSplitter(maxLineBytes, (observedBytes, limit) => {
+      log(`acp-relay: discarded agent stdout line exceeding ${limit} bytes (observed ${observedBytes} bytes)`);
+    });
+
   // The relay's own lines to the agent go between the client's lines, never inside one.
-  const fromClient = new LineSplitter();
+  const fromClient = new LineSplitter(maxLineBytes, (observedBytes, limit) => {
+    log(`acp-relay: discarded client stdin line exceeding ${limit} bytes (observed ${observedBytes} bytes)`);
+  });
   let held: string[] = [];
   let capturePreLines: string[] | null = null;
 
@@ -275,7 +426,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
   let stderrCut = false;
   let stdoutEnded = false;
   let agentExited = false;
-  let fromAgent = new LineSplitter();
+  let fromAgent = makeAgentSplitter();
 
   let recovering = false;
   let recoveryLineHandler: ((line: Buffer) => void) | undefined;
@@ -589,27 +740,34 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     };
     const pass = (line: Buffer): void => {
       if (agentClosed) return; // the agent's end was taken: no agent line follows the error answer
+      const queuedSize = line.length + 1;
+      const sourceStdout = child?.stdout;
+      stdoutBackpressure.add(queuedSize, sourceStdout, stdoutEnded);
       chain = chain.then(async () => {
-        let out: string[] | undefined;
-        const text = line.toString("utf8");
-        cacheAgentLine(text);
-        const beforePrompts = inFlightPrompts.size;
         try {
-          out = await relay.fromAgent(text);
-        } catch {
-          out = undefined;
-        }
-        pruneInFlightPrompts();
-        if (!out || (out.length === 1 && out[0] === text)) await write(Buffer.concat([line, NEWLINE]));
-        else if (out.length > 0) await write(Buffer.from(out.map((o) => `${o}\n`).join(""), "utf8"));
-        // If a prior prompt finished while a steering prompt is waiting in the settle queue, flush it right away.
-        if (inFlightPrompts.size < beforePrompts && settleQueue.length > 0) flushSettleQueue();
-        if (relay.hasOpenPrompts()) {
-          scheduleWatch();
-          resetKeepalive(); // real child output arrived: reset silence timer
-        } else {
-          stopWatch(); // the last prompt was answered: no poll work
-          stopKeepalive();
+          let out: string[] | undefined;
+          const text = line.toString("utf8");
+          cacheAgentLine(text);
+          const beforePrompts = inFlightPrompts.size;
+          try {
+            out = await relay.fromAgent(text);
+          } catch {
+            out = undefined;
+          }
+          pruneInFlightPrompts();
+          if (!out || (out.length === 1 && out[0] === text)) await write(Buffer.concat([line, NEWLINE]));
+          else if (out.length > 0) await write(Buffer.from(out.map((o) => `${o}\n`).join(""), "utf8"));
+          // If a prior prompt finished while a steering prompt is waiting in the settle queue, flush it right away.
+          if (inFlightPrompts.size < beforePrompts && settleQueue.length > 0) flushSettleQueue();
+          if (relay.hasOpenPrompts()) {
+            scheduleWatch();
+            resetKeepalive(); // real child output arrived: reset silence timer
+          } else {
+            stopWatch(); // the last prompt was answered: no poll work
+            stopKeepalive();
+          }
+        } finally {
+          stdoutBackpressure.release(queuedSize, sourceStdout, stdoutEnded || sourceStdout !== child?.stdout);
         }
       });
     };
@@ -970,9 +1128,10 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       stderrTail = "";
       stderrCut = false;
       stdoutEnded = false;
+      stdoutBackpressure.resetPause();
       agentExited = false;
       let sawFirstStdout = false;
-      fromAgent = new LineSplitter();
+      fromAgent = makeAgentSplitter();
 
       // The agent's stderr goes on unchanged (the client logs it); a short tail is kept for the error message.
       proc.stderr.on("data", (chunk: Buffer) => {
@@ -999,10 +1158,12 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       proc.stdout.on("end", () => {
         if (gen !== currentGen) return;
         stdoutEnded = true;
+        stdoutBackpressure.resetPause();
       });
       proc.stdout.on("error", () => {
         if (gen !== currentGen) return;
         stdoutEnded = true;
+        stdoutBackpressure.resetPause();
       });
 
       proc.on("error", (err) => {

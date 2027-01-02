@@ -2,9 +2,9 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { kimiAdapter } from "../../src/acp/kimi-turn.ts";
-import { adapterFor, agentEndMessage, END_MESSAGE_MAX, MAX_TURN_BUSY_RETRIES, MAX_TURN_BUSY_RETRY_DELAY_MS, parseTurnBusyRetryDelays, runAcpRelay, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
+import { adapterFor, agentEndMessage, END_MESSAGE_MAX, LineSplitter, MAX_LINE_BYTES, MAX_TURN_BUSY_RETRIES, MAX_TURN_BUSY_RETRY_DELAY_MS, parseTurnBusyRetryDelays, runAcpRelay, STDOUT_HIGH_WATERMARK_BYTES, STDOUT_LOW_WATERMARK_BYTES, StdoutBackpressure, type RelayProcessOptions } from "../../src/acp/relay-process.ts";
 import { EMPTY_TURN_NOTICE, ERROR_SOURCE, SESSION_RESUME_ERROR_CODE, TURN_FAILED_CODE } from "../../src/acp/relay.ts";
 import { LimitSnoozer, type McpCaller, type McpEndpoint } from "../../src/acp/limit-snooze.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -2378,5 +2378,349 @@ rl.on("line", (line) => {
     expect(run2.map((e) => e.method)).toEqual(["initialize", "session/load", "session/set_config_option", "session/prompt"]);
     expect(run2[2]!.params).toEqual({ sessionId: "s_cfg_upd_effort", configId: "thought_level", value: "high" });
     expect(run2.some((e) => e.method === "session/set_config_option" && e.params?.value === "max")).toBe(false);
+  }, 15_000);
+});
+
+describe("LineSplitter line cap (mo-zdpqpw)", () => {
+  test("defaults to a 40 MiB line cap", () => {
+    expect(MAX_LINE_BYTES).toBe(40 * 1024 * 1024);
+    const splitter = new LineSplitter();
+    expect(splitter.maxLineBytes).toBe(40 * 1024 * 1024);
+  });
+
+  test("accepts lines up to the exact cap and discards lines exceeding it, then resynchronises on newline", () => {
+    const overflows: Array<{ observed: number; limit: number }> = [];
+    const splitter = new LineSplitter(16, (observed, limit) => overflows.push({ observed, limit }));
+
+    const exact = "a".repeat(16);
+    const tooLong = "b".repeat(17);
+    const after = '{"ok":1}';
+    const lines = splitter.push(Buffer.from(`${exact}\n${tooLong}\n${after}\n`));
+
+    expect(lines.map((b) => b.toString("utf8"))).toEqual([exact, after]);
+    expect(splitter.overflowCount).toBe(1);
+    expect(overflows).toEqual([{ observed: 17, limit: 16 }]);
+    expect(splitter.midLine()).toBe(false);
+  });
+
+  test("discards multi-chunk oversized lines without buffering unboundedly and recovers at the next newline", () => {
+    const overflows: number[] = [];
+    const splitter = new LineSplitter(64, (observed) => overflows.push(observed));
+
+    // Stream 50 chunks of 32 bytes (1600 bytes total) with no newline.
+    const chunk = Buffer.alloc(32, 0x78);
+    for (let i = 0; i < 50; i++) {
+      expect(splitter.push(chunk)).toEqual([]);
+    }
+    expect(splitter.overflowCount).toBe(1);
+    expect(overflows).toEqual([96]);
+    expect(splitter.midLine()).toBe(true);
+
+    // Resynchronise on the next newline and emit the valid line after it.
+    const out = splitter.push(Buffer.from('tail\n{"recovered":true}\n'));
+    expect(out.map((b) => b.toString("utf8"))).toEqual(['{"recovered":true}']);
+    expect(splitter.midLine()).toBe(false);
+    expect(splitter.overflowCount).toBe(1);
+  });
+
+  test("discards an unterminated oversized line on rest()", () => {
+    const splitter = new LineSplitter(10);
+    expect(splitter.push(Buffer.from("01234567890"))).toEqual([]);
+    expect(splitter.overflowCount).toBe(1);
+    expect(splitter.midLine()).toBe(true);
+    expect(splitter.rest().length).toBe(0);
+    expect(splitter.midLine()).toBe(false);
+  });
+
+  test("rejects invalid maxLineBytes", () => {
+    expect(() => new LineSplitter(0)).toThrow(RangeError);
+    expect(() => new LineSplitter(-1)).toThrow(RangeError);
+    expect(() => new LineSplitter(Number.NaN)).toThrow(RangeError);
+  });
+});
+
+describe("StdoutBackpressure (mo-zdpqpw)", () => {
+  test("defaults to 4 MiB high watermark and 1 MiB low watermark", () => {
+    expect(STDOUT_HIGH_WATERMARK_BYTES).toBe(4 * 1024 * 1024);
+    expect(STDOUT_LOW_WATERMARK_BYTES).toBe(1 * 1024 * 1024);
+    const bp = new StdoutBackpressure();
+    expect(bp.highWatermarkBytes).toBe(4 * 1024 * 1024);
+    expect(bp.lowWatermarkBytes).toBe(1 * 1024 * 1024);
+  });
+
+  test("pauses above high watermark, holds through hysteresis band, and resumes below low watermark", () => {
+    let pauses = 0;
+    let resumes = 0;
+    const stream = {
+      destroyed: false,
+      readableEnded: false,
+      pause: () => {
+        pauses += 1;
+      },
+      resume: () => {
+        resumes += 1;
+      },
+    };
+    const transitions: Array<{ paused: boolean; queued: number }> = [];
+    const bp = new StdoutBackpressure(100, 25, (paused, queued) => transitions.push({ paused, queued }));
+
+    // At exact high watermark: still not paused.
+    bp.add(100, stream, false);
+    expect(pauses).toBe(0);
+    expect(bp.paused).toBe(false);
+
+    // Exceeding high watermark pauses once.
+    bp.add(1, stream, false);
+    expect(pauses).toBe(1);
+    expect(bp.paused).toBe(true);
+
+    // Further additions while paused do not pause again.
+    bp.add(50, stream, false);
+    expect(pauses).toBe(1);
+    expect(bp.queuedBytes).toBe(151);
+
+    // Draining to exact low watermark stays paused (must drop below low watermark).
+    bp.release(126, stream, false);
+    expect(bp.queuedBytes).toBe(25);
+    expect(resumes).toBe(0);
+    expect(bp.paused).toBe(true);
+
+    // Dropping below low watermark resumes once.
+    bp.release(1, stream, false);
+    expect(bp.queuedBytes).toBe(24);
+    expect(resumes).toBe(1);
+    expect(bp.paused).toBe(false);
+    expect(transitions).toEqual([
+      { paused: true, queued: 101 },
+      { paused: false, queued: 24 },
+    ]);
+  });
+
+  test("does not resume an ended, destroyed, or readableEnded stream", () => {
+    for (const variant of [
+      { ended: true, destroyed: false, readableEnded: false },
+      { ended: false, destroyed: true, readableEnded: false },
+      { ended: false, destroyed: false, readableEnded: true },
+    ]) {
+      let resumes = 0;
+      const stream = {
+        destroyed: false,
+        readableEnded: false,
+        pause: () => {},
+        resume: () => {
+          resumes += 1;
+        },
+      };
+      const bp = new StdoutBackpressure(10, 5);
+      bp.add(20, stream, false);
+      expect(bp.paused).toBe(true);
+      stream.destroyed = variant.destroyed;
+      stream.readableEnded = variant.readableEnded;
+      bp.release(20, stream, variant.ended);
+      expect(bp.paused).toBe(false);
+      expect(resumes).toBe(0);
+    }
+  });
+
+  test("rejects invalid watermarks", () => {
+    expect(() => new StdoutBackpressure(0, 0)).toThrow(RangeError);
+    expect(() => new StdoutBackpressure(100, -1)).toThrow(RangeError);
+    expect(() => new StdoutBackpressure(100, 101)).toThrow(RangeError);
+  });
+});
+
+describe("runAcpRelay stdout backpressure and line cap (mo-zdpqpw)", () => {
+  test("discards an oversized agent stdout line and keeps delivering subsequent valid lines", async () => {
+    const dir = join(root, "line-cap-e2e");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_cap" } });
+    else if (m.method === "session/prompt") {
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_cap", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "before" } } } });
+      process.stdout.write(JSON.stringify({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_cap", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "X".repeat(2000) } } } }) + "\\n");
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_cap", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "after" } } } });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: (l) => notes.push(l),
+      limit: false,
+      maxLineBytes: 512,
+    });
+
+    const waitFor = async (count: number) => {
+      const deadline = Date.now() + 10_000;
+      while (received.length < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} messages; got ${received.length}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_cap", prompt: [{ type: "text", text: "go" }] } })}\n`);
+
+    await waitFor(5);
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    expect(received[2]!.params.update.content.text).toBe("before");
+    expect(received[3]!.params.update.content.text).toBe("after");
+    expect(received[4]).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+    expect(notes.some((n) => n.includes("discarded agent stdout line exceeding 512 bytes"))).toBe(true);
+  }, 15_000);
+
+  test("pauses child stdout above high watermark and resumes below low watermark without dropping or reordering messages", async () => {
+    const dir = join(root, "stdout-backpressure-e2e");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    const TOTAL = 40;
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_bp" } });
+    else if (m.method === "session/prompt") {
+      const pad = "p".repeat(256);
+      for (let i = 0; i < ${TOTAL}; i++) {
+        send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_bp", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "seq:" + i + ":" + pad } } } });
+      }
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    );
+
+    const stdin = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let holdWrites = false;
+    const heldCallbacks: Array<() => void> = [];
+    let wake: (() => void) | undefined;
+
+    const slowStdout = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        pending += chunk.toString("utf8");
+        for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+          received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+          pending = pending.slice(nl + 1);
+        }
+        wake?.();
+        if (holdWrites) {
+          heldCallbacks.push(callback);
+        } else {
+          callback();
+        }
+      },
+    });
+
+    const bpEvents: Array<{ paused: boolean; queuedBytes: number }> = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout: slowStdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      stdoutHighWatermarkBytes: 2048,
+      stdoutLowWatermarkBytes: 512,
+      onStdoutBackpressure: (paused, queuedBytes) => {
+        bpEvents.push({ paused, queuedBytes });
+        wake?.();
+      },
+    });
+
+    const waitUntil = async (cond: () => boolean, label: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!cond()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 15);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    await waitUntil(() => received.length >= 2, "handshake responses");
+
+    // Hold client stdout writes so queued bytes accumulate above the 2 KiB high watermark.
+    holdWrites = true;
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_bp", prompt: [{ type: "text", text: "burst" }] } })}\n`);
+    await waitUntil(() => bpEvents.some((e) => e.paused), "stdout pause");
+
+    const pauseEvent = bpEvents.find((e) => e.paused)!;
+    expect(pauseEvent.queuedBytes).toBeGreaterThan(2048);
+
+    // Release writes so the chain drains below the 512 B low watermark and resumes child stdout.
+    holdWrites = false;
+    while (heldCallbacks.length > 0) heldCallbacks.shift()!();
+
+    await waitUntil(() => received.length >= 2 + TOTAL + 1, "all burst messages");
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    const resumeEvent = bpEvents.find((e) => !e.paused);
+    expect(resumeEvent).toBeDefined();
+    expect(resumeEvent!.queuedBytes).toBeLessThan(512);
+
+    const updates = received.slice(2, 2 + TOTAL);
+    expect(updates.map((m) => Number(String(m.params.update.content.text).split(":")[1]))).toEqual(
+      Array.from({ length: TOTAL }, (_, i) => i),
+    );
+    expect(received[2 + TOTAL]).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
   }, 15_000);
 });
