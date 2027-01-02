@@ -31,7 +31,38 @@ const ZAI_BASE_URL = "https://api.z.ai/api/coding/paas/v4";
  * `disable_default_providers` (below) would then leave zero usable
  * providers, refusing to start Crush at all.
  */
-const ZAI_MODELS = [
+export const ZAI_MODELS = [
+  {
+    id: "glm-5.4",
+    name: "GLM-5.4",
+    ...ZAI_MODEL_PRICES["glm-5.4"],
+    context_window: 1000000,
+    default_max_tokens: 131072,
+    can_reason: true,
+    reasoning_levels: ["high", "xhigh"],
+    default_reasoning_effort: "xhigh",
+    supports_attachments: false,
+  },
+  {
+    id: "glm-5.3",
+    name: "GLM-5.3",
+    ...ZAI_MODEL_PRICES["glm-5.3"],
+    context_window: 1000000,
+    default_max_tokens: 131072,
+    can_reason: true,
+    reasoning_levels: ["high", "xhigh"],
+    default_reasoning_effort: "xhigh",
+    supports_attachments: false,
+  },
+  {
+    id: "glm-5.3-flash",
+    name: "GLM-5.3-Flash",
+    ...ZAI_MODEL_PRICES["glm-5.3-flash"],
+    context_window: 200000,
+    default_max_tokens: 65536,
+    can_reason: true,
+    supports_attachments: false,
+  },
   {
     id: "glm-5.2",
     name: "GLM-5.2",

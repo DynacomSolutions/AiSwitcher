@@ -1722,3 +1722,661 @@ process.stdin.on("end", () => process.exit(0));
     expect(parseTurnBusyRetryDelays(Array.from({ length: MAX_TURN_BUSY_RETRIES + 1 }, () => "10").join(","))).toBeUndefined();
   });
 });
+
+describe("in-place recovery model and effort restoration with read-back verification (ASTRA-08 / mo-0va77v)", () => {
+  async function startZcodeRecovery(label: string, mode: "restore-ok" | "refuse-model" | "mismatch-effort") {
+    const dir = join(root, `zcode-recover-${label}`);
+    await mkdir(dir, { recursive: true });
+    const countFile = join(dir, "count");
+    const traceFile = join(dir, "trace.jsonl");
+    const script = join(dir, "fake-zcode.mjs");
+    await writeFile(
+      script,
+      `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const countFile = process.env.FAKE_COUNT;
+const traceFile = process.env.FAKE_TRACE;
+const mode = process.env.FAKE_MODE;
+const run = (existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0) + 1;
+writeFileSync(countFile, String(run));
+const trace = (o) => appendFileSync(traceFile, JSON.stringify({ run, ...o }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let curModel = "glm-4.5-air";
+let curEffort = "medium";
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  trace({ method: m.method ?? null, id: m.id ?? null, params: m.params ?? null });
+  if (m.method === "initialize") { send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }); return; }
+  if (m.method === "session/new") { send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_zcode_rec" } }); return; }
+  if (m.method === "session/load") {
+    // Simulate ZCode forgetting model & effort on load, returning fallback defaults.
+    curModel = "glm-4.5-air";
+    curEffort = "medium";
+    send({ jsonrpc: "2.0", id: m.id, result: { models: { currentModelId: curModel }, configOptions: [{ id: "thought_level", currentValue: curEffort }] } });
+    return;
+  }
+  if (m.method === "session/set_model") {
+    if (run > 1 && mode === "refuse-model") {
+      send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "model switch refused" } });
+      return;
+    }
+    curModel = m.params.modelId;
+    send({ jsonrpc: "2.0", id: m.id, result: { models: { currentModelId: curModel } } });
+    return;
+  }
+  if (m.method === "session/set_config_option") {
+    if (run > 1 && mode === "mismatch-effort") {
+      // Simulate ASTRA-08: non-error response but read-back still shows the old effort.
+      send({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: "medium" }] } });
+      return;
+    }
+    if (m.params.configId === "thought_level") curEffort = m.params.value;
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: [{ id: m.params.configId, currentValue: m.params.value }] } });
+    return;
+  }
+  if (m.method === "session/prompt") {
+    if (run === 1) { process.exit(0); }
+    send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: m.params.sessionId, update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "model=" + curModel + ";effort=" + curEffort } } } });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+});
+`,
+    );
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr,
+      log: (l) => notes.push(l),
+      agentName: "zcode",
+      limit: false,
+      answerIdlePermissions: false,
+      cancelOrphanedAsks: true,
+      questionForms: true,
+      restartBackoffMs: 10,
+      env: { ...process.env, FAKE_COUNT: countFile, FAKE_TRACE: traceFile, FAKE_MODE: mode },
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+    const trace = async () => (await Bun.file(traceFile).text()).trim().split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, any>);
+    return { stdin, send, next, exit, notes, trace };
+  }
+
+  test("re-applies and verifies remembered model and thought_level after session/load resets them", async () => {
+    const z = await startZcodeRecovery("ok", "restore-ok");
+    z.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await z.next(1);
+    z.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await z.next(1);
+    z.send({ jsonrpc: "2.0", id: 2, method: "session/set_model", params: { sessionId: "s_zcode_rec", modelId: "glm-5.2" } });
+    await z.next(1);
+    z.send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s_zcode_rec", configId: "thought_level", value: "xhigh" } });
+    await z.next(1);
+
+    // Run 1 exits 0 on prompt; relay respawns, reloads, re-applies model+effort, and completes prompt on glm-5.2 + xhigh.
+    z.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s_zcode_rec", prompt: [{ type: "text", text: "go" }] } });
+    const [chunk, done] = await z.next(2);
+    expect(chunk!.params.update.content.text).toBe("model=glm-5.2;effort=xhigh");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
+
+    z.stdin.end();
+    expect(await z.exit).toBe(0);
+    const events = await z.trace();
+    const run2Methods = events.filter((e) => e.run === 2).map((e) => e.method);
+    expect(run2Methods).toEqual(["initialize", "session/load", "session/set_model", "session/set_config_option", "session/prompt"]);
+  }, 15_000);
+
+  test("fails recovery honestly when re-applied model is refused or effort read-back mismatches (no silent wrong-model turn)", async () => {
+    for (const mode of ["refuse-model", "mismatch-effort"] as const) {
+      const z = await startZcodeRecovery(mode, mode);
+      z.send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+      await z.next(1);
+      z.send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+      await z.next(1);
+      z.send({ jsonrpc: "2.0", id: 2, method: "session/set_model", params: { sessionId: "s_zcode_rec", modelId: "glm-5.2" } });
+      await z.next(1);
+      z.send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s_zcode_rec", configId: "thought_level", value: "xhigh" } });
+      await z.next(1);
+
+      z.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s_zcode_rec", prompt: [{ type: "text", text: "go" }] } });
+      const [errResp] = await z.next(1);
+      expect(errResp!.id).toBe(4);
+      expect(errResp!.error).toBeDefined();
+
+      z.stdin.end();
+      await z.exit;
+      const events = await z.trace();
+      // The prompt must NEVER be dispatched on run 2 when model/effort restoration failed.
+      expect(events.filter((e) => e.run === 2 && e.method === "session/prompt")).toEqual([]);
+      expect(z.notes.some((n) => n.includes("in-place recovery of zcode failed"))).toBe(true);
+    }
+  }, 15_000);
+
+  test("configOptions-only agent (no session/set_model): model change via set_config_option, reload drift restoration, and stricter session/set_mode preserved", async () => {
+    const dir = join(root, "config-options-only-recovery");
+    await mkdir(dir, { recursive: true });
+    const countFile = join(dir, "count");
+    const traceFile = join(dir, "trace.jsonl");
+    const modeFile = join(dir, "mode");
+    const script = join(dir, "fake-config-only-agent.mjs");
+    await writeFile(
+      script,
+      `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const countFile = process.env.FAKE_COUNT;
+const traceFile = process.env.FAKE_TRACE;
+const modeFile = process.env.FAKE_MODE_FILE;
+const run = (existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0) + 1;
+writeFileSync(countFile, String(run));
+const trace = (o) => appendFileSync(traceFile, JSON.stringify({ run, ...o }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+let curModel = "glm-4.5-air";
+let curEffort = "medium";
+let curMode = existsSync(modeFile) ? readFileSync(modeFile, "utf8") : "yolo";
+const saveMode = (m) => { curMode = m; writeFileSync(modeFile, m); };
+const configOptions = () => [
+  { id: "model", category: "model", currentValue: curModel },
+  { id: "thought_level", category: "thought_level", currentValue: curEffort },
+  { id: "mode", category: "mode", currentValue: curMode },
+];
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  trace({ method: m.method ?? null, id: m.id ?? null, params: m.params ?? null });
+  if (m.method === "initialize") { send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }); return; }
+  if (m.method === "session/set_model") {
+    // ZCode/OpenCode-style agent does NOT implement session/set_model.
+    send({ jsonrpc: "2.0", id: m.id, error: { code: -32601, message: "Method not found: session/set_model" } });
+    return;
+  }
+  if (m.method === "session/new") {
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_cfg_only", configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/load") {
+    // Simulate model & effort drifting back to defaults on reload while persisted mode stays at its last set_mode value.
+    curModel = "glm-4.5-air";
+    curEffort = "medium";
+    curMode = existsSync(modeFile) ? readFileSync(modeFile, "utf8") : "yolo";
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/set_mode") {
+    saveMode(m.params.modeId);
+    send({ jsonrpc: "2.0", id: m.id, result: {} });
+    return;
+  }
+  if (m.method === "session/set_config_option") {
+    if (m.params.configId === "model") {
+      curModel = m.params.value;
+      // Changing model can adjust valid effort levels; agent returns the full configOptions list.
+      curEffort = m.params.value === "glm-5.3" ? "high" : "medium";
+    } else if (m.params.configId === "thought_level") {
+      curEffort = m.params.value;
+    } else if (m.params.configId === "mode") {
+      saveMode(m.params.value);
+    }
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/prompt") {
+    if (run === 1) { process.exit(0); }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "model=" + curModel + ";effort=" + curEffort + ";mode=" + curMode } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+});
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const notes: string[] = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr,
+      log: (l) => notes.push(l),
+      agentName: "opencode",
+      limit: false,
+      answerIdlePermissions: false,
+      cancelOrphanedAsks: true,
+      questionForms: true,
+      restartBackoffMs: 10,
+      env: { ...process.env, FAKE_COUNT: countFile, FAKE_TRACE: traceFile, FAKE_MODE_FILE: modeFile },
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+
+    send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await next(1);
+    // Start by loading an existing session whose initial mode is "yolo" and model is "glm-4.5-air".
+    send({ jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "s_cfg_only", cwd: "/w", mcpServers: [] } });
+    await next(1);
+    // (a) Change model via session/set_config_option after session/load (which also updates valid effort to "high").
+    send({ jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_cfg_only", configId: "model", value: "glm-5.3" } });
+    await next(1);
+    // Explicitly set mode to "yolo" via set_config_option, then narrow to stricter "plan" via session/set_mode.
+    send({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s_cfg_only", configId: "mode", value: "yolo" } });
+    await next(1);
+    send({ jsonrpc: "2.0", id: 4, method: "session/set_mode", params: { sessionId: "s_cfg_only", modeId: "plan" } });
+    await next(1);
+
+    // Run 1 exits 0 on prompt; run 2 reloads (drifting model back to glm-4.5-air / effort medium, mode stays plan).
+    // Recovery MUST restore model via set_config_option (NEVER session/set_model) and MUST NOT replay mode=yolo!
+    send({ jsonrpc: "2.0", id: 5, method: "session/prompt", params: { sessionId: "s_cfg_only", prompt: [{ type: "text", text: "go" }] } });
+    const [chunk, done] = await next(2);
+    expect(chunk!.params.update.content.text).toBe("model=glm-5.3;effort=high;mode=plan");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 5, result: { stopReason: "end_turn" } });
+
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    const events = (await Bun.file(traceFile).text())
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const run2 = events.filter((e) => e.run === 2);
+    // Never called session/set_model on a configOptions-only agent.
+    expect(events.some((e) => e.method === "session/set_model")).toBe(false);
+    // Never replayed mode via set_config_option during recovery.
+    expect(run2.some((e) => e.method === "session/set_config_option" && e.params?.configId === "mode")).toBe(false);
+    // Model was restored via set_config_option ("model" -> "glm-5.3"), and because changing model already set effort to "high",
+    // no redundant effort call was needed (or if re-applied, it matches "high").
+    expect(run2.map((e) => e.method)).toEqual(["initialize", "session/load", "session/set_config_option", "session/prompt"]);
+    expect(run2[2]!.params).toEqual({ sessionId: "s_cfg_only", configId: "model", value: "glm-5.3" });
+  }, 15_000);
+
+  test("config_option_update model change (glm-5.3 -> glm-5.4) is remembered across recovery and not overwritten back to glm-5.3", async () => {
+    const dir = join(root, "config-option-update-model-recovery");
+    await mkdir(dir, { recursive: true });
+    const countFile = join(dir, "count");
+    const traceFile = join(dir, "trace.jsonl");
+    const modelFile = join(dir, "model");
+    const script = join(dir, "fake-cfg-update-model.mjs");
+    await writeFile(
+      script,
+      `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const countFile = process.env.FAKE_COUNT;
+const traceFile = process.env.FAKE_TRACE;
+const modelFile = process.env.FAKE_MODEL_FILE;
+const run = (existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0) + 1;
+writeFileSync(countFile, String(run));
+const trace = (o) => appendFileSync(traceFile, JSON.stringify({ run, ...o }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+let curModel = existsSync(modelFile) ? readFileSync(modelFile, "utf8") : "glm-5.3";
+const saveModel = (v) => { curModel = v; writeFileSync(modelFile, v); };
+const configOptions = () => [
+  { id: "model", category: "model", currentValue: curModel },
+  { id: "thought_level", category: "thought_level", currentValue: "medium" },
+];
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  trace({ method: m.method ?? null, id: m.id ?? null, params: m.params ?? null });
+  if (m.method === "initialize") { send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }); return; }
+  if (m.method === "session/new") {
+    saveModel("glm-5.3");
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_cfg_upd_model", configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/load") {
+    curModel = existsSync(modelFile) ? readFileSync(modelFile, "utf8") : "glm-5.3";
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/set_config_option") {
+    if (m.params.configId === "model") saveModel(m.params.value);
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/prompt") {
+    const text = m.params.prompt[0].text;
+    if (text === "/model glm-5.4") {
+      saveModel("glm-5.4");
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: m.params.sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions: configOptions() },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: m.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "switched" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (run === 1) { process.exit(0); }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "model=" + curModel } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+});
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr,
+      log: () => {},
+      agentName: "zcode",
+      limit: false,
+      answerIdlePermissions: false,
+      cancelOrphanedAsks: true,
+      questionForms: true,
+      restartBackoffMs: 10,
+      env: { ...process.env, FAKE_COUNT: countFile, FAKE_TRACE: traceFile, FAKE_MODEL_FILE: modelFile },
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+
+    send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await next(1);
+    send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await next(1);
+    send({ jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_cfg_upd_model", configId: "model", value: "glm-5.3" } });
+    await next(1);
+    // Agent announces model change (glm-5.3 -> glm-5.4) via config_option_update.
+    send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s_cfg_upd_model", prompt: [{ type: "text", text: "/model glm-5.4" }] } });
+    await next(3);
+
+    // Run 1 exits 0 on the next prompt; recovery must keep glm-5.4 and NOT overwrite it back to glm-5.3.
+    send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s_cfg_upd_model", prompt: [{ type: "text", text: "go" }] } });
+    const [chunk, done] = await next(2);
+    expect(chunk!.params.update.content.text).toBe("model=glm-5.4");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
+
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    const events = (await Bun.file(traceFile).text())
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const run2 = events.filter((e) => e.run === 2);
+    expect(run2.map((e) => e.method)).toEqual(["initialize", "session/load", "session/prompt"]);
+    expect(run2.some((e) => e.method === "session/set_config_option" && e.params?.value === "glm-5.3")).toBe(false);
+  }, 15_000);
+
+  test("config_option_update effort correction (max -> high) prevents recovery from re-applying refused max", async () => {
+    const dir = join(root, "config-option-update-effort-recovery");
+    await mkdir(dir, { recursive: true });
+    const countFile = join(dir, "count");
+    const traceFile = join(dir, "trace.jsonl");
+    const script = join(dir, "fake-cfg-update-effort.mjs");
+    await writeFile(
+      script,
+      `import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createInterface } from "node:readline";
+const countFile = process.env.FAKE_COUNT;
+const traceFile = process.env.FAKE_TRACE;
+const run = (existsSync(countFile) ? Number(readFileSync(countFile, "utf8")) : 0) + 1;
+writeFileSync(countFile, String(run));
+const trace = (o) => appendFileSync(traceFile, JSON.stringify({ run, ...o }) + "\\n");
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+
+let curModel = "glm-5.3";
+let curEffort = "medium";
+const configOptions = () => [
+  { id: "model", category: "model", currentValue: curModel },
+  { id: "thought_level", category: "thought_level", currentValue: curEffort },
+];
+
+const rl = createInterface({ input: process.stdin });
+rl.on("line", (line) => {
+  const m = JSON.parse(line);
+  trace({ method: m.method ?? null, id: m.id ?? null, params: m.params ?? null });
+  if (m.method === "initialize") { send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } }); return; }
+  if (m.method === "session/new") {
+    send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_cfg_upd_effort", configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/load") {
+    // Effort drifts back to default "medium" on reload so recovery must re-apply the remembered effort.
+    curEffort = "medium";
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/set_config_option") {
+    if (m.params.configId === "thought_level") {
+      if (run > 1 && m.params.value === "max") {
+        send({ jsonrpc: "2.0", id: m.id, error: { code: -32602, message: "unsupported thought_level: max" } });
+        return;
+      }
+      curEffort = m.params.value;
+    }
+    send({ jsonrpc: "2.0", id: m.id, result: { configOptions: configOptions() } });
+    return;
+  }
+  if (m.method === "session/prompt") {
+    const text = m.params.prompt[0].text;
+    if (text === "clamp-effort") {
+      curEffort = "high";
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: m.params.sessionId,
+          update: { sessionUpdate: "config_option_update", configOptions: configOptions() },
+        },
+      });
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId: m.params.sessionId,
+          update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "clamped" } },
+        },
+      });
+      send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+      return;
+    }
+    if (run === 1) { process.exit(0); }
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId: m.params.sessionId,
+        update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "effort=" + curEffort } },
+      },
+    });
+    send({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } });
+    return;
+  }
+});
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    const lines: string[] = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (chunk: Buffer) => {
+      pending += chunk.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        lines.push(pending.slice(0, nl));
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr,
+      log: () => {},
+      agentName: "zcode",
+      limit: false,
+      answerIdlePermissions: false,
+      cancelOrphanedAsks: true,
+      questionForms: true,
+      restartBackoffMs: 10,
+      env: { ...process.env, FAKE_COUNT: countFile, FAKE_TRACE: traceFile },
+    });
+    let read = 0;
+    const next = async (count: number): Promise<Array<Record<string, any>>> => {
+      const deadline = Date.now() + 10_000;
+      while (lines.length < read + count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count} line(s); have ${lines.slice(read).join(" | ")}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 25);
+        });
+      }
+      const out = lines.slice(read, read + count).map((l) => JSON.parse(l) as Record<string, any>);
+      read += count;
+      return out;
+    };
+    const send = (o: unknown) => stdin.write(`${JSON.stringify(o)}\n`);
+
+    send({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } });
+    await next(1);
+    send({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } });
+    await next(1);
+    send({ jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_cfg_upd_effort", configId: "thought_level", value: "max" } });
+    await next(1);
+    // Agent announces effort correction (max -> high) via config_option_update.
+    send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: "s_cfg_upd_effort", prompt: [{ type: "text", text: "clamp-effort" }] } });
+    await next(3);
+
+    // Run 1 exits 0 on the next prompt; run 2 refuses "max" and drifts to "medium" on load.
+    // Recovery must re-apply "high" (NOT "max") and complete the turn on "high".
+    send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: { sessionId: "s_cfg_upd_effort", prompt: [{ type: "text", text: "go" }] } });
+    const [chunk, done] = await next(2);
+    expect(chunk!.params.update.content.text).toBe("effort=high");
+    expect(done).toEqual({ jsonrpc: "2.0", id: 4, result: { stopReason: "end_turn" } });
+
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    const events = (await Bun.file(traceFile).text())
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const run2 = events.filter((e) => e.run === 2);
+    expect(run2.map((e) => e.method)).toEqual(["initialize", "session/load", "session/set_config_option", "session/prompt"]);
+    expect(run2[2]!.params).toEqual({ sessionId: "s_cfg_upd_effort", configId: "thought_level", value: "high" });
+    expect(run2.some((e) => e.method === "session/set_config_option" && e.params?.value === "max")).toBe(false);
+  }, 15_000);
+});

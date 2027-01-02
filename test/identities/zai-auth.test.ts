@@ -28,7 +28,12 @@ describe("writeZaiAuthFile", () => {
     expect(contents.providers.zai.discover_models).toBe(true);
     expect(Array.isArray(contents.providers.zai.models)).toBe(true);
     expect(contents.providers.zai.models.length).toBeGreaterThan(0);
-    expect(contents.providers.zai.models.map((m: { id: string }) => m.id)).toContain("glm-4.6");
+    const modelIds = contents.providers.zai.models.map((m: { id: string }) => m.id);
+    expect(modelIds).toContain("glm-4.6");
+    expect(modelIds).toContain("glm-5.2");
+    expect(modelIds).toContain("glm-5.3");
+    expect(modelIds).toContain("glm-5.3-flash");
+    expect(modelIds).toContain("glm-5.4");
 
     // disable_default_providers is what actually restricts Crush's model
     // picker/`crush models` output to just GLM — confirmed live, see

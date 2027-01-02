@@ -5,6 +5,7 @@ import { parse as parseToml, stringify as stringifyToml } from "smol-toml";
 import { writeFileAtomic } from "./pool/fs.ts";
 import { isRawModelLabel, resolveModelDisplayLabel } from "./model-display-label.ts";
 import { t3Paths } from "./t3-anthropic-proxy.ts";
+import { ZAI_MODELS } from "./zai-auth.ts";
 
 /**
  * Keeps the model lists of T3 Code gateway folders (`<t3Home>/gateway/<instance>/`) equal to what the gateway serves
@@ -472,12 +473,49 @@ export function canonicalZcodeConfig(config: Json): Json {
   return inOrder({ ...config, schemaVersion: config.schemaVersion ?? 1, config: next }, ["schemaVersion", "config"]);
 }
 
+export interface ZcodeModelDefaults {
+  contextWindow: number;
+  maxOutputTokens: number;
+  supportsToolCall: boolean;
+}
+
+const ZCODE_MODEL_DEFAULTS: ReadonlyMap<string, ZcodeModelDefaults> = (() => {
+  const map = new Map<string, ZcodeModelDefaults>();
+  for (const m of ZAI_MODELS) {
+    map.set(m.id.toLowerCase(), {
+      contextWindow: m.context_window,
+      maxOutputTokens: m.default_max_tokens,
+      supportsToolCall: true,
+    });
+  }
+  const glm53 = map.get("glm-5.3");
+  if (glm53) map.set("glm-5.3-highspeed", glm53);
+  return map;
+})();
+
+/**
+ * Fallback ZCode model metadata (`contextWindow`, `maxOutputTokens`, `supportsToolCall`) reconciled with `ZAI_MODELS`
+ * for when the gateway `/models` payload omits limits (for example on cold `/models` responses). Returns undefined for
+ * unknown models so no unverified window is fabricated.
+ */
+export function zcodeModelDefaults(modelId: string): ZcodeModelDefaults | undefined {
+  const trimmed = modelId.trim().toLowerCase();
+  if (trimmed === "") return undefined;
+  const direct = ZCODE_MODEL_DEFAULTS.get(trimmed);
+  if (direct) return direct;
+  const slash = trimmed.lastIndexOf("/");
+  if (slash >= 0) return ZCODE_MODEL_DEFAULTS.get(trimmed.slice(slash + 1));
+  return undefined;
+}
+
 /**
  * New ZCode config whose gateway provider lists exactly `models` (gateway order). `personalModelIds` and `modelOrder`
  * become the gateway ids. The provider's `providerModelRules` gain one entry per model: a rule that stays keeps its keys
- * (its `contextWindow` follows the gateway when the gateway gives one), a new model gets the gateway's context and output
- * limits when present. Rules of other providers, `manualProviderModelRules` and every other key stay. A model with a manual rule of this provider gets no `providerModelRules` entry. A
- * `defaultModelSelection` naming a model that is gone moves to the first gateway model. Idempotent.
+ * (its `contextWindow` follows the gateway when the gateway gives one, or falls back to `zcodeModelDefaults` when absent),
+ * a new model gets the gateway's context and output limits when present or `zcodeModelDefaults` for known GLM models.
+ * Rules of other providers, `manualProviderModelRules` and every other key stay. A model with a manual rule of this
+ * provider gets no `providerModelRules` entry. A `defaultModelSelection` naming a model that is gone moves to the first
+ * gateway model. Idempotent.
  */
 export function transformZcodeConfig(config: Json, providerId: string, models: GatewayModel[]): Json {
   const ids = models.map((m) => m.id);
@@ -503,15 +541,35 @@ export function transformZcodeConfig(config: Json, providerId: string, models: G
   // both a provider rule and a manual rule.
   const manualIds = new Set((Array.isArray(modelRoot.manualProviderModelRules) ? modelRoot.manualProviderModelRules : []).filter((r) => isObj(r) && r.providerId === providerId && typeof r.modelId === "string").map((r) => (r as Json).modelId as string));
   const ownRules = models.filter((m) => !manualIds.has(m.id)).map((m) => {
+    const defaults = zcodeModelDefaults(m.id);
     const old = oldRules.find((r) => isObj(r) && r.providerId === providerId && r.modelId === m.id);
     if (isObj(old)) {
       const oc: Json = isObj(old.config) ? { ...old.config } : {};
-      if (m.contextLength) oc.properties = { ...(isObj(oc.properties) ? oc.properties : {}), contextWindow: Math.floor(m.contextLength) };
+      const oldProps = isObj(oc.properties) ? { ...oc.properties } : undefined;
+      const nextProps: Json = oldProps ? { ...oldProps } : {};
+      if (m.contextLength) nextProps.contextWindow = Math.floor(m.contextLength);
+      else if (nextProps.contextWindow === undefined && defaults) nextProps.contextWindow = defaults.contextWindow;
+      if (nextProps.supportsToolCall === undefined && defaults) nextProps.supportsToolCall = defaults.supportsToolCall;
+      if (Object.keys(nextProps).length > 0) oc.properties = nextProps;
+      const oldSpecs = isObj(oc.optionSpecs) ? { ...oc.optionSpecs } : undefined;
+      const nextSpecs: Json = oldSpecs ? { ...oldSpecs } : {};
+      if (m.maxOutput) {
+        const prevMax = isObj(nextSpecs.maxOutputTokens) ? { ...nextSpecs.maxOutputTokens } : {};
+        nextSpecs.maxOutputTokens = { ...prevMax, max: Math.floor(m.maxOutput) };
+      } else if (nextSpecs.maxOutputTokens === undefined && defaults) {
+        nextSpecs.maxOutputTokens = { max: defaults.maxOutputTokens };
+      }
+      if (Object.keys(nextSpecs).length > 0) oc.optionSpecs = nextSpecs;
       return { ...old, config: oc };
     }
     const nc: Json = {};
-    if (m.contextLength) nc.properties = { contextWindow: Math.floor(m.contextLength) };
-    if (m.maxOutput) nc.optionSpecs = { maxOutputTokens: { max: Math.floor(m.maxOutput) } };
+    const props: Json = {};
+    const contextWindow = m.contextLength ? Math.floor(m.contextLength) : defaults?.contextWindow;
+    if (contextWindow !== undefined) props.contextWindow = contextWindow;
+    if (defaults !== undefined) props.supportsToolCall = defaults.supportsToolCall;
+    if (Object.keys(props).length > 0) nc.properties = props;
+    const maxOut = m.maxOutput ? Math.floor(m.maxOutput) : defaults?.maxOutputTokens;
+    if (maxOut !== undefined) nc.optionSpecs = { maxOutputTokens: { max: maxOut } };
     return { modelId: m.id, providerId, config: nc };
   });
   modelRoot.providerModelRules = [...otherRules, ...ownRules];
