@@ -1,4 +1,5 @@
 import { normaliseModelDisplayLabel } from "../identities/model-display-label.ts";
+import type { ResponseBodyBudget } from "./body-budget.ts";
 import { GATEWAY_ERROR_HEADER } from "./errors.ts";
 import { refusedFamilies } from "./gemini-surface.ts";
 import {
@@ -666,6 +667,15 @@ export interface InteractionsResponseContext {
   contextOverflow?: () => Promise<ContextOverflowFacts | undefined>;
   retryContinuation?: (token: string) => Promise<Response>;
   tapWrite?: (chunk: Uint8Array) => void;
+  /** Shared gateway body budget for buffered non-streamed responses. */
+  bodyBudget?: ResponseBodyBudget;
+}
+
+function budgetExhaustedResponse(): Response {
+  return new Response(JSON.stringify(googleError(503, "AIS gateway: response body budget exhausted")), {
+    status: 503,
+    headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "body_budget_exhausted" },
+  });
 }
 
 /**
@@ -880,22 +890,207 @@ export async function translateInteractionsResponse(res: Response, ctx: Interact
   headers.delete("content-encoding");
 
   if (ctx.frame === "json") {
-    await processStream(res, () => undefined);
-    headers.set("content-type", "application/json; charset=UTF-8");
-    if (errorPayload) {
-      return new Response(JSON.stringify(errorPayload), { status: 502, headers });
-    }
-    const merged: Json = {
-      candidates: [{ content: { role: "model", parts: bufferedParts }, finishReason: finalFinishReason, index: 0 }],
-      ...(finalUsage ? { usageMetadata: finalUsage } : {}),
-      ...(ctx.model ? { modelVersion: ctx.model } : {}),
+    const budget = ctx.bodyBudget;
+    const partReleases: Array<() => void> = [];
+    const releaseParts = (): void => {
+      for (let i = partReleases.length - 1; i >= 0; i -= 1) partReleases[i]!();
+      partReleases.length = 0;
     };
-    const text = JSON.stringify(wrap(merged));
-    if (ctx.tapWrite) {
-      const digest = usageDigest(text);
-      if (digest) ctx.tapWrite(enc.encode(digest));
+    let budgetExceeded = false;
+    let releaseSerialised: (() => void) | undefined;
+    try {
+      let currentRes: Response | undefined = res;
+      let hops = 0;
+      const trackPart = (part: Json): boolean => {
+        if (!budget) return true;
+        const rel = budget.tryReserve(Buffer.byteLength(JSON.stringify(part), "utf8"));
+        if (!rel) {
+          budgetExceeded = true;
+          return false;
+        }
+        partReleases.push(rel);
+        return true;
+      };
+      // Read the Interactions stream into `bufferedParts`, reserving budget per buffered part so a large non-streamed answer cannot grow unbounded in RAM.
+      while (currentRes && currentRes.body && !budgetExceeded) {
+        const steps = new Map<number, StepBuffer>();
+        let continuationToken: string | undefined;
+        let completedStatus: string | undefined;
+        let hopMadeProgress = false;
+        const gen = parseSseJsonFrames(currentRes.body);
+        try {
+          for await (const frame of gen) {
+            const eventType = typeof frame.event_type === "string" ? frame.event_type : "";
+            if (eventType === "step.start") {
+              const idx = typeof frame.index === "number" ? frame.index : 0;
+              const step = isObj(frame.step) ? frame.step : {};
+              const rawType = typeof step.type === "string" ? step.type : "other";
+              const buf: StepBuffer = {
+                type: rawType === "thought" || rawType === "model_output" || rawType === "function_call" ? rawType : "other",
+                ...(typeof step.id === "string" ? { id: step.id } : {}),
+                ...(typeof step.name === "string" ? { name: step.name } : {}),
+                argsText: typeof step.arguments === "string" ? step.arguments : "",
+                ...(isObj(step.arguments) ? { argsObj: step.arguments } : {}),
+                ...(typeof step.signature === "string" ? { signature: step.signature } : {}),
+              };
+              steps.set(idx, buf);
+              if (buf.type === "thought" && Array.isArray(step.summary)) {
+                for (const item of step.summary) {
+                  if (isObj(item) && typeof item.text === "string" && item.text.length > 0) {
+                    hopMadeProgress = true;
+                    const part: Json = { thought: true, text: item.text, ...(buf.signature ? { thoughtSignature: buf.signature } : {}) };
+                    if (!trackPart(part)) break;
+                    bufferedParts.push(part);
+                  }
+                }
+              } else if (buf.type === "model_output" && Array.isArray(step.content)) {
+                for (const item of step.content) {
+                  if (isObj(item) && typeof item.text === "string" && item.text.length > 0) {
+                    hopMadeProgress = true;
+                    const part: Json = { text: item.text };
+                    if (!trackPart(part)) break;
+                    bufferedParts.push(part);
+                  }
+                }
+              }
+              if (budgetExceeded) break;
+              continue;
+            }
+            if (eventType === "step.delta") {
+              const idx = typeof frame.index === "number" ? frame.index : 0;
+              const delta = isObj(frame.delta) ? frame.delta : {};
+              const deltaType = typeof delta.type === "string" ? delta.type : "";
+              const buf = steps.get(idx);
+              if (deltaType === "text" && typeof delta.text === "string" && delta.text.length > 0) {
+                hopMadeProgress = true;
+                const part: Json = { text: delta.text };
+                if (!trackPart(part)) break;
+                bufferedParts.push(part);
+              } else if (deltaType === "thought_summary") {
+                const text = typeof delta.text === "string"
+                  ? delta.text
+                  : isObj(delta.content) && typeof delta.content.text === "string"
+                    ? delta.content.text
+                    : undefined;
+                if (text && text.length > 0) {
+                  hopMadeProgress = true;
+                  const part: Json = { thought: true, text };
+                  if (!trackPart(part)) break;
+                  bufferedParts.push(part);
+                }
+              } else if (deltaType === "thought_signature" && typeof delta.signature === "string" && delta.signature.length > 0) {
+                if (buf) buf.signature = delta.signature;
+                if (!buf || buf.type === "thought") {
+                  hopMadeProgress = true;
+                  const part: Json = { thought: true, text: "", thoughtSignature: delta.signature };
+                  if (!trackPart(part)) break;
+                  bufferedParts.push(part);
+                }
+              } else if (deltaType === "arguments_delta") {
+                const frag = typeof delta.arguments === "string"
+                  ? delta.arguments
+                  : typeof delta.delta === "string"
+                    ? delta.delta
+                    : typeof delta.text === "string"
+                      ? delta.text
+                      : "";
+                if (buf && frag) {
+                  buf.argsText += frag;
+                  hopMadeProgress = true;
+                }
+              }
+              continue;
+            }
+            if (eventType === "step.stop") {
+              const idx = typeof frame.index === "number" ? frame.index : 0;
+              const buf = steps.get(idx);
+              if (buf && buf.type === "function_call" && buf.name) {
+                hopMadeProgress = true;
+                let args: Json = buf.argsObj ?? {};
+                if (buf.argsText.trim()) {
+                  try {
+                    const parsedArgs: unknown = JSON.parse(buf.argsText);
+                    if (isObj(parsedArgs)) args = parsedArgs;
+                  } catch {
+                    // Keep empty or initial args if JSON is incomplete.
+                  }
+                }
+                const fc: Json = { ...(buf.id ? { id: buf.id } : {}), name: buf.name, args };
+                const part: Json = { functionCall: fc, ...(buf.signature ? { thoughtSignature: buf.signature } : {}) };
+                if (!trackPart(part)) break;
+                bufferedParts.push(part);
+              }
+              steps.delete(idx);
+              continue;
+            }
+            if (eventType === "interaction.status_update") {
+              if (frame.usage) addHopUsage(totals, frame.usage);
+              if (frame.status === "requires_continuation" && typeof frame.continuation_token === "string" && frame.continuation_token) {
+                continuationToken = frame.continuation_token;
+              }
+              continue;
+            }
+            if (eventType === "interaction.completed") {
+              const interaction = isObj(frame.interaction) ? frame.interaction : frame;
+              if (interaction.usage) addHopUsage(totals, interaction.usage);
+              completedStatus = typeof interaction.status === "string" ? interaction.status : "completed";
+              if (completedStatus === "requires_continuation" && typeof interaction.continuation_token === "string" && interaction.continuation_token) {
+                continuationToken = interaction.continuation_token;
+              }
+              continue;
+            }
+            if (eventType === "error") {
+              const err = isObj(frame.error) ? frame.error : {};
+              const msg = typeof err.message === "string" && err.message ? err.message : "Google AI Ultra interaction error";
+              const code = typeof err.code === "number" ? err.code : 500;
+              errorPayload = googleError(code, msg);
+              break;
+            }
+          }
+        } finally {
+          await gen.return(undefined).catch(() => undefined);
+          if (budgetExceeded) await currentRes.body.cancel().catch(() => undefined);
+        }
+        if (budgetExceeded || errorPayload) break;
+        if (continuationToken && ctx.retryContinuation && hops < MAX_CONTINUATION_HOPS) {
+          hops += 1;
+          const nextRes = await ctx.retryContinuation(continuationToken);
+          if (!nextRes.ok) {
+            errorPayload = googleError(nextRes.status, `Google AI Ultra continuation failed (HTTP ${nextRes.status})`);
+            break;
+          }
+          currentRes = nextRes;
+          if (!hopMadeProgress && hops >= MAX_CONTINUATION_HOPS) break;
+          continue;
+        }
+        finalFinishReason = finishReasonForStatus(completedStatus);
+        finalUsage = buildUsageMetadata(totals);
+        break;
+      }
+      if (budgetExceeded) return budgetExhaustedResponse();
+      headers.set("content-type", "application/json; charset=UTF-8");
+      if (errorPayload) {
+        return new Response(JSON.stringify(errorPayload), { status: 502, headers });
+      }
+      const merged: Json = {
+        candidates: [{ content: { role: "model", parts: bufferedParts }, finishReason: finalFinishReason, index: 0 }],
+        ...(finalUsage ? { usageMetadata: finalUsage } : {}),
+        ...(ctx.model ? { modelVersion: ctx.model } : {}),
+      };
+      const text = JSON.stringify(wrap(merged));
+      if (budget) {
+        releaseSerialised = budget.tryReserve(Buffer.byteLength(text, "utf8"));
+        if (!releaseSerialised) return budgetExhaustedResponse();
+      }
+      if (ctx.tapWrite) {
+        const digest = usageDigest(text);
+        if (digest) ctx.tapWrite(enc.encode(digest));
+      }
+      return new Response(text, { status: res.status, statusText: res.statusText, headers });
+    } finally {
+      releaseSerialised?.();
+      releaseParts();
     }
-    return new Response(text, { status: res.status, statusText: res.statusText, headers });
   }
 
   const sseStream = new ReadableStream<Uint8Array>({
@@ -966,51 +1161,98 @@ class NativeInteractionsReader {
   private buf = "";
   private readonly decoder = new TextDecoder();
   private whole: Uint8Array[] = [];
+  private readonly releases: Array<() => void> = [];
   private wholeSize = 0;
   private overflow = false;
   private completed = false;
 
-  constructor(private readonly sse: boolean) {}
+  constructor(
+    private readonly sse: boolean,
+    private readonly bodyBudget?: ResponseBodyBudget,
+  ) {}
 
-  push(chunk: Uint8Array): void {
+  /** Releases all body-budget bytes currently held for buffered JSON chunks. Idempotent. */
+  releaseBudget(): void {
+    for (let i = this.releases.length - 1; i >= 0; i -= 1) this.releases[i]!();
+    this.releases.length = 0;
+    this.whole = [];
+  }
+
+  /**
+   * Feeds a chunk into the reader. Returns `false` when non-SSE JSON buffering exhausts `bodyBudget`
+   * (releasing all previously reserved bytes immediately); returns `true` otherwise.
+   */
+  push(chunk: Uint8Array): boolean {
     if (this.sse) {
       this.buf += this.decoder.decode(chunk, { stream: true });
       const lines = this.buf.split(/\r\n|\n|\r/);
       this.buf = lines.pop() ?? "";
       for (const line of lines) this.line(line);
-      return;
+      return true;
     }
+    if (this.overflow) return true;
     this.wholeSize += chunk.length;
     if (this.wholeSize > MAX_JSON_ANSWER_BYTES) {
       this.overflow = true;
-      this.whole = [];
-    } else if (!this.overflow) {
-      this.whole.push(chunk);
+      this.releaseBudget();
+      return true;
     }
+    if (this.bodyBudget && chunk.length > 0) {
+      const rel = this.bodyBudget.tryReserve(chunk.length);
+      if (!rel) {
+        this.overflow = true;
+        this.releaseBudget();
+        return false;
+      }
+      this.releases.push(rel);
+    }
+    this.whole.push(chunk);
+    return true;
   }
 
-  end(): void {
+  /** Parses buffered non-SSE JSON (accounting for the assembled copy in `bodyBudget`) and always releases all reserved bytes. */
+  end(): { budgetExceeded: boolean } {
     if (this.sse) {
       this.line(this.buf + this.decoder.decode());
       this.buf = "";
-      return;
+      return { budgetExceeded: false };
     }
-    if (this.overflow) return;
-    const bytes = new Uint8Array(this.wholeSize);
-    let at = 0;
-    for (const c of this.whole) {
-      bytes.set(c, at);
-      at += c.length;
-    }
-    this.whole = [];
+    let copyRelease: (() => void) | undefined;
     try {
-      const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-      if (isObj(parsed)) {
-        this.completed = true;
-        this.interaction(parsed);
+      if (this.overflow) return { budgetExceeded: false };
+      let bytes: Uint8Array;
+      if (this.whole.length === 1) {
+        bytes = this.whole[0]!;
+        this.whole = [];
+      } else {
+        if (this.bodyBudget && this.wholeSize > 0) {
+          copyRelease = this.bodyBudget.tryReserve(this.wholeSize);
+          if (!copyRelease) {
+            this.overflow = true;
+            return { budgetExceeded: true };
+          }
+        }
+        bytes = new Uint8Array(this.wholeSize);
+        let at = 0;
+        for (const c of this.whole) {
+          bytes.set(c, at);
+          at += c.length;
+        }
+        this.whole = [];
       }
-    } catch {
-      // Not JSON: nothing to count.
+      try {
+        const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+        if (isObj(parsed)) {
+          this.completed = true;
+          this.interaction(parsed);
+        }
+      } catch {
+        // Not JSON: nothing to count.
+      }
+      return { budgetExceeded: false };
+    } finally {
+      copyRelease?.();
+      this.releaseBudget();
     }
   }
 
@@ -1057,20 +1299,128 @@ class NativeInteractionsReader {
 }
 
 /**
- * The answer of a native `POST /interactions` call. An error goes through the same clean-up as every other Ultra error. A success passes
- * to the client byte for byte, without buffering, while a read-only copy feeds the usage tap one digest line when the answer ends.
+ * The answer of a native `POST /interactions` call. An error goes through the same clean-up as every other Ultra error. A streamed (SSE)
+ * success passes to the client byte for byte without buffering, while a read-only copy feeds the usage tap one digest line when the
+ * answer ends. A non-streamed JSON success is read incrementally inside `bodyBudget` (when provided) so a large response cannot grow
+ * unbounded in RAM; budget exhaustion cancels the upstream stream, releases all reserved bytes, and returns 503 `body_budget_exhausted`.
  */
-export async function passInteractionsResponse(res: Response, ctx: { model?: string; tapWrite?: (chunk: Uint8Array) => void; contextOverflow?: () => Promise<ContextOverflowFacts | undefined> }): Promise<Response> {
-  if (res.status >= 400 || !res.body) return translateInteractionsResponse(res, { isCodeAssist: false, frame: "json", ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}) });
+export async function passInteractionsResponse(
+  res: Response,
+  ctx: { model?: string; tapWrite?: (chunk: Uint8Array) => void; contextOverflow?: () => Promise<ContextOverflowFacts | undefined>; bodyBudget?: ResponseBodyBudget },
+): Promise<Response> {
+  if (res.status >= 400 || !res.body) {
+    return translateInteractionsResponse(res, {
+      isCodeAssist: false,
+      frame: "json",
+      ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}),
+      ...(ctx.bodyBudget ? { bodyBudget: ctx.bodyBudget } : {}),
+    });
+  }
   const sse = (res.headers.get("content-type") ?? "").toLowerCase().includes("text/event-stream");
-  const reader = new NativeInteractionsReader(sse);
+  if (!sse && ctx.bodyBudget) {
+    const budget = ctx.bodyBudget;
+    const rawLen = res.headers.get("content-length");
+    const declared = rawLen !== null && rawLen.trim() !== "" ? Number(rawLen) : Number.NaN;
+    if (Number.isFinite(declared) && declared > MAX_JSON_ANSWER_BYTES) {
+      await res.body.cancel().catch(() => undefined);
+      return new Response(JSON.stringify(googleError(502, "AIS gateway: upstream answer too large")), {
+        status: 502,
+        headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "upstream_failure" },
+      });
+    }
+    if (Number.isFinite(declared) && declared > budget.limit) {
+      await res.body.cancel().catch(() => undefined);
+      return budgetExhaustedResponse();
+    }
+    const streamReader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    const chunkReleases: Array<() => void> = [];
+    let totalBytes = 0;
+    const releaseChunks = (): void => {
+      for (let i = chunkReleases.length - 1; i >= 0; i -= 1) chunkReleases[i]!();
+      chunkReleases.length = 0;
+      chunks.length = 0;
+    };
+    let copyRelease: (() => void) | undefined;
+    try {
+      for (;;) {
+        const r = await streamReader.read();
+        if (r.done) break;
+        const chunk = r.value;
+        if (chunk.length === 0) continue;
+        totalBytes += chunk.length;
+        if (totalBytes > MAX_JSON_ANSWER_BYTES) {
+          await streamReader.cancel().catch(() => undefined);
+          return new Response(JSON.stringify(googleError(502, "AIS gateway: upstream answer too large")), {
+            status: 502,
+            headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "upstream_failure" },
+          });
+        }
+        const rel = budget.tryReserve(chunk.length);
+        if (!rel) {
+          await streamReader.cancel().catch(() => undefined);
+          return budgetExhaustedResponse();
+        }
+        chunkReleases.push(rel);
+        chunks.push(chunk);
+      }
+      let bytes: Uint8Array;
+      if (chunks.length === 0) {
+        bytes = new Uint8Array(0);
+      } else if (chunks.length === 1) {
+        bytes = chunks[0]!;
+        chunks.length = 0;
+      } else {
+        if (totalBytes > 0) {
+          copyRelease = budget.tryReserve(totalBytes);
+          if (!copyRelease) return budgetExhaustedResponse();
+        }
+        bytes = new Uint8Array(totalBytes);
+        let at = 0;
+        for (const c of chunks) {
+          bytes.set(c, at);
+          at += c.length;
+        }
+        releaseChunks();
+      }
+      // Feed the single assembled buffer without re-reserving chunk bytes (already accounted for by `chunkReleases` / `copyRelease`).
+      const parseReader = new NativeInteractionsReader(false);
+      parseReader.push(bytes);
+      parseReader.end();
+      const line = parseReader.digest(ctx.model);
+      if (line && ctx.tapWrite) ctx.tapWrite(enc.encode(line));
+      const headers = new Headers(res.headers);
+      headers.delete("content-length");
+      headers.delete("content-encoding");
+      return new Response(bytes, { status: res.status, statusText: res.statusText, headers });
+    } catch {
+      await streamReader.cancel().catch(() => undefined);
+      return new Response(JSON.stringify(googleError(502, "AIS gateway: the Gemini upstream answer broke while it was read")), {
+        status: 502,
+        headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "upstream_failure" },
+      });
+    } finally {
+      copyRelease?.();
+      releaseChunks();
+      try {
+        streamReader.releaseLock();
+      } catch {
+        // Reader may already be released after cancel.
+      }
+    }
+  }
+  const reader = new NativeInteractionsReader(sse, ctx.bodyBudget);
   let written = false;
   const finish = (): void => {
     if (written) return;
     written = true;
-    reader.end();
-    const line = reader.digest(ctx.model);
-    if (line && ctx.tapWrite) ctx.tapWrite(enc.encode(line));
+    try {
+      reader.end();
+      const line = reader.digest(ctx.model);
+      if (line && ctx.tapWrite) ctx.tapWrite(enc.encode(line));
+    } finally {
+      reader.releaseBudget();
+    }
   };
   const body = res.body.pipeThrough(
     new TransformStream<Uint8Array, Uint8Array>({

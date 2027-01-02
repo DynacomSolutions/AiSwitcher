@@ -4317,6 +4317,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (adapter.transformResponse && !refused) {
     up = await adapter.transformResponse(up, {
       log,
+      bodyBudget: budget,
       onCredits: (credits) => geminiState.noteCredits(servedBy, credits, deps.now()),
       ...(geminiCall.route ? { geminiRoute: geminiCall.route } : {}),
       ...(geminiCall.route === "google-ai-plan"
