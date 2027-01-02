@@ -1207,9 +1207,10 @@ export class AcpRelay {
   }
 
   /**
-   * Applies the recoverable config options returned by an agent (`session/new`, `session/load`, `session/resume`, or
-   * `session/set_config_option`) to `state`: updates unified model state (when a model option is present) and updates
-   * recoverable effort/thought-level options while never storing `mode` or permission options.
+   * Applies the recoverable config options returned by an agent (`session/new`, `session/load`, `session/resume`,
+   * `session/set_config_option`, or `session/update` `config_option_update`) to `state`: updates unified model state
+   * (when a model option is present) and updates recoverable effort/thought-level options while never storing `mode`
+   * or permission options.
    */
   private applyReturnedConfigOptions(
     state: SessionState,
@@ -1923,6 +1924,12 @@ export class AcpRelay {
       const update = obj(params?.update);
       const kind = update?.sessionUpdate;
       const sessionId = str(params?.sessionId);
+      if (sessionId !== undefined && kind === "config_option_update") {
+        const updatedEntries = extractSessionConfigOptionEntries(update);
+        if (updatedEntries.size > 0) {
+          this.applyReturnedConfigOptions(this.getOrCreateSessionState(sessionId), updatedEntries, true);
+        }
+      }
       if (this.opts.limitInMessage && sessionId !== undefined && kind === "agent_message_chunk" && this.promptOpen(sessionId)) {
         const chunk = obj(update?.content)?.text;
         if (typeof chunk === "string") this.messageTail.set(sessionId, ((this.messageTail.get(sessionId) ?? "") + chunk).slice(-MESSAGE_TAIL_MAX));
