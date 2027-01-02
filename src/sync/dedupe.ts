@@ -328,17 +328,25 @@ function* iterCompleteBufferLines(bytes: Buffer): Generator<Buffer> {
   }
 }
 
-/** Write a complete Buffer to `fd` via `jsonlWriter`, handling partial writes and checking byte count. */
+/** Write `payload` to `fd` via `jsonlWriter` in a single call.
+ * Stops on a short write (without retrying) so callers treat any partial write as deferred. */
 function writeAllJsonl(fd: number, payload: Buffer): number {
-  let total = 0;
-  while (total < payload.length) {
-    const slice = total === 0 ? payload : payload.subarray(total);
-    const written = jsonlWriter(fd, slice);
-    if (written <= 0) return total;
-    total += written;
-    if (written < slice.length) return total;
+  const written = jsonlWriter(fd, payload);
+  return written > 0 ? written : 0;
+}
+
+/** Re-check before a subsequent batch write that `fd` still has the expected byte size
+ * and `destination` still resolves to the same `(dev, ino)` (catching concurrent appends
+ * or rename/replace between async source reads). */
+function destinationUnchangedForBatch(fd: number, destination: string, expectedSize: number): boolean {
+  try {
+    const fdStat = fstatSync(fd);
+    if (fdStat.size !== expectedSize) return false;
+    const pathStat = statSync(destination);
+    return fdStat.dev === pathStat.dev && fdStat.ino === pathStat.ino;
+  } catch {
+    return false;
   }
-  return total;
 }
 
 class JsonlBatchWriter {
@@ -347,10 +355,38 @@ class JsonlBatchWriter {
   totalWritten = 0;
   failed = false;
 
-  constructor(private readonly fd: number, private readonly limit = JSONL_STREAM_CHUNK) {}
+  constructor(
+    private readonly fd: number,
+    private readonly destination: string,
+    private readonly baseSize: number,
+    private readonly limit = JSONL_STREAM_CHUNK,
+    private hasWrittenBatch = false,
+  ) {}
+
+  private writePayload(payload: Buffer): boolean {
+    if (this.hasWrittenBatch && !destinationUnchangedForBatch(this.fd, this.destination, this.baseSize + this.totalWritten)) {
+      this.failed = true;
+      return false;
+    }
+    const written = writeAllJsonl(this.fd, payload);
+    this.totalWritten += written;
+    this.hasWrittenBatch = true;
+    if (written !== payload.length) {
+      this.failed = true;
+      return false;
+    }
+    return true;
+  }
 
   pushLine(line: Buffer): boolean {
     if (this.failed) return false;
+    if (line.length + 1 >= this.limit) {
+      if (this.held > 0 && !this.flush()) return false;
+      const payload = Buffer.allocUnsafe(line.length + 1);
+      line.copy(payload, 0);
+      payload[line.length] = 10;
+      return this.writePayload(payload);
+    }
     this.pending.push(Buffer.from(line), NEWLINE_BYTE);
     this.held += line.length + 1;
     if (this.held >= this.limit) return this.flush();
@@ -363,13 +399,7 @@ class JsonlBatchWriter {
     const payload = this.pending.length === 1 ? this.pending[0]! : Buffer.concat(this.pending, this.held);
     this.pending = [];
     this.held = 0;
-    const written = writeAllJsonl(this.fd, payload);
-    this.totalWritten += written;
-    if (written !== payload.length) {
-      this.failed = true;
-      return false;
-    }
-    return true;
+    return this.writePayload(payload);
   }
 }
 
@@ -425,12 +455,28 @@ async function countCompleteLines(path: string): Promise<number> {
 
 /** Stream complete-prefix bytes from `source` into an already-open destination `fd`
  * in 1 MiB newline-aligned chunks so concurrent O_APPEND writers never see a split line. */
-async function streamCopyRangeToFd(source: string, fd: number, length: number): Promise<{ written: number; failed: boolean }> {
+async function streamCopyRangeToFd(
+  source: string,
+  fd: number,
+  destination: string,
+  baseSize: number,
+  length: number,
+): Promise<{ written: number; failed: boolean }> {
   if (length <= 0) return { written: 0, failed: false };
   const stream = createReadStream(source, { highWaterMark: JSONL_STREAM_CHUNK, start: 0, end: length - 1 });
   let total = 0;
+  let hasWrittenBatch = false;
   let carry: Buffer[] = [];
   let carryLen = 0;
+
+  const writeBatch = (payload: Buffer): boolean => {
+    if (hasWrittenBatch && !destinationUnchangedForBatch(fd, destination, baseSize + total)) return false;
+    const written = writeAllJsonl(fd, payload);
+    total += written;
+    hasWrittenBatch = true;
+    return written === payload.length;
+  };
+
   try {
     for await (const raw of stream) {
       const chunk = raw as Buffer;
@@ -444,9 +490,7 @@ async function streamCopyRangeToFd(source: string, fd: number, length: number): 
       const payload = carry.length > 0 ? Buffer.concat([...carry, head], carryLen + head.length) : head;
       carry = [];
       carryLen = 0;
-      const written = writeAllJsonl(fd, payload);
-      total += written;
-      if (written !== payload.length) return { written: total, failed: true };
+      if (!writeBatch(payload)) return { written: total, failed: true };
       if (lastNl + 1 < chunk.length) {
         const tail = Buffer.from(chunk.subarray(lastNl + 1));
         carry.push(tail);
@@ -455,9 +499,7 @@ async function streamCopyRangeToFd(source: string, fd: number, length: number): 
     }
     if (carryLen > 0) {
       const payload = carry.length === 1 ? carry[0]! : Buffer.concat(carry, carryLen);
-      const written = writeAllJsonl(fd, payload);
-      total += written;
-      if (written !== payload.length) return { written: total, failed: true };
+      if (!writeBatch(payload)) return { written: total, failed: true };
     }
     return { written: total, failed: total !== length };
   } finally {
@@ -582,23 +624,35 @@ async function appendMissingLinesSinglePass(
   let pending: Buffer[] = [];
   let held = 0;
   let totalWritten = 0;
+  let hasWrittenBatch = false;
 
-  const flushBatch = async (): Promise<JsonlMergeResult | undefined> => {
-    if (held === 0) return undefined;
+  const writePayload = async (payload: Buffer): Promise<JsonlMergeResult | undefined> => {
     if (fd === undefined) {
       const opened = await openGuardedAppendFd(destination, before, ownerPass);
       if ("status" in opened) return opened.status;
       fd = opened.fd;
+    } else if (hasWrittenBatch && !destinationUnchangedForBatch(fd, destination, before.size + totalWritten)) {
+      return "deferred";
     }
+    // shortcut: a native partial write can follow the final snapshot, upgrade
+    // when vendors expose a write lock or ais owns the writers.
+    try {
+      const written = writeAllJsonl(fd, payload);
+      totalWritten += written;
+      hasWrittenBatch = true;
+      if (written !== payload.length) return "deferred";
+    } catch {
+      return "deferred";
+    }
+    return undefined;
+  };
+
+  const flushBatch = async (): Promise<JsonlMergeResult | undefined> => {
+    if (held === 0) return undefined;
     const payload = pending.length === 1 ? pending[0]! : Buffer.concat(pending, held);
     pending = [];
     held = 0;
-    // shortcut: a native partial write can follow the final snapshot, upgrade
-    // when vendors expose a write lock or ais owns the writers.
-    const written = writeAllJsonl(fd, payload);
-    totalWritten += written;
-    if (written !== payload.length) return "deferred";
-    return undefined;
+    return writePayload(payload);
   };
 
   try {
@@ -611,6 +665,18 @@ async function appendMissingLinesSinglePass(
         if (count <= (present.get(key) ?? 0)) continue;
         if (dryRun) return "merged";
         present.set(key, (present.get(key) ?? 0) + 1);
+        if (line.length + 1 >= JSONL_STREAM_CHUNK) {
+          if (held > 0) {
+            const abort = await flushBatch();
+            if (abort) return abort;
+          }
+          const payload = Buffer.allocUnsafe(line.length + 1);
+          line.copy(payload, 0);
+          payload[line.length] = 10;
+          const abort = await writePayload(payload);
+          if (abort) return abort;
+          continue;
+        }
         pending.push(Buffer.from(line), NEWLINE_BYTE);
         held += line.length + 1;
         if (held >= JSONL_STREAM_CHUNK) {
@@ -622,14 +688,16 @@ async function appendMissingLinesSinglePass(
     if (held === 0 && fd === undefined) return "unchanged";
     const abort = await flushBatch();
     if (abort) return abort;
-    fsyncSync(fd!);
-    const afterWrite = fstatSync(fd!);
-    if (afterWrite.size !== before.size + totalWritten || !sameFileSnapshot(afterWrite, statSync(destination))) {
+    try {
+      fsyncSync(fd!);
+      const afterWrite = fstatSync(fd!);
+      if (afterWrite.size !== before.size + totalWritten || !sameFileSnapshot(afterWrite, statSync(destination))) {
+        return "deferred";
+      }
+    } catch {
       return "deferred";
     }
     return "merged";
-  } catch {
-    return "deferred";
   } finally {
     if (fd !== undefined) closeSync(fd);
   }
@@ -637,10 +705,13 @@ async function appendMissingLinesSinglePass(
 
 async function streamMissingLinesToFd(
   fd: number,
+  destination: string,
+  baseSize: number,
+  hasWrittenBatch: boolean,
   present: Map<string, number>,
   sources: string[],
 ): Promise<{ written: number; failed: boolean }> {
-  const writer = new JsonlBatchWriter(fd);
+  const writer = new JsonlBatchWriter(fd, destination, baseSize, JSONL_STREAM_CHUNK, hasWrittenBatch);
   for (const source of sources) {
     const seen = new Map<string, number>();
     for await (const line of streamCompleteJsonlLines(source)) {
@@ -705,7 +776,7 @@ export async function mergeJsonlFiles(
       // additional sources onto the same handle.
       // shortcut: a native partial write can follow the size check, upgrade
       // when vendors expose a write lock or ais owns the writers.
-      const baseCopy = await streamCopyRangeToFd(basePath, target, baseCompleteLen);
+      const baseCopy = await streamCopyRangeToFd(basePath, target, destination, preSize, baseCompleteLen);
       if (baseCopy.failed) return "deferred";
       let totalWritten = baseCopy.written;
       if (extraSources.length > 0) {
@@ -716,14 +787,18 @@ export async function mergeJsonlFiles(
             present.set(key, (present.get(key) ?? 0) + 1);
           }
         }
-        const extra = await streamMissingLinesToFd(target, present, extraSources);
+        const extra = await streamMissingLinesToFd(target, destination, preSize + totalWritten, totalWritten > 0, present, extraSources);
         totalWritten += extra.written;
         if (extra.failed) return "deferred";
       }
-      fsyncSync(target);
-      const createdSnapshot = fstatSync(target);
-      const pathSnapshot = statSync(destination);
-      if (createdSnapshot.size !== preSize + totalWritten || !sameFileSnapshot(createdSnapshot, pathSnapshot)) return "deferred";
+      try {
+        fsyncSync(target);
+        const createdSnapshot = fstatSync(target);
+        const pathSnapshot = statSync(destination);
+        if (createdSnapshot.size !== preSize + totalWritten || !sameFileSnapshot(createdSnapshot, pathSnapshot)) return "deferred";
+      } catch {
+        return "deferred";
+      }
     } finally {
       closeSync(target);
     }
@@ -812,6 +887,7 @@ export async function mergeJsonlTail(
       hasCompleteTail = false;
     } else {
       const handle = await open(tail.path, "r");
+      let shrank = false;
       try {
         const buf = Buffer.allocUnsafe(Math.min(JSONL_STREAM_CHUNK, rangeLen));
         let remaining = rangeLen;
@@ -819,7 +895,10 @@ export async function mergeJsonlTail(
           const readLen = Math.min(buf.length, remaining);
           const pos = tail.start + remaining - readLen;
           const { bytesRead } = await handle.read(buf, 0, readLen, pos);
-          if (bytesRead === 0) break;
+          if (bytesRead < readLen) {
+            shrank = true;
+            break;
+          }
           const idx = buf.subarray(0, bytesRead).lastIndexOf(10);
           if (idx !== -1) {
             tailCompleteEnd = pos + idx;
@@ -830,6 +909,7 @@ export async function mergeJsonlTail(
       } finally {
         await handle.close();
       }
+      if (shrank) return "deferred";
       hasCompleteTail = tailCompleteEnd >= tail.start;
     }
   }

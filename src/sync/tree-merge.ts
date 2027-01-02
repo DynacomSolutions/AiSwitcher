@@ -741,18 +741,25 @@ async function applyTails(dir: string, home: string, expected: HistoryManifest, 
     const tailPath = join(dir, rel);
     const tailStat = await stat(tailPath).catch(() => undefined);
     if (!tailStat || tailStat.size !== entry.size - entry.offset) { full(rel); continue; }
-    const outcome = await mergeJsonlTail(
-      destination,
-      entry.offset,
-      entry.prefix,
-      { path: tailPath, start: 0, end: tailStat.size },
-      ownerPass,
-      cache,
-    );
-    if (outcome === "diverged" || outcome === "deferred") { full(rel); continue; }
-    if (outcome === "busy") { result.busyPaths.push(rel); continue; }
+    let outcome: Awaited<ReturnType<typeof mergeJsonlTail>>;
+    let terminated: boolean;
+    try {
+      outcome = await mergeJsonlTail(
+        destination,
+        entry.offset,
+        entry.prefix,
+        { path: tailPath, start: 0, end: tailStat.size },
+        ownerPass,
+        cache,
+      );
+      if (outcome === "diverged" || outcome === "deferred") { full(rel); continue; }
+      if (outcome === "busy") { result.busyPaths.push(rel); continue; }
+      terminated = await endsWithNewlineOrEmpty(tailPath, tailStat.size);
+    } catch {
+      full(rel);
+      continue;
+    }
     if (outcome === "merged") result.mergedJsonlFiles++;
-    const terminated = await endsWithNewlineOrEmpty(tailPath, tailStat.size);
     if (!terminated) {
       // The sender's last line is unfinished: it was not copied, exactly like an incomplete staged history.
       result.preservedConflicts++;
