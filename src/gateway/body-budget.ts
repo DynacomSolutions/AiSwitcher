@@ -34,9 +34,13 @@ export class BodyBudget implements ResponseBodyBudget {
    * Immediately reserves `bytes` if enough headroom remains within `limit`, returning an idempotent release function.
    * Returns `undefined` without queuing when the budget is exhausted (used for incremental response buffering so an
    * upstream read cannot deadlock waiting on itself or exceed the gateway memory cap).
+   *
+   * Intentionally bypasses queued `reserve()` waiters: response drains must be able to take free headroom to finish
+   * and release their own buffers (and upstream sockets) rather than deadlocking behind admitted request bodies.
+   * Rejects negative, non-finite, or non-integer values so `inUse` never accumulates floating-point residue.
    */
   tryReserve(bytes: number): (() => void) | undefined {
-    if (!Number.isFinite(bytes) || bytes < 0) return undefined;
+    if (!Number.isSafeInteger(bytes) || bytes < 0) return undefined;
     if (bytes === 0) return () => undefined;
     if (this.used + bytes > this.limit) return undefined;
     return this.take(bytes);

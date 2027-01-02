@@ -174,12 +174,55 @@ export function withSseKeepalive(source: ReadableStream<Uint8Array>, keepaliveMs
   });
 }
 
-/** The honest 502/503 for an upstream answer that was too large, broke while read, or exceeded the gateway body budget. */
-function upstreamFailure(kind: "big" | "failed" | "budget"): Response {
+type ByteStreamReader = { read(): Promise<{ done: true; value?: Uint8Array } | { done: false; value: Uint8Array }> };
+
+/** Reads the next chunk from `reader`, failing with `idleTimeout` when no chunk arrives within `idleTimeoutMs` (> 0). */
+async function readWithIdleTimeout(
+  reader: ByteStreamReader,
+  idleTimeoutMs?: number,
+): Promise<{ kind: "chunk"; result: { done: true; value?: Uint8Array } | { done: false; value: Uint8Array } } | { kind: "timeout" }> {
+  if (!idleTimeoutMs || !Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+    return { kind: "chunk", result: await reader.read() };
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await new Promise<{ kind: "chunk"; result: { done: true; value?: Uint8Array } | { done: false; value: Uint8Array } } | { kind: "timeout" }>((resolve, reject) => {
+      let settled = false;
+      const done = (fn: () => void): void => {
+        if (settled) return;
+        settled = true;
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        fn();
+      };
+      timer = setTimeout(() => {
+        done(() => resolve({ kind: "timeout" }));
+      }, idleTimeoutMs);
+      timer.unref?.();
+      reader.read().then(
+        (result) => done(() => resolve({ kind: "chunk", result })),
+        (err: unknown) => done(() => reject(err)),
+      );
+    });
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
+/** The honest 502/503/504 for an upstream answer that was too large, broke while read, timed out, or exceeded the gateway body budget. */
+function upstreamFailure(kind: "big" | "failed" | "budget" | "timeout"): Response {
   if (kind === "budget") {
     return new Response(JSON.stringify(googleError(503, "AIS gateway: response body budget exhausted")), {
       status: 503,
       headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "body_budget_exhausted" },
+    });
+  }
+  if (kind === "timeout") {
+    return new Response(JSON.stringify(googleError(504, "AIS gateway: upstream response stream timed out while idle")), {
+      status: 504,
+      headers: { "content-type": "application/json", [GATEWAY_ERROR_HEADER]: "stream_idle_timeout" },
     });
   }
   const message = kind === "big" ? "AIS gateway: upstream answer too large" : "AIS gateway: the Gemini upstream answer broke while it was read";
@@ -193,7 +236,9 @@ function upstreamFailure(kind: "big" | "failed" | "budget"): Response {
  */
 async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response> {
   if (res.status >= 400) {
-    const read = await readFull(res, MAX_UPSTREAM_ERROR_BYTES, ctx.bodyBudget);
+    // Error bodies are already capped at 1 MiB (`MAX_UPSTREAM_ERROR_BYTES`); leave them outside `BodyBudget`
+    // so a full budget never rewrites Google's 429/403 into 503 or drops `upstream_suspended`.
+    const read = await readFull(res, MAX_UPSTREAM_ERROR_BYTES, undefined, ctx.streamIdleTimeoutMs);
     if (read.kind !== "ok") return upstreamFailure(read.kind);
     try {
       const headers = new Headers(res.headers);
@@ -213,21 +258,21 @@ async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response>
   const seen = ctx.onCredits ? observeCredits(res.body, ctx.onCredits) : res.body;
   const tapWrite = ctx.tapWrite;
   if (ctx.frame === "json") {
-    const read = await readFull(new Response(seen, { status: res.status, headers }), MAX_JSON_ANSWER_BYTES, ctx.bodyBudget);
+    const read = await readFull(new Response(seen, { status: res.status, headers }), MAX_JSON_ANSWER_BYTES, ctx.bodyBudget, ctx.streamIdleTimeoutMs);
     if (read.kind !== "ok") return upstreamFailure(read.kind);
     let releaseUnwrapped: (() => void) | undefined;
     try {
       headers.set("content-type", "application/json; charset=UTF-8");
       const text = unwrapJsonText(new TextDecoder().decode(read.bytes), ctx.project);
+      // Record usage digest before checking the final budget slice so spent tokens are never dropped after Google finished.
+      const digest = tapWrite ? usageDigest(text) : undefined;
+      if (tapWrite && digest) tapWrite(new TextEncoder().encode(digest));
       // Account for the unwrapped output while both raw bytes and unwrapped text are held in memory.
       if (ctx.bodyBudget) {
         const textBytes = Buffer.byteLength(text, "utf8");
         releaseUnwrapped = ctx.bodyBudget.tryReserve(textBytes);
         if (!releaseUnwrapped) return upstreamFailure("budget");
       }
-      // The usage tap reads a digest, not the whole answer: an answer over the tap's size limit still counts.
-      const digest = tapWrite ? usageDigest(text) : undefined;
-      if (tapWrite && digest) tapWrite(new TextEncoder().encode(digest));
       return new Response(text, { status: res.status, statusText: res.statusText, headers });
     } finally {
       releaseUnwrapped?.();
@@ -250,13 +295,14 @@ async function transformPublic(res: Response, ctx: PublicCtx): Promise<Response>
 /**
  * Reads a whole body with a byte cap, also when no content-length is declared.
  * When `budget` is provided, reserves bytes incrementally as each chunk arrives and accounts for the assembled copy;
- * any failure or budget exhaustion cancels the upstream reader and releases all reserved bytes before returning.
+ * any failure, idle timeout, or budget exhaustion cancels the upstream reader and releases all reserved bytes before returning.
  */
 async function readFull(
   res: Response,
   cap: number,
   budget?: ResponseBodyBudget,
-): Promise<{ kind: "ok"; bytes: Uint8Array; release: () => void } | { kind: "big" | "failed" | "budget" }> {
+  idleTimeoutMs?: number,
+): Promise<{ kind: "ok"; bytes: Uint8Array; release: () => void } | { kind: "big" | "failed" | "budget" | "timeout" }> {
   const rawLen = res.headers.get("content-length");
   const declared = rawLen !== null && rawLen.trim() !== "" ? Number(rawLen) : Number.NaN;
   if (Number.isFinite(declared) && declared > cap) {
@@ -279,7 +325,12 @@ async function readFull(
   let handedOff = false;
   try {
     for (;;) {
-      const r = await reader.read();
+      const next = await readWithIdleTimeout(reader, idleTimeoutMs);
+      if (next.kind === "timeout") {
+        await reader.cancel().catch(() => undefined);
+        return { kind: "timeout" };
+      }
+      const r = next.result;
       if (r.done) break;
       size += r.value.length;
       if (size > cap) {
@@ -477,7 +528,7 @@ export const geminiAdapter: ProviderAdapter = {
   },
   transformResponse: async (res, ctx) => {
     if (ctx?.geminiRoute === "google-ai-plan" && ctx.nativeInteractions) {
-      return passInteractionsResponse(res, { ...(ctx.model ? { model: ctx.model } : {}), ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}), ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}), ...(ctx.bodyBudget ? { bodyBudget: ctx.bodyBudget } : {}) });
+      return passInteractionsResponse(res, { ...(ctx.model ? { model: ctx.model } : {}), ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}), ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}), ...(ctx.bodyBudget ? { bodyBudget: ctx.bodyBudget } : {}), ...(ctx.streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs: ctx.streamIdleTimeoutMs } : {}) });
     }
     if (ctx?.geminiRoute === "google-ai-plan") {
       return translateInteractionsResponse(res, {
@@ -488,6 +539,7 @@ export const geminiAdapter: ProviderAdapter = {
         ...(ctx.tapWrite ? { tapWrite: ctx.tapWrite } : {}),
         ...(ctx.contextOverflow ? { contextOverflow: ctx.contextOverflow } : {}),
         ...(ctx.bodyBudget ? { bodyBudget: ctx.bodyBudget } : {}),
+        ...(ctx.streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs: ctx.streamIdleTimeoutMs } : {}),
       });
     }
     if (ctx?.frame) return transformPublic(res, ctx as PublicCtx);

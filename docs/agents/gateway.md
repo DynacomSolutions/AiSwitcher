@@ -864,7 +864,14 @@ readers), `gemini-ua.ts` (the `User-Agent` of the gateway's own list and summary
     (and its title requests) to this path with Google's own body (`model`, `input`, `stream`, `store`, `system_instruction`, `tools`).
     The gateway does not translate this body. `prepare` in `src/gateway/providers/gemini.ts` checks that it is one JSON object and sends
     the same bytes to `GEMINI_INTERACTIONS_URL` (`interactions:createPerUserQuota`) with the member OAuth token. `passInteractionsResponse`
-    in `src/gateway/gemini-interactions.ts` streams the SSE (or JSON) answer back unchanged and without buffering.
+    in `src/gateway/gemini-interactions.ts` streams SSE answers back unchanged without buffering. Non-streamed JSON answers (and
+    translated `frame: "json"` answers, plus `transformPublic` JSON answers in `src/gateway/providers/gemini.ts`) buffer incrementally
+    inside the shared `BodyBudget` (`tryReserve`, non-blocking so response drains never deadlock queued request-admission `reserve()`
+    waiters), enforce `MAX_JSON_ANSWER_BYTES` (502 `upstream_failure`) and `streamIdleTimeoutMs` (504 `stream_idle_timeout`), and cancel
+    the upstream stream + release all reserved bytes + return 503 `body_budget_exhausted` if the shared budget runs out (unlike request
+    admission in `app.ts`, which queues until headroom frees rather than answering 503). Upstream 4xx/5xx error bodies (<= 1 MiB) stay
+    outside `BodyBudget` so a full budget never rewrites Google's 429/403 or drops `upstream_suspended`, and usage digests are recorded
+    to `tapWrite` before returning 503 whenever upstream has already delivered usage metadata.
     - The call takes the same model path as every other call: pool member pick, session affinity, short 429 failover, quota holds, the
       native quota refusal when all members are exhausted, the in-flight and project labels, and the ledger. A route-less pool keeps only
       `google-ai-plan` members for this path. A member of the Antigravity route answers 501 `unsupported_interactions_route`.
