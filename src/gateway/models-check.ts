@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import type { GatewayDeps } from "./app.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { dayStartIct } from "./caps.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GEMINI_LIST_METHOD } from "./gemini-wire.ts";
@@ -57,10 +58,12 @@ export interface ModelsCheckApp {
   /** What `GET /<app>/models` answers. */
   list: ModelsList;
   verdict: ModelsVerdict;
-  /** Upstream models that the app does not list. */
+  /** Upstream models that the app does not list (excluding models banned by gateway policy). */
   missing: string[];
   /** Models that the app lists and the provider does not offer. */
   extra: string[];
+  /** Upstream models filtered out because they are banned by gateway policy. */
+  banned?: string[];
 }
 
 export interface ModelsCheckEntry {
@@ -415,9 +418,10 @@ export async function runModelsCheck(input: ModelsCheckInput): Promise<ModelsChe
     if (!upstream.ok) return { ...base, verdict: "upstream_error", missing: [], extra: [] };
     const have = new Set(list.models);
     const want = new Set(upstream.models);
-    const missing = upstream.models.filter((m) => !have.has(m));
+    const banned = upstream.models.filter((m) => bannedGatewayModel(m) !== undefined);
+    const missing = upstream.models.filter((m) => !have.has(m) && bannedGatewayModel(m) === undefined);
     const extra = list.models.filter((m) => !want.has(m));
-    return { ...base, verdict: missing.length > 0 || extra.length > 0 ? "diff" : "match", missing, extra };
+    return { ...base, verdict: missing.length > 0 || extra.length > 0 ? "diff" : "match", missing, extra, ...(banned.length > 0 ? { banned } : {}) };
   };
 
   const seenIdentity = new Map<string, { provider: GatewayProvider; identity: string }>();

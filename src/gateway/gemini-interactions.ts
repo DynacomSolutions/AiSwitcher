@@ -968,6 +968,7 @@ class NativeInteractionsReader {
   private whole: Uint8Array[] = [];
   private wholeSize = 0;
   private overflow = false;
+  private completed = false;
 
   constructor(private readonly sse: boolean) {}
 
@@ -1004,7 +1005,10 @@ class NativeInteractionsReader {
     this.whole = [];
     try {
       const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
-      if (isObj(parsed)) this.interaction(parsed);
+      if (isObj(parsed)) {
+        this.completed = true;
+        this.interaction(parsed);
+      }
     } catch {
       // Not JSON: nothing to count.
     }
@@ -1031,7 +1035,10 @@ class NativeInteractionsReader {
     if (frame.event_type === "step.start" && isObj(frame.step) && frame.step.type === "function_call" && typeof frame.step.name === "string") this.calls.push(frame.step.name);
     // The usage of an Interactions answer is cumulative: the last one seen is the total of the call.
     if (frame.event_type === "interaction.status_update" && frame.usage !== undefined) this.usage = frame.usage;
-    if (frame.event_type === "interaction.completed") this.interaction(isObj(frame.interaction) ? frame.interaction : frame);
+    if (frame.event_type === "interaction.completed") {
+      this.completed = true;
+      this.interaction(isObj(frame.interaction) ? frame.interaction : frame);
+    }
   }
 
   /** The digest line for the usage tap: the same `usageMetadata` shape the translated path writes. Undefined when nothing was read. */
@@ -1043,7 +1050,7 @@ class NativeInteractionsReader {
     const digest: Json = {
       ...(usageMetadata ? { usageMetadata } : {}),
       ...(model ? { modelVersion: model } : {}),
-      candidates: [{ finishReason: "STOP", content: { parts: this.calls.map((name) => ({ functionCall: { name } })) } }],
+      candidates: [{ ...(this.completed ? { finishReason: "STOP" } : {}), content: { parts: this.calls.map((name) => ({ functionCall: { name } })) } }],
     };
     return `data: ${JSON.stringify(digest)}\n\n`;
   }

@@ -9,11 +9,13 @@ import {
   type GeminiGrant,
 } from "../../src/identities/gemini-grant.ts";
 import { GeminiLoginError } from "../../src/identities/gemini-oauth.ts";
+import { createAlerter } from "../../src/gateway/alerts.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
-import { CredentialCache, GatewayCredentialError } from "../../src/gateway/credentials.ts";
+import { CredentialCache, GatewayCredentialError, NO_GRANT_DEAD_TTL_MS } from "../../src/gateway/credentials.ts";
 import { MODELS_DEV_CATALOG_URL } from "../../src/gateway/gemini-interactions.ts";
+import { HoardKvClient } from "../../src/gateway/kv-cache.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
-import { noopMetrics } from "../../src/gateway/metrics.ts";
+import { noopMetrics, PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import {
   CODEX_MODELS_STALE_MS,
   MODELS_AGE_HEADER,
@@ -21,7 +23,7 @@ import {
   MODELS_STALE_REASON_HEADER,
   MODELS_UPDATED_AT_HEADER,
 } from "../../src/gateway/models-cache.ts";
-import { watchCredentialReads } from "../../src/gateway/serve.ts";
+import { recoverOnSuccess, watchCredentialReads } from "../../src/gateway/serve.ts";
 import { eligibleMembers, partitionMembers, pickIdentity } from "../../src/gateway/select.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import { generateToken } from "../../src/gateway/tokens.ts";
@@ -232,6 +234,95 @@ describe("selector skips logged-out / blocked / unusable members with real Crede
         creds: wrapped,
       }),
     ).toEqual({ identity: "managed" });
+  });
+
+  test("no-grant dead diagnosis expires after bounded TTL without requiring a file change", async () => {
+    let clock = BASE_NOW_MS;
+    const idDir = join(work, "claude", "ttl-id");
+    await mkdir(idDir, { recursive: true });
+    await writeFile(
+      join(idDir, ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "SYNTHETIC_FIXTURE-claude-access-ttl",
+          refreshToken: "SYNTHETIC_FIXTURE-claude-refresh-ttl",
+          expiresAt: BASE_NOW_MS + 3_600_000,
+        },
+      }),
+    );
+
+    let refreshCalls = 0;
+    const cache = new CredentialCache({
+      now: () => clock,
+      resolveConfigDir: async (_provider, id) => join(work, "claude", id),
+      refresh: (async () => {
+        refreshCalls += 1;
+        return { tool: "claude", identity: "ttl-id", outcome: "no-grant", written: [], writeFailures: [], detail: "missing" };
+      }) as never,
+    });
+
+    await expect(cache.refreshAfter401("claude", "ttl-id", "SYNTHETIC_FIXTURE-claude-access-ttl")).rejects.toMatchObject({
+      code: "login-dead",
+    });
+    expect(refreshCalls).toBe(1);
+    expect(await cache.loggedOut("claude", "ttl-id")).toBe(true);
+    // Still within the bounded TTL: refresh is skipped.
+    clock += NO_GRANT_DEAD_TTL_MS - 1_000;
+    expect(await cache.loggedOut("claude", "ttl-id")).toBe(true);
+    await expect(cache.refreshAfter401("claude", "ttl-id", "SYNTHETIC_FIXTURE-claude-access-ttl")).rejects.toMatchObject({
+      code: "login-dead",
+    });
+    expect(refreshCalls).toBe(1);
+
+    // Once the bounded TTL expires (even with the same file mtime), the identity is no longer locked out.
+    clock += 2_000;
+    expect(await cache.loggedOut("claude", "ttl-id")).toBe(false);
+    await expect(cache.refreshAfter401("claude", "ttl-id", "SYNTHETIC_FIXTURE-claude-access-ttl")).rejects.toMatchObject({
+      code: "login-dead",
+    });
+    expect(refreshCalls).toBe(2);
+  });
+
+  test("concurrent Gemini sign-in landing during a failed refresh is never marked dead by rememberDead", async () => {
+    const oldGrant: GeminiGrant = {
+      accessToken: "SYNTHETIC_FIXTURE-agy-access-old",
+      refreshToken: "SYNTHETIC_FIXTURE-agy-refresh-old",
+      expiresAt: BASE_NOW_MS - 1_000,
+      route: "antigravity",
+      projectId: "proj-agy-race",
+      mintedAt: BASE_NOW_MS - 120_000,
+    };
+    const newGrant: GeminiGrant = {
+      accessToken: "SYNTHETIC_FIXTURE-agy-access-new",
+      refreshToken: "SYNTHETIC_FIXTURE-agy-refresh-new",
+      expiresAt: BASE_NOW_MS + 3_600_000,
+      route: "antigravity",
+      projectId: "proj-agy-race",
+      mintedAt: BASE_NOW_MS + 1_000,
+    };
+    await writeGeminiGrant("agy-race", oldGrant, work);
+
+    const cache = new CredentialCache({
+      now: () => BASE_NOW_MS,
+      resolveConfigDir: async (_provider, id) => join(work, "gemini", id),
+      gemini: {
+        client: { clientId: "SYNTHETIC_FIXTURE-client", clientSecret: "SYNTHETIC_FIXTURE-secret" },
+        fetchImpl: (async () => {
+          // Simulate a user completing a fresh sign-in while the old refresh request is in flight.
+          await writeGeminiGrant("agy-race", newGrant, work);
+          return new Response(JSON.stringify({ error: "invalid_grant", error_description: "Token has been expired or revoked." }), {
+            status: 400,
+            headers: { "content-type": "application/json" },
+          });
+        }) as unknown as typeof fetch,
+      },
+    });
+
+    await expect(cache.get("gemini", "agy-race")).rejects.toMatchObject({ code: "login-dead" });
+    // The concurrent new sign-in must NOT be marked logged out, and subsequent get() must return the new token.
+    expect(await cache.loggedOut("gemini", "agy-race")).toBe(false);
+    const cred = await cache.get("gemini", "agy-race");
+    expect(cred.accessToken).toBe("SYNTHETIC_FIXTURE-agy-access-new");
   });
 });
 
@@ -590,5 +681,156 @@ describe("models_list skips logged-out members, preserves last-known catalogue w
     });
     expect(genRes.status).toBe(200);
     expect(await genRes.json()).toMatchObject({ id: "msg_ok" });
+  });
+
+  test("stale 200 preserved catalogue on a dead pinned login never clears an open refresh-failed alert", async () => {
+    const pinnedApp: GatewayApp = {
+      name: "pinned-claude",
+      owner: "o",
+      namespace: "agents",
+      consumer: "agents",
+      provider: "claude",
+      style: "anthropic",
+      target: { kind: "pin", identity: "pin-dead-1" },
+      state: "active",
+      createdAt: "2026-12-01T00:00:00.000Z",
+    };
+    const seen: Array<{ kind: string; key: string }> = [];
+    const alerter = createAlerter((a) => void seen.push({ kind: a.kind, key: a.key }));
+    const metrics = recoverOnSuccess(new PrometheusMetrics({ ledgerDepth: () => 0, ledgerDropped: () => 0 }), alerter);
+    deps = { ...deps, metrics };
+    const token = await addApp(pinnedApp);
+    const gw = createGatewayApp(deps);
+
+    // 1. Prime the preserved catalogue while the pinned login is healthy.
+    const fresh = await gw.request("http://gw.test/pinned-claude/v1/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(fresh.status).toBe(200);
+    expect(fresh.headers.get(MODELS_CACHE_HEADER)).toBe("fresh");
+
+    // 2. The pinned login dies and raises a refresh-failed alert.
+    deadMembers.add("pin-dead-1");
+    alerter.raise("refresh-failed", "claude/pin-dead-1", "refresh revoked");
+    expect(seen).toEqual([{ kind: "refresh-failed", key: "claude/pin-dead-1" }]);
+
+    // 3. Serving the preserved stale 200 catalogue must NOT clear the open refresh-failed alert.
+    clock += 90_000;
+    const stale = await gw.request("http://gw.test/pinned-claude/v1/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(stale.status).toBe(200);
+    expect(stale.headers.get(MODELS_CACHE_HEADER)).toBe("stale");
+    expect(stale.headers.get(MODELS_STALE_REASON_HEADER)).toBe("no_eligible_login");
+
+    // Raising the same alert again is suppressed because the alert is STILL open.
+    alerter.raise("refresh-failed", "claude/pin-dead-1", "still dead");
+    expect(seen).toEqual([{ kind: "refresh-failed", key: "claude/pin-dead-1" }]);
+
+    // 4. Once the login actually recovers and a live upstream 200 succeeds, the alert clears so a future failure notifies again.
+    deadMembers.delete("pin-dead-1");
+    const recovered = await gw.request("http://gw.test/pinned-claude/v1/messages", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "user-agent": "claude-cli/2.1.358 (external, cli)",
+      },
+      body: JSON.stringify({ model: "claude-opus-5-6", max_tokens: 16, messages: [{ role: "user", content: "hi" }] }),
+    });
+    expect(recovered.status).toBe(200);
+    await recovered.text();
+    alerter.raise("refresh-failed", "claude/pin-dead-1", "new failure");
+    expect(seen).toEqual([
+      { kind: "refresh-failed", key: "claude/pin-dead-1" },
+      { kind: "refresh-failed", key: "claude/pin-dead-1" },
+    ]);
+  });
+
+  test("banned models in a preserved stale catalogue (e.g. L2 KV written before ban) are stripped on serve", async () => {
+    const kvEntries = new Map<string, string>();
+    const kvFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const key = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url).pathname;
+      if (init?.method === "PUT") {
+        kvEntries.set(key, String(init.body));
+        return new Response("{}", { status: 200 });
+      }
+      const value = kvEntries.get(key);
+      return value === undefined ? new Response("", { status: 404 }) : new Response(value, { status: 200 });
+    }) as typeof fetch;
+    const kv = new HoardKvClient({ baseUrl: "http://kv.test", fetch: kvFetch, log: () => {} });
+
+    // Prime L2 KV via a healthy replica, then inject a banned model into the stored L2 catalogue to simulate
+    // a catalogue cached before that model was added to BANNED_GATEWAY_MODELS.
+    deps = { ...deps, kvCache: kv };
+    const token = await addApp(ultraPoolApp);
+    const gwPrime = createGatewayApp(deps);
+    upstreamHandler = (url) => {
+      if (url === MODELS_DEV_CATALOG_URL) return modelsDevOk("gemini-4-neon", "gemini-4-hydrogen", "gemini-flash-worker-agy");
+      return Response.json({});
+    };
+    const fresh = await gwPrime.request("http://gw.test/agents-gemini-opencode/v1beta/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(fresh.status).toBe(200);
+    const freshBody = (await fresh.json()) as { models: Array<{ name: string }> };
+    // Filtered before storing too.
+    expect(freshBody.models.map((m) => m.name)).toEqual(["models/gemini-4-neon"]);
+    await new Promise((r) => setTimeout(r, 20));
+
+    // Tamper the L2 KV preserved envelope to re-insert newly banned models, then query from a cold replica
+    // whose pool members are all logged out.
+    const preservedKvKey = [...kvEntries.keys()].find((k) => k.includes("app-models-last"));
+    expect(preservedKvKey).toBeDefined();
+    const storedEnv = JSON.parse(kvEntries.get(preservedKvKey!)!) as {
+      value: { body: string; etag: string };
+      freshUntil: number;
+      updatedAt: number;
+    };
+    const poisonedBody = JSON.stringify({
+      models: [
+        { name: "models/gemini-4-hydrogen", displayName: "Gemini 4 Hydrogen" },
+        { name: "models/gemini-4-neon", displayName: "Gemini 4 Neon" },
+        { name: "models/gemini-flash-worker-agy", displayName: "Gemini Flash Worker" },
+      ],
+    });
+    kvEntries.set(
+      preservedKvKey!,
+      JSON.stringify({
+        ...storedEnv,
+        value: { body: poisonedBody, etag: 'W/"poisoned"' },
+      }),
+    );
+
+    // Cold replica with a fresh store (empty L1) and all pool members dead reads the poisoned L2 envelope.
+    const coldStore = new MemoryGatewayStore();
+    await coldStore.putApp(ultraPoolApp);
+    const coldIssued = generateToken();
+    await coldStore.addToken({
+      app: ultraPoolApp.name,
+      prefix: coldIssued.prefix,
+      hash: coldIssued.hash,
+      createdAt: new Date(clock).toISOString(),
+    });
+    const coldLedger = new LedgerBuffer(coldStore, { max: 100, flushMs: 3_600_000 });
+    deadMembers = new Set(["ultra-1", "ultra-2", "ultra-3"]);
+    clock += 60_000;
+    const gwCold = createGatewayApp({ ...deps, store: coldStore, ledger: coldLedger, kvCache: kv });
+    const stale = await gwCold.request("http://gw.test/agents-gemini-opencode/v1beta/models", {
+      method: "GET",
+      headers: { authorization: `Bearer ${coldIssued.token}` },
+    });
+    await coldLedger.close();
+
+    expect(stale.status).toBe(200);
+    expect(stale.headers.get(MODELS_CACHE_HEADER)).toBe("stale");
+    expect(stale.headers.get(MODELS_STALE_REASON_HEADER)).toBe("no_eligible_login");
+    expect(stale.headers.get("etag")).not.toBe('W/"poisoned"');
+    const staleBody = (await stale.json()) as { models: Array<{ name: string }> };
+    expect(staleBody.models.map((m) => m.name)).toEqual(["models/gemini-4-neon"]);
   });
 });

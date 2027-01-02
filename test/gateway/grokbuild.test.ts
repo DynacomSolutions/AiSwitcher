@@ -3,7 +3,7 @@ import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGatewayApp, styleForPath, type GatewayDeps } from "../../src/gateway/app.ts";
-import { encodeConnectFrame } from "../../src/gateway/connect-rpc.ts";
+import { CONNECT_FLAG_END_STREAM, encodeConnectFrame } from "../../src/gateway/connect-rpc.ts";
 import { CredentialCache, GatewayCredentialError } from "../../src/gateway/credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER } from "../../src/gateway/errors.ts";
 import { ProtoWriter } from "../../src/gateway/gemini-live-proto.ts";
@@ -60,7 +60,19 @@ describe("grokbuild gateway provider", () => {
   let forceRun429ForTokens = new Set<string>();
   let rejectNextRunForToken: string | null = null;
   let rejectExchangeForKey: string | null = null;
-  let expectedBinaryResponse = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, 0x42]);
+  const concatBytes = (...parts: Uint8Array[]): Uint8Array<ArrayBuffer> => {
+    const out = new Uint8Array(parts.reduce((n, p) => n + p.byteLength, 0));
+    let at = 0;
+    for (const p of parts) {
+      out.set(p, at);
+      at += p.byteLength;
+    }
+    return out;
+  };
+  let expectedBinaryResponse: Uint8Array<ArrayBuffer> = concatBytes(
+    new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x05, 0xde, 0xad, 0xbe, 0xef, 0x42]),
+    encodeConnectFrame(new TextEncoder().encode("{}"), CONNECT_FLAG_END_STREAM),
+  );
   const issuedJwts = new Map<string, string>();
 
   beforeAll(async () => {
@@ -715,7 +727,10 @@ describe("grokbuild gateway provider", () => {
     serverMsg.writeMessage(12, usageWriter.finish());
 
     const prevBinary = expectedBinaryResponse;
-    expectedBinaryResponse = new Uint8Array(encodeConnectFrame(serverMsg.finish()));
+    expectedBinaryResponse = concatBytes(
+      encodeConnectFrame(serverMsg.finish()),
+      encodeConnectFrame(new TextEncoder().encode("{}"), CONNECT_FLAG_END_STREAM),
+    );
 
     try {
       const { gw, poolTok, ledger, store } = await setupGateway();

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { GatewayDeps } from "./app.ts";
 import { stripHopByHop, upstreamHeaders } from "./app.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { resolveModelDisplayLabel } from "../identities/model-display-label.ts";
 import { GatewayCredentialError } from "./credentials.ts";
 import { GATEWAY_UPSTREAM_HEADER, providerError } from "./errors.ts";
@@ -152,17 +153,31 @@ async function servePreservedCatalogue(
   if (!catKey) return undefined;
   const env = await appCatalogueCacheOf(deps).readCachedEnvelope(catKey, nowMs);
   if (!env) return undefined;
+  let body = env.value.body;
+  let etag = env.value.etag;
+  try {
+    const parsed: unknown = JSON.parse(body);
+    const filtered = filterBannedModelList(parsed);
+    if (filtered !== parsed) {
+      const shape = listOf(filtered);
+      if (!shape || shape.entries.length === 0) return undefined;
+      body = JSON.stringify(filtered);
+      etag = `W/"${new Bun.CryptoHasher("sha256").update(body).digest("hex").slice(0, 32)}"`;
+    }
+  } catch {
+    return undefined;
+  }
   const ageSeconds = Math.max(0, Math.floor((nowMs - env.updatedAt) / 1000));
   const headers = new Headers({
     "content-type": "application/json",
-    etag: env.value.etag,
+    etag,
     age: String(ageSeconds),
     [MODELS_CACHE_HEADER]: "stale",
     [MODELS_AGE_HEADER]: String(ageSeconds),
     [MODELS_UPDATED_AT_HEADER]: new Date(env.updatedAt).toISOString(),
     [MODELS_STALE_REASON_HEADER]: staleReason,
   });
-  return { res: new Response(env.value.body, { status: 200, headers }), ageSeconds };
+  return { res: new Response(body, { status: 200, headers }), ageSeconds };
 }
 
 function candidateTrace(a: MemberAnswer, single: boolean): ModelsCandidateTrace {
@@ -214,6 +229,21 @@ export function ensureModelEntryDisplayLabel(entry: unknown, style: ApiStyle): u
   return { ...entry, display_name: label };
 }
 
+/** Removes banned gateway models from a model-list body (`data[]`, `models[]`, or `items[]`). */
+export function filterBannedModelList<T>(body: T): T {
+  const shape = listOf(body);
+  if (!isObj(body) || !shape) return body;
+  const entries = shape.entries.filter((e) => bannedGatewayModel(entryName(e)) === undefined);
+  if (entries.length === shape.entries.length) return body;
+  const out: Json = { ...body, [shape.key]: entries };
+  if (shape.key === "data" && ("first_id" in body || "last_id" in body)) {
+    const ids = entries.map(entryName).filter((n): n is string => n !== undefined);
+    if ("first_id" in body) out.first_id = ids[0] ?? null;
+    if ("last_id" in body) out.last_id = ids[ids.length - 1] ?? null;
+  }
+  return out as T;
+}
+
 /** Applies `ensureModelEntryDisplayLabel` to every entry in a model-list body (`data[]`, `models[]`, or `items[]`). */
 export function ensureModelListDisplayLabels<T>(body: T, style: ApiStyle): T {
   const shape = listOf(body);
@@ -247,6 +277,9 @@ export function cachedMemberModels(deps: Partial<Pick<GatewayDeps, "store">>, pr
 
 export async function poolModels(input: PoolModelsInput): Promise<Response> {
   const { app, deps, style, url, signal } = input;
+  if (input.single && bannedGatewayModel(input.modelId) !== undefined) {
+    return providerError(style, 404, "no pool member offers this model", "model_not_found");
+  }
   const nowMs = deps.now ? deps.now().getTime() : Date.now();
   const incoming = new Headers(input.incoming);
   for (const h of CONDITIONAL) incoming.delete(h);
@@ -382,6 +415,11 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
         continue;
       }
       if (a.res?.ok) {
+        if (isObj(a.json) && bannedGatewayModel(entryName(a.json)) !== undefined) {
+          await a.res.body?.cancel().catch(() => undefined);
+          listed = true;
+          continue;
+        }
         if (first) await first.body?.cancel().catch(() => undefined);
         emitTrace("ok", counts, [...skippedTraces, ...failed.map((f) => candidateTrace(f, true))]);
         if (isObj(a.json) && entryName(a.json) !== undefined) {
@@ -445,7 +483,7 @@ export async function poolModels(input: PoolModelsInput): Promise<Response> {
   }
   for (const a of answers) if (!lists.includes(a)) await a.res?.body?.cancel().catch(() => undefined);
   const allStale = lists.every((a) => a.res?.headers.get(MODELS_CACHE_HEADER) === "stale");
-  const merged = ensureModelListDisplayLabels(withoutAisQuota(mergeModelLists(lists.map((a) => a.json))), style);
+  const merged = ensureModelListDisplayLabels(filterBannedModelList(withoutAisQuota(mergeModelLists(lists.map((a) => a.json)))), style);
   const shape = listOf(merged);
   if (!allStale && input.onListed && shape) {
     const ids = new Set<string>();

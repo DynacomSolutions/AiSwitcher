@@ -138,6 +138,17 @@ export function splitModelThoughtLevel(rawModel: string | undefined): { baseMode
 }
 
 /**
+ * Normalizes a raw model identifier for requested-vs-served comparison: trims whitespace,
+ * strips any leading `models/` prefix and Gemini thinking-level suffixes, and lowercases.
+ */
+export function normalizeComparableModel(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const split = splitModelThoughtLevel(raw);
+  const base = split.baseModel?.trim().toLowerCase();
+  return base ? base : undefined;
+}
+
+/**
  * Sanitizes a raw model identifier into a bounded, lowercase Prometheus label value.
  * - Missing or empty model -> `"-"` (e.g. meta calls without a model).
  * - Leading `models/` prefix and Gemini thinking-level suffixes (`-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-minimal`) are stripped.
@@ -358,9 +369,11 @@ function unwrapPayloadForJson(provider: GatewayProvider | string, bytes: Uint8Ar
 }
 
 /** Scans only the prefix of a streamed request body before user message arrays (`contents`/`messages`/`input`/`prompt`). */
-function extractThoughtLevelFromHead(provider: GatewayProvider | string, head: Uint8Array, model?: string): ThoughtLevel {
-  const suffixLevel = splitModelThoughtLevel(model).thoughtLevel;
-  if (head.byteLength === 0) return suffixLevel ?? "none";
+function scanThoughtLevelFromHead(
+  provider: GatewayProvider | string,
+  head: Uint8Array,
+): { level?: ThoughtLevel; explicitNone?: boolean; persistentHead?: boolean } {
+  if (head.byteLength === 0) return {};
   const raw = dec.decode(head);
   let cut = raw.length;
   for (const stop of ['"contents"', '"messages"', '"input"', '"prompt"']) {
@@ -368,47 +381,112 @@ function extractThoughtLevelFromHead(provider: GatewayProvider | string, head: U
     if (idx !== -1 && idx < cut) cut = idx;
   }
   const safe = raw.slice(0, cut);
+  const persistentHead = provider === "codex" && safe.includes(PERSISTENT_MODE_TAG);
 
   if (provider === "gemini") {
     const lvl = /"(?:thinkingLevel|thinking_level)"\s*:\s*"([^"\\]{1,32})"/i.exec(safe)?.[1];
     if (lvl) {
       const norm = normalizeThoughtLevel(lvl);
-      return norm !== "none" ? norm : isExplicitNoThought(lvl) ? "none" : (suffixLevel ?? "none");
+      if (norm !== "none") return { level: norm };
+      if (isExplicitNoThought(lvl)) return { explicitNone: true };
     }
     const budget = /"(?:thinkingBudget|thinking_budget)"\s*:\s*(-?\d{1,12})/.exec(safe)?.[1];
-    if (budget) return thoughtLevelFromBudget(budget) ?? suffixLevel ?? "none";
-    return suffixLevel ?? "none";
+    if (budget) {
+      const fromBudget = thoughtLevelFromBudget(budget);
+      if (fromBudget !== undefined) return fromBudget === "none" ? { explicitNone: true } : { level: fromBudget };
+    }
+    return { persistentHead };
+  }
+
+  const thinkingBlock = /"thinking"\s*:\s*\{([^{}]{0,256})\}/.exec(safe)?.[1];
+  if (thinkingBlock) {
+    const type = /"type"\s*:\s*"([^"\\]{1,32})"/i.exec(thinkingBlock)?.[1]?.toLowerCase();
+    if (type === "disabled" || type === "none" || type === "off") return { explicitNone: true };
   }
 
   // OpenAI / Codex / Anthropic / general providers in head prefix before messages/input
   const effort = /"(?:reasoning_effort|reasoningEffort|effort)"\s*:\s*"([^"\\]{1,32})"/i.exec(safe)?.[1];
   if (effort) {
     const norm = normalizeThoughtLevel(effort);
-    if (norm !== "none") return norm;
+    if (norm !== "none") return { level: norm };
     if (isExplicitNoThought(effort)) {
-      if (provider === "codex" && isWireDisabledEffort(effort) && safe.includes(PERSISTENT_MODE_TAG)) return "persistent";
-      return "none";
+      if (provider === "codex" && isWireDisabledEffort(effort) && persistentHead) return { level: "persistent" };
+      return { explicitNone: true };
     }
   }
-  const thinkingBlock = /"thinking"\s*:\s*\{([^{}]{0,256})\}/.exec(safe)?.[1];
   if (thinkingBlock) {
     const type = /"type"\s*:\s*"([^"\\]{1,32})"/i.exec(thinkingBlock)?.[1]?.toLowerCase();
-    if (type === "disabled" || type === "none" || type === "off") return "none";
     const budget = /"(?:budget_tokens|budgetTokens)"\s*:\s*(\d{1,12})/.exec(thinkingBlock)?.[1];
-    if (budget) return thoughtLevelFromBudget(budget) ?? "medium";
-    if (type === "enabled" || type === "adaptive") return "medium";
+    if (budget) {
+      const fromBudget = thoughtLevelFromBudget(budget);
+      if (fromBudget !== undefined) return fromBudget === "none" ? { explicitNone: true } : { level: fromBudget };
+    }
+    if (type === "enabled" || type === "adaptive") return { level: "medium" };
   }
   const gemLvl = /"(?:thinkingLevel|thinking_level)"\s*:\s*"([^"\\]{1,32})"/i.exec(safe)?.[1];
   if (gemLvl) {
     const norm = normalizeThoughtLevel(gemLvl);
-    if (norm !== "none") return norm;
+    if (norm !== "none") return { level: norm };
   }
+  return { persistentHead };
+}
+
+function extractThoughtLevelFromHead(provider: GatewayProvider | string, head: Uint8Array, model?: string): ThoughtLevel {
+  const suffixLevel = splitModelThoughtLevel(model).thoughtLevel;
+  const scanned = scanThoughtLevelFromHead(provider, head);
+  if (scanned.level) return scanned.level;
+  if (scanned.explicitNone) return "none";
   return suffixLevel ?? "none";
+}
+
+/**
+ * Extracts normalized `thought_level` from top-level or `request`-level sibling fields placed after a large
+ * message array (`messages`/`input`/`contents`) at the tail of an oversized (`> 4 MiB`) JSON body.
+ * Only parses slices after `],` that form valid JSON when wrapped in `{...}` or `{"request":{...}`:
+ * any slice still inside an open array has an unmatched `]` and fails `JSON.parse`, preventing user-message spoofing.
+ */
+function extractThoughtLevelFromTail(
+  provider: GatewayProvider | string,
+  tail: Uint8Array,
+  persistentHead: boolean,
+): ThoughtLevel | undefined {
+  if (tail.byteLength === 0) return undefined;
+  const raw = dec.decode(tail);
+  let pos = raw.lastIndexOf("]");
+  let iterations = 0;
+  while (pos >= 0 && iterations < 12) {
+    iterations += 1;
+    let comma = pos + 1;
+    while (comma < raw.length && (raw[comma] === " " || raw[comma] === "\t" || raw[comma] === "\r" || raw[comma] === "\n")) comma += 1;
+    if (raw[comma] === ",") {
+      const rest = raw.slice(comma + 1);
+      for (const prefix of ["{", '{"request":{']) {
+        try {
+          const parsed: unknown = JSON.parse(prefix + rest);
+          if (!isObj(parsed)) continue;
+          const level = extractThoughtLevelFromObject(provider, parsed, undefined);
+          if (level !== undefined) {
+            if (level === "none" && provider === "codex" && persistentHead && readOpenAiReasoning(parsed).wireDisabled) {
+              return "persistent";
+            }
+            return level;
+          }
+        } catch {
+          // Not a valid top-level or request-level object suffix.
+        }
+      }
+    }
+    if (pos <= 0) break;
+    pos = raw.lastIndexOf("]", pos - 1);
+  }
+  return undefined;
 }
 
 /**
  * Extracts normalized `thought_level` from a gateway request (buffered bytes, streamed head, and/or model name).
  * Fast-paths large buffered bodies without thinking/reasoning keys so there is no extra JSON parse overhead.
+ * When a buffered body exceeds `MAX_JSON_PARSE_BYTES` (4 MiB), falls back to bounded prefix (`64 KiB`) and
+ * suffix (`64 KiB`) inspection so large contexts retain their effort label without full-body JSON parsing.
  */
 export function extractThoughtLevel(input: {
   provider: GatewayProvider | string;
@@ -437,7 +515,17 @@ export function extractThoughtLevel(input: {
           }
         }
       }
+      return splitModelThoughtLevel(model).thoughtLevel ?? "none";
     }
+    const headScan = scanThoughtLevelFromHead(provider, payload.subarray(0, FAST_PARSE_LIMIT_BYTES));
+    if (headScan.level) return headScan.level;
+    if (headScan.explicitNone) return "none";
+    const tailLevel = extractThoughtLevelFromTail(
+      provider,
+      payload.subarray(Math.max(0, payload.byteLength - FAST_PARSE_LIMIT_BYTES)),
+      headScan.persistentHead === true,
+    );
+    if (tailLevel !== undefined) return tailLevel;
     return splitModelThoughtLevel(model).thoughtLevel ?? "none";
   }
   if (bodyHead && bodyHead.byteLength > 0) {

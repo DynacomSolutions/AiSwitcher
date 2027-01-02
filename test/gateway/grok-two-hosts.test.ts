@@ -226,6 +226,11 @@ describe("grok through the gateway", () => {
 
   test("the title call goes to the chat proxy", async () => {
     await addApp(app("grok"));
+    reply = () =>
+      new Response(
+        sse({ type: "response.completed", response: { model: "grok-4.6", status: "completed", usage: { input_tokens: 10, output_tokens: 4 } } }),
+        { headers: { "content-type": "text/event-stream" } },
+      );
     const body = JSON.stringify({ model: "grok-4.6", stream: true, input: "title" });
     const res = await call("/cli-chat-proxy/v1/responses", { method: "POST", body });
     expect(res.status).toBe(200);

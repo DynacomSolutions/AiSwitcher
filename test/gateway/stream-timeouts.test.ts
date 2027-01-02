@@ -338,6 +338,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
             await delay(35);
             controller.enqueue(ENC.encode('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":3}}\n\n'));
             await delay(35);
+            controller.enqueue(ENC.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
             controller.close();
           },
         });
@@ -440,6 +441,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
             controller.enqueue(ENC.encode('event: message_start\ndata: {"type":"message_start"}\n\n'));
             await delay(60);
             controller.enqueue(ENC.encode('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":1}}\n\n'));
+            controller.enqueue(ENC.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
             controller.close();
           },
         });
@@ -644,7 +646,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         url: "http://gw.test/gemini-pool/v1internal:streamGenerateContent?alt=sse",
         userAgent: "antigravity/1.5.20",
         body: JSON.stringify({ model: "gemini-2.5-pro", request: { contents: [] } }),
-        okBody: 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"recovered-gemini"}]}}]}}\n\n',
+        okBody: 'data: {"response":{"candidates":[{"content":{"parts":[{"text":"recovered-gemini"}]},"finishReason":"STOP"}]}}\n\n',
         okText: "recovered-gemini",
       },
       {
@@ -653,7 +655,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         url: "http://gw.test/claude-pool/v1/messages",
         userAgent: "claude-cli/2.1.321",
         body: JSON.stringify({ model: "claude-sonnet-4", stream: true, messages: [] }),
-        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"recovered-claude"}}\n\n',
+        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\nevent: content_block_delta\ndata: {"type":"content_block_delta","delta":{"text":"recovered-claude"}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
         okText: "recovered-claude",
       },
       {
@@ -662,7 +664,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         url: "http://gw.test/codex-pool/v1/responses",
         userAgent: "codex_cli_rs/0.114.0",
         body: JSON.stringify({ model: "gpt-5.3-codex", stream: true, input: [] }),
-        okBody: 'event: response.created\ndata: {"type":"response.created"}\n\ndata: recovered-codex\n\n',
+        okBody: 'event: response.created\ndata: {"type":"response.created"}\n\nevent: response.completed\ndata: {"type":"response.completed","response":{"status":"completed","text":"recovered-codex"}}\n\n',
         okText: "recovered-codex",
       },
       {
@@ -681,7 +683,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         url: "http://gw.test/kimi-pool/v1/messages",
         userAgent: "kimi-cli/1.0.0",
         body: JSON.stringify({ model: "kimi-k2", stream: true, messages: [] }),
-        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\ndata: recovered-kimi\n\n',
+        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\ndata: recovered-kimi\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
         okText: "recovered-kimi",
       },
       {
@@ -700,7 +702,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         url: "http://gw.test/zai-pool/v1/messages",
         userAgent: "crush/1.0.0",
         body: JSON.stringify({ model: "glm-4.7", stream: true, messages: [] }),
-        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\ndata: recovered-zai\n\n',
+        okBody: 'event: message_start\ndata: {"type":"message_start"}\n\ndata: recovered-zai\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n',
         okText: "recovered-zai",
       },
       {
@@ -719,7 +721,7 @@ describe("gateway upstream headers timeout, stream idle timeout, and abort clean
         url: "http://gw.test/grok-pool/v1/chat/completions",
         userAgent: "grok-cli/1.0.0",
         body: JSON.stringify({ model: "grok-3", stream: true, messages: [] }),
-        okBody: 'data: {"choices":[{"delta":{"content":"recovered-grok"}}]}\n\n',
+        okBody: 'data: {"choices":[{"delta":{"content":"recovered-grok"},"finish_reason":"stop"}]}\n\ndata: [DONE]\n\n',
         okText: "recovered-grok",
       },
     ];

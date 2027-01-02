@@ -9,6 +9,7 @@
 import { randomUUID } from "node:crypto";
 import http2, { type ClientHttp2Session, type ClientHttp2Stream, type IncomingHttpHeaders } from "node:http2";
 import type { GatewayDeps } from "./app.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { geminiUserAgent } from "./gemini-ua.ts";
 import { scrubGoogleText } from "./gemini-wire.ts";
 import type { LedgerBuffer } from "./ledger-buffer.ts";
@@ -926,6 +927,12 @@ export function geminiLiveMessage(ws: GeminiLiveSocket, data: string | Buffer | 
       extractThoughtLevelFromObject("gemini", parsed as Record<string, unknown>) ??
       splitModelThoughtLevel(rawModel ?? normalizedModel).thoughtLevel;
     if (fromSetup) s.thoughtLevel = fromSetup;
+    const banned = bannedGatewayModel(rawModel) ?? bannedGatewayModel(normalizedModel);
+    if (banned) {
+      s.deps.metrics.rejection(s.app.name, "banned_model");
+      closeSession(s, 1008, `model "${banned}" is banned by gateway policy`, "banned_model");
+      return;
+    }
     if (!isModelAllowedForApp(s.app, rawModel ?? "")) {
       s.deps.metrics.rejection(s.app.name, "model");
       closeSession(s, 1008, "model not allowed for this app", "model_not_allowed");

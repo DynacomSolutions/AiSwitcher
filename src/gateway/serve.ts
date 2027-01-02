@@ -450,7 +450,7 @@ export function recoverOnSuccess<M extends GatewayMetrics>(inner: M, alerter: Al
       if (prop !== "request" || typeof v !== "function") return typeof v === "function" ? (v as (...a: unknown[]) => unknown).bind(target) : v;
       return (e: Parameters<GatewayMetrics["request"]>[0]) => {
         (v as (e: unknown) => void).call(target, e);
-        if (e.httpStatus >= 200 && e.httpStatus < 300) alerter.recover("refresh-failed", `${e.provider}/${e.identity}`);
+        if (e.httpStatus >= 200 && e.httpStatus < 300 && !e.stale) alerter.recover("refresh-failed", `${e.provider}/${e.identity}`);
       };
     },
   });

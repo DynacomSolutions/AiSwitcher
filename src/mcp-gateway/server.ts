@@ -2,8 +2,23 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema, type CallToolResult, type Tool } from "@modelcontextprotocol/sdk/types.js";
 import { enrichMomentoAskUserQuestionArgs } from "./momento-thread.ts";
 import { boundAndSpillResult } from "./result-spill.ts";
-import { searchTools, splitName } from "./search.ts";
-import { safeReason, type UpstreamPool } from "./upstreams.ts";
+import { boundToolName, searchTools, splitName, suggestTools } from "./search.ts";
+import {
+  formatMalformedArgsError,
+  formatMalformedArgsHint,
+  formatUnknownToolError,
+  formatUnknownToolHint,
+  formatUpstreamError,
+  isArgumentValidationResult,
+  isArgumentValidationText,
+  isMcpInvalidParams,
+  isMcpMethodNotFound,
+  isOutputSchemaValidationError,
+  isUnknownToolResult,
+  isUnknownToolText,
+  MAX_SUGGESTIONS,
+} from "./tool-errors.ts";
+import { isOutageError, safeReason, type UpstreamPool } from "./upstreams.ts";
 
 export const MAX_RESULT_BYTES = 256 * 1024;
 const DEFAULT_LIMIT = 8;
@@ -74,6 +89,14 @@ export function boundResult(result: CallToolResult, maxBytes: number = MAX_RESUL
   return { content: kept, ...(result.isError ? { isError: true } : {}) };
 }
 
+function lookupCachedTool(pool: UpstreamPool, server: string, tool: string) {
+  return pool.cachedServerTools(server)?.find((t) => t.tool === tool);
+}
+
+function suggestCachedTools(pool: UpstreamPool, requestedName: string, server?: string) {
+  return suggestTools(pool.cachedTools(), requestedName, { ...(server ? { server } : {}), limit: MAX_SUGGESTIONS });
+}
+
 /** Handles one call to a gateway tool. Every failure is a tool error the model can read, never a protocol error. */
 export async function handleGatewayCall(pool: UpstreamPool, name: string, args: Record<string, unknown>, signal?: AbortSignal, configErrors: readonly string[] = [], env: NodeJS.ProcessEnv = process.env): Promise<CallToolResult> {
   if (name === "tool_servers") {
@@ -119,23 +142,144 @@ export async function handleGatewayCall(pool: UpstreamPool, name: string, args: 
     );
   }
   if (name === "tool_call") {
-    const target = typeof args.name === "string" ? splitName(args.name) : undefined;
-    if (!target) return text("tool_call needs \"name\" as <server>__<tool>, from tool_search.", true);
+    const rawName = typeof args.name === "string" ? args.name.trim() : "";
+    if (!rawName) {
+      return formatMalformedArgsError({
+        message: 'tool_call needs "name" as <server>__<tool>, from tool_search.',
+        hint: 'Pass a non-empty "name" as <server>__<tool> (from tool_search) and retry tool_call.',
+      });
+    }
+    const displayRawName = boundToolName(rawName);
+    const target = splitName(rawName);
+    if (!target) {
+      const suggestions = suggestCachedTools(pool, rawName);
+      return formatUnknownToolError({
+        message: `tool_call needs "name" as <server>__<tool> (got "${displayRawName}").`,
+        suggestions,
+        availableServers: pool.names(),
+      });
+    }
+    const fullToolName = `${target.server}__${target.tool}`;
+    const displayServer = boundToolName(target.server);
+    const displayToolName = boundToolName(fullToolName);
+    if (!pool.hasServer(target.server)) {
+      const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+      return formatUnknownToolError({
+        message: `no server named "${displayServer}" for tool "${displayToolName}" (see tool_servers).`,
+        suggestions,
+        availableServers: pool.names(),
+      });
+    }
     const callArgs = args.arguments ?? {};
-    if (typeof callArgs !== "object" || callArgs === null || Array.isArray(callArgs)) return text("tool_call \"arguments\" must be an object.", true);
+    if (typeof callArgs !== "object" || callArgs === null || Array.isArray(callArgs)) {
+      const known = lookupCachedTool(pool, target.server, target.tool);
+      return formatMalformedArgsError({
+        tool: displayToolName,
+        message: 'tool_call "arguments" must be an object.',
+        inputSchema: known?.inputSchema,
+      });
+    }
     const enrichedArgs = enrichMomentoAskUserQuestionArgs(target.server, target.tool, callArgs as Record<string, unknown>, env);
     try {
       const raw = await pool.call(target.server, target.tool, enrichedArgs, signal);
+      if (raw.isError) {
+        const cachedTools = pool.cachedServerTools(target.server);
+        const knownInCache = cachedTools?.find((t) => t.tool === target.tool);
+        if (!knownInCache && isUnknownToolResult(raw)) {
+          const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+          const hintBlock = formatUnknownToolHint({
+            tool: displayToolName,
+            suggestions,
+          });
+          return await boundAndSpillResult(
+            { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+            { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+          );
+        }
+        if (isArgumentValidationResult(raw)) {
+          if (knownInCache) {
+            const hintBlock = formatMalformedArgsHint({
+              tool: displayToolName,
+              inputSchema: knownInCache.inputSchema,
+            });
+            return await boundAndSpillResult(
+              { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+              { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+            );
+          }
+          if (cachedTools && cachedTools.length > 0) {
+            const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+            const hintBlock = formatUnknownToolHint({
+              tool: displayToolName,
+              suggestions,
+            });
+            return await boundAndSpillResult(
+              { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+              { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+            );
+          }
+          const hintBlock = formatMalformedArgsHint({ tool: displayToolName });
+          return await boundAndSpillResult(
+            { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+            { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+          );
+        } else if (!knownInCache && cachedTools && cachedTools.length > 0) {
+          const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+          const hintBlock = formatUnknownToolHint({
+            tool: displayToolName,
+            suggestions,
+          });
+          return await boundAndSpillResult(
+            { ...raw, content: [...(raw.content ?? []), { type: "text", text: hintBlock }], isError: true },
+            { maxBytes: MAX_RESULT_BYTES, label: `${target.server}-${target.tool}`, env },
+          );
+        }
+      }
       return await boundAndSpillResult(raw, {
         maxBytes: MAX_RESULT_BYTES,
         label: `${target.server}-${target.tool}`,
         env,
       });
     } catch (err) {
-      return text(`${target.server}__${target.tool} failed: ${safeReason(err)}`, true);
+      const reason = safeReason(err);
+      if (!signal?.aborted && !isOutageError(err, false)) {
+        if (isOutputSchemaValidationError(err)) {
+          return formatUpstreamError(displayToolName, reason);
+        }
+        const cachedTools = pool.cachedServerTools(target.server);
+        const knownInCache = cachedTools?.find((t) => t.tool === target.tool);
+        if (!knownInCache && (isMcpMethodNotFound(err) || isUnknownToolText(reason))) {
+          const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+          return formatUnknownToolError({
+            message: `${displayToolName} failed: ${reason}`,
+            suggestions,
+          });
+        }
+        if (isMcpInvalidParams(err) || isArgumentValidationText(reason)) {
+          if (knownInCache) {
+            return formatMalformedArgsError({
+              tool: displayToolName,
+              message: reason,
+              inputSchema: knownInCache.inputSchema,
+            });
+          }
+          if (cachedTools && cachedTools.length > 0) {
+            const suggestions = suggestCachedTools(pool, fullToolName, target.server);
+            return formatUnknownToolError({
+              message: `${displayToolName} failed: ${reason}`,
+              suggestions,
+            });
+          }
+          return formatMalformedArgsError({
+            tool: displayToolName,
+            message: reason,
+          });
+        }
+      }
+      return formatUpstreamError(displayToolName, reason);
     }
   }
-  return text(`unknown tool "${name}". This server has tool_search, tool_call and tool_servers.`, true);
+  return text(`unknown tool "${boundToolName(name)}". This server has tool_search, tool_call and tool_servers.`, true);
 }
 
 /** The MCP server with the three gateway tools, ready for a transport. */

@@ -279,7 +279,8 @@ describe("forwarding", () => {
     const t = await addApp(baseApp({}));
     const sse = enc.encode(
       'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":1}}}\n\n' +
-        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     );
     handler = () => new Response(sse);
     const res = await call("/pin/v1/messages", t, { method: "POST", body: "{}" });
@@ -293,7 +294,8 @@ describe("forwarding", () => {
     const t = await addApp(baseApp({}));
     const sse = enc.encode(
       'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":10,"output_tokens":1}}}\n\n' +
-        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n',
+        'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n' +
+        'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     );
     handler = () => new Response(sse, { headers: { "content-type": "text/event-stream" } });
     const res = await call("/pin/v1/messages", t, { method: "POST", body: "{}" });
@@ -382,6 +384,7 @@ describe("caps and selection", () => {
           c.enqueue(enc.encode('event: message_start\ndata: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":40,"output_tokens":1}}}\n\n'));
           await gate;
           c.enqueue(enc.encode('event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":30}}\n\n'));
+          c.enqueue(enc.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
           c.close();
         },
       });
@@ -2587,7 +2590,7 @@ describe("errors inside a 200 stream", () => {
 
   test("a healthy stream stays ok and logs no stream error", async () => {
     const t = await addApp(baseApp({ name: "s" }));
-    handler = () => new Response('event: message_start\ndata: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}\n\n', { headers: { "content-type": "text/event-stream" } });
+    handler = () => new Response('event: message_start\ndata: {"type":"message_start","message":{"model":"m","usage":{"input_tokens":1,"output_tokens":1}}}\n\nevent: message_stop\ndata: {"type":"message_stop"}\n\n', { headers: { "content-type": "text/event-stream" } });
     await call("/s/v1/messages", t, { method: "POST", body: "{}" });
     expect(events("stream_error").length).toBe(0);
     expect(counted.length).toBe(0);
@@ -3898,6 +3901,7 @@ describe("ledger metadata: TTFB, stop reason and tool calls", () => {
       'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":10,"output_tokens":1}}}\n\n',
       'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"toolu_1","name":"Edit","input":{}}}\n\n',
       'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":42}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
     ];
     handler = () => sseResponse(parts, 60);
     const res = await call("/pin/v1/messages", t, { method: "POST", body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, messages: [{ role: "user", content: "hi" }] }) });

@@ -193,7 +193,7 @@ describe("usage tap through the gateway app, Kimi and Z.ai", () => {
   });
 
   test("a cache-only hit reports ok without a zero-usage diagnostic", async () => {
-    const answer = sse({ type: "message_start", message: { usage: { cache_read_input_tokens: 12 } } }, { type: "message_delta", usage: {} });
+    const answer = sse({ type: "message_start", message: { usage: { cache_read_input_tokens: 12 } } }, { type: "message_delta", usage: {} }, { type: "message_stop" });
     const { rows, log, taps } = await run("kimi", "anthropic", "/v1/messages", answer, "text/event-stream");
     expect(rows[0]).toMatchObject({ inputTokens: 0, outputTokens: 0, cacheReadTokens: 12, cacheWriteTokens: 0 });
     expect(log).toMatchObject({ tap: "ok" });

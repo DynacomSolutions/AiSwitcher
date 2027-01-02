@@ -575,4 +575,55 @@ describe("codex rows of the model list check", () => {
     expect(union).toMatchObject({ ok: false });
     expect(union.detail).toContain("no active member");
   });
+
+  test("gemini: banned models advertised by upstream and filtered out by the gateway do not cause a false mismatch", async () => {
+    const geminiPayload = {
+      models: {
+        "gemini-4-neon": { displayName: "Gemini 4 Neon" },
+        "gemini-helium": { displayName: "Gemini Helium" },
+        "gemini-4-hydrogen": { displayName: "Gemini 4 Hydrogen" },
+        "gemini-4-hydrogen-high": { displayName: "Gemini 4 Hydrogen High" },
+        "gemini-flash-worker-agy": { displayName: "Gemini Flash Worker" },
+      },
+    };
+    const deps = {
+      store: new MemoryGatewayStore(),
+      poolMembers: async (p: GatewayProvider) => (p === "gemini" ? ["gem-one"] : []),
+      creds: {
+        get: async (_p: string, identity: string) => ({
+          identity,
+          accessToken: `tok-${identity}-SYNTHETIC_FIXTURE`,
+          projectId: "proj-SYNTHETIC_FIXTURE",
+          geminiRoute: "antigravity" as const,
+        }),
+        refreshAfter401: async () => {
+          throw new Error("not used");
+        },
+        geminiRouteOf: async () => "antigravity" as const,
+      },
+      fetch: (async () => Response.json(geminiPayload)) as unknown as typeof fetch,
+      now: () => NOW,
+    } as unknown as GatewayDeps;
+
+    const gemPool = app("agents-gemini", "gemini", { kind: "pool", route: "antigravity" }, { style: "gemini" });
+    const gemPin = app("t3-gemini-gem-one", "gemini", { kind: "pin", identity: "gem-one" }, { style: "gemini" });
+    const { entries } = await runModelsCheck({
+      deps,
+      apps: [gemPool, gemPin],
+      identities: [{ provider: "gemini", identity: "gem-one" }],
+    });
+
+    for (const id of ["pool.gemini", "gemini.gem-one"]) {
+      const entry = entryOf(entries, id);
+      expect(entry.mismatches).toBe(0);
+      expect(entry.apps).toHaveLength(1);
+      expect(entry.apps[0]).toMatchObject({
+        verdict: "match",
+        missing: [],
+        extra: [],
+        banned: ["gemini-4-hydrogen", "gemini-4-hydrogen-high", "gemini-flash-worker-agy"],
+      });
+      expect(entry.apps[0]!.list.models).toEqual(["gemini-4-neon", "gemini-helium"]);
+    }
+  });
 });

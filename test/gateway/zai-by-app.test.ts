@@ -322,7 +322,8 @@ describe("an Anthropic-style zai app", () => {
     const res = await post("agents-zai", "/chat/completions", { model: "glm-5.4", stream: true, messages: [] });
     expect(res.status).toBe(200);
     expect(urls).toEqual([`${ANTHROPIC_BASE}/chat/completions`]);
-    expect((await rows())[0]).toMatchObject({ status: "ok", streamed: true, inputTokens: 0, outputTokens: 0 });
+    // An OpenAI SSE stream on an Anthropic-style app never emits Anthropic `message_stop`, so it is recorded as incomplete_stream with zero usage.
+    expect((await rows())[0]).toMatchObject({ status: "incomplete_stream", streamed: true, inputTokens: 0, outputTokens: 0 });
   });
 
   test("an error answer has the Anthropic shape", async () => {

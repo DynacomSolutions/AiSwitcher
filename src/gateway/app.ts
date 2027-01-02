@@ -14,6 +14,7 @@ import type { ChatAuth } from "./browser/chat-auth.ts";
 import { createMcpRoutes } from "./browser/mcp.ts";
 import { createCallRoutes, type CallHub } from "./browser/routing.ts";
 import { checkCaps, dayStartIct } from "./caps.ts";
+import { bannedGatewayModel } from "./banned-models.ts";
 import { validateOAuthCliRequest } from "./cli-guard.ts";
 import { GatewayCredentialError, NotRefreshableError, RefreshCooldownError, type CredentialCache } from "./credentials.ts";
 import { GATEWAY_ERROR_HEADER, GATEWAY_UPSTREAM_HEADER, limitError, markGatewayError, providerError, withRetryInfo } from "./errors.ts";
@@ -24,7 +25,7 @@ import { clientFamily, geminiBodyMetadata, geminiHeadMetadata, grokbuildSessionK
 import { PROJECT_HEADER, validProjectLabel } from "../shared/project-label.ts";
 import { isUploadRequest, mediaAware, rejectedUpload } from "./media-recovery.ts";
 import { type GatewayMetrics, isAbnormalStopReason } from "./metrics.ts";
-import { extractThoughtLevel, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
+import { extractThoughtLevel, normalizeComparableModel, splitModelThoughtLevel, type ThoughtLevel } from "./telemetry-labels.ts";
 import { adapterFor } from "./providers/index.ts";
 import { GROKBUILD_SHARED_PREFIX } from "./providers/grokbuild.ts";
 import { zaiErrorEnvelope } from "./providers/zai.ts";
@@ -34,7 +35,7 @@ import { bounded } from "./refresh-guard.ts";
 import { scanModel, skipJsonWhitespace } from "./model-scan.ts";
 import { fallbackCount, Gate } from "./side-count.ts";
 import { ACCOUNT_BODY_LIMIT, forwardAccount, readCapped, newAccountState, type AccountState, type CodexRedemptionGuard } from "./account.ts";
-import { MODELS_STALE_REASON_HEADER } from "./models-cache.ts";
+import { MODELS_CACHE_HEADER, MODELS_STALE_REASON_HEADER } from "./models-cache.ts";
 import { cachedMemberModels, listAppModels, listUrl, poolModels } from "./models-union.ts";
 import { refusalBody, sanitiseSurfacePath, type SurfaceRefusal } from "./gemini-surface.ts";
 import { parseToken } from "./tokens.ts";
@@ -58,7 +59,7 @@ import { verifyToken } from "./tokens.ts";
 
 export { scanModel };
 import type { ApiStyle, GatewayApp, GatewayProvider, RouteKind, UsageRow } from "./types.ts";
-import { ErrorPeek, failureName, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
+import { ErrorPeek, failureName, isCyberPolicyViolation, redactText, summariseUpstreamError, type UpstreamErrorSummary } from "./upstream-error.ts";
 import { estimateCostWarn, hasUsageTokens, UsageTap } from "./usage.ts";
 import type { ResponseMeta, UsageCounts } from "./usage.ts";
 import type { ResetLogger } from "./reset-log.ts";
@@ -523,13 +524,98 @@ function isCodexSubscription429(bytes: Uint8Array): boolean {
   }
 }
 
-/** A streamed body's model, when its JSON names `model` before the head ends (Claude Code sends it first). */
-const HEAD_MODEL = /^\s*\{\s*"model"\s*:\s*"([A-Za-z0-9._:\[\]\/-]{1,200})"/;
+/**
+ * Extracts a top-level `"model"` string from a streamed request's `body.head` prefix.
+ * Walks top-level JSON members until truncated so `"model"` is found whether it appears first
+ * or after small preceding fields (such as `"project"` in Gemini Code Assist envelopes), while
+ * respecting duplicate-key last-wins semantics within the head and never matching nested `"model"` keys.
+ */
+function headModel(head: Uint8Array | undefined): string | undefined {
+  if (!head || head.length === 0) return undefined;
+  const n = head.length;
+  let i = skipJsonWhitespace(head, 0);
+  if (head[i] !== 0x7b) return undefined;
+  i++;
+  const strEnd = (from: number): number => {
+    let j = from + 1;
+    while (j < n) {
+      const c = head[j];
+      if (c === 0x5c) j += 2;
+      else if (c === 0x22) return j;
+      else j++;
+    }
+    return -1;
+  };
+  let found: string | undefined;
+  for (;;) {
+    i = skipJsonWhitespace(head, i);
+    if (i >= n || head[i] !== 0x22) return found;
+    const ke = strEnd(i);
+    if (ke < 0) return found;
+    let key: string;
+    try {
+      key = JSON.parse(new TextDecoder().decode(head.subarray(i, ke + 1))) as string;
+    } catch {
+      return found;
+    }
+    i = skipJsonWhitespace(head, ke + 1);
+    if (i >= n || head[i] !== 0x3a) return found;
+    i = skipJsonWhitespace(head, i + 1);
+    if (i >= n) return found;
+    const vStart = i;
+    const c = head[i];
+    if (c === 0x22) {
+      const ve = strEnd(i);
+      if (ve < 0) return found;
+      i = ve + 1;
+      if (key === "model") {
+        try {
+          const parsed: unknown = JSON.parse(new TextDecoder().decode(head.subarray(vStart, i)));
+          found = typeof parsed === "string" && parsed.trim() !== "" ? parsed : undefined;
+        } catch {
+          return found;
+        }
+      }
+    } else if (c === 0x7b || c === 0x5b) {
+      const stack: number[] = [];
+      while (i < n) {
+        const d = head[i];
+        if (d === 0x22) {
+          const ve = strEnd(i);
+          if (ve < 0) return found;
+          i = ve + 1;
+          continue;
+        }
+        if (d === 0x7b) stack.push(0x7d);
+        else if (d === 0x5b) stack.push(0x5d);
+        else if (d === 0x7d || d === 0x5d) {
+          if (stack.pop() !== d) return found;
+          if (stack.length === 0) {
+            i++;
+            break;
+          }
+        }
+        i++;
+      }
+      if (stack.length !== 0) return found;
+      if (key === "model") found = undefined;
+    } else {
+      while (i < n && head[i] !== 0x2c && head[i] !== 0x7d && head[i] !== 0x20 && head[i] !== 0x0a && head[i] !== 0x0d && head[i] !== 0x09) i++;
+      if (i >= n) return found;
+      if (key === "model") found = undefined;
+    }
+    i = skipJsonWhitespace(head, i);
+    if (head[i] === 0x2c) {
+      i++;
+      continue;
+    }
+    return found;
+  }
+}
 
 function requestModel(body: Body): string | undefined {
   if (body.kind === "stream") {
-    if (!body.head) return undefined;
-    return HEAD_MODEL.exec(new TextDecoder().decode(body.head))?.[1];
+    return headModel(body.head);
   }
   if (body.kind !== "buffered") return undefined;
   const start = skipJsonWhitespace(body.bytes, 0);
@@ -951,7 +1037,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     if (answered !== undefined && !isClaudeModelLabel(answered)) return answered;
     return isClaudeModelLabel(name) ? target : name;
   };
-  const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta, diag?: { idleMs?: number }): void => {
+  const record = (identity: string, status: string, httpStatus: number, counts: UsageCounts | undefined, streamed: boolean, tap?: string, model?: string, reason?: string, upstream?: UpstreamErrorSummary, meta?: ResponseMeta, diag?: { idleMs?: number; stale?: boolean }): void => {
     endInflight();
     if (recorded) return;
     recorded = true;
@@ -1017,6 +1103,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         identity,
         status,
         httpStatus,
+        ...(diag?.stale ? { stale: true } : {}),
         latencyMs,
         ...(row.model ?? model ? { model: row.model ?? model } : {}),
         admitModel: served,
@@ -1026,12 +1113,27 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       });
       const abnormalStopReason = isAbnormalStopReason(meta?.stopReason) ? meta.stopReason : undefined;
       if (abnormalStopReason) deps.metrics.stopReason?.({ provider: app.provider, reason: abnormalStopReason });
+      // OPUS-03: detect silent requested-vs-served model substitution after normalizing `models/` prefix, Gemini thought-level suffixes, and case.
+      if (inference && httpStatus < 400 && model && c.model) {
+        const reqNorm = normalizeComparableModel(model);
+        const srvNorm = normalizeComparableModel(finalModel ?? c.model);
+        if (reqNorm && srvNorm && reqNorm !== srvNorm) {
+          deps.metrics.modelMismatch?.({ app: app.name, provider: app.provider, requested: model, served: finalModel ?? c.model });
+          log(JSON.stringify({ event: "model_mismatch", app: app.name, provider: app.provider, identity, requested: model, served: finalModel ?? c.model, normalizedRequested: reqNorm, normalizedServed: srvNorm, status }));
+        }
+      }
+      // CARBON-05: tag cyber/safety policy violations in upstream HTTP error responses.
+      const cyberPolicyUpstream = httpStatus >= 400 && isCyberPolicyViolation(upstream);
+      const effectiveReason = reason ?? (cyberPolicyUpstream ? "cyber_policy_violation" : undefined);
+      if (cyberPolicyUpstream) {
+        deps.metrics.streamError?.({ app: app.name, provider: app.provider, event: "upstream_error", errorType: "cyber_policy_violation" });
+      }
       // An answer of 400 or more also names the method and the path of the request (never its query: that can hold a token).
       // A Gemini call keeps `method` for its Code Assist method (`geminiLogFields`), so it adds the path only.
       // A served model-route request must carry a tap result. "absent" says it never reached the tap, so a silent drop shows in the log and the metric.
-      // A client abort or a stream error inside a 200 answer is no tap miss: the answer was cut, so it logs and counts "aborted". A Gemini countTokens call runs no model and has no usage.
+      // A client abort, a stream error inside a 200 answer, an idle timeout, or an incomplete stream is no tap miss: the answer was cut, so it logs and counts "aborted". A Gemini countTokens call runs no model and has no usage.
       const tapExpected = !metaCall && routeKind === "model" && httpStatus < 400;
-      const cut = status === "client_aborted" || status === "stream_error" || status === "stream_idle_timeout";
+      const cut = status === "client_aborted" || status === "stream_error" || status === "stream_idle_timeout" || status === "incomplete_stream";
       const loggedTap = tapExpected ? (cut ? "aborted" : (tap ?? "absent")) : tap;
       const diagnostic = tapDiagnostic;
       if (tapExpected) deps.metrics.usageTap?.({ app: app.name, provider: app.provider, result: loggedTap ?? "absent", ...(diagnostic && loggedTap !== "ok" ? { format: diagnostic.responseShape.format } : {}) });
@@ -1042,8 +1144,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         : httpStatus >= 400
           ? { ...(app.provider !== "gemini" ? { method: req.method } : {}), path: app.provider === "gemini" ? `/${app.name}${sanitiseSurfacePath(rest)}` : url.pathname }
           : {};
-      const includeDuration = status === "upstream_headers_timeout" || status === "stream_idle_timeout" || status === "client_aborted";
-      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...(includeDuration ? { durationMs: latencyMs } : {}), ...(diag?.idleMs !== undefined ? { idleMs: diag.idleMs } : {}), ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(abnormalStopReason ? { stopReason: abnormalStopReason } : {}), ...(reason ? { reason } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
+      const includeDuration = status === "upstream_headers_timeout" || status === "stream_idle_timeout" || status === "client_aborted" || status === "incomplete_stream";
+      log(JSON.stringify({ event: "request", app: app.name, provider: app.provider, identity, kind: inference ? "inference" : "meta", ...(app.provider === "gemini" && !diagnostic ? geminiLogFields() : {}), status, http: httpStatus, ...(includeDuration ? { durationMs: latencyMs } : {}), ...(diag?.idleMs !== undefined ? { idleMs: diag.idleMs } : {}), ...pathFields, ...diagnostic, ...(loggedTap ? { tap: loggedTap } : {}), ...(abnormalStopReason ? { stopReason: abnormalStopReason } : {}), ...(effectiveReason ? { reason: effectiveReason } : {}), ...(cyberPolicyUpstream ? { cyberPolicyViolation: true } : {}), ...(loggedUpstream ? { upstream: loggedUpstream } : {}), ...(geminiCall.google && httpStatus >= 400 ? { google: geminiCall.google } : {}) }));
       // Detection only. One JSON line when a session starts to run away: its key and identity, never any content.
       const runaway = !inference ? undefined : deps.runaway?.observe({ sessionKey, provider: app.provider, app: app.name, identity, tokens: c.inputTokens + c.outputTokens + c.cacheWriteTokens, toolErrors, served });
       if (runaway) {
@@ -1357,8 +1459,21 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
       });
       req.signal.removeEventListener("abort", onAbort);
       const staleReason = listed.headers.get(MODELS_STALE_REASON_HEADER) ?? undefined;
+      const isStale = staleReason !== undefined || listed.headers.get(MODELS_CACHE_HEADER) === "stale";
       if (listed.status < 400) {
-        record(identityForRow, "ok", listed.status, undefined, false, undefined, undefined, staleReason ? `stale:${staleReason}` : undefined);
+        record(
+          identityForRow,
+          "ok",
+          listed.status,
+          undefined,
+          false,
+          undefined,
+          undefined,
+          staleReason ? `stale:${staleReason}` : undefined,
+          undefined,
+          undefined,
+          isStale ? { stale: true } : undefined,
+        );
         return listed;
       }
       const refused = await peek(listed, ERROR_PEEK_BYTES);
@@ -1407,7 +1522,27 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
   if (isRealtimeCall) {
     model = await realtimeCallModel(body, req.headers.get("content-type") ?? "");
   } else {
-    model = adapter.modelFromPath?.(rest) ?? (adapter.modelFromBody ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined) : requestModel(body));
+    model =
+      adapter.modelFromPath?.(rest) ??
+      (adapter.modelFromBody
+        ? adapter.modelFromBody(body.kind === "buffered" ? body.bytes : body.kind === "stream" ? body.head : undefined)
+        : requestModel(body)) ??
+      (body.kind === "stream"
+        ? app.provider === "gemini"
+          ? headModel(body.head)?.replace(/^models\//i, "")
+          : headModel(body.head)
+        : undefined);
+  }
+  const banned = bannedGatewayModel(model);
+  if (banned) {
+    deps.metrics.rejection(app.name, "banned_model");
+    return reject(403, `model "${banned}" is banned by gateway policy`, identityForRow, model, "banned_model", "banned_model");
+  }
+  // Fail closed before upstream when a streamed model-bearing Gemini request has no verified model in `body.head`
+  // (e.g. `model` placed after a >64 KiB payload in a >32 MiB body), so a banned model cannot bypass the pre-upstream gate.
+  if (app.provider === "gemini" && body.kind === "stream" && !side && !plainCall && !fileUpload && (routeKind === "model" || codeAssist?.model === true) && model === undefined) {
+    deps.metrics.rejection(app.name, "model");
+    return reject(413, "request too large to verify the model before forwarding", identityForRow, model, "body_too_large", "body_too_large");
   }
   // A provider that adapts the request (Gemini: the member's project in the body) and has no streaming form needs the whole body: one over the replay cap is not sent.
   if (adapter.prepare && !adapter.prepareStream && body.kind === "stream") return reject(413, "request too large for this provider", identityForRow, model, undefined, "body_too_large");
@@ -2295,6 +2430,7 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     let target = upstreamUrl;
     let streamFault: (() => RequestRefusal | undefined) | undefined;
+    let streamBannedModel: string | undefined;
     if (adapter.prepare && route === undefined) {
       // The provider adapts the client's call (Gemini: the host the client named, and the member's own project in the leading `project` member).
       // A body over the replay cap goes through the provider's streaming form: it is rewritten as it passes and never held.
@@ -2306,6 +2442,11 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
             ...(geminiKnown ? { known: geminiKnown } : {}),
             onModel: (m) => {
               model = m;
+              const streamBanned = bannedGatewayModel(m);
+              if (streamBanned) {
+                streamBannedModel = streamBanned;
+                throw new Error(`model "${streamBanned}" is banned by gateway policy`);
+              }
             },
             onSessionKey: (key) => {
               if (sessionKey === undefined || sessionKeyIsQuoted) {
@@ -2355,10 +2496,18 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
         geminiCall.interactionsToken = undefined;
       }
     }
-    // A streamed body that stopped on a fault (a duplicate project, a stored resource) never reaches Google whole: the client gets the refusal.
+    // A streamed body that stopped on a fault (a duplicate project, a stored resource, a banned model) never reaches Google whole: the client gets the refusal.
     const faulted = (): Response | undefined => {
       const r = streamFault?.();
-      return r ? refusal(refusalAnswer(r.refuse), r.refuse.slug) : undefined;
+      if (r) {
+        if (r.refuse.slug === "banned_model") deps.metrics.rejection(app.name, "banned_model");
+        return refusal(refusalAnswer(r.refuse), r.refuse.slug);
+      }
+      if (streamBannedModel) {
+        deps.metrics.rejection(app.name, "banned_model");
+        return refusal(providerError(style, 403, `model "${streamBannedModel}" is banned by gateway policy`, "banned_model"), "banned_model");
+      }
+      return undefined;
     };
     const first = fetchWithHeadersTimeout(target, init, signal).catch((err: unknown) => {
       if (err instanceof UpstreamHeadersTimeoutError) throw err;
@@ -4233,31 +4382,50 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     // a request that would have been "ok" is recorded as "stream_error" (the bytes the client got are unchanged).
     // A Gemini line carries no upstream message: Google's message can name the member's project.
     const inBody = httpStatus < 400 && !recorded && tap ? tap.streamError() : undefined;
+    const cyberPolicyStream = inBody ? isCyberPolicyViolation(inBody) : false;
     if (inBody) {
       try {
         const requestId = inBody.requestId ?? upstreamRequestId(up.headers);
-        deps.metrics.streamError?.({ app: app.name, provider: app.provider, event: inBody.event, errorType: inBody.type });
-        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: usageStyle, ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(inBody.message && app.provider !== "gemini" ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
+        const metricErrorType = cyberPolicyStream ? "cyber_policy_violation" : inBody.type;
+        deps.metrics.streamError?.({ app: app.name, provider: app.provider, event: inBody.event, errorType: metricErrorType });
+        log(JSON.stringify({ event: "stream_error", app: app.name, upstream: app.provider, style: usageStyle, ...(counts?.model ?? model ? { model: counts?.model ?? model } : {}), http: httpStatus, type: inBody.event, ...(inBody.type ? { errorType: inBody.type } : {}), ...(inBody.code ? { code: inBody.code } : {}), ...(cyberPolicyStream ? { reason: "cyber_policy_violation", cyberPolicyViolation: true } : {}), ...(inBody.message && app.provider !== "gemini" ? { message: inBody.message } : {}), ...(requestId ? { requestId } : {}) }));
       } catch {
         // Observation must never affect the response.
       }
     }
     // Code Assist probes, file uploads and binary audio responses do not report token usage.
     const tapStatus = plainCall || fileUpload || !tap ? undefined : tap.status();
+    const isStreamedBody = tap?.isStreamed() ?? false;
+    const isCompleteStream = tap?.isComplete() ?? false;
     // Clients such as one-shot `codex exec --json --ephemeral` close the TCP socket right after reading the
     // terminal SSE event without draining chunked EOF (`0\r\n\r\n`). When a 2xx response has no in-body error
     // and the tap has both captured usage AND seen a style-specific terminal event (not mid-stream usage like
     // Anthropic `message_start`, Gemini intermediate `usageMetadata`, Bedrock InvokeModel `message_start`, or
     // Cursor `tokenDelta`), record `okStatus` instead of `client_aborted`.
+    // Conversely (ASTRA-16), when a streamed 2xx inference response reaches clean EOF without a protocol-specific
+    // terminal marker (and without an in-body `stream_error`), record `incomplete_stream` instead of `ok` while
+    // retaining any partial token usage without duplicating billing.
     const effectiveStatus =
       status === "client_aborted" &&
       okStatus === "ok" &&
       httpStatus < 400 &&
       !inBody &&
-      tapStatus === "ok" &&
-      (tap?.isComplete() ?? false)
+      (tapStatus === "ok" || (tapStatus === "overflow" && counts !== undefined && hasUsageTokens(counts))) &&
+      isCompleteStream
         ? okStatus
-        : status;
+        : status === "ok" &&
+            okStatus === "ok" &&
+            httpStatus < 400 &&
+            !inBody &&
+            !metaCall &&
+            !plainCall &&
+            !fileUpload &&
+            !binaryResponse &&
+            isStreamedBody &&
+            tapStatus !== "overflow" &&
+            !isCompleteStream
+          ? "incomplete_stream"
+          : status;
     const zeroUsage = !metaCall && tapStatus === "ok" && counts !== undefined && !hasUsageTokens(counts);
     if (!recorded && requestFlags && upstreamContentType && effectiveStatus === "ok" && !inBody &&
       (tapStatus === "none" || tapStatus === "unparseable" || (zeroUsage && allowZeroUsageDiagnostic(app)))) {
@@ -4274,7 +4442,8 @@ async function proxy(req: Request, deps: GatewayDeps, log: (line: string) => voi
     }
     // Tool metadata only from an answer that was read whole: not an error body, an oversized or an unparseable one.
     const meta = !plainCall && httpStatus < 400 && tap && (tapStatus === "ok" || tapStatus === "none") ? tap.meta() : undefined;
-    record(identity, inBody && effectiveStatus === "ok" ? "stream_error" : effectiveStatus, httpStatus, counts, tap?.isSse() ?? false, tapStatus, model, refused ?? geminiReason, errorPeek?.summary(), meta, diag);
+    const finalReason = refused ?? geminiReason ?? (cyberPolicyStream ? "cyber_policy_violation" : undefined);
+    record(identity, inBody && effectiveStatus === "ok" ? "stream_error" : effectiveStatus, httpStatus, counts, isStreamedBody, tapStatus, model, finalReason, errorPeek?.summary(), meta, diag);
   };
 
   if (!up.body) {
