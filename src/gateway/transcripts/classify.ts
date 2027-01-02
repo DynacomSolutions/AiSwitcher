@@ -1,6 +1,8 @@
+import type { Dirent } from "node:fs";
 import { lstat, readdir, realpath } from "node:fs/promises";
 import { join, sep } from "node:path";
 import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
+import { validProjectLabel } from "../../shared/project-label.ts";
 
 /**
  * Which files under the agent identity root are transcripts, and whose. Layout of the root (one folder for each tool, one
@@ -15,6 +17,8 @@ import { claudeRefsFromPath } from "../../cli/sessions/claude-indexer.ts";
  *   gemini/<identity>/sessions/<bucket>/<session>.jsonl
  *   gemini/<identity>/agy-state/brain/<conversationId>/.system_generated/logs/transcript.jsonl
  *   gemini/<identity>/agy-state/antigravity-cli/brain/<conversationId>/.system_generated/logs/transcript.jsonl
+ *   gemini/<identity>/agy-state/<org>/<repo>/[antigravity-cli/]brain/<conversationId>/.system_generated/logs/transcript.jsonl
+ *   gemini/<identity>/agy-state/_unscoped/[antigravity-cli/]brain/<conversationId>/.system_generated/logs/transcript.jsonl
  *   opencode/<identity>/[data/opencode/]opencode.db                     (SQLite online snapshot)
  *   zai/<identity>/[.../]crush.db                                       (SQLite online snapshot)
  *   crush/<identity>/[.../]crush.db                                     (SQLite online snapshot)
@@ -130,6 +134,54 @@ export function claudeProjectFolder(parts: readonly string[]): string | undefine
   return undefined;
 }
 
+/**
+ * Classifies Antigravity/Gemini brain transcript paths under `gemini/<identity>/agy-state/...`.
+ * Supports:
+ * - Legacy flat layouts:
+ *     `agy-state/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ *     `agy-state/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ * - Partitioned unscoped layouts:
+ *     `agy-state/_unscoped/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ *     `agy-state/_unscoped/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ * - Partitioned project layouts:
+ *     `agy-state/<org>/<repo>/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ *     `agy-state/<org>/<repo>/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl`
+ */
+function classifyGeminiAgyState(identity: string, rest: readonly string[]): TranscriptRef | undefined {
+  if (identity.startsWith(".") || rest[0] !== "agy-state") return undefined;
+  // Minimum shape is `agy-state/brain/<convId>/.system_generated/logs/transcript.jsonl` (length 6).
+  if (rest.length < 6) return undefined;
+  if (rest[rest.length - 1] !== "transcript.jsonl") return undefined;
+  if (rest[rest.length - 2] !== "logs" || rest[rest.length - 3] !== ".system_generated") return undefined;
+  const convId = rest[rest.length - 4];
+  if (!convId || convId.startsWith(".") || convId === "..") return undefined;
+  if (rest[rest.length - 5] !== "brain") return undefined;
+
+  let prefixEnd = rest.length - 5;
+  if (prefixEnd > 1 && rest[prefixEnd - 1] === "antigravity-cli") {
+    prefixEnd -= 1;
+  }
+  const partition = rest.slice(1, prefixEnd);
+  if (partition.length === 0) {
+    return { tool: "gemini", identity, projectKey: NO_PROJECT, sessionId: convId };
+  }
+  if (partition.length === 1) {
+    if (partition[0] !== "_unscoped") return undefined;
+    return { tool: "gemini", identity, projectKey: NO_PROJECT, sessionId: convId };
+  }
+  if (partition.length === 2) {
+    const [org, repo] = partition;
+    if (!org || !repo) return undefined;
+    if (org === "." || org === ".." || repo === "." || repo === "..") return undefined;
+    if (org.startsWith(".") || org === "brain" || org === "antigravity-cli" || org === "_unscoped") return undefined;
+    if (repo === "brain" || repo === "antigravity-cli" || repo === "_unscoped") return undefined;
+    const projectKey = validProjectLabel(`${org}/${repo}`);
+    if (!projectKey) return undefined;
+    return { tool: "gemini", identity, projectKey, sessionId: convId };
+  }
+  return undefined;
+}
+
 /** Classify a path relative to the supplied root. The root's location does not affect the result. */
 export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   const seg = relPath.split("/");
@@ -145,21 +197,7 @@ export function classifyTranscript(relPath: string): TranscriptRef | undefined {
   if (!file.endsWith(".jsonl")) return undefined;
   // Antigravity/Gemini stores transcripts under `.system_generated/logs/transcript.jsonl`.
   if (tool === "gemini" && rest[0] === "agy-state" && file === "transcript.jsonl") {
-    if (identity.startsWith(".")) return undefined;
-    let convId: string | undefined;
-    if (rest.length === 6 && rest[1] === "brain" && rest[3] === ".system_generated" && rest[4] === "logs") {
-      convId = rest[2];
-    } else if (
-      rest.length === 7 &&
-      rest[1] === "antigravity-cli" &&
-      rest[2] === "brain" &&
-      rest[4] === ".system_generated" &&
-      rest[5] === "logs"
-    ) {
-      convId = rest[3];
-    }
-    if (!convId || convId.startsWith(".")) return undefined;
-    return { tool, identity, projectKey: NO_PROJECT, sessionId: convId };
+    return classifyGeminiAgyState(identity, rest);
   }
   if (seg.some((s) => s.startsWith("."))) return undefined;
   if (tool === "claude") {
@@ -343,7 +381,9 @@ const underRoot = (real: string, realRoot: string): boolean =>
 
 /**
  * Walks Antigravity/Gemini brain transcripts under `gemini/<identity>/agy-state`.
- * `agy-state/brain` may be a symlink to `agy-state/antigravity-cli/brain` inside the root; we resolve via `realpath`,
+ * Supports both legacy flat layouts (`agy-state/[antigravity-cli/]brain`) and partitioned layouts
+ * (`agy-state/_unscoped/[antigravity-cli/]brain` and `agy-state/<org>/<repo>/[antigravity-cli/]brain`).
+ * `brain` may be a symlink to `antigravity-cli/brain` inside the root; we resolve via `realpath`,
  * enforce containment within `realRoot`, and deduplicate by resolved brain directory so each file is yielded once.
  */
 async function* walkGeminiAgyBrain(
@@ -353,10 +393,65 @@ async function* walkGeminiAgyBrain(
   opts: WalkTranscriptsOptions | undefined,
 ): AsyncGenerator<{ path: string; rel: string }> {
   const seenBrains = new Set<string>();
-  const candidates = [
-    `gemini/${identity}/agy-state/brain`,
-    `gemini/${identity}/agy-state/antigravity-cli/brain`,
+  const agyStateRel = `gemini/${identity}/agy-state`;
+  const agyStatePath = join(root, agyStateRel);
+  let realAgyState: string | undefined;
+  try {
+    realAgyState = await realpath(agyStatePath);
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, agyStatePath, agyStateRel, "realpath", err);
+    }
+    return;
+  }
+  if (!realAgyState || !underRoot(realAgyState, realRoot)) return;
+  const candidates: string[] = [
+    `${agyStateRel}/brain`,
+    `${agyStateRel}/antigravity-cli/brain`,
   ];
+
+  // Discover partitioned roots (`_unscoped` and `<org>/<repo>`), ignoring symlinks at the org/repo levels.
+  let topEntries: Dirent[] = [];
+  try {
+    topEntries = await readdir(agyStatePath, { withFileTypes: true });
+  } catch (err) {
+    if (!isMissingPathCode(errorCode(err))) {
+      reportWalkError(opts, agyStatePath, agyStateRel, "readdir", err);
+    }
+  }
+  for (const top of topEntries) {
+    if (!top.isDirectory() || top.name.startsWith(".")) continue;
+    if (top.name === "brain" || top.name === "antigravity-cli") continue;
+    if (top.name === "_unscoped") {
+      candidates.push(
+        `${agyStateRel}/_unscoped/brain`,
+        `${agyStateRel}/_unscoped/antigravity-cli/brain`,
+      );
+      continue;
+    }
+    const orgRel = `${agyStateRel}/${top.name}`;
+    const orgPath = join(root, orgRel);
+    let repoEntries;
+    try {
+      repoEntries = await readdir(orgPath, { withFileTypes: true });
+    } catch (err) {
+      if (!isMissingPathCode(errorCode(err))) {
+        reportWalkError(opts, orgPath, orgRel, "readdir", err);
+      }
+      continue;
+    }
+    for (const repo of repoEntries) {
+      // Allow dot-prefixed repos (e.g. `.cluster`, `.ais`) when validProjectLabel accepts `<org>/<repo>`.
+      if (!repo.isDirectory() || repo.name === "." || repo.name === "..") continue;
+      if (repo.name === "brain" || repo.name === "antigravity-cli" || repo.name === "_unscoped") continue;
+      if (!validProjectLabel(`${top.name}/${repo.name}`)) continue;
+      candidates.push(
+        `${orgRel}/${repo.name}/brain`,
+        `${orgRel}/${repo.name}/antigravity-cli/brain`,
+      );
+    }
+  }
+
   for (const brainRel of candidates) {
     const brainPath = join(root, brainRel);
     let realBrain: string | undefined;
