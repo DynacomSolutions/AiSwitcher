@@ -77,6 +77,7 @@
  *
  * Every other line passes unchanged, byte for byte. A line this code cannot read passes unchanged too.
  */
+import { createHash } from "node:crypto";
 import { redactText } from "../gateway/upstream-error.ts";
 import { fromButtonAnswer, toButtonForm, type FormMap } from "./question-form.ts";
 import { endpointFromServers, IN_TURN_LIMIT_MIN_MS, isLimitFailure, MAX_RESET_MS, resetFromRetryDelay, resetFromText, USAGE_LIMIT_RPC_CODE, type LimitSnoozer, type McpEndpoint } from "./limit-snooze.ts";
@@ -89,6 +90,31 @@ export const STEER_RECEIPT_SCHEMA_VERSION = 1;
 export type SteerReceiptState = "consumed" | "unconsumed_on_turn_end" | "rejected";
 /** How the relay determined a steer receipt state. */
 export type SteerReceiptEvidenceSource = "session_log" | "acp_stream" | "rpc_response" | "relay_lifecycle";
+
+/**
+ * O(1) cryptographic fingerprint of a normalized full prompt text (all text blocks joined, no truncation).
+ * Used to match `session/prompt` user text against local session logs (e.g. `agy` SQLite `step_type = 14`) without
+ * storing unbounded prompt text in memory or truncating long steers.
+ */
+export interface SteerTextDigest {
+  sha256: string;
+  length: number;
+}
+
+/** Normalizes user prompt text for deterministic full-text equality matching (never substring). */
+export function normalizeSteerText(text: string): string {
+  return text.replace(/\r\n?/g, "\n").trim().replace(/\s+/g, " ");
+}
+
+/** Computes the SHA-256 digest and normalized length for a canonicalized prompt text, or undefined if empty. */
+export function digestSteerText(text: string): SteerTextDigest | undefined {
+  const normalized = normalizeSteerText(text);
+  if (normalized === "") return undefined;
+  return {
+    sha256: createHash("sha256").update(normalized).digest("hex"),
+    length: normalized.length,
+  };
+}
 
 /** Result returned by an adapter's `steerConsumed` probe against the child agent's local session log. */
 export interface SteerConsumptionCheck {
@@ -181,7 +207,7 @@ export interface RelayAdapter {
   steerConsumedSync?(
     sessionId: string,
     mark: unknown,
-    textBlocks: readonly string[],
+    textDigest: SteerTextDigest | undefined,
     opts?: { reserveOnly?: boolean },
   ): SteerConsumptionCheck;
   /**
@@ -192,7 +218,7 @@ export interface RelayAdapter {
   steerConsumed?(
     sessionId: string,
     mark: unknown,
-    textBlocks: readonly string[],
+    textDigest: SteerTextDigest | undefined,
     opts?: { waitMs?: number; deadlineMs?: number; reserveOnly?: boolean },
   ): Promise<SteerConsumptionCheck>;
 }
@@ -759,8 +785,8 @@ interface Prompt {
   loopbackTimer?: ReturnType<typeof setTimeout>;
   /** Original error/reason saved when scheduling a loopback `ECONNREFUSED` retry, in case output arrives during backoff. */
   loopbackPendingError?: { msgError?: unknown; reason: string };
-  /** Trimmed non-empty user text blocks from `params.prompt` (never logged; used only for local session-log disambiguation). */
-  textBlocks?: string[];
+  /** SHA-256 digest and normalized length of the full user text from `params.prompt` (O(1) memory, never logged). */
+  textDigest?: SteerTextDigest;
 }
 
 interface PendingSteer {
@@ -770,8 +796,8 @@ interface PendingSteer {
   sessionId: string;
   correlationId: string;
   mark: unknown;
-  /** Trimmed non-empty text blocks from `params.prompt` (never logged or emitted; used only for local session-log checks). */
-  textBlocks: string[];
+  /** SHA-256 digest and normalized length of the full user text from `params.prompt` (O(1) memory, never logged or emitted). */
+  textDigest?: SteerTextDigest;
   hadRealOutput: boolean;
   promptResponded: boolean;
   promptStopReason?: string;
@@ -779,8 +805,6 @@ interface PendingSteer {
 }
 
 const MAX_CORRELATION_ID_LEN = 256;
-const MAX_PROMPT_TEXT_BLOCK_CHARS = 4096;
-const MAX_PROMPT_TEXT_BLOCKS = 8;
 
 function safeCorrelationId(v: unknown): string | undefined {
   const s = str(v);
@@ -808,27 +832,36 @@ function extractSteerMeta(params: Json | undefined): { explicit: boolean; correl
   return { explicit: steerFlag, ...(fallbackId !== undefined ? { correlationId: fallbackId } : {}) };
 }
 
-function extractPromptTextBlocks(promptField: unknown): string[] {
-  const out: string[] = [];
+/**
+ * Computes a streaming SHA-256 digest + normalized character length across ALL text blocks in `params.prompt` with no
+ * length or block-count truncation, keeping per-prompt relay memory O(1) regardless of prompt size.
+ */
+function extractPromptTextDigest(promptField: unknown): SteerTextDigest | undefined {
+  const hash = createHash("sha256");
+  let length = 0;
   const push = (v: unknown): void => {
-    if (out.length >= MAX_PROMPT_TEXT_BLOCKS || typeof v !== "string") return;
-    const trimmed = v.trim();
-    if (trimmed !== "") out.push(trimmed.slice(0, MAX_PROMPT_TEXT_BLOCK_CHARS));
+    if (typeof v !== "string") return;
+    const normalized = normalizeSteerText(v);
+    if (normalized === "") return;
+    if (length > 0) {
+      hash.update(" ");
+      length += 1;
+    }
+    hash.update(normalized);
+    length += normalized.length;
   };
   if (typeof promptField === "string") {
     push(promptField);
-    return out;
-  }
-  if (!Array.isArray(promptField)) return out;
-  for (const item of promptField) {
-    if (out.length >= MAX_PROMPT_TEXT_BLOCKS) break;
-    if (typeof item === "string") push(item);
-    else {
-      const b = obj(item);
-      if (b && (b.type === undefined || b.type === "text")) push(b.text);
+  } else if (Array.isArray(promptField)) {
+    for (const item of promptField) {
+      if (typeof item === "string") push(item);
+      else {
+        const b = obj(item);
+        if (b && (b.type === undefined || b.type === "text")) push(b.text);
+      }
     }
   }
-  return out;
+  return length > 0 ? { sha256: hash.digest("hex"), length } : undefined;
 }
 
 /**
@@ -968,8 +1001,8 @@ export class AcpRelay {
   private readonly timedOutSessionLoads = new Set<string>();
   /** Steered `session/prompt` entries awaiting a deterministic `_ais/steer_receipt` notification (FIFO order). */
   private readonly pendingSteers = new Map<string, PendingSteer>();
-  /** Superseded non-steer prompts that completed with `end_turn` whose local log step should be reserved before matching same-text steers. */
-  private readonly unclaimedSuperseded = new Map<string, Array<{ mark: unknown; textBlocks: string[] }>>();
+  /** Superseded non-steer prompts whose local log step should be reserved before matching same-text steers. */
+  private readonly unclaimedSuperseded = new Map<string, Array<{ mark: unknown; textDigest: SteerTextDigest }>>();
   private steerReceiptSeq = 0;
   /** Synthesized client error lines emitted when `opts.toClient` is not supplied. */
   private readonly pendingClientLines: string[] = [];
@@ -1286,7 +1319,7 @@ export class AcpRelay {
     }
     this.messageTail.delete(sessionId);
     const promptId = msg.id as string | number;
-    const textBlocks = extractPromptTextBlocks(params?.prompt);
+    const textDigest = extractPromptTextDigest(params?.prompt);
     this.prompts.set(key, {
       id: promptId,
       sessionId,
@@ -1294,7 +1327,7 @@ export class AcpRelay {
       outputAtStart: this.output.get(sessionId) ?? 0,
       startedAt: this.now(),
       rawLine: line,
-      ...(textBlocks.length > 0 ? { textBlocks } : {}),
+      ...(textDigest !== undefined ? { textDigest } : {}),
     });
     const steerMeta = extractSteerMeta(params);
     if (this.opts.emitSteerReceipts !== false && (supersededPromptId !== undefined || steerMeta.explicit)) {
@@ -1306,7 +1339,7 @@ export class AcpRelay {
         sessionId,
         correlationId,
         mark,
-        textBlocks,
+        ...(textDigest !== undefined ? { textDigest } : {}),
         hadRealOutput: false,
         promptResponded: false,
         explicitlyCancelled: false,
@@ -1686,19 +1719,19 @@ export class AcpRelay {
   private recordSupersededForReserveSync(promptKey: string, prompt: Prompt): void {
     const adapter = this.opts.adapter;
     if ((!adapter?.steerConsumed && !adapter?.steerConsumedSync) || !this.hasPendingSteerForSession(prompt.sessionId, promptKey)) return;
-    const textBlocks = prompt.textBlocks ?? [];
-    if (textBlocks.length === 0) return;
+    const textDigest = prompt.textDigest;
+    if (textDigest === undefined) return;
     let claimed = false;
     if (adapter.steerConsumedSync) {
       try {
-        claimed = adapter.steerConsumedSync(prompt.sessionId, prompt.mark, textBlocks, { reserveOnly: true }).state === "consumed";
+        claimed = adapter.steerConsumedSync(prompt.sessionId, prompt.mark, textDigest, { reserveOnly: true }).state === "consumed";
       } catch {
         claimed = false;
       }
     }
     if (!claimed) {
       const list = this.unclaimedSuperseded.get(prompt.sessionId) ?? [];
-      list.push({ mark: prompt.mark, textBlocks });
+      list.push({ mark: prompt.mark, textDigest });
       this.unclaimedSuperseded.set(prompt.sessionId, list);
     }
   }
@@ -1707,25 +1740,25 @@ export class AcpRelay {
   private async recordSupersededForReserveAsync(promptKey: string, prompt: Prompt): Promise<void> {
     const adapter = this.opts.adapter;
     if ((!adapter?.steerConsumed && !adapter?.steerConsumedSync) || !this.hasPendingSteerForSession(prompt.sessionId, promptKey)) return;
-    const textBlocks = prompt.textBlocks ?? [];
-    if (textBlocks.length === 0) return;
+    const textDigest = prompt.textDigest;
+    if (textDigest === undefined) return;
     let claimed = false;
     if (adapter.steerConsumedSync) {
       try {
-        claimed = adapter.steerConsumedSync(prompt.sessionId, prompt.mark, textBlocks, { reserveOnly: true }).state === "consumed";
+        claimed = adapter.steerConsumedSync(prompt.sessionId, prompt.mark, textDigest, { reserveOnly: true }).state === "consumed";
       } catch {
         claimed = false;
       }
     } else if (adapter.steerConsumed) {
       try {
-        claimed = (await adapter.steerConsumed(prompt.sessionId, prompt.mark, textBlocks, { waitMs: 0, reserveOnly: true })).state === "consumed";
+        claimed = (await adapter.steerConsumed(prompt.sessionId, prompt.mark, textDigest, { waitMs: 0, reserveOnly: true })).state === "consumed";
       } catch {
         claimed = false;
       }
     }
     if (!claimed) {
       const list = this.unclaimedSuperseded.get(prompt.sessionId) ?? [];
-      list.push({ mark: prompt.mark, textBlocks });
+      list.push({ mark: prompt.mark, textDigest });
       this.unclaimedSuperseded.set(prompt.sessionId, list);
     }
   }
@@ -1824,7 +1857,7 @@ export class AcpRelay {
         check = await verify(
           steer.sessionId,
           steer.mark,
-          steer.textBlocks,
+          steer.textDigest,
           opts.waitMs !== undefined ? { waitMs: opts.waitMs } : undefined,
         );
       } catch {
@@ -1849,7 +1882,7 @@ export class AcpRelay {
     if (adapter?.steerConsumedSync) {
       let check: SteerConsumptionCheck;
       try {
-        check = adapter.steerConsumedSync(steer.sessionId, steer.mark, steer.textBlocks);
+        check = adapter.steerConsumedSync(steer.sessionId, steer.mark, steer.textDigest);
       } catch {
         check = { state: "unknown", evidence: { dbAvailable: false } };
       }
@@ -1875,7 +1908,7 @@ export class AcpRelay {
       if (verifySync && this.hasPendingSteerForSession(sessionId)) {
         for (const prev of unclaimed) {
           try {
-            verifySync(sessionId, prev.mark, prev.textBlocks, { reserveOnly: true });
+            verifySync(sessionId, prev.mark, prev.textDigest, { reserveOnly: true });
           } catch {
             // ignore claim errors; fail-closed verification continues
           }
@@ -1909,9 +1942,9 @@ export class AcpRelay {
         for (const prev of unclaimed) {
           try {
             if (adapter.steerConsumedSync) {
-              adapter.steerConsumedSync(sessionId, prev.mark, prev.textBlocks, { reserveOnly: true });
+              adapter.steerConsumedSync(sessionId, prev.mark, prev.textDigest, { reserveOnly: true });
             } else if (adapter.steerConsumed) {
-              await adapter.steerConsumed(sessionId, prev.mark, prev.textBlocks, { waitMs: 0, reserveOnly: true });
+              await adapter.steerConsumed(sessionId, prev.mark, prev.textDigest, { waitMs: 0, reserveOnly: true });
             }
           } catch {
             // ignore claim errors; fail-closed verification continues
@@ -2433,7 +2466,15 @@ export class AcpRelay {
       if (sessionId !== undefined && typeof kind === "string" && OUTPUT_UPDATES.has(kind)) {
         if (this.promptOpen(sessionId)) {
           this.output.set(sessionId, (this.output.get(sessionId) ?? 0) + 1);
-          if (kind !== "agent_message_chunk") this.markRealOutput(sessionId, kind === "tool_call");
+          const lateFinishedToolUpdate =
+            kind === "tool_call_update" &&
+            (() => {
+              const toolCallId = str(update?.toolCallId);
+              return toolCallId !== undefined && this.finishedTools.has(`${sessionId}\0${toolCallId}`);
+            })();
+          if (kind !== "agent_message_chunk") {
+            this.markRealOutput(sessionId, kind === "tool_call", !lateFinishedToolUpdate);
+          }
           this.trackToolUpdate(sessionId, kind, update);
         } else if (!this.busyAlone.has(sessionId)) {
           this.busyAlone.add(sessionId);
@@ -2567,7 +2608,7 @@ export class AcpRelay {
     return [...prefix, ...answer.slice(0, -1), ...receipts, answer[answer.length - 1]!];
   }
 
-  private markRealOutput(sessionId: string, clearTurnFailed = false): void {
+  private markRealOutput(sessionId: string, clearTurnFailed = false, countForSteer = true): void {
     let openOnSession = 0;
     for (const p of this.prompts.values()) {
       if (p.sessionId === sessionId) openOnSession++;
@@ -2577,7 +2618,7 @@ export class AcpRelay {
         p.hadRealOutput = true;
         if (clearTurnFailed && !p.cancelled) p.turnFailedReason = undefined;
         const steer = this.pendingSteers.get(pk);
-        if (steer && !p.cancelled && openOnSession === 1) steer.hadRealOutput = true;
+        if (steer && countForSteer && !p.cancelled && openOnSession === 1) steer.hadRealOutput = true;
       }
     }
   }

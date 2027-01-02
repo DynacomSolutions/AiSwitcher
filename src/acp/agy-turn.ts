@@ -18,7 +18,14 @@ import { closeSync, existsSync, openSync, readdirSync, readSync, statSync } from
 import { open, readdir, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import type { RelayAdapter, SteerConsumptionCheck, TurnFailure, TurnOutcome } from "./relay.ts";
+import {
+  digestSteerText,
+  type RelayAdapter,
+  type SteerConsumptionCheck,
+  type SteerTextDigest,
+  type TurnFailure,
+  type TurnOutcome,
+} from "./relay.ts";
 
 const SESSION_ID = /^[\w-]{1,128}$/;
 const USER_STEP_TYPE = 14;
@@ -136,18 +143,6 @@ const MAX_STEER_STEP_PAYLOAD_BYTES = 1024 * 1024;
 const MAX_STEER_SCAN_ROWS = 256;
 const utf8Decoder = new TextDecoder();
 
-/** Normalizes user prompt text for deterministic full-text equality matching (never substring). */
-function normalizeSteerText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").trim().replace(/\s+/g, " ");
-}
-
-/** Joins prompt text blocks into a canonical normalized string, or undefined when the prompt has no text (e.g. image-only). */
-function canonicalSteerText(textBlocks: readonly string[]): string | undefined {
-  const parts = textBlocks.map((b) => normalizeSteerText(b)).filter((b) => b !== "");
-  if (parts.length === 0) return undefined;
-  return normalizeSteerText(parts.join("\n"));
-}
-
 /**
  * Minimal wire-format protobuf field reader (returns field number -> length-delimited slices) used to extract the
  * exact user prompt text from agy's `step_type = 14` protobuf payload without loose substring scanning.
@@ -218,19 +213,24 @@ function parseProtobufLengthDelimitedFields(buf: Uint8Array): Array<{ field: num
 }
 
 /**
- * Extracts exact normalized user-text candidates from an agy `step_type = 14` `step_payload`.
+ * Extracts exact normalized user-text digests (SHA-256 + normalized length) from an agy `step_type = 14` `step_payload`.
  * - Real agy protobuf (`top.field(19)` UserInput): extracts `field 2` (full user text) and `repeated field 3 -> field 1`
  *   (individual text items and their joined form, stripping any trailing `<runtime_info>...</runtime_info>` item if
  *   multiple items are present).
- * - Synthetic plain-text payloads (e.g. tests writing raw UTF-8): returns the normalized full decoded text (never
+ * - Synthetic plain-text payloads (e.g. tests writing raw UTF-8): returns the normalized full decoded text digest (never
  *   matching substrings inside a different sentence).
  */
-function extractUserStepTextCandidates(payload: Uint8Array | null): string[] {
+function extractUserStepTextDigests(payload: Uint8Array | null): SteerTextDigest[] {
   if (!payload || payload.length === 0) return [];
-  const candidates = new Set<string>();
+  const seen = new Set<string>();
+  const digests: SteerTextDigest[] = [];
   const add = (raw: string): void => {
-    const norm = normalizeSteerText(raw);
-    if (norm !== "") candidates.add(norm);
+    const d = digestSteerText(raw);
+    if (!d) return;
+    const key = `${d.length}:${d.sha256}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    digests.push(d);
   };
 
   const top = parseProtobufLengthDelimitedFields(payload);
@@ -262,7 +262,7 @@ function extractUserStepTextCandidates(payload: Uint8Array | null): string[] {
             add(nonRuntimeItems.join("\n"));
           }
         }
-        return [...candidates];
+        return digests;
       }
       // `field 19` existed but failed to parse as a valid UserInput protobuf: fail closed rather than guessing.
       return [];
@@ -279,7 +279,7 @@ function extractUserStepTextCandidates(payload: Uint8Array | null): string[] {
   }
   if (rawText.includes("\x00")) return [];
   add(rawText);
-  return [...candidates];
+  return digests;
 }
 
 const userStepsAfter = (startIndex: number) => (db: Database): SteerStepRow[] | undefined => {
@@ -383,15 +383,14 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
   const probeSteerSync = (
     sessionId: string,
     mark: unknown,
-    textBlocks: readonly string[],
+    expectedDigest: SteerTextDigest | undefined,
     reserveOnly = false,
   ): { check: SteerConsumptionCheck; terminal: boolean } => {
     const m = mark as Mark | undefined;
     if (!m || typeof m.index !== "number") {
       return { check: { state: "unknown", evidence: { dbAvailable: false } }, terminal: true };
     }
-    const expectedText = canonicalSteerText(textBlocks);
-    if (expectedText === undefined) {
+    if (expectedDigest === undefined) {
       // Non-text / image-only steer cannot be disambiguated by user text in SQLite steps: never claim arbitrary
       // later user steps; fail closed as unknown (`noVerifiableText`).
       return { check: { state: "unknown", evidence: { dbAvailable: true, noVerifiableText: true } }, terminal: true };
@@ -414,8 +413,8 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     let userStepFound = false;
     for (const row of rows) {
       if (used.has(row.userIdx)) continue;
-      const candidates = extractUserStepTextCandidates(row.payload);
-      if (!candidates.includes(expectedText)) continue;
+      const candidates = extractUserStepTextDigests(row.payload);
+      if (!candidates.some((c) => c.length === expectedDigest.length && c.sha256 === expectedDigest.sha256)) continue;
       userStepFound = true;
       if (reserveOnly) {
         used.add(row.userIdx);
@@ -474,15 +473,15 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
     steerConsumedSync(
       sessionId: string,
       mark: unknown,
-      textBlocks: readonly string[],
+      textDigest: SteerTextDigest | undefined,
       checkOpts?: { reserveOnly?: boolean },
     ): SteerConsumptionCheck {
-      return probeSteerSync(sessionId, mark, textBlocks, checkOpts?.reserveOnly === true).check;
+      return probeSteerSync(sessionId, mark, textDigest, checkOpts?.reserveOnly === true).check;
     },
     async steerConsumed(
       sessionId: string,
       mark: unknown,
-      textBlocks: readonly string[],
+      textDigest: SteerTextDigest | undefined,
       checkOpts?: { waitMs?: number; deadlineMs?: number; reserveOnly?: boolean },
     ): Promise<SteerConsumptionCheck> {
       const reserveOnly = checkOpts?.reserveOnly === true;
@@ -491,7 +490,7 @@ export function agyAdapter(roots: readonly string[], opts: AgyTurnOptions = {}):
           ? checkOpts.deadlineMs
           : now() + (checkOpts?.waitMs ?? waitMs);
       for (;;) {
-        const { check, terminal } = probeSteerSync(sessionId, mark, textBlocks, reserveOnly);
+        const { check, terminal } = probeSteerSync(sessionId, mark, textDigest, reserveOnly);
         if (terminal || now() >= deadline) return check;
         await sleep(Math.min(STEP_MS, Math.max(1, deadline - now())));
       }

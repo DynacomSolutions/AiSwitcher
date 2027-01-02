@@ -1228,4 +1228,176 @@ process.stdin.on("end", () => process.exit(0));
     expect(await done).toBe(0);
     g.close();
   }, 15_000);
+
+  test("agy: long steers (>4096 chars: 4,097 and 6,000 chars) match full SHA-256 digest when present and fail when absent", async () => {
+    for (const targetLen of [4097, 6000]) {
+      const longTailPresent = `LONG-TAIL-PRESENT-${targetLen}`;
+      const longTailAbsent = `LONG-TAIL-ABSENT-${targetLen}`;
+      const longPresent = `${"a".repeat(targetLen - longTailPresent.length)}${longTailPresent}`;
+      const longAbsent = `${"a".repeat(targetLen - longTailAbsent.length)}${longTailAbsent}`;
+      expect(longPresent.length).toBe(targetLen);
+      expect(longAbsent.length).toBe(targetLen);
+
+      const g = createAgySessionDb();
+      g.addStep(0, 14, 3, "initial");
+      const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+      const relay = new AcpRelay({ adapter, now: () => T0 });
+
+      relay.fromClient(promptReq(1, "initial"));
+      relay.fromClient(
+        promptReq(2, longPresent, { meta: { "ais/steer_correlation_id": `corr-long-present-${targetLen}` } }),
+      );
+      relay.fromClient(
+        promptReq(3, longAbsent, { meta: { "ais/steer_correlation_id": `corr-long-absent-${targetLen}` } }),
+      );
+
+      // Only `longPresent` (differing from `longAbsent` ONLY past char 4096) is persisted in SQLite.
+      g.addStep(1, 15, 3, "initial done");
+      g.addStep(2, 14, 3, longPresent);
+      g.addStep(3, 15, 3, "answered long steer");
+
+      const all = [
+        ...(await relay.fromAgent(endTurn(1))),
+        ...(await relay.fromAgent(endTurn(2))),
+        ...(await relay.fromAgent(endTurn(3))),
+      ];
+      const receipts = parseReceipts(all);
+      expect(receipts).toHaveLength(2);
+      expect(receipts[0]!.params).toMatchObject({
+        correlationId: `corr-long-present-${targetLen}`,
+        promptRequestId: 2,
+        state: "consumed",
+        evidenceSource: "session_log",
+        reason: "session_log_verified",
+        userStepIdx: 2,
+        plannerStepIdx: 3,
+        dbAvailable: true,
+      });
+      expect(receipts[1]!.params).toMatchObject({
+        correlationId: `corr-long-absent-${targetLen}`,
+        promptRequestId: 3,
+        state: "unconsumed_on_turn_end",
+        evidenceSource: "session_log",
+        reason: "session_log_unmatched",
+        dbAvailable: true,
+        userStepFound: false,
+      });
+      g.close();
+    }
+  });
+
+  test("agy: multi-block steer with 9 text blocks (>8) matches full digest when present and fails when absent", async () => {
+    const blocksPresent = Array.from({ length: 9 }, (_, i) => `block-${i + 1}-content`);
+    const blocksAbsent = [...blocksPresent.slice(0, 8), "block-9-different-tail"];
+
+    // Encode a protobuf step_type=14 with 9 repeated field-3 text items (matching agy multi-block persistence).
+    const encodeMultiBlockUserStep = (blocks: readonly string[]): Uint8Array => {
+      const items = blocks.map((b) => encodePbBytes(3, encodePbBytes(1, enc.encode(b))));
+      const userInput = concatBytes([encodePbBytes(2, enc.encode(blocks.join("\n"))), ...items]);
+      return concatBytes([encodePbVarint(1, 14), encodePbVarint(4, 3), encodePbBytes(19, userInput)]);
+    };
+
+    const g = createAgySessionDb();
+    g.addStep(0, 14, 3, "initial");
+    const adapter = agyAdapter(agyLogRoots([`--gemini-dir=${g.dir}`]), { waitMs: 0, now: () => T0 });
+    const relay = new AcpRelay({ adapter, now: () => T0 });
+
+    relay.fromClient(promptReq(1, "initial"));
+    relay.fromClient(
+      line({
+        id: 2,
+        method: "session/prompt",
+        params: {
+          sessionId: SESSION,
+          prompt: blocksPresent.map((text) => ({ type: "text", text })),
+          _meta: { "ais/steer_correlation_id": "corr-9blocks-present" },
+        },
+      }),
+    );
+    relay.fromClient(
+      line({
+        id: 3,
+        method: "session/prompt",
+        params: {
+          sessionId: SESSION,
+          prompt: blocksAbsent.map((text) => ({ type: "text", text })),
+          _meta: { "ais/steer_correlation_id": "corr-9blocks-absent" },
+        },
+      }),
+    );
+
+    g.addStep(1, 15, 3, "initial done");
+    g.addStep(2, 14, 3, "", { rawPayload: encodeMultiBlockUserStep(blocksPresent) });
+    g.addStep(3, 15, 3, "answered 9-block steer");
+
+    const all = [
+      ...(await relay.fromAgent(endTurn(1))),
+      ...(await relay.fromAgent(endTurn(2))),
+      ...(await relay.fromAgent(endTurn(3))),
+    ];
+    const receipts = parseReceipts(all);
+    expect(receipts).toHaveLength(2);
+    expect(receipts[0]!.params).toMatchObject({
+      correlationId: "corr-9blocks-present",
+      promptRequestId: 2,
+      state: "consumed",
+      evidenceSource: "session_log",
+      reason: "session_log_verified",
+      userStepIdx: 2,
+      plannerStepIdx: 3,
+      dbAvailable: true,
+    });
+    expect(receipts[1]!.params).toMatchObject({
+      correlationId: "corr-9blocks-absent",
+      promptRequestId: 3,
+      state: "unconsumed_on_turn_end",
+      evidenceSource: "session_log",
+      reason: "session_log_unmatched",
+      dbAvailable: true,
+      userStepFound: false,
+    });
+    g.close();
+  });
+
+  test("generic ACP agent: late tool_call_update for already-finished toolCallId does not mark empty steer consumed", async () => {
+    const relay = new AcpRelay({ now: () => T0 });
+
+    // Turn 1 starts a tool call (tc-1) and marks it completed (or leaves it active when steered so it retires to finishedTools).
+    relay.fromClient(promptReq(1, "initial task"));
+    const tcStart = line({
+      method: "session/update",
+      params: {
+        sessionId: SESSION,
+        update: { sessionUpdate: "tool_call", toolCallId: "tc-1", title: "Run build", status: "in_progress" },
+      },
+    });
+    expect(await relay.fromAgent(tcStart)).toEqual([tcStart]);
+
+    // Steer arrives -> retires tc-1 into `finishedTools`.
+    relay.fromClient(promptReq(2, "late steer", { meta: { "ais/steer_correlation_id": "corr-late-tool-update" } }));
+    expect(await relay.fromAgent(endTurn(1))).toEqual([endTurn(1)]);
+
+    // Now only steer prompt 2 is open, and a late `tool_call_update` for retired `tc-1` arrives from turn 1.
+    const lateUpdate = line({
+      method: "session/update",
+      params: {
+        sessionId: SESSION,
+        update: { sessionUpdate: "tool_call_update", toolCallId: "tc-1", status: "completed" },
+      },
+    });
+    expect(await relay.fromAgent(lateUpdate)).toEqual([lateUpdate]);
+
+    // Prompt 2 ends without any new output of its own -> MUST NOT be marked consumed from the stale tool_call_update.
+    const out2 = await relay.fromAgent(endTurn(2));
+    const receipts = parseReceipts(out2);
+    expect(receipts).toHaveLength(1);
+    expect(receipts[0]!.params).toMatchObject({
+      correlationId: "corr-late-tool-update",
+      promptRequestId: 2,
+      state: "unconsumed_on_turn_end",
+      evidenceSource: "acp_stream",
+      reason: "no_output_on_turn_end",
+      stopReason: "end_turn",
+    });
+  });
 });
