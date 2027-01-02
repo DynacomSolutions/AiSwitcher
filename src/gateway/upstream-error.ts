@@ -124,6 +124,19 @@ export class ErrorPeek {
   }
 }
 
+const CYBER_POLICY_CODE_RE = /^(?:(?:cyber|content|safety|usage)[_-])?policy[_-]violation$|^cyber[_-]safety[_-]violation$/i;
+const CYBER_POLICY_MESSAGE_RE =
+  /\bcyber[_ -]?policy[_ -]?violation\b|\b(?:cyber(?:security)?|safety|content|usage)\s+policy\s+violation\b|\bviolat(?:es?|ing)\s+(?:our\s+)?(?:cyber(?:security)?|safety|usage|content)\s+polic(?:y|ies)\b|\bblocked\s+by\s+(?:our\s+)?(?:cyber(?:security)?|safety|content)\s+(?:filtering\s+)?(?:policy|filter|classifier|system)\b|\brequest\s+(?:was\s+)?blocked\b.*\b(?:(?:cyber(?:security)?|safety|content|usage)\s+polic(?:y|ies)|safety|cyber(?:security)?)\b/i;
+
+/** True when an upstream or stream error summary represents a cyber or safety policy violation. */
+export function isCyberPolicyViolation(summary: UpstreamErrorSummary | undefined): boolean {
+  if (!summary) return false;
+  if (summary.code && CYBER_POLICY_CODE_RE.test(summary.code.trim())) return true;
+  if (summary.type && CYBER_POLICY_CODE_RE.test(summary.type.trim())) return true;
+  if (summary.message && CYBER_POLICY_MESSAGE_RE.test(summary.message)) return true;
+  return false;
+}
+
 /** A short, safe name for a failed upstream call (`TimeoutError`, `ECONNRESET`), never its message. */
 export function failureName(err: unknown): string | undefined {
   const e = err as { code?: unknown; name?: unknown } | null;

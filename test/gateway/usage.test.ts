@@ -97,6 +97,16 @@ describe("usage tap", () => {
     );
     for (let i = 0; i < ev.length; i += 128 * 1024) responses.write(ev.subarray(i, i + 128 * 1024));
     expect(responses.result()).toEqual({ model: "gpt-5", inputTokens: 400, outputTokens: 120, cacheReadTokens: 100, cacheWriteTokens: 0 });
+    expect(responses.isComplete()).toBe(true);
+
+    // Oversized OpenAI Responses completed event without an explicit `event:` line still marks terminal via `"type":"response.completed"`.
+    const responsesNoEventLine = new UsageTap("openai-responses", "text/event-stream");
+    const evNoEventLine = enc.encode(
+      `data: {"type":"response.completed","response":{"model":"gpt-5","status":"completed","output":[{"type":"message","text":"${"y".repeat(1536 * 1024)}"}],"usage":{"input_tokens":500,"output_tokens":120,"input_tokens_details":{"cached_tokens":100}}}}\n\n`,
+    );
+    for (let i = 0; i < evNoEventLine.length; i += 128 * 1024) responsesNoEventLine.write(evNoEventLine.subarray(i, i + 128 * 1024));
+    expect(responsesNoEventLine.result()).toEqual({ model: "gpt-5", inputTokens: 400, outputTokens: 120, cacheReadTokens: 100, cacheWriteTokens: 0 });
+    expect(responsesNoEventLine.isComplete()).toBe(true);
 
     // Oversized non-JSON event followed by a later valid event still parses the later event.
     const later = new UsageTap("anthropic", "text/event-stream");
@@ -482,7 +492,7 @@ describe("UsageTap.isComplete() across all usage styles", () => {
     expect(tDone.isComplete()).toBe(true);
   });
 
-  test("gemini: intermediate usageMetadata chunk is not complete; finishReason completes", () => {
+  test("gemini: intermediate usageMetadata chunk is not complete; finishReason or promptFeedback.blockReason completes", () => {
     const t = new UsageTap("gemini", "text/event-stream");
     t.write(enc('data: {"response":{"modelVersion":"gemini-2.5","candidates":[{"content":{"parts":[{"text":"hi"}]}}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":1}}}\n\n'));
     expect(t.status()).toBe("ok");
@@ -490,6 +500,12 @@ describe("UsageTap.isComplete() across all usage styles", () => {
     t.write(enc('data: {"response":{"modelVersion":"gemini-2.5","candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":4}}}\n\n'));
     expect(t.status()).toBe("ok");
     expect(t.isComplete()).toBe(true);
+
+    const tBlocked = new UsageTap("gemini", "text/event-stream");
+    tBlocked.write(enc('data: {"response":{"modelVersion":"gemini-2.5","promptFeedback":{"blockReason":"SAFETY"},"usageMetadata":{"promptTokenCount":8,"candidatesTokenCount":0}}}\n\n'));
+    expect(tBlocked.status()).toBe("ok");
+    expect(tBlocked.isComplete()).toBe(true);
+    expect(tBlocked.meta().stopReason).toBe("SAFETY");
   });
 
   test("bedrock: InvokeModel message_start is not complete until message_stop; Converse completes on stopReason + usage", () => {

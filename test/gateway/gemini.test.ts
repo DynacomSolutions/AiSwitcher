@@ -803,7 +803,7 @@ describe("gateway: Gemini pass-through", () => {
 
   test("the app model allowlist and the ledger read the envelope's model; a method that runs no model has no allowlist", async () => {
     // The answer names no model of its own, so the row keeps the model of the request.
-    const r = await rig(() => sse(wrapped({ candidates: [] })), { app: { models: ["zz-allowed"] } });
+    const r = await rig(() => sse(wrapped({ candidates: [{ finishReason: "STOP" }] })), { app: { models: ["zz-allowed"] } });
     const denied = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
     expect(denied.status).toBe(403);
     expect(denied.headers.get("x-ais-gateway-error")).toBe("model");
@@ -847,10 +847,10 @@ describe("gateway: Gemini pass-through", () => {
 
   test("a 401 gets one refresh and one retry with the fresh token", async () => {
     const expired = '{"error":{"code":401,"message":"expired","status":"UNAUTHENTICATED"}}';
-    const r = await rig((c) => (c.headers.get("authorization")?.includes("-fresh-") ? sse(wrapped(chunk("fresh"))) : json(expired, 401)));
+    const r = await rig((c) => (c.headers.get("authorization")?.includes("-fresh-") ? sse(wrapped(chunk("fresh", { finishReason: "STOP" }))) : json(expired, 401)));
     const res = await r.call(GEN, { method: "POST", body: envelope(), headers: CLIENT_HEADERS });
     expect(res.status).toBe(200);
-    expect(await res.text()).toBe(wrapped(chunk("fresh")));
+    expect(await res.text()).toBe(wrapped(chunk("fresh", { finishReason: "STOP" })));
     expect(r.refreshed).toEqual(["a"]);
     expect(r.calls.map((c) => c.headers.get("authorization"))).toEqual(["Bearer tok-a-SYNTHETIC_FIXTURE", "Bearer tok-a-fresh-SYNTHETIC_FIXTURE"]);
     expect(r.calls[1]!.body).toBe(r.calls[0]!.body);
