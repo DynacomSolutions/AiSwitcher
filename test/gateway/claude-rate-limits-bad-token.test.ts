@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import type { PoolUsage } from "../../src/identities/pool/adapter.ts";
-import { parseUsageBody, validateClaudeUsageBody } from "../../src/identities/claude-usage-api.ts";
+import { hasValidClaudeResetGrants, parseUsageBody, validateClaudeUsageBody } from "../../src/identities/claude-usage-api.ts";
 import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
 import { badTokenFingerprint, badTokenLogEntry, diagnoseBadToken, safeUserAgent } from "../../src/gateway/auth.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
@@ -100,16 +100,150 @@ describe("pre-auth bad-token safe diagnostic logging (mo-wa4693)", () => {
     )).toEqual({ tokenState: "query_token" });
   });
 
-  test("safeUserAgent strips control chars, redacts embedded secrets, and caps length", () => {
+  test("safeUserAgent uses strict allowlist, drops comments/control chars, and rejects credential shapes", () => {
+    expect(safeUserAgent(undefined)).toBeUndefined();
+    expect(safeUserAgent("   ")).toBeUndefined();
+    expect(safeUserAgent("claude-cli/2.1.358 (external, cli)")).toBe("claude-cli/2.1.358");
+    expect(safeUserAgent("T3 Code/0.178.0 (Linux; x86_64)")).toBe("T3-Code/0.178.0");
+    expect(safeUserAgent("antigravity/cli/1.5.20 (aidev_client; os_type=linux)")).toBe("antigravity/cli/1.5.20");
+    expect(safeUserAgent("node")).toBe("node");
+
     const tok = generateToken().token;
-    const ua = safeUserAgent(`claude-cli/2.1.358\r\nAuthorization: Bearer ${tok} sk-ant-SYNTHETIC_FIXTURE_12345678`);
-    expect(ua).toBeDefined();
-    expect(ua).not.toContain("\r");
-    expect(ua).not.toContain("\n");
-    expect(ua).not.toContain(tok);
-    expect(ua).not.toContain("SYNTHETIC_FIXTURE_12345678");
-    expect(ua).toContain("[redacted]");
-    expect(safeUserAgent("a".repeat(300))!.length).toBeLessThanOrEqual(120);
+    const injected = safeUserAgent(`claude-cli/2.1.358\r\nAuthorization: Bearer ${tok} sk-ant-SYNTHETIC_FIXTURE_12345678`);
+    expect(injected).toBe("claude-cli/2.1.358");
+    expect(injected).not.toContain("\r");
+    expect(injected).not.toContain("\n");
+    expect(injected).not.toContain(tok);
+    expect(injected).not.toContain("SYNTHETIC_FIXTURE_12345678");
+
+    expect(safeUserAgent("a".repeat(300))).toBe("[redacted]");
+    expect(safeUserAgent("deadbeefcafebabe/1.0")).toBe("[redacted]");
+    expect(safeUserAgent("claude-cli/1.0-SYNTHETIC_FIXTURE")).toBe("[redacted]");
+    expect(safeUserAgent("dGVzdC1zZWNyZXQ/1.0")).toBe("[redacted]");
+  });
+
+  test("badTokenLogEntry never leaks credentials from User-Agent in userAgent or client fields", () => {
+    const gwTok = generateToken().token;
+    const cases: Array<{ label: string; secret: string; ua: string; expectClient?: string; expectUa: string }> = [
+      {
+        label: "aisg_ bare",
+        secret: gwTok,
+        ua: gwTok,
+        expectUa: "[redacted]",
+      },
+      {
+        label: "aisg_ with /1.0",
+        secret: gwTok,
+        ua: `${gwTok}/1.0`,
+        expectUa: "[redacted]",
+      },
+      {
+        label: "x_aisg_ bare",
+        secret: "x_aisg_abcdefgh_SYNTHETIC_FIXTURE_99999",
+        ua: "x_aisg_abcdefgh_SYNTHETIC_FIXTURE_99999",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "x_aisg_ with /1.0",
+        secret: "x_aisg_SYNTHETIC_FIXTURE_1234",
+        ua: "x_aisg_SYNTHETIC_FIXTURE_1234/1.0",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "sk-ant- bare",
+        secret: "sk-ant-SYNTHETIC_FIXTURE-secret-123456",
+        ua: "sk-ant-SYNTHETIC_FIXTURE-secret-123456",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "xai- bare",
+        secret: "xai-SYNTHETIC_FIXTURE-secret-654321",
+        ua: "xai-SYNTHETIC_FIXTURE-secret-654321",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "xai- with /1.0",
+        secret: "xai-SYNTHETIC_FIXTURE-key",
+        ua: "xai-SYNTHETIC_FIXTURE-key/1.0",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "AIza bare",
+        secret: "AIzaSySYNTHETIC_FIXTURE_google_key_1234",
+        ua: "AIzaSySYNTHETIC_FIXTURE_google_key_1234",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "AIza with /1.0",
+        secret: "AIzaSySYNTHETIC_FIXTURE_key",
+        ua: "AIzaSySYNTHETIC_FIXTURE_key/1.0",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "JWT eyJ...",
+        secret: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.SYNTHETIC_FIXTURE_sig1234",
+        ua: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.SYNTHETIC_FIXTURE_sig1234",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "JWT eyJ... with /1.0",
+        secret: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.SYNTHETIC_FIXTURE_sig/1.0",
+        ua: "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.SYNTHETIC_FIXTURE_sig/1.0",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "query ?key=...",
+        secret: "SYNTHETIC_FIXTURE_query_secret_777",
+        ua: "https://gw.invalid/v1/messages?key=SYNTHETIC_FIXTURE_query_secret_777",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "bare ?key=...",
+        secret: "SYNTHETIC_FIXTURE_bare_query_888",
+        ua: "?key=SYNTHETIC_FIXTURE_bare_query_888",
+        expectUa: "[redacted]",
+      },
+      {
+        label: "secret inside comment after valid product",
+        secret: "xai-SYNTHETIC_FIXTURE_comment_secret",
+        ua: "claude-cli/2.1.358 (xai-SYNTHETIC_FIXTURE_comment_secret)",
+        expectClient: "claude-cli",
+        expectUa: "claude-cli/2.1.358",
+      },
+      {
+        label: "secret appended after valid product",
+        secret: "AIzaSySYNTHETIC_FIXTURE_tail_secret",
+        ua: "claude-cli/2.1.358 AIzaSySYNTHETIC_FIXTURE_tail_secret",
+        expectClient: "claude-cli",
+        expectUa: "claude-cli/2.1.358",
+      },
+      {
+        label: "secret in version suffix",
+        secret: "xai-SYNTHETIC_FIXTURE_ver",
+        ua: "claude-cli/1.0-xai-SYNTHETIC_FIXTURE_ver",
+        expectUa: "[redacted]",
+      },
+    ];
+
+    for (const c of cases) {
+      const line = badTokenLogEntry({
+        req: new Request("http://gw.test/agents-claude/api/oauth/usage", {
+          method: "GET",
+          headers: { "user-agent": c.ua },
+        }),
+        app: "agents-claude",
+        provider: "claude",
+        path: "/api/oauth/usage",
+      });
+      // Entire serialized JSON log line must contain ZERO substring of the secret or any 8-char slice of it.
+      expect(line, c.label).not.toContain(c.secret);
+      for (let i = 0; i + 8 <= c.secret.length; i += 4) {
+        expect(line, `${c.label} slice @${i}`).not.toContain(c.secret.slice(i, i + 8));
+      }
+      const parsed = JSON.parse(line) as { client?: string; userAgent?: string };
+      expect(parsed.userAgent, c.label).toBe(c.expectUa);
+      expect(parsed.client, c.label).toBe(c.expectClient);
+    }
   });
 
   test("badTokenLogEntry emits structured JSON with safe fields only", () => {
@@ -137,7 +271,7 @@ describe("pre-auth bad-token safe diagnostic logging (mo-wa4693)", () => {
       method: "GET",
       path: "/api/oauth/usage",
       client: "claude-cli",
-      userAgent: "claude-cli/2.1.358 (external, cli)",
+      userAgent: "claude-cli/2.1.358",
       tokenState: "unmatched",
       tokenHeader: "authorization:bearer",
       tokenPrefix: tok.prefix,
@@ -233,6 +367,53 @@ describe("gateway integration: Claude usage validation and bad-token logs (mo-wa
     const fallbackRes = await callUsage();
     expect(fallbackRes.status).toBe(200);
     expect(await fallbackRes.json()).toEqual(goodBody);
+  });
+
+  test("pinned and pool Claude usage preserve valid cedar_ember reset grants without presenting null windows as valid limits", async () => {
+    let t = NOW.getTime();
+    deps.now = () => new Date(t);
+    await addApp("agents-claude-pin", "claude", "anthropic", { target: { kind: "pin", identity: "a" } });
+    await addApp("agents-claude-pool", "claude", "anthropic", { target: { kind: "pool" } });
+    const gw = createGatewayApp(deps);
+
+    const validCedar = { eligible: true, grants: [{ id: "grant-1", resets_left: 1 }], next_grant_id: null };
+    expect(hasValidClaudeResetGrants({ five_hour: null, cedar_ember: validCedar }, t)).toBe(true);
+    expect(hasValidClaudeResetGrants({ five_hour: null, rate_limits: {}, cedar_ember: validCedar }, t)).toBe(false);
+
+    // Pinned app: cold cache + null windows + valid cedar_ember -> 200 with cedar_ember only (no null windows).
+    reply = () => Response.json({ five_hour: null, seven_day: null, cedar_ember: validCedar });
+    const pinGrants = await gw.request("http://gw.test/agents-claude-pin/api/oauth/usage?cedar_ember=1&skip_spend=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens["agents-claude-pin"]}`, "user-agent": "claude-cli/2.1.358" },
+    });
+    expect(pinGrants.status).toBe(200);
+    expect(await pinGrants.json()).toEqual({ cedar_ember: validCedar });
+
+    // Pinned app: malformed rate_limits even with cedar_ember -> still 503 (never treated as valid).
+    reply = () => Response.json({ five_hour: null, rate_limits: {}, cedar_ember: validCedar });
+    const pinBadRl = await gw.request("http://gw.test/agents-claude-pin/api/oauth/usage?cedar_ember=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens["agents-claude-pin"]}`, "user-agent": "claude-cli/2.1.358" },
+    });
+    expect(pinBadRl.status).toBe(503);
+    expect(pinBadRl.headers.get("x-ais-gateway-error")).toBe("usage_unavailable");
+
+    // Pool app: no pool usage windows yet + cedar_ember=1 -> reads member cedar_ember and returns grants only (no null windows).
+    reply = () => Response.json({ five_hour: null, cedar_ember: validCedar });
+    const poolGrants = await gw.request("http://gw.test/agents-claude-pool/api/oauth/usage?cedar_ember=1&skip_spend=1", {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens["agents-claude-pool"]}`, "user-agent": "claude-cli/2.1.358" },
+    });
+    expect(poolGrants.status).toBe(200);
+    expect(await poolGrants.json()).toEqual({ cedar_ember: validCedar });
+
+    // Pool app: no pool usage windows yet + plain usage (no cedar_ember) -> still 503 usage_unavailable.
+    const poolPlain = await gw.request("http://gw.test/agents-claude-pool/api/oauth/usage", {
+      method: "GET",
+      headers: { authorization: `Bearer ${tokens["agents-claude-pool"]}`, "user-agent": "claude-cli/2.1.358" },
+    });
+    expect(poolPlain.status).toBe(503);
+    expect(poolPlain.headers.get("x-ais-gateway-error")).toBe("usage_unavailable");
   });
 
   test("agents-claude pre-auth bad-token rejection logs safe diagnostic context and never leaks the secret", async () => {

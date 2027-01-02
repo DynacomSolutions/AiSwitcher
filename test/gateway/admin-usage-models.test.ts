@@ -118,6 +118,7 @@ describe("admin GET /usage/models", () => {
       fetch: (async (input: string | URL | Request) => {
         const u = String(input);
         if (u.includes("/v1/models")) return new Response(JSON.stringify({ data: [{ id: "sonnet" }] }), { status: 200, headers: { "content-type": "application/json" } });
+        if (u.includes("/api/oauth/usage")) return new Response(JSON.stringify({ five_hour: { utilization: 10 } }), { status: 200, headers: { "content-type": "application/json" } });
         return new Response(JSON.stringify({}), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch,
       now: () => now,

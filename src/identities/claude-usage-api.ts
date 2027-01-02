@@ -186,12 +186,7 @@ export function bodyHasNoSessionLimit(body: unknown): boolean {
   return found.fiveHour === undefined && found.sevenDay !== undefined;
 }
 
-/**
- * Validates a Claude `/api/oauth/usage` JSON body separately from HTTP 200 envelope success.
- * Rejects non-objects, empty/malformed `rate_limits` objects, malformed non-null `five_hour`/`seven_day`
- * windows, and bodies that carry neither a valid `five_hour` nor a valid `seven_day` utilisation reading.
- */
-export function validateClaudeUsageBody(body: unknown): { ok: true } | { ok: false; reason: string } {
+function validateClaudeUsageStructure(body: unknown): { ok: true; rec: Record<string, unknown> } | { ok: false; reason: string } {
   if (typeof body !== "object" || body === null || Array.isArray(body)) {
     return { ok: false, reason: "usage response body is not a JSON object" };
   }
@@ -215,11 +210,44 @@ export function validateClaudeUsageBody(body: unknown): { ok: true } | { ok: fal
   if ("seven_day" in rec && rec.seven_day !== null && rec.seven_day !== undefined && window(rec.seven_day) === undefined) {
     return { ok: false, reason: "usage response carried a malformed seven_day window" };
   }
+  return { ok: true, rec };
+}
+
+/**
+ * Validates a Claude `/api/oauth/usage` JSON body separately from HTTP 200 envelope success.
+ * Rejects non-objects, empty/malformed `rate_limits` objects, malformed non-null `five_hour`/`seven_day`
+ * windows, and bodies that carry neither a valid `five_hour` nor a valid `seven_day` utilisation reading.
+ */
+export function validateClaudeUsageBody(body: unknown): { ok: true } | { ok: false; reason: string } {
+  const structured = validateClaudeUsageStructure(body);
+  if (!structured.ok) return structured;
   const { fiveHour, sevenDay } = usageWindowsFromBody(body);
   if (fiveHour === undefined && sevenDay === undefined) {
     return { ok: false, reason: "usage response carried no five_hour/seven_day utilisation" };
   }
   return { ok: true };
+}
+
+/**
+ * True when a Claude `/api/oauth/usage` body is structurally valid (no malformed `rate_limits` or window
+ * objects) and carries valid `cedar_ember` reset-credit grants, even when usage windows are null/absent.
+ * With `allowEmpty: true` (used when `cedar_ember=1` was explicitly requested), an empty `grants: []` list
+ * also counts as a valid reset-credit response.
+ */
+export function hasValidClaudeResetGrants(
+  body: unknown,
+  now: number = Date.now(),
+  opts: { allowEmpty?: boolean } = {},
+): body is { cedar_ember: unknown } {
+  const structured = validateClaudeUsageStructure(body);
+  if (!structured.ok) return false;
+  const cedar = structured.rec.cedar_ember;
+  const info = manualResetFromCedarEmber(cedar, now);
+  if (!info) return false;
+  const grants = info.grants ?? [];
+  const rawGrants = (cedar as { grants?: unknown }).grants;
+  if (Array.isArray(rawGrants) && rawGrants.length > 0 && grants.length === 0) return false;
+  return opts.allowEmpty === true || grants.length > 0;
 }
 
 /** Defensive parse of the usage body: unknown/missing/malformed windows are rejected. */

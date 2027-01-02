@@ -11,7 +11,7 @@ import type { ProviderCredential } from "./providers/shared.ts";
 import { claudeManualOutcome, codexResultOutcome, failureOutcome, type ResetAttempt, type ResetAttemptResult } from "./reset-log.ts";
 import type { ApiStyle, GatewayApp } from "./types.ts";
 import { SwrCache, type HoardKvClient } from "./kv-cache.ts";
-import { validateClaudeUsageBody } from "../identities/claude-usage-api.ts";
+import { hasValidClaudeResetGrants, validateClaudeUsageBody } from "../identities/claude-usage-api.ts";
 
 /**
  * Account-feature requests (usage, reset credits, profile, plugins, ...) forwarded to the provider with the REAL login of the member
@@ -51,6 +51,7 @@ type ProfileFetchOutcome =
 
 type UsageFetchOutcome =
   | { kind: "ok"; entry: CachedAccountBody; status: number }
+  | { kind: "resets-only"; entry: CachedAccountBody; status: number }
   | { kind: "transient" }
   | { kind: "error"; err: unknown }
   | { kind: "passthrough"; status: number; statusText: string; headers: Headers; body: Uint8Array };
@@ -591,27 +592,49 @@ async function run(r: AccountRequest, cls: string): Promise<AccountResult> {
     // Pool: the served windows of the member the pool would use; the real reset grants of that member merged in when asked for.
     const ctx = { app: r.app, cache: {}, style: r.style, deps: r.deps, signal: r.signal };
     const served = await claudeUsageBody(ctx);
-    if (!validateClaudeUsageBody(served).ok) {
-      return { res: providerError(r.style, 503, "no usage figures are available for this app", "usage_unavailable"), cls };
+    const hasValidUsage = validateClaudeUsageBody(served).ok;
+    if (!wantsResets(r.search)) {
+      if (!hasValidUsage) {
+        return { res: providerError(r.style, 503, "no usage figures are available for this app", "usage_unavailable"), cls };
+      }
+      return { res: json(served), cls };
     }
-    if (!wantsResets(r.search)) return { res: json(served), cls };
     let member: string | undefined;
     try {
       member = await chooseMember(r);
     } catch {
       member = undefined;
     }
-    if (!member) return { res: json(served), cls };
+    if (!member) {
+      if (!hasValidUsage) {
+        return { res: providerError(r.style, 503, "no usage figures are available for this app", "usage_unavailable"), cls };
+      }
+      return { res: json(served), cls };
+    }
+    let cedar: unknown;
+    let cedarValid = false;
     try {
       const res = await callAs(r, member, { method: "GET", url: r.url + r.search });
       if (res.ok) {
-        const cedar = ((await res.json().catch(() => undefined)) as { cedar_ember?: unknown } | undefined)?.cedar_ember;
-        if (cedar !== undefined) served.cedar_ember = cedar;
+        const body = await res.json().catch(() => undefined);
+        cedarValid = hasValidClaudeResetGrants(body, r.deps.now().getTime(), { allowEmpty: true });
+        cedar = cedarValid
+          ? (body as { cedar_ember: unknown }).cedar_ember
+          : (body as { cedar_ember?: unknown } | undefined)?.cedar_ember;
       } else await discard(res);
     } catch {
       if (r.signal.aborted) throw new DOMException("aborted", "AbortError");
     }
-    return { res: json(served), identity: member, cls };
+    if (hasValidUsage) {
+      if (cedar !== undefined) served.cedar_ember = cedar;
+      return { res: json(served), identity: member, cls };
+    }
+    // Pool has no valid usage windows yet, but reset credits were requested: preserve valid `cedar_ember` grants
+    // without presenting null windows as a valid rate-limit reading.
+    if (cedarValid) {
+      return { res: json({ cedar_ember: cedar }), identity: member, cls };
+    }
+    return { res: providerError(r.style, 503, "no usage figures are available for this app", "usage_unavailable"), cls };
   }
 
   // Pool: the profile is made up per app, with no upstream call and no member login. A member's real email would make T3 Code
@@ -782,7 +805,19 @@ async function fetchPinnedUsage(r: AccountRequest, member: string, key: string, 
       } catch {
         return { kind: "transient" };
       }
-      if (!validateClaudeUsageBody(parsed).ok) return { kind: "transient" };
+      if (!validateClaudeUsageBody(parsed).ok) {
+        // When `cedar_ember=1` is requested or a pinned response carries valid reset-credit grants without usage
+        // windows, return only the valid `cedar_ember` payload without caching or presenting null windows as limits.
+        if (hasValidClaudeResetGrants(parsed, r.deps.now().getTime(), { allowEmpty: wantsResets(r.search) })) {
+          const grantsOnly = new TextEncoder().encode(JSON.stringify({ cedar_ember: parsed.cedar_ember }));
+          return {
+            kind: "resets-only",
+            entry: { body: grantsOnly, contentType: "application/json", at: r.deps.now().getTime() },
+            status: res.status,
+          };
+        }
+        return { kind: "transient" };
+      }
       const contentType = res.headers.get("content-type") ?? "application/json";
       const entry: CachedAccountBody = { body, contentType, at: r.deps.now().getTime() };
       r.state.usage.set(key, entry);
@@ -905,6 +940,7 @@ async function pinnedUsage(r: AccountRequest, member: string, url: string, cls: 
   const outcome = await awaitWithSignal(inflight, r.signal);
   switch (outcome.kind) {
     case "ok":
+    case "resets-only":
       return fromCache(outcome.entry, outcome.status);
     case "error": {
       const covered = fallback(r.deps.now().getTime());
