@@ -478,6 +478,12 @@ export class UsageTap {
     return this.sse;
   }
 
+  /** True when the body is a streaming protocol (SSE, AWS binary event-stream, or ConnectRPC enveloped stream) that carries a protocol-specific terminal marker. */
+  isStreamed(): boolean {
+    this.result();
+    return this.sse || this.framed || this.connectEnveloped;
+  }
+
   /** Call after status(). For Anthropic streams, prefer a frame with usage to the final stop frame. */
   shape(): UsageShape {
     if (this.framed || this.connectEnveloped || this.connectProtoUnary) return { format: "other" };
@@ -708,6 +714,14 @@ export class UsageTap {
           if (!opts?.ignoreModel) this.setModel(value);
         } else {
           this.noteStop(value);
+          if (
+            cleanLabel(value, MAX_STOP_REASON_CHARS) &&
+            ((this.style === "gemini" && key === "finishReason") ||
+              (this.style === "openai-chat" && key === "finish_reason") ||
+              (this.style === "bedrock" && key === "stopReason"))
+          ) {
+            this.terminal = true;
+          }
         }
       },
       opts?.onBase64Bytes,
