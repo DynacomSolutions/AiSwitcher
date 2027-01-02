@@ -3580,4 +3580,99 @@ describe("ZCode & OpenCode orphaned ask recovery and model/effort resume read-ba
     expect(r.rememberedSessionState("s_z")?.modelId).toBe("glm-4.5-air");
     expect(r.rememberedSessionState("s_z")?.configOptions.get("thought_level")).toBe("medium");
   });
+
+  test("configOptions-only model/effort tracking unifies model state, records route, refreshes full configOptions, and excludes mode/permission options", async () => {
+    const logs: string[] = [];
+    const r = new AcpRelay({ log: (l) => logs.push(l), sessionResumeTimeoutMs: 0 });
+
+    // Initial session/load returns configOptions with model, thought_level, and mode (no models.currentModelId).
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/load", params: { sessionId: "s_co", cwd: "/w", mcpServers: [] } }));
+    await r.fromAgent(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          configOptions: [
+            { id: "model", category: "model", currentValue: "glm-4.5-air" },
+            { id: "thought_level", category: "thought_level", currentValue: "medium" },
+            { id: "mode", category: "mode", currentValue: "yolo" },
+            { id: "permission_policy", currentValue: "allow_all" },
+          ],
+        },
+      }),
+    );
+
+    const s1 = r.rememberedSessionState("s_co");
+    expect(s1?.modelId).toBe("glm-4.5-air");
+    expect(s1?.modelRoute).toEqual({ kind: "set_config_option", configId: "model" });
+    expect([...(s1?.configOptions.entries() ?? [])]).toEqual([["thought_level", "medium"]]);
+
+    // Changing model via set_config_option updates unified modelId + refreshes the full returned configOptions list (effort changed to high),
+    // and still never stores mode or permission options.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/set_config_option", params: { sessionId: "s_co", configId: "model", value: "glm-5.3" } }));
+    await r.fromAgent(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 2,
+        result: {
+          configOptions: [
+            { id: "model", category: "model", currentValue: "glm-5.3" },
+            { id: "thought_level", category: "thought_level", currentValue: "high" },
+            { id: "mode", category: "mode", currentValue: "yolo" },
+          ],
+        },
+      }),
+    );
+    const s2 = r.rememberedSessionState("s_co");
+    expect(s2?.modelId).toBe("glm-5.3");
+    expect(s2?.modelRoute).toEqual({ kind: "set_config_option", configId: "model" });
+    expect(s2?.configOptions.has("model")).toBe(false);
+    expect(s2?.configOptions.has("mode")).toBe(false);
+    expect(s2?.configOptions.has("permission_policy")).toBe(false);
+    expect(s2?.configOptions.get("thought_level")).toBe("high");
+
+    // Explicitly setting mode via set_config_option is never stored in rememberedSessionState.
+    r.fromClient(JSON.stringify({ jsonrpc: "2.0", id: 3, method: "session/set_config_option", params: { sessionId: "s_co", configId: "mode", value: "yolo" } }));
+    await r.fromAgent(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 3,
+        result: {
+          configOptions: [
+            { id: "model", category: "model", currentValue: "glm-5.3" },
+            { id: "thought_level", category: "thought_level", currentValue: "high" },
+            { id: "mode", category: "mode", currentValue: "yolo" },
+          ],
+        },
+      }),
+    );
+    expect(r.rememberedSessionState("s_co")?.configOptions.has("mode")).toBe(false);
+  });
+
+  test("trackAsk clears reused request IDs from staleAsks after agent restart so valid client replies are not dropped", async () => {
+    const toAgent: string[] = [];
+    const r = new AcpRelay({
+      toAgent: (l) => toAgent.push(l),
+      cancelOrphanedAsks: true,
+      answerIdlePermissions: false,
+    });
+    r.fromClient(prompt(1, "s_reuse"));
+    const perm0 = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 0,
+      method: "session/request_permission",
+      params: { sessionId: "s_reuse", options: [{ optionId: "allow", kind: "allow_once" }] },
+    });
+    expect(await r.fromAgent(perm0)).toEqual([perm0]);
+
+    // Agent restarts: id 0 is added to staleAsks.
+    r.resetAfterAgentRestart();
+    // New agent restarts ACP SDK request IDs at 0 and sends a new permission request with id 0.
+    r.fromClient(prompt(2, "s_reuse"));
+    expect(await r.fromAgent(perm0)).toEqual([perm0]);
+
+    // Client answers the new id 0 request: must NOT be dropped as stale.
+    const reply0 = JSON.stringify({ jsonrpc: "2.0", id: 0, result: { outcome: { outcome: "selected", optionId: "allow" } } });
+    expect(r.fromClient(reply0)).toBeUndefined();
+  });
 });

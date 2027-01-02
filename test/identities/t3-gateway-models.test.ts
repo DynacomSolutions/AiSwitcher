@@ -435,6 +435,12 @@ test("transformZcodeConfig & zcodeModelDefaults: reconciles glm-5.2/glm-5.3/glm-
     properties: { contextWindow: 512000, supportsToolCall: true },
     optionSpecs: { maxOutputTokens: { max: 64000 } },
   });
+  // A later gateway maxOutputTokens value overrides an earlier fallback default (just like contextWindow does).
+  const outUpdated = transformZcodeConfig(out, "ais-gateway", explicit) as Record<string, any>;
+  expect(outUpdated.config.modelConfigRules.providerModelRules[0].config).toEqual({
+    properties: { contextWindow: 512000, supportsToolCall: true },
+    optionSpecs: { maxOutputTokens: { max: 64000 } },
+  });
   // Idempotent on second pass.
   expect(transformZcodeConfig(out, "ais-gateway", models)).toEqual(out);
 });

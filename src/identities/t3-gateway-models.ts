@@ -553,9 +553,11 @@ export function transformZcodeConfig(config: Json, providerId: string, models: G
       if (Object.keys(nextProps).length > 0) oc.properties = nextProps;
       const oldSpecs = isObj(oc.optionSpecs) ? { ...oc.optionSpecs } : undefined;
       const nextSpecs: Json = oldSpecs ? { ...oldSpecs } : {};
-      if (nextSpecs.maxOutputTokens === undefined) {
-        const maxOut = m.maxOutput ? Math.floor(m.maxOutput) : defaults?.maxOutputTokens;
-        if (maxOut !== undefined) nextSpecs.maxOutputTokens = { max: maxOut };
+      if (m.maxOutput) {
+        const prevMax = isObj(nextSpecs.maxOutputTokens) ? { ...nextSpecs.maxOutputTokens } : {};
+        nextSpecs.maxOutputTokens = { ...prevMax, max: Math.floor(m.maxOutput) };
+      } else if (nextSpecs.maxOutputTokens === undefined && defaults) {
+        nextSpecs.maxOutputTokens = { max: defaults.maxOutputTokens };
       }
       if (Object.keys(nextSpecs).length > 0) oc.optionSpecs = nextSpecs;
       return { ...old, config: oc };

@@ -725,28 +725,94 @@ const STALE_ASKS_MAX = 200;
 /** Most timed-out `session/load` / `session/resume` ids kept for late-response suppression. */
 const STALE_SESSION_LOADS_MAX = 200;
 
-/** Extracts `configId -> currentValue` from an ACP result's `configOptions` array. */
-export function extractSessionConfigOptions(result: unknown): Map<string, string> {
-  const out = new Map<string, string>();
+/** Config option IDs (or categories) allowed to be cached and replayed on recovery. Never replay `mode` or permission options. */
+const RECOVERABLE_MODEL_CONFIG_IDS = new Set(["model"]);
+const RECOVERABLE_EFFORT_CONFIG_IDS = new Set(["effort", "reasoning_effort", "thought_level", "thinking_level"]);
+
+/** Whether a config option id (or optional category) is a model option. */
+export function isModelConfigOption(configId: string, category?: string): boolean {
+  const normId = configId.trim().toLowerCase();
+  const normCat = category?.trim().toLowerCase();
+  if (normCat === "mode" || normId === "mode") return false;
+  return normCat === "model" || RECOVERABLE_MODEL_CONFIG_IDS.has(normId);
+}
+
+/** Whether a config option id (or optional category) is a model or effort/thought-level option safe to replay on recovery. */
+export function isRecoverableConfigOption(configId: string, category?: string): boolean {
+  const normId = configId.trim().toLowerCase();
+  const normCat = category?.trim().toLowerCase();
+  // Explicitly reject mode/permission options even if mislabeled.
+  if (normCat === "mode" || normId === "mode" || normId.includes("permission")) return false;
+  if (isModelConfigOption(configId, category)) return true;
+  return normCat === "thought_level" || normCat === "reasoning_effort" || normCat === "thinking_level" || normCat === "effort" || RECOVERABLE_EFFORT_CONFIG_IDS.has(normId);
+}
+
+export interface ParsedSessionConfigOption {
+  id: string;
+  currentValue: string;
+  category?: string;
+}
+
+/** Extracts `configId -> { id, currentValue, category? }` entries from an ACP result's `configOptions` array. */
+export function extractSessionConfigOptionEntries(result: unknown): Map<string, ParsedSessionConfigOption> {
+  const out = new Map<string, ParsedSessionConfigOption>();
   const r = obj(result);
   const list = Array.isArray(r?.configOptions) ? r.configOptions : [];
   for (const entry of list) {
     const o = obj(entry);
     const id = str(o?.id);
-    const val = str(o?.currentValue);
-    if (id !== undefined && val !== undefined) out.set(id, val);
+    const currentValue = str(o?.currentValue);
+    const category = str(o?.category);
+    if (id !== undefined && currentValue !== undefined) {
+      out.set(id, { id, currentValue, ...(category !== undefined ? { category } : {}) });
+    }
   }
   return out;
 }
 
-/** Extracts the active model id from an ACP `session/new`, `session/load`, `session/resume`, or `session/set_model` result. */
-export function extractSessionModel(result: unknown): string | undefined {
+/** Extracts `configId -> currentValue` from an ACP result's `configOptions` array. */
+export function extractSessionConfigOptions(result: unknown): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const [id, entry] of extractSessionConfigOptionEntries(result)) {
+    out.set(id, entry.currentValue);
+  }
+  return out;
+}
+
+export type SessionModelRoute = { kind: "set_model" } | { kind: "set_config_option"; configId: string };
+
+/** Extracts the direct model id (`models.currentModelId`, `currentModelId`, or `modelId`), ignoring `configOptions`. */
+function extractDirectSessionModel(result: unknown): string | undefined {
   const r = obj(result);
   if (!r) return undefined;
   const models = obj(r.models);
-  const direct = str(models?.currentModelId) ?? str(r.currentModelId) ?? str(r.modelId);
+  return str(models?.currentModelId) ?? str(r.currentModelId) ?? str(r.modelId);
+}
+
+/** Extracts the active model id from an ACP `session/new`, `session/load`, `session/resume`, or `session/set_model` result. */
+export function extractSessionModel(result: unknown): string | undefined {
+  const direct = extractDirectSessionModel(result);
   if (direct !== undefined) return direct;
-  return extractSessionConfigOptions(r).get("model");
+  const r = obj(result);
+  if (!r) return undefined;
+  for (const entry of extractSessionConfigOptionEntries(r).values()) {
+    if (isModelConfigOption(entry.id, entry.category)) return entry.currentValue;
+  }
+  return undefined;
+}
+
+/** Extracts the active model id and which RPC route manages it from an ACP result. */
+export function extractSessionModelInfo(result: unknown): { modelId: string; route: SessionModelRoute } | undefined {
+  const r = obj(result);
+  if (!r) return undefined;
+  for (const entry of extractSessionConfigOptionEntries(r).values()) {
+    if (isModelConfigOption(entry.id, entry.category)) {
+      return { modelId: entry.currentValue, route: { kind: "set_config_option", configId: entry.id } };
+    }
+  }
+  const direct = extractDirectSessionModel(r);
+  if (direct !== undefined) return { modelId: direct, route: { kind: "set_model" } };
+  return undefined;
 }
 
 interface PendingSessionLoad {
@@ -758,7 +824,15 @@ interface PendingSessionLoad {
 
 interface SessionState {
   modelId?: string;
+  modelRoute?: SessionModelRoute;
+  /** Recoverable non-model config options only (effort/thought-level). Model lives in `modelId` + `modelRoute`. */
   configOptions: Map<string, string>;
+}
+
+export interface RememberedSessionState {
+  modelId?: string;
+  modelRoute?: SessionModelRoute;
+  configOptions: ReadonlyMap<string, string>;
 }
 
 type PendingSessionMutation =
@@ -831,6 +905,8 @@ export class AcpRelay {
   private readonly pendingSessionLoads = new Map<string, PendingSessionLoad>();
   /** In-flight real `session/load` and `session/resume` requests tracked for model/effort read-back verification (even when timeout is disabled). */
   private readonly pendingSessionResumes = new Map<string, { method: "session/load" | "session/resume"; sessionId: string }>();
+  /** In-flight `session/new` / `session/fork` ids whose responses carry initial recoverable model/effort state. */
+  private readonly pendingNewSessionState = new Set<string>();
   /** In-flight `session/set_model` and `session/set_config_option` requests awaiting agent acknowledgement. */
   private readonly pendingSessionMutations = new Map<string, PendingSessionMutation>();
   /** Confirmed per-session model and config option choices (e.g. `thought_level` / `reasoning_effort`). */
@@ -962,6 +1038,7 @@ export class AcpRelay {
     for (const entry of this.pendingSessionLoads.values()) clearTimeout(entry.timer);
     this.pendingSessionLoads.clear();
     this.pendingSessionResumes.clear();
+    this.pendingNewSessionState.clear();
     this.pendingSessionMutations.clear();
   }
 
@@ -1034,11 +1111,13 @@ export class AcpRelay {
     return was;
   }
 
-  /** Remembers an ask passed to the client (`cancelOrphanedAsks`). */
+  /** Remembers an ask passed to the client (`cancelOrphanedAsks`) and clears any stale entry for a reused request id. */
   private trackAsk(msg: Json, kind: PendingAsk["kind"], sessionId: string | undefined): void {
-    if (!this.opts.cancelOrphanedAsks || !this.opts.toAgent) return;
     const key = idKey(msg.id);
     if (key === undefined) return;
+    // Clear any stale entry for a reused JSON-RPC request id (ACP SDK ids restart at 0 after respawn).
+    this.staleAsks.delete(key);
+    if (!this.opts.cancelOrphanedAsks || !this.opts.toAgent) return;
     let sid = sessionId;
     if (sid === undefined) {
       // An elicitation may name no session: with exactly one open prompt it belongs to that prompt's session.
@@ -1116,18 +1195,48 @@ export class AcpRelay {
     return state;
   }
 
-  /** Returns the last confirmed model and config option values for `sessionId`, if any. */
-  rememberedSessionState(sessionId: string): { modelId?: string; configOptions: ReadonlyMap<string, string> } | undefined {
+  /** Returns the last confirmed model, its RPC route, and recoverable effort/thought-level options for `sessionId`, if any. */
+  rememberedSessionState(sessionId: string): RememberedSessionState | undefined {
     const state = this.sessionStates.get(sessionId);
     if (!state || (state.modelId === undefined && state.configOptions.size === 0)) return undefined;
     return {
       ...(state.modelId !== undefined ? { modelId: state.modelId } : {}),
+      ...(state.modelRoute !== undefined ? { modelRoute: state.modelRoute } : {}),
       configOptions: new Map(state.configOptions),
     };
   }
 
+  /**
+   * Applies the recoverable config options returned by an agent (`session/new`, `session/load`, `session/resume`, or
+   * `session/set_config_option`) to `state`: updates unified model state (when a model option is present) and updates
+   * recoverable effort/thought-level options while never storing `mode` or permission options.
+   */
+  private applyReturnedConfigOptions(
+    state: SessionState,
+    entries: ReadonlyMap<string, ParsedSessionConfigOption>,
+    replaceAllRecoverable: boolean,
+  ): void {
+    if (entries.size === 0) return;
+    if (replaceAllRecoverable) state.configOptions.clear();
+    for (const entry of entries.values()) {
+      if (isModelConfigOption(entry.id, entry.category)) {
+        state.modelId = entry.currentValue;
+        if (state.modelRoute?.kind !== "set_model") {
+          state.modelRoute = { kind: "set_config_option", configId: entry.id };
+        }
+      } else if (isRecoverableConfigOption(entry.id, entry.category)) {
+        state.configOptions.set(entry.id, entry.currentValue);
+      }
+    }
+  }
+
   private noteSessionMutation(line: string): void {
-    if (!line.includes('"session/set_model"') && !line.includes('"session/set_config_option"')) return;
+    if (
+      !line.includes('"session/set_model"') &&
+      !line.includes('"session/set_config_option"') &&
+      !line.includes('"session/new"') &&
+      !line.includes('"session/fork"')
+    ) return;
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -1136,9 +1245,14 @@ export class AcpRelay {
     }
     if (!msg) return;
     const key = idKey(msg.id);
+    if (key === undefined) return;
+    if (msg.method === "session/new" || msg.method === "session/fork") {
+      this.pendingNewSessionState.add(key);
+      return;
+    }
     const params = obj(msg.params);
     const sessionId = str(params?.sessionId);
-    if (key === undefined || sessionId === undefined) return;
+    if (sessionId === undefined) return;
     if (msg.method === "session/set_model") {
       const modelId = str(params?.modelId);
       if (modelId !== undefined) this.pendingSessionMutations.set(key, { kind: "set_model", sessionId, modelId });
@@ -1152,8 +1266,9 @@ export class AcpRelay {
   }
 
   private verifyResumeReadBack(method: "session/load" | "session/resume", sessionId: string, result: unknown): void {
-    const actualModel = extractSessionModel(result);
-    const actualOpts = extractSessionConfigOptions(result);
+    const actualModelInfo = extractSessionModelInfo(result);
+    const actualModel = actualModelInfo?.modelId;
+    const actualEntries = extractSessionConfigOptionEntries(result);
     const remembered = this.sessionStates.get(sessionId);
     if (remembered) {
       if (remembered.modelId !== undefined && actualModel !== remembered.modelId) {
@@ -1162,7 +1277,7 @@ export class AcpRelay {
         );
       }
       for (const [cid, expectedVal] of remembered.configOptions) {
-        const actualVal = actualOpts.get(cid);
+        const actualVal = actualEntries.get(cid)?.currentValue;
         if (actualVal !== expectedVal) {
           this.opts.log?.(
             `acp-relay: ${method} read-back mismatch for session ${sessionId} (${cid}: expected ${expectedVal}, got ${actualVal ?? "unset"})`,
@@ -1170,10 +1285,15 @@ export class AcpRelay {
         }
       }
     }
-    if (actualModel !== undefined || actualOpts.size > 0) {
+    if (actualModelInfo !== undefined || actualEntries.size > 0) {
       const state = this.getOrCreateSessionState(sessionId);
-      if (actualModel !== undefined) state.modelId = actualModel;
-      for (const [cid, val] of actualOpts) state.configOptions.set(cid, val);
+      if (actualModelInfo !== undefined) {
+        state.modelId = actualModelInfo.modelId;
+        if (state.modelRoute?.kind !== "set_model" || extractDirectSessionModel(result) === undefined) {
+          state.modelRoute = actualModelInfo.route;
+        }
+      }
+      this.applyReturnedConfigOptions(state, actualEntries, actualEntries.size > 0);
     }
   }
 
@@ -1505,6 +1625,7 @@ export class AcpRelay {
     }
     this.pendingSessionLoads.clear();
     this.pendingSessionResumes.clear();
+    this.pendingNewSessionState.clear();
     this.pendingSessionMutations.clear();
   }
 
@@ -1789,7 +1910,7 @@ export class AcpRelay {
 
   /** A line the agent sent. Returns the lines the client gets: the same line, or the changed answer to a prompt. */
   async fromAgent(line: string): Promise<string[]> {
-    if (this.prompts.size === 0 && this.newSessions.size === 0 && this.pendingSessionLoads.size === 0 && this.pendingSessionResumes.size === 0 && this.pendingSessionMutations.size === 0 && this.timedOutSessionLoads.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
+    if (this.prompts.size === 0 && this.newSessions.size === 0 && this.pendingSessionLoads.size === 0 && this.pendingSessionResumes.size === 0 && this.pendingNewSessionState.size === 0 && this.pendingSessionMutations.size === 0 && this.timedOutSessionLoads.size === 0 && !line.includes('session/') && !((this.opts.questionForms || this.opts.cancelOrphanedAsks) && line.includes('"elicitation/create"'))) return [line];
     let msg: Json | undefined;
     try {
       msg = obj(JSON.parse(line));
@@ -1852,10 +1973,25 @@ export class AcpRelay {
     if (msg.method !== undefined) return [line];
     const key = idKey(msg.id);
     const setup = key !== undefined ? this.newSessions.get(key) : undefined;
-    if (key !== undefined && setup) {
-      this.newSessions.delete(key);
+    const pendingNew = key !== undefined && this.pendingNewSessionState.delete(key);
+    if (key !== undefined && (setup || pendingNew)) {
+      if (setup) this.newSessions.delete(key);
       const sessionId = str(obj(msg.result)?.sessionId);
-      if (sessionId !== undefined) this.opts.limit?.setEndpoint(sessionId, setup);
+      if (sessionId !== undefined) {
+        if (setup) this.opts.limit?.setEndpoint(sessionId, setup);
+        if (pendingNew && msg.error === undefined) {
+          const actualModelInfo = extractSessionModelInfo(msg.result);
+          const actualEntries = extractSessionConfigOptionEntries(msg.result);
+          if (actualModelInfo !== undefined || actualEntries.size > 0) {
+            const state = this.getOrCreateSessionState(sessionId);
+            if (actualModelInfo !== undefined) {
+              state.modelId = actualModelInfo.modelId;
+              state.modelRoute = actualModelInfo.route;
+            }
+            this.applyReturnedConfigOptions(state, actualEntries, actualEntries.size > 0);
+          }
+        }
+      }
       return [line];
     }
     if (key === undefined) return [line];
@@ -1874,6 +2010,7 @@ export class AcpRelay {
       const state = this.getOrCreateSessionState(pendingMut.sessionId);
       if (pendingMut.kind === "set_model") {
         const actual = extractSessionModel(msg.result);
+        state.modelRoute = { kind: "set_model" };
         if (actual !== undefined && actual !== pendingMut.modelId) {
           this.opts.log?.(
             `acp-relay: session/set_model read-back mismatch for session ${pendingMut.sessionId} (requested ${pendingMut.modelId}, got ${actual})`,
@@ -1883,15 +2020,27 @@ export class AcpRelay {
           state.modelId = pendingMut.modelId;
         }
       } else {
-        const actualOpts = extractSessionConfigOptions(msg.result);
-        const actual = actualOpts.get(pendingMut.configId);
+        const actualEntries = extractSessionConfigOptionEntries(msg.result);
+        const actualEntry = actualEntries.get(pendingMut.configId);
+        const actual = actualEntry?.currentValue;
+        const isModelOpt = isModelConfigOption(pendingMut.configId, actualEntry?.category);
+        const isRecoverable = isRecoverableConfigOption(pendingMut.configId, actualEntry?.category);
         if (actual !== undefined && actual !== pendingMut.value) {
           this.opts.log?.(
             `acp-relay: session/set_config_option read-back mismatch for session ${pendingMut.sessionId} (${pendingMut.configId}: requested ${pendingMut.value}, got ${actual})`,
           );
-          state.configOptions.set(pendingMut.configId, actual);
-        } else {
-          state.configOptions.set(pendingMut.configId, pendingMut.value);
+        }
+        // When the response returns the full `configOptions` list, refresh all recoverable options (e.g. changing
+        // model can change valid effort levels) while never storing `mode` or permission options.
+        if (actualEntries.size > 0) {
+          this.applyReturnedConfigOptions(state, actualEntries, isModelOpt);
+        }
+        const effectiveVal = actual ?? pendingMut.value;
+        if (isModelOpt) {
+          state.modelId = effectiveVal;
+          state.modelRoute = { kind: "set_config_option", configId: pendingMut.configId };
+        } else if (isRecoverable) {
+          state.configOptions.set(pendingMut.configId, effectiveVal);
         }
       }
       return [line];

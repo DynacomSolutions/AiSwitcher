@@ -28,7 +28,7 @@ import { redactText } from "../gateway/upstream-error.ts";
 import { kimiAdapter, kimiHome } from "./kimi-turn.ts";
 import { LimitSnoozer } from "./limit-snooze.ts";
 import { agyAdapter, agyLogRoots } from "./agy-turn.ts";
-import { AcpRelay, extractSessionConfigOptions, extractSessionModel, isPendingSessionId, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
+import { AcpRelay, extractSessionConfigOptionEntries, extractSessionModel, extractSessionModelInfo, isPendingSessionId, isRecoverableConfigOption, KEEPALIVE_INTERVAL_MS, TURN_FAILED_CODE, type RelayAdapter, type RelayOptions } from "./relay.ts";
 
 export { KEEPALIVE_INTERVAL_MS };
 
@@ -849,28 +849,49 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
                 mcpServers: activeSession.mcpServers,
               });
               if (remembered) {
-                const loadedModel = extractSessionModel(loadResult);
-                const loadedOpts = extractSessionConfigOptions(loadResult);
+                const loadedModelInfo = extractSessionModelInfo(loadResult);
+                const loadedModel = loadedModelInfo?.modelId;
+                let currentEntries = extractSessionConfigOptionEntries(loadResult);
                 if (remembered.modelId !== undefined && loadedModel !== remembered.modelId) {
-                  const setModelResult = await sendAndWait(`__ais_relay_recover_${gen}_model`, "session/set_model", {
-                    sessionId: activeSession.sessionId,
-                    modelId: remembered.modelId,
-                  });
-                  const confirmedModel = extractSessionModel(setModelResult);
-                  if (confirmedModel !== undefined && confirmedModel !== remembered.modelId) {
-                    throw new Error(`session/set_model read-back mismatch after recovery: requested ${remembered.modelId}, got ${confirmedModel}`);
+                  // Restore through the same RPC route that set the model (preferring `set_config_option` for
+                  // configOptions-only agents such as ZCode/OpenCode that do not implement `session/set_model`).
+                  const route = remembered.modelRoute ?? (loadedModelInfo?.route ?? { kind: "set_model" as const });
+                  if (route.kind === "set_config_option") {
+                    const setModelResult = await sendAndWait(`__ais_relay_recover_${gen}_model`, "session/set_config_option", {
+                      sessionId: activeSession.sessionId,
+                      configId: route.configId,
+                      value: remembered.modelId,
+                    });
+                    const afterModelEntries = extractSessionConfigOptionEntries(setModelResult);
+                    if (afterModelEntries.size > 0) currentEntries = afterModelEntries;
+                    const confirmedModel = afterModelEntries.get(route.configId)?.currentValue ?? extractSessionModel(setModelResult);
+                    if (confirmedModel !== undefined && confirmedModel !== remembered.modelId) {
+                      throw new Error(`session/set_config_option read-back mismatch after recovery (${route.configId}): requested ${remembered.modelId}, got ${confirmedModel}`);
+                    }
+                  } else {
+                    const setModelResult = await sendAndWait(`__ais_relay_recover_${gen}_model`, "session/set_model", {
+                      sessionId: activeSession.sessionId,
+                      modelId: remembered.modelId,
+                    });
+                    const confirmedModel = extractSessionModel(setModelResult);
+                    if (confirmedModel !== undefined && confirmedModel !== remembered.modelId) {
+                      throw new Error(`session/set_model read-back mismatch after recovery: requested ${remembered.modelId}, got ${confirmedModel}`);
+                    }
                   }
                 }
                 let optSeq = 0;
                 for (const [configId, value] of remembered.configOptions) {
-                  if (loadedOpts.get(configId) === value) continue;
+                  const loadedEntry = currentEntries.get(configId);
+                  if (!isRecoverableConfigOption(configId, loadedEntry?.category)) continue;
+                  if (loadedEntry?.currentValue === value) continue;
                   const setOptResult = await sendAndWait(`__ais_relay_recover_${gen}_opt_${++optSeq}`, "session/set_config_option", {
                     sessionId: activeSession.sessionId,
                     configId,
                     value,
                   });
-                  const confirmedOpts = extractSessionConfigOptions(setOptResult);
-                  const confirmedVal = confirmedOpts.get(configId);
+                  const confirmedEntries = extractSessionConfigOptionEntries(setOptResult);
+                  for (const [id, entry] of confirmedEntries) currentEntries.set(id, entry);
+                  const confirmedVal = confirmedEntries.get(configId)?.currentValue;
                   if (confirmedVal !== undefined && confirmedVal !== value) {
                     throw new Error(`session/set_config_option read-back mismatch after recovery (${configId}): requested ${value}, got ${confirmedVal}`);
                   }
