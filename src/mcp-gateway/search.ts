@@ -20,6 +20,132 @@ export function splitName(name: string): { server: string; tool: string } | unde
 
 const words = (text: string): string[] => text.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 1);
 
+const identifierTokens = (text: string): string[] =>
+  text
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((w) => w.length > 0);
+
+function commonPrefixLength(a: string, b: string): number {
+  const max = Math.min(a.length, b.length);
+  let i = 0;
+  while (i < max && a.charCodeAt(i) === b.charCodeAt(i)) i++;
+  return i;
+}
+
+/** Space-optimised Levenshtein edit distance for short tool names. */
+export function levenshteinDistance(a: string, b: string): number {
+  if (a === b) return 0;
+  if (a.length === 0) return b.length;
+  if (b.length === 0) return a.length;
+  let prev = new Array<number>(b.length + 1);
+  let curr = new Array<number>(b.length + 1);
+  for (let j = 0; j <= b.length; j++) prev[j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    curr[0] = i;
+    const ac = a.charCodeAt(i - 1);
+    for (let j = 1; j <= b.length; j++) {
+      const cost = ac === b.charCodeAt(j - 1) ? 0 : 1;
+      curr[j] = Math.min(prev[j]! + 1, curr[j - 1]! + 1, prev[j - 1]! + cost);
+    }
+    [prev, curr] = [curr, prev];
+  }
+  return prev[b.length]!;
+}
+
+function editSimilarity(a: string, b: string): number {
+  const maxLen = Math.max(a.length, b.length);
+  if (maxLen === 0) return 1;
+  return 1 - levenshteinDistance(a, b) / maxLen;
+}
+
+/**
+ * Ranks the closest valid tools to an unknown or misspelled tool name by prefix, token, and edit similarity.
+ * Prefers tools on the requested server when similarity is comparable, while still surfacing exact or near-exact
+ * tool matches on other servers.
+ */
+export function suggestTools(
+  tools: readonly CatalogueTool[],
+  requestedName: string,
+  opts: { server?: string; limit?: number } = {},
+): CatalogueTool[] {
+  const limit = opts.limit ?? 5;
+  if (limit <= 0 || tools.length === 0) return [];
+  const raw = requestedName.trim().toLowerCase();
+  const parsed = splitName(raw);
+  const reqServer = (opts.server ?? parsed?.server ?? "").trim().toLowerCase();
+  const reqTool = (parsed?.tool ?? raw).replace(/^_+|_+$/g, "") || raw;
+  const reqTokens = new Set(identifierTokens(reqTool));
+
+  const scored = tools.map((t, i) => {
+    const candServer = t.server.toLowerCase();
+    const candTool = t.tool.toLowerCase();
+    const sameServer = reqServer !== "" && candServer === reqServer;
+    let score = 0;
+
+    if (reqTool !== "") {
+      // 1. Exact, prefix, and substring similarity on the tool name.
+      if (candTool === reqTool) {
+        score += 200;
+      } else if (candTool.startsWith(reqTool) || reqTool.startsWith(candTool)) {
+        const ratio = Math.min(candTool.length, reqTool.length) / Math.max(candTool.length, reqTool.length);
+        score += Math.round(80 + 40 * ratio);
+      } else {
+        const prefixLen = commonPrefixLength(reqTool, candTool);
+        if (prefixLen >= 3) score += Math.min(40, prefixLen * 5);
+        if (candTool.includes(reqTool) || reqTool.includes(candTool)) score += 50;
+      }
+
+      // 2. Token overlap (exact tokens + prefix/stem overlap such as issue/issues).
+      const candTokens = new Set(identifierTokens(candTool));
+      let matchedTokens = 0;
+      for (const rt of reqTokens) {
+        if (candTokens.has(rt)) {
+          score += 35;
+          matchedTokens++;
+        } else if (rt.length >= 3 && [...candTokens].some((ct) => ct.length >= 3 && (ct.startsWith(rt) || rt.startsWith(ct)))) {
+          score += 20;
+          matchedTokens++;
+        }
+      }
+      if (matchedTokens > 0) {
+        const unionSize = new Set([...reqTokens, ...candTokens]).size;
+        score += Math.round(30 * (matchedTokens / Math.max(unionSize, 1)));
+      }
+
+      // 3. Edit similarity (catches typos such as crete_issue -> create_issue).
+      const toolSim = editSimilarity(reqTool, candTool);
+      if (toolSim >= 0.45) {
+        score += Math.round(toolSim * 90);
+      }
+    }
+
+    // 4. Server name similarity (helps typos like momentos__get_issue -> momento__get_issue).
+    if (sameServer && score > 0) {
+      score += 25;
+    } else if (reqServer !== "" && score > 0) {
+      const serverSim = editSimilarity(reqServer, candServer);
+      if (serverSim >= 0.5) score += Math.round(serverSim * 40);
+    }
+
+    return { t, i, score, sameServer };
+  });
+
+  const matched = scored
+    .filter((s) => s.score > 0)
+    .sort((a, b) => b.score - a.score || Number(b.sameServer) - Number(a.sameServer) || a.i - b.i)
+    .slice(0, limit)
+    .map((s) => s.t);
+
+  if (matched.length > 0) return matched;
+  if (reqServer !== "") {
+    const onServer = tools.filter((t) => t.server.toLowerCase() === reqServer);
+    if (onServer.length > 0) return onServer.slice(0, limit);
+  }
+  return [];
+}
+
 /**
  * Ranks tools for a free-text query, with no network and no model: an exact full or tool name first, then hits in the
  * name, then hits in the description. Ties keep the catalogue order. An empty query lists the catalogue in order.

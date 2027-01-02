@@ -237,6 +237,30 @@ export class UpstreamPool {
     return [...this.slots.keys()];
   }
 
+  hasServer(server: string): boolean {
+    return this.slots.has(server);
+  }
+
+  /** Returns the already-cached tools of one server without issuing any network call. */
+  cachedServerTools(server: string): CatalogueTool[] | undefined {
+    return this.slots.get(server)?.tools;
+  }
+
+  /**
+   * Returns the tools of one server (cached when available, otherwise discovered lazily without mutating health/outage state).
+   * Never throws.
+   */
+  async serverTools(server: string): Promise<CatalogueTool[]> {
+    const slot = this.slots.get(server);
+    if (!slot) return [];
+    if (slot.tools) return slot.tools;
+    try {
+      return await this.toolsOf(slot, false);
+    } catch {
+      return [];
+    }
+  }
+
   private async reportHealth(name: string, state: "ready" | "failed", reason?: string): Promise<void> {
     if (this.closing) return;
     if (name === MOMENTO_SERVER_NAME && this.outageStamp) {
@@ -341,7 +365,7 @@ export class UpstreamPool {
     return slot.connecting;
   }
 
-  private async toolsOf(slot: Slot): Promise<CatalogueTool[]> {
+  private async toolsOf(slot: Slot, updateHealth = true): Promise<CatalogueTool[]> {
     if (slot.tools) return slot.tools;
     if (!slot.listing) {
       slot.listing = (async () => {
@@ -355,8 +379,10 @@ export class UpstreamPool {
           const isCurrent = slot.client === client || (lc.lost && slot.client === undefined);
           if (!this.closing && isCurrent) {
             this.detachClient(slot, client);
-            slot.failure = safeReason(err);
-            await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+            if (updateHealth) {
+              slot.failure = safeReason(err);
+              await this.reportHealth(slot.upstream.name, "failed", slot.failure);
+            }
           }
           throw err;
         } finally {
@@ -365,11 +391,13 @@ export class UpstreamPool {
         const server = slot.upstream.name;
         const tools = listed.map((t) => ({ server, tool: t.name, name: fullName(server, t.name), description: t.description ?? "", inputSchema: t.inputSchema }));
         if (!this.closing && slot.client === client) {
-          slot.failure = undefined;
           // Do not cache an empty tool list or clear the outage stamp: a transient startup blip should re-discover on the next call.
           if (tools.length > 0) {
             slot.tools = tools;
-            await this.reportHealth(server, "ready");
+            if (updateHealth) {
+              slot.failure = undefined;
+              await this.reportHealth(server, "ready");
+            }
           }
         }
         return tools;
@@ -378,6 +406,19 @@ export class UpstreamPool {
       });
     }
     return slot.listing;
+  }
+
+  /**
+   * Best-effort read of all servers' tools for error suggestions without mutating outage/health state.
+   */
+  async bestEffortTools(): Promise<CatalogueTool[]> {
+    const slots = [...this.slots.values()];
+    const results = await Promise.allSettled(slots.map((s) => this.toolsOf(s, false)));
+    const tools: CatalogueTool[] = [];
+    for (const r of results) {
+      if (r.status === "fulfilled") tools.push(...r.value);
+    }
+    return tools;
   }
 
   /** Every tool of every server that answers, and the state of each server. Servers are read in parallel. */

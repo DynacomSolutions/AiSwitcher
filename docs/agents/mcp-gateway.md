@@ -68,6 +68,13 @@ provider CLI --stdio--> ais mcp gateway --stdio--> donsetch, cloudwarden-secrets
   with the absolute file path, MIME type, and byte size so agents can inspect full-resolution attachments via `read_file`.
 - Each call has a timeout (default 120 s, per entry override) and ends with the client's cancel.
 - Upstream errors return as MCP tool errors (`isError: true`) with the upstream text. The gateway never retries a call.
+- `tool_call` separates unknown-tool (`[unknown_tool]`), argument validation (`[malformed_args]`), and upstream/transport
+  (`[upstream_error]`) failures cleanly:
+  - Unknown tool names (missing `<server>__<tool>` separator, unknown server, `-32601`, or a tool absent from the upstream's
+    catalogue) return up to 5 closest valid matching tool names ranked by prefix, token, and edit similarity alongside a hint.
+  - Argument validation failures (non-object `arguments`, upstream `-32602`, or `missing_field` / `invalid_argument` errors on
+    a known tool) attach the tool's bounded `inputSchema` (required fields, property types, and descriptions, capped at 8 KiB)
+    directly in the error response so callers can correct the call in one retry.
 - The gateway adds no permission layer of its own in this first version. Each provider CLI still asks its own approval for
   `tool_call`, as it does for any MCP tool. The upstream servers keep their own checks (Cloudwarden `secret_request`
   approval, ais-browser tab rules).
