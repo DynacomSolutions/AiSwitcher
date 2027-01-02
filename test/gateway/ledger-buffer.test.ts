@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
+import { DEFAULT_SEGMENT_MAX_ROWS, LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
 import { PrometheusMetrics } from "../../src/gateway/metrics.ts";
 import { MemoryGatewayStore } from "../../src/gateway/store.ts";
 import type { UsageRow } from "../../src/gateway/types.ts";
@@ -316,6 +316,370 @@ describe("LedgerBuffer durable spool", () => {
     expect(rendered).toContain("ais_gateway_ledger_replayed_total 0");
     expect(rendered).toContain("ais_gateway_ledger_spooled_depth 1");
     expect(rendered).toContain("ais_gateway_ledger_quarantined_total 0");
+    await b.close();
+  });
+
+  test("rotates spool into <= 1,000-row lexicographically ordered segments across 2,750+ rows and deletes them on replay", async () => {
+    const spoolDir = makeSpool();
+    const receivedTokens: number[] = [];
+    class ToggleOrderStore extends MemoryGatewayStore {
+      down = true;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (this.down) throw new Error("db down");
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+    const store = new ToggleOrderStore();
+    const b = new LedgerBuffer(store, { max: 10, flushMs: 60_000, spoolDir });
+
+    const totalRows = 2_760;
+    for (let i = 1; i <= totalRows; i++) b.push(row(i));
+
+    expect(b.depth).toBe(10);
+    expect(b.spooled).toBe(2_750);
+    expect(b.spooledDepth).toBe(2_750);
+    expect(b.dropped).toBe(0);
+
+    const segFiles = readdirSync(spoolDir).sort();
+    expect(segFiles).toHaveLength(3);
+    for (const f of segFiles) {
+      expect(f).toMatch(/^seg-\d{15}-\d{6}\.jsonl$/);
+    }
+    // Verify lexicographical order matches chronological write order and each segment is <= 1,000 rows.
+    const counts = segFiles.map((f) => readFileSync(join(spoolDir, f), "utf8").trim().split("\n").length);
+    expect(counts).toEqual([DEFAULT_SEGMENT_MAX_ROWS, DEFAULT_SEGMENT_MAX_ROWS, 750]);
+
+    store.down = false;
+    await b.flush();
+
+    expect(b.depth).toBe(0);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.replayed).toBe(2_750);
+    expect(b.dropped).toBe(0);
+    expect(b.replayedIdCount).toBe(0);
+    expect(readdirSync(spoolDir)).toEqual([]);
+    expect(receivedTokens).toHaveLength(totalRows);
+    for (let i = 0; i < totalRows; i++) {
+      expect(receivedTokens[i]).toBe(i + 1);
+    }
+    await b.close();
+  });
+
+  test("streaming replay deletes each completed segment and clears replayedIds per segment", async () => {
+    const spoolDir = makeSpool();
+    const observedIdCounts: number[] = [];
+    const observedFileCounts: number[] = [];
+    let bufferRef: LedgerBuffer | undefined;
+
+    class ObservingStore extends MemoryGatewayStore {
+      down = true;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (this.down) throw new Error("db down");
+        if (bufferRef) {
+          observedIdCounts.push(bufferRef.replayedIdCount);
+          observedFileCounts.push(readdirSync(spoolDir).filter((f) => f.startsWith("seg-")).length);
+        }
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store = new ObservingStore();
+    const b = new LedgerBuffer(store, { max: 5, flushMs: 60_000, spoolDir });
+    bufferRef = b;
+
+    // 2,500 spooled rows -> 3 segments: 1000, 1000, 500 (5 batches of 500 + 1 batch of 5 in-memory).
+    for (let i = 1; i <= 2_505; i++) b.push(row(i));
+    expect(readdirSync(spoolDir).filter((f) => f.startsWith("seg-"))).toHaveLength(3);
+
+    store.down = false;
+    await b.flush();
+
+    // Batch 1 (seg 1, first 500): 0 tracked IDs, 3 files on disk.
+    // Batch 2 (seg 1, next 500): 500 tracked IDs, 3 files on disk.
+    // Batch 3 (seg 2, first 500): seg 1 deleted & IDs cleared -> 0 tracked IDs, 2 files on disk.
+    // Batch 4 (seg 2, next 500): 500 tracked IDs, 2 files on disk.
+    // Batch 5 (seg 3, 500): seg 2 deleted & IDs cleared -> 0 tracked IDs, 1 file on disk.
+    // Batch 6 (in-memory 5): seg 3 deleted & IDs cleared -> 0 tracked IDs, 0 files on disk.
+    expect(observedIdCounts).toEqual([0, 500, 0, 500, 0, 0]);
+    expect(observedFileCounts).toEqual([3, 3, 2, 2, 1, 0]);
+    expect(b.replayedIdCount).toBe(0);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.replayed).toBe(2_500);
+    await b.close();
+  });
+
+  test("partial failure recovery mid-segment rewrites only remaining rows without losing or duplicating rows", async () => {
+    const spoolDir = makeSpool();
+    const receivedTokens: number[] = [];
+
+    class MidSegmentFailStore extends MemoryGatewayStore {
+      failOnBatch = 0;
+      batchCalls = 0;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        this.batchCalls += 1;
+        if (this.failOnBatch > 0 && this.batchCalls === this.failOnBatch) {
+          throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+        }
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store = new MidSegmentFailStore();
+    const b = new LedgerBuffer(store, { max: 10, flushMs: 60_000, spoolDir });
+    // 2,200 spooled rows -> 3 segments: 1000, 1000, 200, plus 10 in memory.
+    for (let i = 1; i <= 2_210; i++) b.push(row(i));
+    expect(b.spooledDepth).toBe(2_200);
+
+    // Fail on the 2nd batch (rows 501..1000 inside segment 1).
+    store.failOnBatch = 2;
+    await b.flush();
+
+    expect(b.replayed).toBe(500);
+    expect(b.spooledDepth).toBe(1_700);
+    expect(b.dropped).toBe(0);
+
+    const remainingFiles = readdirSync(spoolDir).sort();
+    expect(remainingFiles).toHaveLength(3);
+    expect(remainingFiles.some((f) => f.endsWith(".tmp"))).toBe(false);
+    // Segment 1 shrunk from 1000 -> 500; segments 2 and 3 untouched.
+    const countsAfterPartial = remainingFiles.map((f) => readFileSync(join(spoolDir, f), "utf8").trim().split("\n").length);
+    expect(countsAfterPartial).toEqual([500, 1_000, 200]);
+
+    // DB recovers: retry completes remaining 500 of segment 1, then segments 2 & 3, then in-memory 10.
+    store.failOnBatch = 0;
+    await b.flush();
+
+    expect(b.depth).toBe(0);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.replayed).toBe(2_200);
+    expect(b.dropped).toBe(0);
+    expect(b.replayedIdCount).toBe(0);
+    expect(readdirSync(spoolDir)).toEqual([]);
+    expect(receivedTokens).toHaveLength(2_210);
+    for (let i = 0; i < 2_210; i++) {
+      expect(receivedTokens[i]).toBe(i + 1);
+    }
+    await b.close();
+  });
+
+  test("partial failure during data-error row isolation in a segment preserves remaining rows without duplication", async () => {
+    const spoolDir = makeSpool();
+    const receivedTokens: number[] = [];
+
+    class IsolateThenFlapStore extends MemoryGatewayStore {
+      flapped = false;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (rows.length > 1 && rows.some((r) => r.inputTokens === 3)) {
+          throw Object.assign(new Error("bad row"), { code: "22003" });
+        }
+        if (rows.length === 1 && rows[0]?.inputTokens === 3) {
+          throw Object.assign(new Error("bad row"), { code: "22003" });
+        }
+        if (!this.flapped && rows.length === 1 && rows[0]?.inputTokens === 6) {
+          this.flapped = true;
+          throw Object.assign(new Error("connection reset"), { code: "ECONNRESET" });
+        }
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store = new IsolateThenFlapStore();
+    const b = new LedgerBuffer(store, { max: 1, flushMs: 60_000, spoolDir });
+    // Push 11 rows: rows 1..10 spool, row 11 stays in memory.
+    for (let i = 1; i <= 11; i++) b.push(row(i));
+    expect(b.spooledDepth).toBe(10);
+
+    await b.flush();
+    // Rows 1, 2 replayed; row 3 quarantined; rows 4, 5 replayed; row 6 flapped -> rows 6..10 rewritten.
+    expect(b.replayed).toBe(4);
+    expect(b.quarantined).toBe(1);
+    expect(b.spooledDepth).toBe(5);
+    expect(receivedTokens).toEqual([1, 2, 4, 5]);
+
+    await b.flush();
+    expect(b.replayed).toBe(9);
+    expect(b.quarantined).toBe(1);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.depth).toBe(0);
+    expect(b.replayedIdCount).toBe(0);
+    expect(receivedTokens).toEqual([1, 2, 4, 5, 6, 7, 8, 9, 10, 11]);
+    await b.close();
+  });
+
+  test("running spooledDepth count stays accurate across restarts and cleans up stale .tmp files", async () => {
+    const spoolDir = makeSpool();
+    const b1 = new LedgerBuffer(new FailingStore(), { max: 10, flushMs: 60_000, spoolDir });
+    // Spill 1,500 rows (1,000 + 500) and run multiple failed flushes while spilling more rows.
+    for (let i = 1; i <= 1_510; i++) b1.push(row(i));
+    await b1.flush();
+    for (let i = 1_511; i <= 2_260; i++) b1.push(row(i));
+    await b1.flush();
+    await b1.close(); // Spills remaining 10 in-memory rows too.
+
+    expect(b1.spooled).toBe(2_260);
+    expect(b1.spooledDepth).toBe(2_260);
+    expect(b1.dropped).toBe(0);
+
+    // Simulate a stale crash temp file left behind before restart.
+    const existingSegs = readdirSync(spoolDir).filter((f) => f.startsWith("seg-")).sort();
+    writeFileSync(join(spoolDir, `${existingSegs[0]}.tmp`), '{"id":"stale","row":{}}\n', "utf8");
+
+    // Simulated restart: fresh LedgerBuffer scans disk without readFileSync and cleans up stale .tmp.
+    const receivedTokens: number[] = [];
+    class RecordingStore extends MemoryGatewayStore {
+      down = true;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (this.down) throw new Error("db down");
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+    const store = new RecordingStore();
+    const b2 = new LedgerBuffer(store, { max: 5, flushMs: 60_000, spoolDir });
+    expect(b2.spooledDepth).toBe(2_260);
+    expect(readdirSync(spoolDir).some((f) => f.endsWith(".tmp"))).toBe(false);
+
+    // Spill 100 more rows after restart; new segment must sort strictly after pre-restart segments.
+    for (let i = 2_261; i <= 2_365; i++) b2.push(row(i));
+    expect(b2.spooledDepth).toBe(2_360);
+    const allSegs = readdirSync(spoolDir).filter((f) => f.startsWith("seg-")).sort();
+    const lastExisting = existingSegs[existingSegs.length - 1] as string;
+    const newestSeg = allSegs[allSegs.length - 1] as string;
+    expect(newestSeg > lastExisting).toBe(true);
+
+    store.down = false;
+    await b2.flush();
+    expect(b2.spooledDepth).toBe(0);
+    expect(b2.depth).toBe(0);
+    expect(b2.replayed).toBe(2_360);
+    expect(b2.replayedIdCount).toBe(0);
+    expect(receivedTokens).toHaveLength(2_365);
+    for (let i = 0; i < 2_365; i++) {
+      expect(receivedTokens[i]).toBe(i + 1);
+    }
+    await b2.close();
+  });
+
+  test("backwards compatibility: streams legacy inflight and pending.jsonl files first, preserves tail on partial failure, handles UTF-8 and >64KiB lines", async () => {
+    const spoolDir = makeSpool();
+    // 1) Pre-existing legacy inflight file (300 rows: 1..300)
+    const inflightLines: string[] = [];
+    for (let i = 1; i <= 300; i++) {
+      inflightLines.push(JSON.stringify({ id: `legacy-inf-${i}`, row: row(i) }));
+    }
+    writeFileSync(join(spoolDir, "inflight-1700000000000-000001.jsonl"), `${inflightLines.join("\n")}\n`, "utf8");
+
+    // 2) Pre-existing legacy single pending.jsonl (1,250 valid rows: 301..1550 + 1 corrupt line + UTF-8 + >64KiB row)
+    const pendingLines: string[] = [];
+    const hugeLabel = "x".repeat(70 * 1024);
+    for (let i = 301; i <= 1_550; i++) {
+      const r = row(i);
+      if (i === 305) r.project = "thai-utf8-\u0e01\u0e02\u0e04-\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35";
+      if (i === 310) r.model = `model-${hugeLabel}`;
+      pendingLines.push(JSON.stringify({ id: `legacy-pend-${i}`, row: r }));
+      if (i === 600) pendingLines.push("{not-valid-json");
+    }
+    writeFileSync(join(spoolDir, "pending.jsonl"), `${pendingLines.join("\n")}\n`, "utf8");
+
+    const received: UsageRow[] = [];
+    class LegacyRecoveryStore extends MemoryGatewayStore {
+      failOnBatch = 0;
+      batchCalls = 0;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        this.batchCalls += 1;
+        if (this.failOnBatch > 0 && this.batchCalls === this.failOnBatch) {
+          throw Object.assign(new Error("db hiccup"), { code: "ECONNRESET" });
+        }
+        received.push(...rows);
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store = new LegacyRecoveryStore();
+    const b = new LedgerBuffer(store, { max: 5, flushMs: 60_000, spoolDir });
+    // Startup count: 300 (inflight) + 1250 (valid pending) + 1 (corrupt line) = 1551.
+    expect(b.spooledDepth).toBe(1_551);
+
+    // Push 15 new rows before flush: 10 spill into a new segmented file (1551..1560), 5 stay in memory (1561..1565).
+    for (let i = 1_551; i <= 1_565; i++) b.push(row(i));
+    expect(b.spooledDepth).toBe(1_561);
+
+    // Batch 1 = inflight (300 rows) succeeds & deletes inflight file.
+    // Batch 2 = pending rows 301..800 (500 rows + 1 corrupt line) succeeds.
+    // Batch 3 = pending rows 801..1300 fails -> pending.jsonl rewritten with rows 801..1550 (750 rows)!
+    store.failOnBatch = 3;
+    await b.flush();
+
+    expect(b.replayed).toBe(800);
+    expect(b.quarantined).toBe(1);
+    expect(b.spooledDepth).toBe(760); // 750 remaining in pending.jsonl + 10 in seg-*.jsonl
+    const filesMid = readdirSync(spoolDir).sort();
+    expect(filesMid.some((f) => f.startsWith("inflight-"))).toBe(false);
+    expect(filesMid).toContain("pending.jsonl");
+    expect(filesMid.filter((f) => f.startsWith("seg-"))).toHaveLength(1);
+    expect(readFileSync(join(spoolDir, "pending.jsonl"), "utf8").trim().split("\n")).toHaveLength(750);
+
+    // Recover DB and finish draining pending.jsonl -> seg-*.jsonl -> in-memory rows.
+    store.failOnBatch = 0;
+    await b.flush();
+
+    expect(b.spooledDepth).toBe(0);
+    expect(b.depth).toBe(0);
+    expect(b.replayed).toBe(1_560);
+    expect(b.quarantined).toBe(1);
+    expect(b.dropped).toBe(0);
+    expect(b.replayedIdCount).toBe(0);
+    expect(readdirSync(spoolDir).filter((f) => f !== "rejected.jsonl")).toEqual([]);
+    expect(received).toHaveLength(1_565);
+    for (let i = 0; i < 1_565; i++) {
+      expect(received[i]?.inputTokens).toBe(i + 1);
+    }
+    expect(received[304]?.project).toBe("thai-utf8-\u0e01\u0e02\u0e04-\u0e2a\u0e27\u0e31\u0e2a\u0e14\u0e35");
+    expect(received[309]?.model).toBe(`model-${hugeLabel}`);
+    await b.close();
+  });
+
+  test("concurrent spills during replay open a new segment and are never lost", async () => {
+    const spoolDir = makeSpool();
+    const receivedTokens: number[] = [];
+    let bufferRef: LedgerBuffer | undefined;
+    let pushedDuringReplay = false;
+
+    class ConcurrentSpillStore extends MemoryGatewayStore {
+      down = true;
+      override async appendUsage(rows: UsageRow[]): Promise<void> {
+        if (this.down) throw new Error("db down");
+        if (!pushedDuringReplay && bufferRef) {
+          pushedDuringReplay = true;
+          // Push more rows while the first segment is actively being replayed.
+          for (let i = 21; i <= 40; i++) bufferRef.push(row(i));
+        }
+        for (const r of rows) receivedTokens.push(r.inputTokens);
+        await super.appendUsage(rows);
+      }
+    }
+
+    const store = new ConcurrentSpillStore();
+    const b = new LedgerBuffer(store, { max: 5, flushMs: 60_000, spoolDir });
+    bufferRef = b;
+    for (let i = 1; i <= 20; i++) b.push(row(i));
+
+    store.down = false;
+    await b.flush();
+
+    expect(b.depth).toBe(0);
+    expect(b.spooledDepth).toBe(0);
+    expect(b.dropped).toBe(0);
+    expect(b.replayedIdCount).toBe(0);
+    expect(readdirSync(spoolDir)).toEqual([]);
+    expect(receivedTokens).toHaveLength(40);
+    const sorted = [...receivedTokens].sort((a, bVal) => a - bVal);
+    for (let i = 0; i < 40; i++) {
+      expect(sorted[i]).toBe(i + 1);
+    }
     await b.close();
   });
 });

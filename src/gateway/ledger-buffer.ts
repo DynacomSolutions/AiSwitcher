@@ -1,15 +1,22 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readSync, renameSync, unlinkSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { aisLedgerSpoolDir } from "../shared/ais-home.ts";
 import type { GatewayStore } from "./store.ts";
 import type { UsageRow } from "./types.ts";
 
 const BATCH_SIZE = 500;
+/** Default maximum number of rows written to each durable spool segment before rotating. */
+export const DEFAULT_SEGMENT_MAX_ROWS = 1_000;
+const READ_CHUNK_BYTES = 64 * 1024;
+const MAX_REPLAYED_IDS = 10_000;
 const PENDING_FILE = "pending.jsonl";
 const REJECTED_FILE = "rejected.jsonl";
 const INFLIGHT_PREFIX = "inflight-";
 const INFLIGHT_SUFFIX = ".jsonl";
+const SEGMENT_PREFIX = "seg-";
+const SEGMENT_SUFFIX = ".jsonl";
+const SEGMENT_PATTERN = /^seg-(\d+)-(\d+)\.jsonl$/;
 
 /** Default durable spool directory for the gateway ledger (`AIS_GATEWAY_LEDGER_SPOOL_DIR` or `~/.ais/state/gateway-ledger-spool`). */
 export function defaultLedgerSpoolDir(env: Record<string, string | undefined> = process.env): string {
@@ -45,11 +52,21 @@ export interface LedgerBufferOptions {
    * on flush and startup.
    */
   spoolDir?: string | null;
+  /**
+   * Maximum rows per durable spool segment file before rotating to a new
+   * segment. Defaults to 1,000.
+   */
+  segmentMaxRows?: number;
 }
 
 interface SpoolEntry {
   id: string;
   row: UsageRow;
+}
+
+interface ActiveSegment {
+  filename: string;
+  rows: number;
 }
 
 function isSpoolEntry(v: unknown): v is SpoolEntry {
@@ -58,12 +75,155 @@ function isSpoolEntry(v: unknown): v is SpoolEntry {
   return typeof o.id === "string" && o.id.length > 0 && typeof o.row === "object" && o.row !== null;
 }
 
+function compareAscii(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function isLegacyInflightFile(name: string): boolean {
+  return name.startsWith(INFLIGHT_PREFIX) && name.endsWith(INFLIGHT_SUFFIX);
+}
+
+function isSegmentFile(name: string): boolean {
+  return SEGMENT_PATTERN.test(name);
+}
+
+function isSpoolDataFile(name: string): boolean {
+  return name === PENDING_FILE || isLegacyInflightFile(name) || isSegmentFile(name);
+}
+
+function writeAllSync(fd: number, buf: Buffer, length = buf.length): void {
+  let offset = 0;
+  while (offset < length) {
+    const written = writeSync(fd, buf, offset, length - offset);
+    if (written <= 0) throw new Error("short write");
+    offset += written;
+  }
+}
+
+/** Counts non-empty lines in a file using a fixed reusable buffer (O(1) memory). */
+function countNonEmptyLinesStreaming(filePath: string, buf: Buffer): number {
+  let fd: number | undefined;
+  try {
+    fd = openSync(filePath, "r");
+  } catch (err) {
+    if ((err as { code?: string })?.code === "ENOENT") return 0;
+    throw err;
+  }
+  let count = 0;
+  let hasNonWhitespace = false;
+  try {
+    for (;;) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      for (let i = 0; i < bytesRead; i++) {
+        const b = buf[i] as number;
+        if (b === 0x0a) {
+          if (hasNonWhitespace) {
+            count += 1;
+            hasNonWhitespace = false;
+          }
+        } else if (b !== 0x20 && b !== 0x09 && b !== 0x0d && b !== 0x0b && b !== 0x0c) {
+          hasNonWhitespace = true;
+        }
+      }
+    }
+    if (hasNonWhitespace) count += 1;
+    return count;
+  } finally {
+    closeSync(fd);
+  }
+}
+
+/**
+ * Bounded-memory streaming line reader over a file descriptor.
+ * Splits on raw LF bytes before UTF-8 decoding so multi-byte sequences across
+ * chunk boundaries stay intact, and tracks the exact byte offset of the next
+ * unread line for streaming tail preservation on partial replay failure.
+ */
+class SpoolLineReader {
+  private fd: number | undefined;
+  private readonly buf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+  private pos = 0;
+  private len = 0;
+  private offset = 0;
+  private eof = false;
+
+  constructor(filePath: string) {
+    this.fd = openSync(filePath, "r");
+  }
+
+  /** Exact byte offset of the next unread line in the file. */
+  get byteOffset(): number {
+    return this.offset;
+  }
+
+  /** Reads the next line (without trailing LF) and advances `byteOffset`, or returns null at EOF. */
+  nextLine(): string | null {
+    if (this.fd === undefined) return null;
+    let parts: Buffer[] | undefined;
+    let totalLineBytes = 0;
+
+    for (;;) {
+      if (this.pos >= this.len) {
+        if (this.eof) {
+          if (!parts || parts.length === 0) return null;
+          this.offset += totalLineBytes;
+          return Buffer.concat(parts, totalLineBytes).toString("utf8");
+        }
+        const bytesRead = readSync(this.fd, this.buf, 0, this.buf.length, null);
+        this.pos = 0;
+        this.len = bytesRead;
+        if (bytesRead === 0) {
+          this.eof = true;
+          if (!parts || parts.length === 0) return null;
+          this.offset += totalLineBytes;
+          return Buffer.concat(parts, totalLineBytes).toString("utf8");
+        }
+      }
+
+      const nlIdx = this.buf.indexOf(0x0a, this.pos);
+      if (nlIdx !== -1 && nlIdx < this.len) {
+        const sliceLen = nlIdx - this.pos;
+        let line: string;
+        if (!parts) {
+          line = this.buf.toString("utf8", this.pos, nlIdx);
+        } else {
+          if (sliceLen > 0) {
+            parts.push(Buffer.from(this.buf.subarray(this.pos, nlIdx)));
+            totalLineBytes += sliceLen;
+          }
+          line = Buffer.concat(parts, totalLineBytes).toString("utf8");
+        }
+        this.pos = nlIdx + 1;
+        this.offset += (parts ? totalLineBytes : sliceLen) + 1;
+        return line;
+      }
+
+      const sliceLen = this.len - this.pos;
+      if (!parts) parts = [];
+      parts.push(Buffer.from(this.buf.subarray(this.pos, this.len)));
+      totalLineBytes += sliceLen;
+      this.pos = this.len;
+    }
+  }
+
+  close(): void {
+    if (this.fd !== undefined) {
+      const fd = this.fd;
+      this.fd = undefined;
+      closeSync(fd);
+    }
+  }
+}
+
 /**
  * Usage buffer that flushes to the store on a timer. A store outage keeps rows
  * for the next flush. When `spoolDir` is configured, overflow rows and
- * shutdown-pending rows spill to an atomic JSONL journal and replay on
- * subsequent flushes or restart, and permanently rejected DB data-error rows
- * are quarantined to `rejected.jsonl` instead of discarded.
+ * shutdown-pending rows spill to segmented JSONL files (`<= 1,000` rows per
+ * segment) and stream-replay on subsequent flushes or restart. Legacy single-file
+ * spools (`pending.jsonl`, `inflight-*.jsonl`) are drained first via streaming.
+ * Permanently rejected DB data-error rows are quarantined to `rejected.jsonl`
+ * instead of discarded.
  */
 export class LedgerBuffer {
   private rows: UsageRow[] = [];
@@ -77,8 +237,12 @@ export class LedgerBuffer {
   private closed = false;
   private readonly max: number;
   private readonly spoolDir: string | undefined;
+  private readonly segmentMaxRows: number;
+  private activeSegment: ActiveSegment | undefined;
+  private lastSegTs = 0;
   private spoolSeq = 0;
   private readonly replayedIds = new Set<string>();
+  private replayedFile: string | undefined;
 
   constructor(
     private readonly store: GatewayStore,
@@ -86,8 +250,10 @@ export class LedgerBuffer {
   ) {
     this.max = opts.max;
     this.spoolDir = opts.spoolDir ?? undefined;
+    const rawSegMax = opts.segmentMaxRows ?? DEFAULT_SEGMENT_MAX_ROWS;
+    this.segmentMaxRows = Number.isFinite(rawSegMax) && rawSegMax >= 1 ? Math.floor(rawSegMax) : DEFAULT_SEGMENT_MAX_ROWS;
     if (this.spoolDir) {
-      this.spooledDepthCount = this.countPendingOnDisk();
+      this.initSpoolState();
     }
     this.timer = setInterval(() => void this.flush(), opts.flushMs);
     this.timer.unref?.();
@@ -117,9 +283,14 @@ export class LedgerBuffer {
     return this.spooledDepthCount;
   }
 
+  /** Number of entry IDs currently tracked for in-progress segment replay deduplication. */
+  get replayedIdCount(): number {
+    return this.replayedIds.size;
+  }
+
   push(row: UsageRow): void {
     if (this.closed) {
-      if (!this.spillPending([row])) {
+      if (this.spillPending([row]) === 0) {
         this.droppedCount += 1;
       }
       return;
@@ -132,8 +303,9 @@ export class LedgerBuffer {
     const over = this.rows.length - this.max;
     if (over > 0) {
       const overflow = this.rows.splice(0, over);
-      if (!this.spillPending(overflow)) {
-        this.droppedCount += over;
+      const written = this.spillPending(overflow);
+      if (written < over) {
+        this.droppedCount += over - written;
       }
     }
   }
@@ -212,27 +384,94 @@ export class LedgerBuffer {
     if (this.rows.length > 0) {
       const pending = this.rows;
       this.rows = [];
-      if (this.spillPending(pending)) {
-        console.warn(`gateway ledger closed with ${pending.length} unwritten row(s), spooled`);
-      } else {
-        this.droppedCount += pending.length;
-        console.warn(`gateway ledger closed with ${pending.length} unwritten row(s), dropped`);
+      const written = this.spillPending(pending);
+      const dropped = pending.length - written;
+      if (written > 0) {
+        console.warn(`gateway ledger closed with ${written} unwritten row(s), spooled`);
+      }
+      if (dropped > 0) {
+        this.droppedCount += dropped;
+        console.warn(`gateway ledger closed with ${dropped} unwritten row(s), dropped`);
       }
     }
   }
 
-  private spillPending(rows: UsageRow[]): boolean {
-    if (!this.spoolDir || rows.length === 0) return false;
+  private initSpoolState(): void {
+    if (!this.spoolDir || !existsSync(this.spoolDir)) return;
+    try {
+      const files = readdirSync(this.spoolDir);
+      for (const f of files) {
+        if (f.endsWith(".jsonl.tmp") && isSpoolDataFile(f.slice(0, -4))) {
+          try {
+            unlinkSync(join(this.spoolDir, f));
+          } catch {
+            // Best-effort cleanup of stale rewrite temp files from a prior crash.
+          }
+          continue;
+        }
+        const m = SEGMENT_PATTERN.exec(f);
+        if (!m) continue;
+        const ts = Number(m[1]);
+        const seq = Number(m[2]);
+        if (Number.isSafeInteger(ts) && Number.isSafeInteger(seq)) {
+          if (ts > this.lastSegTs || (ts === this.lastSegTs && seq > this.spoolSeq)) {
+            this.lastSegTs = ts;
+            this.spoolSeq = seq;
+          }
+        }
+      }
+      this.spooledDepthCount = this.countPendingOnDisk(files);
+    } catch {
+      // Ignore unreadable spool dir during startup scan.
+    }
+  }
+
+  private nextSegmentFilename(): string {
+    const now = Date.now();
+    if (now > this.lastSegTs) {
+      this.lastSegTs = now;
+      this.spoolSeq = 1;
+    } else if (this.spoolSeq >= 999_999) {
+      this.lastSegTs += 1;
+      this.spoolSeq = 1;
+    } else {
+      this.spoolSeq += 1;
+    }
+    const tsPart = String(this.lastSegTs).padStart(15, "0");
+    const seqPart = String(this.spoolSeq).padStart(6, "0");
+    return `${SEGMENT_PREFIX}${tsPart}-${seqPart}${SEGMENT_SUFFIX}`;
+  }
+
+  /**
+   * Appends rows across one or more segment files, rotating whenever the active
+   * segment reaches `segmentMaxRows`. Returns the exact number of rows written.
+   */
+  private spillPending(rows: UsageRow[]): number {
+    if (!this.spoolDir || rows.length === 0) return 0;
+    let written = 0;
     try {
       mkdirSync(this.spoolDir, { recursive: true });
-      const lines = rows.map((row) => JSON.stringify({ id: randomUUID(), row })).join("\n") + "\n";
-      appendFileSync(join(this.spoolDir, PENDING_FILE), lines, "utf8");
-      this.spooledCount += rows.length;
-      this.spooledDepthCount += rows.length;
-      return true;
+      while (written < rows.length) {
+        if (!this.activeSegment || this.activeSegment.rows >= this.segmentMaxRows) {
+          this.activeSegment = { filename: this.nextSegmentFilename(), rows: 0 };
+        }
+        const room = this.segmentMaxRows - this.activeSegment.rows;
+        const slice = rows.slice(written, written + room);
+        const lines = slice.map((row) => JSON.stringify({ id: randomUUID(), row })).join("\n") + "\n";
+        appendFileSync(join(this.spoolDir, this.activeSegment.filename), lines, "utf8");
+        this.activeSegment.rows += slice.length;
+        this.spooledCount += slice.length;
+        this.spooledDepthCount += slice.length;
+        written += slice.length;
+        if (this.activeSegment.rows >= this.segmentMaxRows) {
+          this.activeSegment = undefined;
+        }
+      }
+      return written;
     } catch (err) {
+      this.activeSegment = undefined;
       console.warn(`gateway ledger spool write failed: ${errorTag(err)}`);
-      return false;
+      return written;
     }
   }
 
@@ -263,36 +502,59 @@ export class LedgerBuffer {
   }
 
   private hasSpoolFiles(): boolean {
+    if (this.activeSegment) return true;
     if (!this.spoolDir || !existsSync(this.spoolDir)) return false;
     try {
-      const files = readdirSync(this.spoolDir);
-      return files.some((f) => f === PENDING_FILE || (f.startsWith(INFLIGHT_PREFIX) && f.endsWith(INFLIGHT_SUFFIX)));
+      return readdirSync(this.spoolDir).some(isSpoolDataFile);
     } catch {
       return false;
     }
   }
 
-  private listInflightFiles(): string[] {
+  /**
+   * Lists replayable spool files in strict chronological order:
+   * 1. Legacy `inflight-*.jsonl` (oldest pre-upgrade files)
+   * 2. Legacy `pending.jsonl` (pre-upgrade single spool file)
+   * 3. Segmented `seg-*.jsonl` (lexicographically ordered), excluding any active write segment.
+   */
+  private listReplayableFiles(excludeFilename?: string): string[] {
     if (!this.spoolDir || !existsSync(this.spoolDir)) return [];
     try {
-      return readdirSync(this.spoolDir)
-        .filter((f) => f.startsWith(INFLIGHT_PREFIX) && f.endsWith(INFLIGHT_SUFFIX))
-        .sort();
+      const entries = readdirSync(this.spoolDir);
+      const legacyInflight: string[] = [];
+      let hasLegacyPending = false;
+      const segments: string[] = [];
+      for (const f of entries) {
+        if (f === excludeFilename) continue;
+        if (isLegacyInflightFile(f)) {
+          legacyInflight.push(f);
+        } else if (f === PENDING_FILE) {
+          hasLegacyPending = true;
+        } else if (isSegmentFile(f)) {
+          segments.push(f);
+        }
+      }
+      legacyInflight.sort(compareAscii);
+      segments.sort(compareAscii);
+      const ordered = [...legacyInflight];
+      if (hasLegacyPending) ordered.push(PENDING_FILE);
+      ordered.push(...segments);
+      return ordered;
     } catch {
       return [];
     }
   }
 
-  private countPendingOnDisk(): number {
+  /** Counts pending rows across all spool files using bounded-memory streaming reads. */
+  private countPendingOnDisk(prelistedFiles?: string[]): number {
     if (!this.spoolDir || !existsSync(this.spoolDir)) return 0;
     let total = 0;
     try {
-      for (const f of readdirSync(this.spoolDir)) {
-        if (f !== PENDING_FILE && !(f.startsWith(INFLIGHT_PREFIX) && f.endsWith(INFLIGHT_SUFFIX))) continue;
-        const content = readFileSync(join(this.spoolDir, f), "utf8");
-        for (const line of content.split("\n")) {
-          if (line.trim().length > 0) total += 1;
-        }
+      const files = prelistedFiles ?? readdirSync(this.spoolDir);
+      const scanBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+      for (const f of files) {
+        if (!isSpoolDataFile(f)) continue;
+        total += countNonEmptyLinesStreaming(join(this.spoolDir, f), scanBuf);
       }
     } catch {
       // Ignore unreadable spool dir during recount.
@@ -300,136 +562,298 @@ export class LedgerBuffer {
     return total;
   }
 
-  private rotatePending(): void {
-    if (!this.spoolDir) return;
-    const pendingPath = join(this.spoolDir, PENDING_FILE);
-    if (!existsSync(pendingPath)) return;
-    try {
-      const st = statSync(pendingPath);
-      if (st.size === 0) {
-        unlinkSync(pendingPath);
-        return;
+  private rememberReplayedId(file: string, id: string): void {
+    if (this.replayedFile !== undefined && this.replayedFile !== file) {
+      if (!this.spoolDir || !existsSync(join(this.spoolDir, this.replayedFile))) {
+        this.replayedIds.clear();
       }
-      const seq = String(++this.spoolSeq).padStart(6, "0");
-      const target = join(this.spoolDir, `${INFLIGHT_PREFIX}${Date.now()}-${seq}${INFLIGHT_SUFFIX}`);
-      renameSync(pendingPath, target);
-    } catch (err) {
-      if ((err as { code?: string })?.code !== "ENOENT") {
-        console.warn(`gateway ledger spool rotate failed: ${errorTag(err)}`);
-      }
+    }
+    this.replayedFile = file;
+    if (this.replayedIds.has(id)) return;
+    if (this.replayedIds.size >= MAX_REPLAYED_IDS) {
+      const oldest = this.replayedIds.values().next().value;
+      if (oldest !== undefined) this.replayedIds.delete(oldest);
+    }
+    this.replayedIds.add(id);
+  }
+
+  private clearReplayedIdsForFile(file: string): void {
+    if (this.replayedFile === file) {
+      this.replayedIds.clear();
+      this.replayedFile = undefined;
     }
   }
 
-  private rewriteFileAtomic(filePath: string, entries: SpoolEntry[]): void {
-    if (entries.length === 0) {
+  /**
+   * Atomically replaces `filePath` with `remainingEntries` followed by the raw
+   * unread tail of `filePath` starting at `tailFromOffset`, streaming the tail
+   * in fixed 64 KiB chunks so memory stays bounded even on huge legacy files.
+   */
+  private rewriteRemainingAtomic(filePath: string, remainingEntries: SpoolEntry[], tailFromOffset: number): void {
+    const tmp = `${filePath}.tmp`;
+    let dstFd: number | undefined;
+    let srcFd: number | undefined;
+    let totalWritten = 0;
+    try {
+      dstFd = openSync(tmp, "w");
+      for (const entry of remainingEntries) {
+        const lineBuf = Buffer.from(`${JSON.stringify(entry)}\n`, "utf8");
+        writeAllSync(dstFd, lineBuf);
+        totalWritten += lineBuf.length;
+      }
       try {
-        unlinkSync(filePath);
+        srcFd = openSync(filePath, "r");
+        const copyBuf = Buffer.allocUnsafe(READ_CHUNK_BYTES);
+        let readPos = tailFromOffset;
+        for (;;) {
+          const bytesRead = readSync(srcFd, copyBuf, 0, copyBuf.length, readPos);
+          if (bytesRead === 0) break;
+          writeAllSync(dstFd, copyBuf, bytesRead);
+          readPos += bytesRead;
+          totalWritten += bytesRead;
+        }
       } catch (err) {
         if ((err as { code?: string })?.code !== "ENOENT") throw err;
+      } finally {
+        if (srcFd !== undefined) {
+          closeSync(srcFd);
+          srcFd = undefined;
+        }
       }
-      return;
+      closeSync(dstFd);
+      dstFd = undefined;
+
+      if (totalWritten === 0) {
+        try {
+          unlinkSync(tmp);
+        } catch {
+          // Best-effort cleanup.
+        }
+        try {
+          unlinkSync(filePath);
+        } catch (err) {
+          if ((err as { code?: string })?.code !== "ENOENT") throw err;
+        }
+        return;
+      }
+      renameSync(tmp, filePath);
+    } catch (err) {
+      if (srcFd !== undefined) {
+        try {
+          closeSync(srcFd);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      if (dstFd !== undefined) {
+        try {
+          closeSync(dstFd);
+        } catch {
+          // Best-effort cleanup.
+        }
+      }
+      try {
+        unlinkSync(tmp);
+      } catch {
+        // Best-effort cleanup.
+      }
+      throw err;
     }
-    const tmp = `${filePath}.tmp`;
-    const body = entries.map((e) => JSON.stringify(e)).join("\n") + "\n";
-    writeFileSync(tmp, body, "utf8");
-    renameSync(tmp, filePath);
   }
 
-  /** Replays rotated spool files in chronological order. Returns false if a transient store error halted replay. */
+  /**
+   * Streams one spool file in bounded `BATCH_SIZE` batches, deleting it once
+   * fully flushed or atomically rewriting only its remaining entries on
+   * mid-segment failure. Returns false if replay halted due to a transient error.
+   */
+  private async replaySpoolFile(file: string): Promise<boolean> {
+    if (!this.spoolDir) return true;
+    const filePath = join(this.spoolDir, file);
+    let reader: SpoolLineReader;
+    try {
+      reader = new SpoolLineReader(filePath);
+    } catch (err) {
+      if ((err as { code?: string })?.code === "ENOENT") {
+        this.clearReplayedIdsForFile(file);
+        this.spooledDepthCount = this.countPendingOnDisk();
+        return true;
+      }
+      console.warn(`gateway ledger spool read failed: ${errorTag(err)}`);
+      return false;
+    }
+
+    let hitTransientFailure = false;
+    let hitReadFailure = false;
+    let remainingOnFailure: SpoolEntry[] = [];
+    let tailOffsetOnFailure = 0;
+    let skippedOnFailure = 0;
+    let decrementedInThisCall = 0;
+    let madeProgress = false;
+
+    try {
+      for (;;) {
+        const batch: SpoolEntry[] = [];
+        const seenInBatch = new Set<string>();
+        let skippedLinesInBatch = 0;
+
+        try {
+          while (batch.length < BATCH_SIZE) {
+            const rawLine = reader.nextLine();
+            if (rawLine === null) break;
+            const trimmed = rawLine.trim();
+            if (!trimmed) continue;
+            try {
+              const parsed: unknown = JSON.parse(trimmed);
+              if (!isSpoolEntry(parsed)) {
+                this.quarantineCorruptLine(trimmed);
+                skippedLinesInBatch += 1;
+                continue;
+              }
+              if (this.replayedIds.has(parsed.id) || seenInBatch.has(parsed.id)) {
+                skippedLinesInBatch += 1;
+                continue;
+              }
+              seenInBatch.add(parsed.id);
+              batch.push(parsed);
+            } catch {
+              this.quarantineCorruptLine(trimmed);
+              skippedLinesInBatch += 1;
+            }
+          }
+        } catch (err) {
+          console.warn(`gateway ledger spool read failed: ${errorTag(err)}`);
+          hitReadFailure = true;
+          break;
+        }
+
+        if (batch.length === 0) {
+          if (skippedLinesInBatch > 0) {
+            this.spooledDepthCount = Math.max(0, this.spooledDepthCount - skippedLinesInBatch);
+            decrementedInThisCall += skippedLinesInBatch;
+            madeProgress = true;
+          }
+          break;
+        }
+
+        try {
+          await this.store.appendUsage(batch.map((e) => e.row));
+          for (const e of batch) this.rememberReplayedId(file, e.id);
+          this.replayedCount += batch.length;
+          const delta = batch.length + skippedLinesInBatch;
+          this.spooledDepthCount = Math.max(0, this.spooledDepthCount - delta);
+          decrementedInThisCall += delta;
+          madeProgress = true;
+        } catch (err) {
+          if (isDataError(err)) {
+            let resolvedInBatch = 0;
+            for (let i = 0; i < batch.length; i++) {
+              const entry = batch[i] as SpoolEntry;
+              try {
+                await this.store.appendUsage([entry.row]);
+                this.rememberReplayedId(file, entry.id);
+                this.replayedCount += 1;
+                resolvedInBatch += 1;
+              } catch (rowErr) {
+                if (isDataError(rowErr)) {
+                  const tag = errorTag(rowErr);
+                  if (this.quarantineRejected(entry.row, tag)) {
+                    console.warn(`gateway ledger quarantined a rejected row: ${tag}`);
+                  } else {
+                    this.droppedCount += 1;
+                    console.warn(`gateway ledger discarded a rejected row: ${tag}`);
+                  }
+                  this.rememberReplayedId(file, entry.id);
+                  resolvedInBatch += 1;
+                } else {
+                  if (resolvedInBatch > 0) {
+                    this.spooledDepthCount = Math.max(0, this.spooledDepthCount - resolvedInBatch);
+                    decrementedInThisCall += resolvedInBatch;
+                    madeProgress = true;
+                  }
+                  hitTransientFailure = true;
+                  remainingOnFailure = batch.slice(i);
+                  tailOffsetOnFailure = reader.byteOffset;
+                  skippedOnFailure = skippedLinesInBatch;
+                  if (skippedLinesInBatch > 0) madeProgress = true;
+                  console.warn(`gateway ledger flush failed: ${errorTag(rowErr)}`);
+                  break;
+                }
+              }
+            }
+            if (hitTransientFailure) break;
+            const delta = resolvedInBatch + skippedLinesInBatch;
+            this.spooledDepthCount = Math.max(0, this.spooledDepthCount - delta);
+            decrementedInThisCall += delta;
+            madeProgress = true;
+          } else {
+            hitTransientFailure = true;
+            remainingOnFailure = batch;
+            tailOffsetOnFailure = reader.byteOffset;
+            skippedOnFailure = skippedLinesInBatch;
+            if (skippedLinesInBatch > 0) madeProgress = true;
+            console.warn(`gateway ledger flush failed: ${errorTag(err)}`);
+            break;
+          }
+        }
+      }
+    } finally {
+      reader.close();
+    }
+
+    if (hitReadFailure) {
+      if (decrementedInThisCall > 0) this.spooledDepthCount += decrementedInThisCall;
+      return false;
+    }
+
+    if (hitTransientFailure) {
+      if (madeProgress) {
+        try {
+          this.rewriteRemainingAtomic(filePath, remainingOnFailure, tailOffsetOnFailure);
+          if (skippedOnFailure > 0) {
+            this.spooledDepthCount = Math.max(0, this.spooledDepthCount - skippedOnFailure);
+          }
+        } catch (err) {
+          if (decrementedInThisCall > 0) this.spooledDepthCount += decrementedInThisCall;
+          console.warn(`gateway ledger spool rewrite failed: ${errorTag(err)}`);
+        }
+      }
+      return false;
+    }
+
+    try {
+      unlinkSync(filePath);
+    } catch (err) {
+      if ((err as { code?: string })?.code !== "ENOENT") {
+        if (decrementedInThisCall > 0) this.spooledDepthCount += decrementedInThisCall;
+        console.warn(`gateway ledger spool delete failed: ${errorTag(err)}`);
+        return false;
+      }
+    }
+    this.clearReplayedIdsForFile(file);
+    return true;
+  }
+
+  /** Replays spool files in chronological order. Returns false if a transient store error halted replay. */
   private async drainSpool(): Promise<boolean> {
     if (!this.spoolDir) return true;
     for (;;) {
-      this.rotatePending();
-      const files = this.listInflightFiles();
+      let files = this.listReplayableFiles(this.activeSegment?.filename);
       if (files.length === 0) {
-        this.spooledDepthCount = this.countPendingOnDisk();
-        return true;
+        if (this.activeSegment) {
+          const sealed = this.activeSegment.filename;
+          this.activeSegment = undefined;
+          files = existsSync(join(this.spoolDir, sealed)) ? [sealed] : [];
+        }
+        if (files.length === 0) {
+          this.replayedIds.clear();
+          this.replayedFile = undefined;
+          if (!this.hasSpoolFiles()) this.spooledDepthCount = 0;
+          return true;
+        }
       }
       for (const file of files) {
-        const filePath = join(this.spoolDir, file);
-        let raw: string;
-        try {
-          raw = readFileSync(filePath, "utf8");
-        } catch (err) {
-          if ((err as { code?: string })?.code === "ENOENT") continue;
-          console.warn(`gateway ledger spool read failed: ${errorTag(err)}`);
-          return false;
-        }
-        const entries: SpoolEntry[] = [];
-        const seenInFile = new Set<string>();
-        for (const line of raw.split("\n")) {
-          const trimmed = line.trim();
-          if (!trimmed) continue;
-          try {
-            const parsed: unknown = JSON.parse(trimmed);
-            if (!isSpoolEntry(parsed)) {
-              this.quarantineCorruptLine(trimmed);
-              continue;
-            }
-            if (this.replayedIds.has(parsed.id) || seenInFile.has(parsed.id)) continue;
-            seenInFile.add(parsed.id);
-            entries.push(parsed);
-          } catch {
-            this.quarantineCorruptLine(trimmed);
-          }
-        }
-        if (entries.length === 0) {
-          this.rewriteFileAtomic(filePath, []);
-          this.spooledDepthCount = this.countPendingOnDisk();
-          continue;
-        }
-
-        let offset = 0;
-        while (offset < entries.length) {
-          const batch = entries.slice(offset, offset + BATCH_SIZE);
-          try {
-            await this.store.appendUsage(batch.map((e) => e.row));
-            for (const e of batch) this.replayedIds.add(e.id);
-            this.replayedCount += batch.length;
-            offset += batch.length;
-            this.rewriteFileAtomic(filePath, entries.slice(offset));
-            this.spooledDepthCount = this.countPendingOnDisk();
-          } catch (err) {
-            if (isDataError(err)) {
-              for (let i = 0; i < batch.length; i++) {
-                const entry = batch[i] as SpoolEntry;
-                try {
-                  await this.store.appendUsage([entry.row]);
-                  this.replayedIds.add(entry.id);
-                  this.replayedCount += 1;
-                  offset += 1;
-                } catch (rowErr) {
-                  if (isDataError(rowErr)) {
-                    const tag = errorTag(rowErr);
-                    if (this.quarantineRejected(entry.row, tag)) {
-                      console.warn(`gateway ledger quarantined a rejected row: ${tag}`);
-                    } else {
-                      this.droppedCount += 1;
-                      console.warn(`gateway ledger discarded a rejected row: ${tag}`);
-                    }
-                    offset += 1;
-                  } else {
-                    this.rewriteFileAtomic(filePath, entries.slice(offset));
-                    this.spooledDepthCount = this.countPendingOnDisk();
-                    console.warn(`gateway ledger flush failed: ${errorTag(rowErr)}`);
-                    return false;
-                  }
-                }
-              }
-              this.rewriteFileAtomic(filePath, entries.slice(offset));
-              this.spooledDepthCount = this.countPendingOnDisk();
-            } else {
-              this.rewriteFileAtomic(filePath, entries.slice(offset));
-              this.spooledDepthCount = this.countPendingOnDisk();
-              console.warn(`gateway ledger flush failed: ${errorTag(err)}`);
-              return false;
-            }
-          }
-        }
-      }
-      if (!existsSync(join(this.spoolDir, PENDING_FILE))) {
-        this.spooledDepthCount = this.countPendingOnDisk();
-        return true;
+        const ok = await this.replaySpoolFile(file);
+        if (!ok) return false;
       }
     }
   }
