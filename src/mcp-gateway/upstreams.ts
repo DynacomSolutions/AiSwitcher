@@ -237,6 +237,24 @@ export class UpstreamPool {
     return [...this.slots.keys()];
   }
 
+  hasServer(server: string): boolean {
+    return this.slots.has(server);
+  }
+
+  /** Returns the already-cached tools of one server without issuing any network call. */
+  cachedServerTools(server: string): CatalogueTool[] | undefined {
+    return this.slots.get(server)?.tools;
+  }
+
+  /** Returns all already-cached tools across every server without issuing any network call or mutating health/outage state. */
+  cachedTools(): CatalogueTool[] {
+    const tools: CatalogueTool[] = [];
+    for (const slot of this.slots.values()) {
+      if (slot.tools) tools.push(...slot.tools);
+    }
+    return tools;
+  }
+
   private async reportHealth(name: string, state: "ready" | "failed", reason?: string): Promise<void> {
     if (this.closing) return;
     if (name === MOMENTO_SERVER_NAME && this.outageStamp) {
@@ -365,10 +383,10 @@ export class UpstreamPool {
         const server = slot.upstream.name;
         const tools = listed.map((t) => ({ server, tool: t.name, name: fullName(server, t.name), description: t.description ?? "", inputSchema: t.inputSchema }));
         if (!this.closing && slot.client === client) {
-          slot.failure = undefined;
           // Do not cache an empty tool list or clear the outage stamp: a transient startup blip should re-discover on the next call.
           if (tools.length > 0) {
             slot.tools = tools;
+            slot.failure = undefined;
             await this.reportHealth(server, "ready");
           }
         }
