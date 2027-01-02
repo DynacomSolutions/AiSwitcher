@@ -198,6 +198,13 @@ export function recoverJsonRpcMetaFromSamples(head: Buffer, tail: Buffer): Recov
     return undefined;
   };
 
+  const isWs = (code: number): boolean => code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a;
+  const skipWs = (s: string, idx: number): number => {
+    let i = idx;
+    while (i < s.length && isWs(s.charCodeAt(i))) i += 1;
+    return i;
+  };
+
   const parseJsonNumber = (s: string, startIdx: number): { value: number; nextIdx: number } | undefined => {
     let i = startIdx;
     if (i < s.length && s.charCodeAt(i) === 0x2d) i += 1;
@@ -217,17 +224,18 @@ export function recoverJsonRpcMetaFromSamples(head: Buffer, tail: Buffer): Recov
       while (i < s.length && s.charCodeAt(i) >= 0x30 && s.charCodeAt(i) <= 0x39) i += 1;
       if (i === expStart) return undefined;
     }
+    if (i >= s.length) {
+      // A number ending at the exact end of the head sample may be truncated (e.g. `18461` cut after `1`).
+      return undefined;
+    }
+    const delim = s.charCodeAt(i);
+    if (!isWs(delim) && delim !== 0x2c && delim !== 0x7d && delim !== 0x5d) {
+      return undefined;
+    }
     const raw = s.slice(startIdx, i);
     const num = Number(raw);
     if (!Number.isFinite(num)) return undefined;
     return { value: num, nextIdx: i };
-  };
-
-  const isWs = (code: number): boolean => code === 0x20 || code === 0x09 || code === 0x0d || code === 0x0a;
-  const skipWs = (s: string, idx: number): number => {
-    let i = idx;
-    while (i < s.length && isWs(s.charCodeAt(i))) i += 1;
-    return i;
   };
 
   const scanHead = (s: string): void => {
@@ -761,6 +769,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
   let stderrCut = false;
   let stdoutEnded = false;
   let agentExited = false;
+  let trailingPartialNeedsNewline = false;
   let fromAgent = makeAgentSplitter();
 
   let recovering = false;
@@ -1075,15 +1084,17 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
     };
     const buildOversizedError = (
       id: string | number,
-      direction: "client_request" | "agent_response" | "agent_request",
+      direction: "client_request" | "client_response" | "agent_response" | "agent_request",
       info: OversizedLineInfo,
     ): string => {
       const label =
         direction === "client_request"
-          ? "Client JSON-RPC message"
-          : direction === "agent_request"
-            ? "Agent JSON-RPC request"
-            : "Agent JSON-RPC response";
+          ? "Client JSON-RPC request"
+          : direction === "client_response"
+            ? "Client JSON-RPC response"
+            : direction === "agent_request"
+              ? "Agent JSON-RPC request"
+              : "Agent JSON-RPC response";
       return JSON.stringify({
         jsonrpc: "2.0",
         id,
@@ -1105,8 +1116,13 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       log(`acp-relay: discarded client stdin line exceeding ${info.maxLineBytes} bytes (observed ${info.observedBytes} bytes)`);
       const meta = recoverJsonRpcMetaFromSamples(info.head, info.tail);
       if (meta.id === undefined) return;
-      const errLine = buildOversizedError(meta.id, "client_request", info);
-      chain = chain.then(() => write(Buffer.from(`${errLine}\n`, "utf8")));
+      if (meta.method !== undefined) {
+        const errLine = buildOversizedError(meta.id, "client_request", info);
+        chain = chain.then(() => write(Buffer.from(`${errLine}\n`, "utf8")));
+      } else {
+        const errLine = buildOversizedError(meta.id, "client_response", info);
+        toAgent(errLine);
+      }
     };
 
     onAgentOversized = (info: OversizedLineInfo): void => {
@@ -1148,7 +1164,7 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       if (agentClosed) return; // the agent's end was taken: no agent line follows the error answer
       const queuedSize = line.length + 1 + STDOUT_PER_LINE_OVERHEAD_BYTES;
       const sourceStdout = child?.stdout;
-      stdoutBackpressure.add(queuedSize, sourceStdout, stdoutEnded);
+      stdoutBackpressure.add(queuedSize, sourceStdout, stdoutEnded || agentExited);
       chain = chain.then(async () => {
         try {
           let out: string[] | undefined;
@@ -1282,10 +1298,15 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
       relay.clearTurnBusyTimers();
       await chain;
       const heldLines = relay.takeHeldLines();
-      if (heldLines.length > 0) await write(Buffer.from(heldLines.map((l) => `${l}\n`).join(""), "utf8"));
       const steerReceipts = relay.takeEndSteerReceipts("agent_ended");
-      if (steerReceipts.length > 0) await write(Buffer.from(steerReceipts.map((l) => `${l}\n`).join(""), "utf8"));
       const ids = allOpenPromptIds();
+      const hasFollowUpLines = heldLines.length > 0 || steerReceipts.length > 0 || ids.length > 0;
+      if (trailingPartialNeedsNewline && hasFollowUpLines) {
+        trailingPartialNeedsNewline = false;
+        await write(NEWLINE);
+      }
+      if (heldLines.length > 0) await write(Buffer.from(heldLines.map((l) => `${l}\n`).join(""), "utf8"));
+      if (steerReceipts.length > 0) await write(Buffer.from(steerReceipts.map((l) => `${l}\n`).join(""), "utf8"));
       if (ids.length > 0) {
         const message = agentEndMessage(why);
         const data = { source: "ais-acp-relay", reason: "agent_ended", ...(why.code !== null ? { exitCode: why.code } : {}), ...(why.signal ? { signal: why.signal } : {}), ...(why.relaySignal ? { relaySignal: why.relaySignal } : {}) };
@@ -1620,7 +1641,10 @@ export function runAcpRelay(opts: RelayProcessOptions): Promise<number> {
             log(`acp-relay: ${agentName} exited with code 0 (${restartTimes.length} restarts in ${Math.round(restartWindowMs / 1000)}s); giving up`);
           }
           const rest = fromAgent.rest();
-          chain = chain.then(() => (rest.length > 0 ? write(rest) : undefined));
+          if (rest.length > 0) {
+            trailingPartialNeedsNewline = true;
+            chain = chain.then(() => write(rest));
+          }
           void end(why, code ?? (signal ? 128 + (signalNumber(signal) ?? 15) : 1));
         };
         if (stdoutEnded) return proceed();

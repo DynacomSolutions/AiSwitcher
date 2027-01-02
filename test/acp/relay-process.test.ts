@@ -2457,6 +2457,23 @@ describe("LineSplitter line cap (mo-zdpqpw)", () => {
     expect(recoverJsonRpcMetaFromSamples(notifHead, notifTail)).toEqual({ method: "session/update" });
   });
 
+  test("recoverJsonRpcMetaFromSamples rejects a numeric id cut off at the exact end of the head sample", () => {
+    // e.g. `18461` truncated right after `1` at the end of the head sample must NOT be misread as `1`.
+    const cutHead = Buffer.from('{"jsonrpc":"2.0","method":"session/prompt","id":1');
+    const cutTail = Buffer.from('8461,"params":{"text":"xxxx"}}');
+    expect(recoverJsonRpcMetaFromSamples(cutHead, cutTail)).toEqual({ method: "session/prompt" });
+
+    const cutMultiDigit = Buffer.from('{"jsonrpc":"2.0","id":184');
+    expect(recoverJsonRpcMetaFromSamples(cutMultiDigit, Buffer.from('61,"params":{}}'))).toEqual({});
+
+    // A numeric id followed by a valid JSON delimiter in the head sample is still accepted.
+    const delimitedHead = Buffer.from('{"jsonrpc":"2.0","id":18461,"method":"session/prompt","params":{"text":"xxxx');
+    expect(recoverJsonRpcMetaFromSamples(delimitedHead, Buffer.from('xxxx"}}'))).toEqual({
+      id: 18461,
+      method: "session/prompt",
+    });
+  });
+
   test("rejects invalid maxLineBytes", () => {
     expect(() => new LineSplitter(0)).toThrow(RangeError);
     expect(() => new LineSplitter(-1)).toThrow(RangeError);
@@ -3173,5 +3190,302 @@ process.stdin.on("data", (d) => {
 
     expect(await exit).toBe(0);
     expect(received.at(-1)).toEqual({ jsonrpc: "2.0", id: 1, result: { stopReason: "end_turn" } });
+  }, 15_000);
+
+  test("does not re-pause stdout after child exits with >4 MiB backlog and >500 ms client stall; delivers every update and real end_turn intact", async () => {
+    const dir = join(root, "paused-exit-large-backlog");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    // 64 updates * ~72 KiB = ~4.6 MiB (> 4 MiB default high watermark), followed by 12 small tail updates + end_turn.
+    const BIG_COUNT = 64;
+    const TAIL_COUNT = 12;
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_big" } });
+    else if (m.method === "session/prompt") {
+      const pad = "x".repeat(72 * 1024);
+      let idx = 0;
+      const writeNext = () => {
+        while (idx < ${BIG_COUNT}) {
+          const ok = send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "s_big", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "big:" + idx + ":" + pad } } },
+          });
+          idx += 1;
+          if (!ok) {
+            process.stdout.once("drain", writeNext);
+            return;
+          }
+        }
+        // Once the >4 MiB burst has pushed the relay over its high watermark, write final small updates + end_turn and exit with code 3.
+        for (let t = 0; t < ${TAIL_COUNT}; t++) {
+          send({
+            jsonrpc: "2.0",
+            method: "session/update",
+            params: { sessionId: "s_big", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "tail:" + t } } },
+          });
+        }
+        process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, result: { stopReason: "end_turn" } }) + "\\n", () => {
+          process.exit(3);
+        });
+      };
+      writeNext();
+    }
+  }
+});
+`,
+    );
+
+    const stdin = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let holdWrites = false;
+    const heldCallbacks: Array<() => void> = [];
+    let wake: (() => void) | undefined;
+
+    const slowStdout = new Writable({
+      write(chunk: Buffer, _encoding, callback) {
+        pending += chunk.toString("utf8");
+        for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+          received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+          pending = pending.slice(nl + 1);
+        }
+        wake?.();
+        if (holdWrites) heldCallbacks.push(callback);
+        else callback();
+      },
+    });
+
+    const bpEvents: Array<{ paused: boolean; queuedBytes: number }> = [];
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout: slowStdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      onStdoutBackpressure: (paused, queuedBytes) => {
+        bpEvents.push({ paused, queuedBytes });
+        wake?.();
+      },
+    });
+
+    const waitUntil = async (cond: () => boolean, label: string) => {
+      const deadline = Date.now() + 10_000;
+      while (!cond()) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${label}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 15);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    await waitUntil(() => received.length >= 2, "handshake");
+
+    // Hold client stdout writes while the agent floods >4 MiB and exits.
+    holdWrites = true;
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_big", prompt: [{ type: "text", text: "flood" }] } })}\n`);
+    await waitUntil(() => bpEvents.some((e) => e.paused), "stdout pause above 4 MiB");
+
+    // Keep client stalled for 700 ms (> 500 ms STDOUT_DRAIN_MS) while child exits.
+    await new Promise((r) => setTimeout(r, 700));
+
+    // Release the client stall and let the queued chain drain.
+    holdWrites = false;
+    while (heldCallbacks.length > 0) heldCallbacks.shift()!();
+
+    expect(await exit).toBe(3);
+    expect(pending).toBe("");
+
+    const bigUpdates = received.filter((m) => String(m.params?.update?.content?.text ?? "").startsWith("big:"));
+    const tailUpdates = received.filter((m) => String(m.params?.update?.content?.text ?? "").startsWith("tail:"));
+    expect(bigUpdates.map((m) => Number(String(m.params.update.content.text).split(":")[1]))).toEqual(
+      Array.from({ length: BIG_COUNT }, (_, i) => i),
+    );
+    expect(tailUpdates.map((m) => Number(String(m.params.update.content.text).split(":")[1]))).toEqual(
+      Array.from({ length: TAIL_COUNT }, (_, i) => i),
+    );
+    const promptResponses = received.filter((m) => m.id === 2);
+    expect(promptResponses).toEqual([{ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } }]);
+  }, 15_000);
+
+  test("separates a trailing partial stdout fragment from the relay's JSON-RPC error answer on agent exit", async () => {
+    const dir = join(root, "partial-fragment-before-error");
+    await mkdir(dir, { recursive: true });
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/prompt") {
+      // Emit a partial JSON fragment without a trailing newline and crash with code 3 while prompt is open.
+      process.stdout.write('{"jsonrpc":"2.0","method":"session/update","partial":tr', () => {
+        process.exit(3);
+      });
+    }
+  }
+});
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    let rawOut = "";
+    stdout.on("data", (d: Buffer) => {
+      rawOut += d.toString("utf8");
+    });
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+    });
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/prompt", params: { sessionId: "s_frag", prompt: [{ type: "text", text: "go" }] } })}\n`);
+
+    expect(await exit).toBe(3);
+    const outLines = rawOut.trim().split("\n");
+    expect(outLines.length).toBeGreaterThanOrEqual(3);
+    // The error answer on the final line must parse cleanly as standalone JSON (not glued onto the partial fragment).
+    const lastMsg = JSON.parse(outLines.at(-1)!) as Record<string, any>;
+    expect(lastMsg.id).toBe(1);
+    expect(lastMsg.error.data.reason).toBe("agent_ended");
+    expect(lastMsg.error.data.exitCode).toBe(3);
+  }, 15_000);
+
+  test("oversized client response to agent request (colliding id: 2) sends error to agent and no spurious error to client", async () => {
+    const dir = join(root, "oversized-client-resp");
+    await mkdir(dir, { recursive: true });
+    const traceFile = join(dir, "agent-received.jsonl");
+    const script = join(dir, "agent.cjs");
+    await writeFile(
+      script,
+      `
+const fs = require("node:fs");
+const traceFile = process.env.TRACE_FILE;
+const send = (o) => process.stdout.write(JSON.stringify(o) + "\\n");
+let buf = "";
+process.stdin.on("data", (d) => {
+  buf += d;
+  for (let nl = buf.indexOf("\\n"); nl !== -1; nl = buf.indexOf("\\n")) {
+    const line = buf.slice(0, nl);
+    buf = buf.slice(nl + 1);
+    if (!line.trim()) continue;
+    const m = JSON.parse(line);
+    fs.appendFileSync(traceFile, JSON.stringify(m) + "\\n");
+    if (m.method === "initialize") send({ jsonrpc: "2.0", id: m.id, result: { protocolVersion: 1 } });
+    else if (m.method === "session/new") send({ jsonrpc: "2.0", id: m.id, result: { sessionId: "s_cresp" } });
+    else if (m.method === "session/prompt") {
+      // Agent initiates a request with id: 2, intentionally colliding with the open client prompt id: 2.
+      send({ jsonrpc: "2.0", id: 2, method: "elicitation/create", params: { sessionId: "s_cresp", message: "choose" } });
+    } else if (m.id === 2 && m.method === undefined && m.error) {
+      // Agent received the relay's error for the oversized client response and completes the prompt cleanly.
+      send({ jsonrpc: "2.0", method: "session/update", params: { sessionId: "s_cresp", update: { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "agent-got-client-resp-err" } } } });
+      send({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+    }
+  }
+});
+process.stdin.on("end", () => process.exit(0));
+`,
+    );
+
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const received: Array<Record<string, any>> = [];
+    let pending = "";
+    let wake: (() => void) | undefined;
+    stdout.on("data", (d: Buffer) => {
+      pending += d.toString("utf8");
+      for (let nl = pending.indexOf("\n"); nl !== -1; nl = pending.indexOf("\n")) {
+        received.push(JSON.parse(pending.slice(0, nl)) as Record<string, any>);
+        pending = pending.slice(nl + 1);
+      }
+      wake?.();
+    });
+    const exit = runAcpRelay({
+      command: process.execPath,
+      args: [script],
+      stdin,
+      stdout,
+      stderr: new PassThrough(),
+      log: () => {},
+      limit: false,
+      maxLineBytes: 512,
+      env: { ...process.env, TRACE_FILE: traceFile },
+    });
+
+    const waitFor = async (count: number) => {
+      const deadline = Date.now() + 10_000;
+      while (received.length < count) {
+        if (Date.now() > deadline) throw new Error(`timed out waiting for ${count}; got ${received.length}`);
+        await new Promise<void>((r) => {
+          wake = r;
+          setTimeout(r, 20);
+        });
+      }
+    };
+
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: 1 } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 1, method: "session/new", params: { cwd: "/w", mcpServers: [] } })}\n`);
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, method: "session/prompt", params: { sessionId: "s_cresp", prompt: [{ type: "text", text: "ask" }] } })}\n`);
+
+    // Wait for init, session/new, and agent's elicitation/create request (id: 2).
+    await waitFor(3);
+    expect(received[2]!.id).toBe(2);
+    expect(received[2]!.method).toBe("elicitation/create");
+
+    // Client replies to the agent's request with an oversized response (id: 2, no method).
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id: 2, result: { action: "accept", content: { blob: "R".repeat(2000) } } })}\n`);
+
+    // Wait for the agent's update and final end_turn response for prompt id: 2.
+    await waitFor(5);
+    expect(received[3]!.params.update.content.text).toBe("agent-got-client-resp-err");
+    expect(received[4]).toEqual({ jsonrpc: "2.0", id: 2, result: { stopReason: "end_turn" } });
+
+    // Client must NOT have received any spurious JSON-RPC error for id: 2.
+    expect(received.filter((m) => m.id === 2 && m.error !== undefined)).toEqual([]);
+
+    stdin.end();
+    expect(await exit).toBe(0);
+
+    // Agent must have received the JSON-RPC error for id: 2 with direction: "client_response".
+    const agentTrace = (await Bun.file(traceFile).text())
+      .trim()
+      .split("\n")
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, any>);
+    const errToAgent = agentTrace.find((m) => m.id === 2 && m.method === undefined && m.error !== undefined);
+    expect(errToAgent).toBeDefined();
+    expect(errToAgent!.error.code).toBe(OVERSIZED_LINE_RPC_CODE);
+    expect(errToAgent!.error.data.direction).toBe("client_response");
   }, 15_000);
 });
