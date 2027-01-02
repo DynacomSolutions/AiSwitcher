@@ -8,26 +8,27 @@
 export const BANNED_GATEWAY_MODELS = ["gemini-4-hydrogen", "gemini-flash-worker-agy"] as const;
 export type BannedGatewayModel = (typeof BANNED_GATEWAY_MODELS)[number];
 
-const BANNED_MODEL_SET: ReadonlySet<string> = new Set(BANNED_GATEWAY_MODELS);
-
 /**
- * Strips repeated trailing Gemini thought-level and variant suffixes
- * (e.g. `-low`, `-medium`, `-high`, `-xhigh`, `-max`, `-minimal`, `-tiered-high`, `-sonar-low`).
+ * Leading resource/provider prefixes that callers or upstreams may attach to a model id
+ * (e.g. `models/`, `google/`, `publishers/google/models/`).
  */
-const BANNED_SUFFIX_RE = /(?:-(?:minimal|low|medium|high|xhigh|max|thinking|tiered|control|sonar))+$/;
+const LEADING_PREFIX_RE = /^(?:(?:publishers\/google\/)?models\/|google\/)+/i;
 
 /**
  * Returns the canonical banned model id when `raw` resolves to a banned gateway model
- * (after trimming, stripping any leading `models/` prefix, lowercasing, and stripping
- * thought-level/variant suffixes), or `undefined` when allowed.
+ * (after trimming, lowercasing, stripping leading `models/` / `google/` / `publishers/google/models/`
+ * prefixes, and matching the banned id at a delimiter `-`, `:`, `/`, `@`, or end-of-string),
+ * or `undefined` when allowed.
  */
 export function bannedGatewayModel(raw: string | undefined): BannedGatewayModel | undefined {
   if (!raw) return undefined;
-  const normalized = raw
-    .trim()
-    .replace(/^models\//i, "")
-    .toLowerCase()
-    .replace(BANNED_SUFFIX_RE, "");
-  if (BANNED_MODEL_SET.has(normalized)) return normalized as BannedGatewayModel;
+  const normalized = raw.trim().replace(LEADING_PREFIX_RE, "").toLowerCase();
+  for (const banned of BANNED_GATEWAY_MODELS) {
+    if (normalized === banned) return banned;
+    if (normalized.startsWith(banned)) {
+      const next = normalized[banned.length];
+      if (next === "-" || next === ":" || next === "/" || next === "@") return banned;
+    }
+  }
   return undefined;
 }

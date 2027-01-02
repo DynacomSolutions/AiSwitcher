@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { createGatewayApp, type GatewayDeps } from "../../src/gateway/app.ts";
+import { createGatewayApp, REPLAY_LIMIT_BYTES, type GatewayDeps } from "../../src/gateway/app.ts";
 import { bannedGatewayModel } from "../../src/gateway/banned-models.ts";
 import { GATEWAY_ERROR_HEADER } from "../../src/gateway/errors.ts";
 import { LedgerBuffer } from "../../src/gateway/ledger-buffer.ts";
@@ -69,7 +69,7 @@ async function makeGeminiGateway(
 }
 
 describe("bannedGatewayModel normalization", () => {
-  test("matches exact, suffixed, models/-prefixed, and mixed-case banned models", () => {
+  test("matches exact, suffixed, prefixed (models/, google/, publishers/google/models/), delimiter-variant, and mixed-case banned models", () => {
     const hydrogenCases = [
       "gemini-4-hydrogen",
       "gemini-4-hydrogen-low",
@@ -81,9 +81,21 @@ describe("bannedGatewayModel normalization", () => {
       "gemini-4-hydrogen-tiered-high",
       "gemini-4-hydrogen-sonar",
       "gemini-4-hydrogen-sonar-low",
+      "gemini-4-hydrogen-latest",
+      "gemini-4-hydrogen-preview",
+      "gemini-4-hydrogen-001",
+      "gemini-4-hydrogen-free",
+      "gemini-4-hydrogen:free",
+      "gemini-4-hydrogen@001",
+      "gemini-4-hydrogen/v1",
       "models/gemini-4-hydrogen",
       "models/gemini-4-hydrogen-high",
       "MODELS/Gemini-4-Hydrogen-XHigh",
+      "google/gemini-4-hydrogen",
+      "google/gemini-4-hydrogen-preview",
+      "google/models/gemini-4-hydrogen:free",
+      "publishers/google/models/gemini-4-hydrogen",
+      "publishers/google/models/Gemini-4-Hydrogen-001",
       "  Gemini-4-Hydrogen-Medium  ",
     ];
     for (const c of hydrogenCases) {
@@ -98,15 +110,23 @@ describe("bannedGatewayModel normalization", () => {
       "gemini-flash-worker-agy-xhigh",
       "gemini-flash-worker-agy-max",
       "gemini-flash-worker-agy-minimal",
+      "gemini-flash-worker-agy-latest",
+      "gemini-flash-worker-agy-preview",
+      "gemini-flash-worker-agy-001",
+      "gemini-flash-worker-agy-free",
+      "gemini-flash-worker-agy:free",
+      "gemini-flash-worker-agy@latest",
       "models/gemini-flash-worker-agy",
       "MODELS/Gemini-Flash-Worker-Agy-High",
+      "google/gemini-flash-worker-agy",
+      "publishers/google/models/gemini-flash-worker-agy-preview",
     ];
     for (const c of flashWorkerCases) {
       expect(bannedGatewayModel(c)).toBe("gemini-flash-worker-agy");
     }
   });
 
-  test("allows approved Gemini and non-Gemini models", () => {
+  test("allows approved Gemini and non-Gemini models with zero false positives", () => {
     for (const allowed of [
       undefined,
       "",
@@ -114,9 +134,15 @@ describe("bannedGatewayModel normalization", () => {
       "gemini-4-neon-high",
       "gemini-4-neon-medium",
       "models/gemini-4-neon",
+      "google/gemini-4-neon",
+      "publishers/google/models/gemini-4-neon",
       "gemini-helium",
       "gemini-helium-medium",
       "models/gemini-helium-high",
+      "google/gemini-helium",
+      "publishers/google/models/gemini-helium",
+      "gemini-4-hydrogenx",
+      "my-gemini-4-hydrogen",
       "claude-opus-5-6",
       "gpt-6.3-astra",
     ]) {
@@ -283,4 +309,157 @@ describe("ais-gateway banned-model enforcement", () => {
       has_more: false,
     });
   });
+
+  test("blocks >32 MiB streamed Gemini payloads with banned model FIRST or LAST with zero upstream calls", async () => {
+    const enc = new TextEncoder();
+    const over = REPLAY_LIMIT_BYTES + 1024 * 1024;
+    const makeBigStream = (prefix: string, suffix: string): ReadableStream<Uint8Array> => {
+      const piece = enc.encode("A".repeat(1024 * 1024));
+      let sent = 0;
+      let stage = 0;
+      return new ReadableStream({
+        pull(c) {
+          if (stage === 0) {
+            c.enqueue(enc.encode(prefix));
+            stage = 1;
+          } else if (stage === 1) {
+            c.enqueue(piece);
+            sent += piece.length;
+            if (sent >= over) stage = 2;
+          } else if (stage === 2) {
+            c.enqueue(enc.encode(suffix));
+            stage = 3;
+          } else {
+            c.close();
+          }
+        },
+      });
+    };
+
+    let upstreamCalls = 0;
+    const { hono, token, metrics } = await makeGeminiGateway("antigravity", (async () => {
+      upstreamCalls += 1;
+      return new Response(JSON.stringify({ response: { candidates: [] } }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as unknown as typeof fetch);
+
+    // 1. Banned model FIRST in >32 MiB stream -> 403 banned_model, zero upstream calls.
+    const resFirst = await hono.request("/gemini-app/v1internal:generateContent", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/cli/1.6.7 (SYNTHETIC)",
+      },
+      body: makeBigStream(
+        '{"model":"gemini-4-hydrogen","project":"old","request":{"contents":[{"role":"user","parts":[{"text":"',
+        '"}]}]}}',
+      ),
+      duplex: "half",
+    } as RequestInit);
+    expect(resFirst.status).toBe(403);
+    expect(resFirst.headers.get(GATEWAY_ERROR_HEADER)).toBe("banned_model");
+    expect(await resFirst.text()).toContain("gemini-4-hydrogen");
+
+    // 2. Banned model AFTER project (still in head) in >32 MiB stream -> 403 banned_model, zero upstream calls.
+    const resAfterProject = await hono.request("/gemini-app/v1internal:generateContent", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/cli/1.6.7 (SYNTHETIC)",
+      },
+      body: makeBigStream(
+        '{"project":"old","model":"publishers/google/models/gemini-4-hydrogen-preview","request":{"contents":[{"role":"user","parts":[{"text":"',
+        '"}]}]}}',
+      ),
+      duplex: "half",
+    } as RequestInit);
+    expect(resAfterProject.status).toBe(403);
+    expect(resAfterProject.headers.get(GATEWAY_ERROR_HEADER)).toBe("banned_model");
+
+    // 3. Banned model LAST (after >32 MiB payload) -> fails closed with 413 BEFORE upstream, zero upstream calls.
+    const resLast = await hono.request("/gemini-app/v1internal:generateContent", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/cli/1.6.7 (SYNTHETIC)",
+      },
+      body: makeBigStream(
+        '{"project":"old","request":{"contents":[{"role":"user","parts":[{"text":"',
+        '"}]}]},"model":"gemini-4-hydrogen"}',
+      ),
+      duplex: "half",
+    } as RequestInit);
+    expect(resLast.status).toBe(413);
+    expect(resLast.headers.get(GATEWAY_ERROR_HEADER)).toBe("body_too_large");
+
+    expect(upstreamCalls).toBe(0);
+    expect(metrics.render()).toContain('ais_gateway_rejections_total{app="gemini-app",reason="banned_model"} 2');
+  }, 60_000);
+
+  test("defense-in-depth aborts >32 MiB stream before completion when a duplicate trailing model key names a banned model", async () => {
+    const enc = new TextEncoder();
+    const over = REPLAY_LIMIT_BYTES + 1024 * 1024;
+    const makeBigStream = (prefix: string, suffix: string): ReadableStream<Uint8Array> => {
+      const piece = enc.encode("A".repeat(1024 * 1024));
+      let sent = 0;
+      let stage = 0;
+      return new ReadableStream({
+        pull(c) {
+          if (stage === 0) {
+            c.enqueue(enc.encode(prefix));
+            stage = 1;
+          } else if (stage === 1) {
+            c.enqueue(piece);
+            sent += piece.length;
+            if (sent >= over) stage = 2;
+          } else if (stage === 2) {
+            c.enqueue(enc.encode(suffix));
+            stage = 3;
+          } else {
+            c.close();
+          }
+        },
+      });
+    };
+
+    let streamFailed = false;
+    const { hono, token, metrics } = await makeGeminiGateway("antigravity", (async (_url: string | URL | Request, init?: RequestInit) => {
+      if (init?.body instanceof ReadableStream) {
+        const reader = (init.body as ReadableStream<Uint8Array>).getReader();
+        try {
+          for (;;) {
+            const r = await reader.read();
+            if (r.done) break;
+          }
+        } catch (err) {
+          streamFailed = true;
+          throw err;
+        }
+      }
+      return new Response(JSON.stringify({ response: { candidates: [] } }), { status: 200 });
+    }) as unknown as typeof fetch);
+
+    const res = await hono.request("/gemini-app/v1internal:generateContent", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${token}`,
+        "content-type": "application/json",
+        "user-agent": "antigravity/cli/1.6.7 (SYNTHETIC)",
+      },
+      body: makeBigStream(
+        '{"project":"old","model":"gemini-4-neon","request":{"contents":[{"role":"user","parts":[{"text":"',
+        '"}]}]},"model":"gemini-4-hydrogen"}',
+      ),
+      duplex: "half",
+    } as RequestInit);
+    expect(res.status).toBe(403);
+    expect(res.headers.get(GATEWAY_ERROR_HEADER)).toBe("banned_model");
+    expect(streamFailed).toBe(true);
+    expect(metrics.render()).toContain('ais_gateway_rejections_total{app="gemini-app",reason="banned_model"} 1');
+  }, 60_000);
 });

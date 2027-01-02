@@ -268,6 +268,8 @@ function streamRefusal(f: StreamFault): RequestRefusal {
       return { refuse: { status: 400, message: "the request body names the key project more than once", slug: "duplicate_project" } };
     case "refuse":
       return { refuse: { status: 502, message: "the request body cannot carry the login's project safely", slug: "unsupported_request_body" } };
+    case "banned_model":
+      return { refuse: { status: 403, message: `model "${f.model}" is banned by gateway policy`, slug: "banned_model" } };
     case "stored": {
       const fam = refusedFamilies().find((x) => x.family === f.family);
       const reason = f.slug === UNOWNED_FILE_SLUG ? "A file reference (fileData) points at a stored resource that no app owns. Send the data inline (inlineData) instead." : f.slug === FILE_SCAN_LIMIT_SLUG ? "The request is nested too deeply to check for file references, so it is refused." : (fam?.reason ?? "");
